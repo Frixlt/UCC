@@ -236,7 +236,10 @@ impl LiveUccdBackend {
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
         let res = self.sysfs.write(path, &val.to_string());
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-        if res.is_err() {
+        if res.is_err()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return false;
         }
         matches!(
@@ -286,7 +289,10 @@ impl LiveUccdBackend {
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
         let res = self.sysfs.write(path, target);
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-        if res.is_err() {
+        if res.is_err()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
             return false;
         }
         let Ok(raw) = self.sysfs.read(path) else {
@@ -402,6 +408,8 @@ impl LiveUccdBackend {
                     } else {
                         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                         let rb_ok = self.platform.set_charging_profile(prev).is_ok()
+                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                            && !self.is_ec_poisoned()
                             && self.platform.read_charging_profile().ok().as_deref() == Some(prev);
                         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                         if !rb_ok {
@@ -753,11 +761,12 @@ impl LiveUccdBackend {
 
         if let Some(prof_desc) = target_prof {
             let desc = prof_desc.trim();
-            if let Some((avail_path, cur_path)) = (!self
-                .is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice))
-            .then(|| self.charging_profile_paths())
-            .flatten()
-            {
+            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+                if explicit_prof {
+                    return Err(Box::new(rb));
+                }
+                rb.profile_op_seq = None;
+            } else if let Some((avail_path, cur_path)) = self.charging_profile_paths() {
                 let avail = self.read_whitespace_tokens(&avail_path);
                 if avail.iter().any(|p| p == desc) {
                     rb.profile_path = Some(cur_path.clone());
@@ -868,6 +877,8 @@ impl LiveUccdBackend {
                             rb.wrote_profile = true;
                             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                             let ok = self.platform.set_charging_profile(desc).is_ok()
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                                && !self.is_ec_poisoned()
                                 && self.platform.read_charging_profile().ok().as_deref()
                                     == Some(desc);
                             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -1204,10 +1215,9 @@ impl LiveUccdBackend {
             }
         }
         if let Some(prof) = unmanaged_prof {
-            if let Some((_, cur_path)) = (!sysfs_poisoned)
-                .then(|| self.charging_profile_paths())
-                .flatten()
-            {
+            if sysfs_poisoned {
+                ok = false;
+            } else if let Some((_, cur_path)) = self.charging_profile_paths() {
                 if !self.write_charging_token_checked(&cur_path, &prof, false) {
                     ok = false;
                 }
@@ -1220,6 +1230,8 @@ impl LiveUccdBackend {
                 {
                     self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                     let res = self.platform.set_charging_profile(&prof).is_ok()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.is_ec_poisoned()
                         && self.platform.read_charging_profile().ok().as_deref()
                             == Some(prof.as_str());
                     self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -2137,6 +2149,8 @@ impl LiveUccdBackend {
     fn write_platform_charging_profile_checked(&self, target: &str) -> bool {
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
         let ok = self.platform.set_charging_profile(target).is_ok()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.is_ec_poisoned()
             && self.platform.read_charging_profile().ok().as_deref() == Some(target);
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
         ok
@@ -2283,6 +2297,8 @@ impl LiveUccdBackend {
                 }
                 let pre_write_seq = self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                 let write_ok = self.platform.set_charging_profile(desc).is_ok()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
                     && self.platform.read_charging_profile().ok().as_deref() == Some(desc);
                 self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                 let expected_post_write_seq = pre_write_seq.wrapping_add(2);
@@ -2479,10 +2495,12 @@ impl LiveUccdBackend {
                 ),
             ));
         }
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
             return Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
-                "charge threshold update aborted by SysfsDevice domain poison",
+                "charge threshold update aborted by SysfsDevice domain poison or suspend",
             ));
         }
         let sysfs_paths = self.discover_battery_dir().and_then(|bat| {
@@ -2789,52 +2807,59 @@ impl LiveUccdBackend {
                                     start_seq_ctl.seq.load(Ordering::SeqCst) != my_start_seq;
                                 let end_sup = end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
                                 if start_sup != end_sup {
-                                    let (rb_path, rb_val, peer_ok) = if !start_sup {
-                                        let cur_end = self
-                                            .sysfs
-                                            .read(&end_path)
-                                            .ok()
-                                            .and_then(|v| v.trim().parse::<u8>().ok());
-                                        (
-                                            &start_path,
-                                            prev_start,
-                                            cur_end.is_some_and(|ce| prev_start < ce),
-                                        )
-                                    } else {
-                                        let cur_start = self
-                                            .sysfs
-                                            .read(&start_path)
-                                            .ok()
-                                            .and_then(|v| v.trim().parse::<u8>().ok());
-                                        (
-                                            &end_path,
-                                            prev_end,
-                                            cur_start.is_some_and(|cs| cs < prev_end),
-                                        )
-                                    };
-                                    let restored = if !peer_ok
-                                        && self.charging_write_seq.load(Ordering::SeqCst)
-                                            == pre_write_seq.wrapping_add(4)
+                                    let restored = if self.is_domain_poisoned(
+                                        ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                    ) || self
+                                        .cooler_suspending
+                                        .load(Ordering::SeqCst)
                                     {
-                                        self.restore_charge_pair_hardware(
-                                            &start_path,
-                                            &end_path,
-                                            prev_start,
-                                            prev_end,
-                                            !raise_end_first,
-                                            true,
-                                        )
+                                        false
                                     } else {
-                                        peer_ok
-                                            && !self.cooler_suspending.load(Ordering::SeqCst)
-                                            && !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                                            && self.write_charging_u8_checked(rb_path, rb_val, true)
-                                            && self
+                                        let (rb_path, rb_val, peer_ok) = if !start_sup {
+                                            let cur_end = self
                                                 .sysfs
-                                                .read(rb_path)
+                                                .read(&end_path)
                                                 .ok()
-                                                .and_then(|v| v.trim().parse::<u8>().ok())
-                                                == Some(rb_val)
+                                                .and_then(|v| v.trim().parse::<u8>().ok());
+                                            (
+                                                &start_path,
+                                                prev_start,
+                                                cur_end.is_some_and(|ce| prev_start < ce),
+                                            )
+                                        } else {
+                                            let cur_start = self
+                                                .sysfs
+                                                .read(&start_path)
+                                                .ok()
+                                                .and_then(|v| v.trim().parse::<u8>().ok());
+                                            (
+                                                &end_path,
+                                                prev_end,
+                                                cur_start.is_some_and(|cs| cs < prev_end),
+                                            )
+                                        };
+                                        if !peer_ok
+                                            && self.charging_write_seq.load(Ordering::SeqCst)
+                                                == pre_write_seq.wrapping_add(4)
+                                        {
+                                            self.restore_charge_pair_hardware(
+                                                &start_path,
+                                                &end_path,
+                                                prev_start,
+                                                prev_end,
+                                                !raise_end_first,
+                                                true,
+                                            )
+                                        } else {
+                                            peer_ok
+                                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                                                && !self
+                                                    .shutdown_wait_expired
+                                                    .load(Ordering::SeqCst)
+                                                && self.write_charging_u8_checked(
+                                                    rb_path, rb_val, true,
+                                                )
+                                        }
                                     };
                                     if !restored
                                         && !self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -2881,6 +2906,9 @@ impl LiveUccdBackend {
                                         }))
                                     } else if !self.write_aborted_by_shutdown()
                                         && !self.cooler_suspending.load(Ordering::SeqCst)
+                                        && !self.is_domain_poisoned(
+                                            ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                        )
                                         && !self.is_tx_journal_blocked()
                                     {
                                         if !self.allows_runtime_mutation() {
@@ -2919,10 +2947,18 @@ impl LiveUccdBackend {
                                                         .lock_mutex(&self.charging_commit_state)
                                                         .start_threshold
                                                         .unwrap_or(start);
-                                                    let cur_end =
+                                                    let cur_end = (!self
+                                                        .cooler_suspending
+                                                        .load(Ordering::SeqCst)
+                                                        && !self.is_domain_poisoned(
+                                                            ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                                        ))
+                                                    .then(|| {
                                                         self.sysfs.read(&end_path).ok().and_then(
                                                             |v| v.trim().parse::<u8>().ok(),
-                                                        );
+                                                        )
+                                                    })
+                                                    .flatten();
                                                     if cur_end.is_some_and(|ce| desired_start >= ce)
                                                     {
                                                         let end_ok = self
@@ -2966,9 +3002,18 @@ impl LiveUccdBackend {
                                                             Some(my_start_seq),
                                                         )
                                                     } else {
-                                                        self.sysfs.read(&start_path).ok().and_then(
-                                                            |v| v.trim().parse::<u8>().ok(),
-                                                        ) == Some(start)
+                                                        !self.cooler_suspending.load(Ordering::SeqCst)
+                                                            && !self.is_domain_poisoned(
+                                                                ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                                            )
+                                                            && self
+                                                                .sysfs
+                                                                .read(&start_path)
+                                                                .ok()
+                                                                .and_then(|v| {
+                                                                    v.trim().parse::<u8>().ok()
+                                                                })
+                                                                == Some(start)
                                                     };
                                                     let end_ok = if end_sup_after {
                                                         self.reconcile_charging_u8_to_committed(
@@ -2978,31 +3023,40 @@ impl LiveUccdBackend {
                                                             Some(my_end_seq),
                                                         )
                                                     } else {
-                                                        self.sysfs.read(&end_path).ok().and_then(
-                                                            |v| v.trim().parse::<u8>().ok(),
-                                                        ) == Some(end)
+                                                        !self.cooler_suspending.load(Ordering::SeqCst)
+                                                            && !self.is_domain_poisoned(
+                                                                ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                                            )
+                                                            && self
+                                                                .sysfs
+                                                                .read(&end_path)
+                                                                .ok()
+                                                                .and_then(|v| {
+                                                                    v.trim().parse::<u8>().ok()
+                                                                })
+                                                                == Some(end)
                                                     };
                                                     start_ok && end_ok
                                                 }
                                             } else if !start_sup {
-                                                let peer_ok = self
-                                                    .sysfs
-                                                    .read(&end_path)
-                                                    .ok()
-                                                    .and_then(|v| v.trim().parse::<u8>().ok())
-                                                    .is_some_and(|ce| start < ce);
+                                                let peer_ok = !self
+                                                    .cooler_suspending
+                                                    .load(Ordering::SeqCst)
+                                                    && !self.is_domain_poisoned(
+                                                        ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                                    )
+                                                    && self
+                                                        .sysfs
+                                                        .read(&end_path)
+                                                        .ok()
+                                                        .and_then(|v| v.trim().parse::<u8>().ok())
+                                                        .is_some_and(|ce| start < ce);
                                                 let ok = peer_ok
                                                     && self.write_charging_u8_checked(
                                                         &start_path,
                                                         start,
                                                         false,
-                                                    )
-                                                    && self
-                                                        .sysfs
-                                                        .read(&start_path)
-                                                        .ok()
-                                                        .and_then(|v| v.trim().parse::<u8>().ok())
-                                                        == Some(start);
+                                                    );
                                                 if start_seq_ctl.seq.load(Ordering::SeqCst)
                                                     != my_start_seq
                                                 {
@@ -3016,22 +3070,22 @@ impl LiveUccdBackend {
                                                     ok
                                                 }
                                             } else {
-                                                let peer_ok = self
-                                                    .sysfs
-                                                    .read(&start_path)
-                                                    .ok()
-                                                    .and_then(|v| v.trim().parse::<u8>().ok())
-                                                    .is_some_and(|cs| cs < end);
-                                                let ok = peer_ok
-                                                    && self.write_charging_u8_checked(
-                                                        &end_path, end, false,
+                                                let peer_ok = !self
+                                                    .cooler_suspending
+                                                    .load(Ordering::SeqCst)
+                                                    && !self.is_domain_poisoned(
+                                                        ucc_daemon_core::HardwareDomain::SysfsDevice,
                                                     )
                                                     && self
                                                         .sysfs
-                                                        .read(&end_path)
+                                                        .read(&start_path)
                                                         .ok()
                                                         .and_then(|v| v.trim().parse::<u8>().ok())
-                                                        == Some(end);
+                                                        .is_some_and(|cs| cs < end);
+                                                let ok = peer_ok
+                                                    && self.write_charging_u8_checked(
+                                                        &end_path, end, false,
+                                                    );
                                                 if end_seq_ctl.seq.load(Ordering::SeqCst)
                                                     != my_end_seq
                                                 {
@@ -3542,7 +3596,7 @@ impl LiveUccdBackend {
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
         let res = self.platform.set_charge_thresholds(prev_start, prev_end);
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-        if res.is_err() {
+        if res.is_err() || self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
             return false;
         }
         match self.platform.read_charge_thresholds() {

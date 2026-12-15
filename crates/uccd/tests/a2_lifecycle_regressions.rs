@@ -3486,6 +3486,19 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
             "80
 ",
         );
+        let cp_dir = tmp
+            .path()
+            .join("sys/devices/platform/tuxedo_keyboard/charging_profile");
+        sysfs.set_file(
+            cp_dir.join("charging_profiles_available"),
+            "high_capacity balanced stationary\n",
+        );
+        sysfs.set_file(cp_dir.join("charging_profile"), "high_capacity\n");
+        sysfs.set_file(
+            tmp.path()
+                .join("sys/devices/platform/tuxedo_keyboard/fn_lock"),
+            "0\n",
+        );
         let drm = tmp.path().join("sys/class/drm/card0-eDP-1");
         sysfs.set_file(
             drm.join("status"),
@@ -3523,9 +3536,10 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
             "powersave
 ",
         );
+        let platform = Arc::new(MockPlatformBackend::new(uniwill_caps(true)));
         let b = LiveUccdBackend::new(UccdDependencies {
             device_name: "TestW12PoisonGuards".into(),
-            platform: Arc::new(MockPlatformBackend::new(uniwill_caps(true))),
+            platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
             sysfs: Arc::clone(&sysfs) as Arc<dyn Sysfs>,
             lighting_transport: Arc::new(MockLightingTransport::default()),
             config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
@@ -3567,6 +3581,16 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
             b.set_charge_end_threshold(85),
             "pre-poison set_charge_end_threshold must succeed"
         );
+        assert!(
+            b.set_charging_profile("balanced"),
+            "pre-poison set_charging_profile must succeed via sysfs"
+        );
+        assert!(
+            b.set_fn_lock_status(true).is_ok(),
+            "pre-poison set_fn_lock_status must succeed via sysfs"
+        );
+        let pre_poison_ec_cp = platform.read_charging_profile().ok();
+        let pre_poison_ec_fn = platform.read_fn_lock().ok();
         use ucc_contracts::{
             ActionErrorCode, ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
             ExecuteActionResponseDto, CONTRACT_VERSION,
@@ -3610,14 +3634,39 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
             .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice);
         assert_eq!(b.get_display_brightness(), -1);
         assert!(!b.get_force_yuv420_output_switch_available());
-        assert!(
-            !b.get_display_modes_json().contains("1920x1080"),
-            "post-poison display modes must fail closed without reading DRM sysfs"
+        let post_modes_json: serde_json::Value = serde_json::from_str(&b.get_display_modes_json())
+            .expect("valid post-poison modes json");
+        assert_eq!(
+            post_modes_json["displayName"], "",
+            "post-poison displayName must fail closed"
+        );
+        assert_eq!(
+            post_modes_json["displayModes"].as_array().map(|a| a.len()),
+            Some(0),
+            "post-poison displayModes must be empty"
         );
         assert_eq!(b.get_charge_start_available_thresholds(), "[]");
         assert_eq!(b.get_charge_end_available_thresholds(), "[]");
         assert!(!b.set_charge_start_threshold(55));
         assert!(!b.set_charge_end_threshold(90));
+        assert!(
+            !b.set_charging_profile("stationary"),
+            "post-SysfsDevice-poison set_charging_profile must fail closed without misrouting to EC"
+        );
+        assert_eq!(
+            platform.read_charging_profile().ok(),
+            pre_poison_ec_cp,
+            "post-SysfsDevice-poison set_charging_profile must not mutate EC"
+        );
+        assert!(
+            b.set_fn_lock_status(false).is_err(),
+            "post-SysfsDevice-poison set_fn_lock_status must fail closed without misrouting to EC"
+        );
+        assert_eq!(
+            platform.read_fn_lock().ok(),
+            pre_poison_ec_fn,
+            "post-SysfsDevice-poison set_fn_lock_status must not mutate EC"
+        );
         let post_pair_req = ActionRequest {
             id: ActionId::new("core.power.set_charge_thresholds"),
             schema_version: CONTRACT_VERSION,
@@ -3684,11 +3733,21 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
             .committed_profile_gen;
         assert!(committed_gen >= 1);
 
-        // Simulate a failed/rolled-back apply (via P0 latch on tx_engine): must fail
-        // without advancing `latest_profile_gen` above `committed_gen`.
-        b.facade().tx_engine().set_p0_latch(true);
+        // W14-10: Force 2 consecutive post-preflight failures (by replacing settings.json
+        // with a directory so persistence fails AFTER `preflight_req` succeeds) without
+        // advancing `latest_profile_gen` above `committed_gen`.
+        let settings_path = tmp.path().join("settings.json");
+        let saved_settings = std::fs::read(&settings_path).ok();
+        if saved_settings.is_some() {
+            std::fs::remove_file(&settings_path).expect("remove settings.json");
+        }
+        std::fs::create_dir(&settings_path).expect("create dir blocker at settings.json");
         assert!(!b.set_active_profile(&second_id));
-        b.facade().tx_engine().set_p0_latch(false);
+        assert!(!b.set_active_profile(&second_id));
+        std::fs::remove_dir(&settings_path).expect("remove dir blocker");
+        if let Some(bytes) = saved_settings {
+            std::fs::write(&settings_path, bytes).expect("restore settings.json");
+        }
 
         // A deferred post-unlock `execute_profile_tx` for `committed_gen` must still
         // commit cleanly rather than being falsely rejected as `Superseded`.
@@ -3707,14 +3766,50 @@ fn w11_w12_deferred_durability_epoch_and_domain_poison_regressions() {
         assert_eq!(
             deferred_report.outcome,
             ucc_contracts::TxOutcome::Committed,
-            "failed apply must not advance latest_profile_gen above committed predecessor"
+            "failed post-preflight applies must not advance latest_profile_gen above committed predecessor"
         );
 
-        // Exhaustion latch must short-circuit `set_active_profile` and `execute_profile_tx`
-        // fail-closed without deadlocking StateStore, latching journal durability unknown.
+        // Exhaustion latch must short-circuit `set_active_profile` fail-closed without
+        // deadlocking StateStore, latching journal durability unknown.
         b.facade().mark_tx_engine_id_exhausted();
         assert!(!b.set_active_profile(&second_id));
         assert!(b.facade().is_profile_journal_blocked());
         assert!(b.facade().state_store().load().applied.durability_unknown);
+
+        // W14-11: Directly test `execute_profile_tx` exhaustion short-circuit on a fresh
+        // backend (`is_profile_journal_blocked() == false`) with a panicking `persist_fn`.
+        let tmp_ex = tempfile::tempdir().expect("tempdir");
+        let (b_ex, _platform_ex) = build_test_backend(tmp_ex.path());
+        b_ex.activate_hardware();
+        b_ex.facade().mark_running(true);
+        assert!(!b_ex.facade().is_profile_journal_blocked());
+        b_ex.facade().mark_tx_engine_id_exhausted();
+        let ex_req = ucc_daemon_core::TxRequest {
+            target_profile_id: first_id,
+            generation: 1,
+            expected_resource_rev: b_ex.facade().state_store().load().published_revision,
+            now_awake_ns: b_ex.facade().clock().awake_now().as_nanos(),
+            read_only_preview: false,
+            software_only: true,
+            steps: Vec::new(),
+        };
+        let ex_report = b_ex.facade().execute_profile_tx(ex_req, || {
+            panic!("persist_fn must not run when tx_engine_id_exhausted is latched");
+        });
+        assert_eq!(
+            ex_report.outcome,
+            ucc_contracts::TxOutcome::Unknown,
+            "execute_profile_tx must short-circuit fail-closed on exhaustion"
+        );
+        assert!(ex_report.durability_unknown);
+        assert_eq!(ex_report.tx_id, 0);
+        assert!(b_ex.facade().is_profile_journal_blocked());
+        assert!(
+            b_ex.facade()
+                .state_store()
+                .load()
+                .applied
+                .durability_unknown
+        );
     }
 }

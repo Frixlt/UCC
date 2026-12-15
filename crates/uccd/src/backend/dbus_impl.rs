@@ -121,12 +121,12 @@ impl LiveUccdBackend {
     /// Selects the `HardwareArbiter` domain matching `set_nvidia_power_offset_impl`
     /// (`sysfs` -> EC `read_ctgp_limits()` -> `Nvml`, `R3-W4-1`).
     pub fn nvidia_power_offset_domain(&self) -> HardwareDomain {
-        if self.nvidia_ctgp_sysfs_path().is_some() {
+        if self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+            || self.nvidia_ctgp_sysfs_path().is_some()
+        {
             HardwareDomain::SysfsDevice
         } else if self.platform.read_ctgp_limits().is_some() {
             HardwareDomain::Ec
-        } else if self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
-            HardwareDomain::SysfsDevice
         } else {
             HardwareDomain::Nvml
         }
@@ -2372,7 +2372,9 @@ impl UccdBackend for LiveUccdBackend {
         if !ucc_dbus::CHARGE_START_THRESHOLD_RANGE.contains(&value) {
             return false;
         }
-        if self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
+        if self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
             return false;
         }
         let Some(bat) = self.discover_battery_dir() else {
@@ -2428,7 +2430,9 @@ impl UccdBackend for LiveUccdBackend {
         if !ucc_dbus::CHARGE_END_THRESHOLD_RANGE.contains(&value) {
             return false;
         }
-        if self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
+        if self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
             return false;
         }
         let Some(bat) = self.discover_battery_dir() else {

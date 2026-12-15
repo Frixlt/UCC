@@ -630,7 +630,7 @@ impl UccdFacade {
         if self
             .atomics
             .pending_journal_durability_publish
-            .swap(false, Ordering::AcqRel)
+            .load(Ordering::Acquire)
         {
             self.mark_journal_durability_unknown();
         }
@@ -656,14 +656,14 @@ impl UccdFacade {
         self.atomics
             .journal_recovery_blocked
             .store(true, Ordering::Release);
-        self.atomics
-            .pending_journal_durability_publish
-            .store(false, Ordering::Release);
         let (rev, _) = self.state_store.commit_transition(|st| {
             st.applied.durability_unknown = true;
             st.applied.mode_reapply_pending = true;
             st.mark_unknown_outcome();
         });
+        self.atomics
+            .pending_journal_durability_publish
+            .store(false, Ordering::Release);
         self.event_bus.notify_stream(rev);
     }
 
