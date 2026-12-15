@@ -1294,6 +1294,7 @@ impl UccdFacade {
             mode_reapply_pending,
             None,
             None,
+            None,
             false,
         )
     }
@@ -1312,6 +1313,7 @@ impl UccdFacade {
             mode_reapply_pending,
             None,
             None,
+            None,
             true,
         )
     }
@@ -1328,6 +1330,7 @@ impl UccdFacade {
             target_id,
             base_profile_id,
             mode_reapply_pending,
+            None,
             commit_epoch_guard,
             None,
             true,
@@ -1335,12 +1338,13 @@ impl UccdFacade {
     }
 
     /// Epoch- and `base_profile_sync_seq`-guarded variant of
-    /// `commit_reconciled_legacy_temp_profile_with_pending` (`W23-01`).
+    /// `commit_reconciled_legacy_temp_profile_with_pending` (`W23-01` / `W24-01`).
     pub fn commit_reconciled_legacy_temp_profile_with_guards(
         &self,
         target_id: &str,
         base_profile_id: &str,
         mode_reapply_pending: bool,
+        mode_reapply_pending_flag: Option<&AtomicBool>,
         commit_epoch_guard: Option<(&AtomicU64, u64)>,
         base_sync_seq_guard: Option<(&AtomicU64, u64)>,
     ) -> bool {
@@ -1348,6 +1352,7 @@ impl UccdFacade {
             target_id,
             base_profile_id,
             mode_reapply_pending,
+            mode_reapply_pending_flag,
             commit_epoch_guard,
             base_sync_seq_guard,
             true,
@@ -1367,6 +1372,7 @@ impl UccdFacade {
             target_id,
             base_profile_id,
             mode_reapply_pending,
+            None,
             commit_epoch_guard,
             None,
             false,
@@ -1374,12 +1380,13 @@ impl UccdFacade {
     }
 
     /// Epoch- and `base_profile_sync_seq`-guarded variant of
-    /// `commit_reconciled_temp_profile_with_pending` (`W23-01`).
+    /// `commit_reconciled_temp_profile_with_pending` (`W23-01` / `W24-01`).
     pub fn commit_reconciled_temp_profile_with_guards(
         &self,
         target_id: &str,
         base_profile_id: &str,
         mode_reapply_pending: bool,
+        mode_reapply_pending_flag: Option<&AtomicBool>,
         commit_epoch_guard: Option<(&AtomicU64, u64)>,
         base_sync_seq_guard: Option<(&AtomicU64, u64)>,
     ) -> bool {
@@ -1387,17 +1394,20 @@ impl UccdFacade {
             target_id,
             base_profile_id,
             mode_reapply_pending,
+            mode_reapply_pending_flag,
             commit_epoch_guard,
             base_sync_seq_guard,
             false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_reconciled_temp_profile_inner(
         &self,
         target_id: &str,
         base_profile_id: &str,
         mode_reapply_pending: bool,
+        mode_reapply_pending_flag: Option<&AtomicBool>,
         commit_epoch_guard: Option<(&AtomicU64, u64)>,
         base_sync_seq_guard: Option<(&AtomicU64, u64)>,
         allow_legacy_temp: bool,
@@ -1416,6 +1426,7 @@ impl UccdFacade {
             && snap.desired.base_profile_id != base_profile_id;
         let committed_stale = snap.applied.committed_profile_id.as_deref() != expected_committed;
         let snap_effective_pending = mode_reapply_pending
+            || mode_reapply_pending_flag.is_some_and(|f| f.load(Ordering::SeqCst))
             || snap.applied.durability_unknown
             || self.is_profile_journal_blocked();
         let snap_can_converge = !snap_effective_pending
@@ -1453,6 +1464,7 @@ impl UccdFacade {
                 }
             }
             let effective_pending = mode_reapply_pending
+                || mode_reapply_pending_flag.is_some_and(|f| f.load(Ordering::SeqCst))
                 || st.applied.durability_unknown
                 || self.is_profile_journal_blocked();
             let active_changed = st.desired.active_profile_id != target_id
@@ -1654,19 +1666,22 @@ impl UccdFacade {
             revoke_profile_bound_temp_profile,
             revoke_profile_bound_temp_fan_curves,
             mode_reapply_pending,
+            None,
             commit_epoch_guard,
             None,
         )
     }
 
     /// Epoch- and `base_profile_sync_seq`-guarded variant so a stale Phase 3 commit cannot
-    /// overwrite `desired.base_profile_id` after a concurrent deferred base update (`W22-01`).
+    /// overwrite `desired.base_profile_id` after a concurrent deferred base update (`W22-01` / `W24-01`).
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_committed_base_profile_at_epoch_with_guards(
         &self,
         profile_id: &str,
         revoke_profile_bound_temp_profile: bool,
         revoke_profile_bound_temp_fan_curves: bool,
         mode_reapply_pending: bool,
+        mode_reapply_pending_flag: Option<&AtomicBool>,
         commit_epoch_guard: Option<(&AtomicU64, u64)>,
         base_sync_seq_guard: Option<(&AtomicU64, u64)>,
     ) -> (bool, bool) {
@@ -1723,6 +1738,7 @@ impl UccdFacade {
                 active_lease_target.is_none() && st.desired.active_profile_id != profile_id;
             let effective_pending = active_lease_target.is_some()
                 || mode_reapply_pending
+                || mode_reapply_pending_flag.is_some_and(|f| f.load(Ordering::SeqCst))
                 || st.applied.durability_unknown
                 || self.is_profile_journal_blocked();
             let pending_changed = st.applied.mode_reapply_pending != effective_pending;

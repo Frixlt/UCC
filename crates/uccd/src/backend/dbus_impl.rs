@@ -124,6 +124,7 @@ impl LiveUccdBackend {
     pub fn nvidia_power_offset_domain(&self) -> HardwareDomain {
         if self.is_domain_poisoned(HardwareDomain::SysfsDevice)
             || self.nvidia_ctgp_sysfs_path().is_some()
+            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
         {
             HardwareDomain::SysfsDevice
         } else if self.platform.read_ctgp_limits().is_some() {
@@ -2425,10 +2426,7 @@ impl UccdBackend for LiveUccdBackend {
             let tokens = self.read_whitespace_tokens(&avail_path);
             return serde_json::to_string(&tokens).unwrap_or_else(|_| "[]".to_string());
         }
-        if self.write_aborted_by_shutdown()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
-        {
+        if sysfs_blocked() || self.is_ec_poisoned() {
             return "[]".to_string();
         }
         let tokens = self.platform.charging_profiles_available();
@@ -2457,10 +2455,7 @@ impl UccdBackend for LiveUccdBackend {
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
         }
-        if self.write_aborted_by_shutdown()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
-        {
+        if sysfs_blocked() || self.is_ec_poisoned() {
             return String::new();
         }
         self.platform.read_charging_profile().unwrap_or_default()
@@ -2924,11 +2919,7 @@ impl UccdBackend for LiveUccdBackend {
         if self.discover_fn_lock_path().is_some() {
             return true;
         }
-        if self.write_aborted_by_shutdown()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.platform.is_available()
-            || self.is_ec_poisoned()
-        {
+        if sysfs_blocked() || !self.platform.is_available() || self.is_ec_poisoned() {
             return false;
         }
         self.platform.read_fn_lock().is_ok()
@@ -2956,11 +2947,7 @@ impl UccdBackend for LiveUccdBackend {
                 .ok()
                 .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"));
         }
-        if self.write_aborted_by_shutdown()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-            || !self.platform.is_available()
-            || self.is_ec_poisoned()
-        {
+        if sysfs_blocked() || !self.platform.is_available() || self.is_ec_poisoned() {
             return false;
         }
         self.platform.read_fn_lock().unwrap_or(false)
@@ -4590,6 +4577,7 @@ impl LiveUccdBackend {
                             false,
                             true,
                             reapply_pending,
+                            Some(&self.mode_reapply_pending),
                             Some((&self.profile_commit_epoch, commit_epoch)),
                             Some((&self.base_profile_sync_seq, base_sync_seq)),
                         );
@@ -5061,6 +5049,7 @@ impl LiveUccdBackend {
                     }
                     if self.is_domain_poisoned(HardwareDomain::SysfsDevice)
                         || self.has_charge_threshold_sysfs_pair()
+                        || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
                     {
                         HardwareDomain::SysfsDevice
                     } else {

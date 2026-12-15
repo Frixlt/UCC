@@ -2830,8 +2830,12 @@ impl LiveUccdBackend {
                             );
                         if restored {
                             (Some(reason), None)
-                        } else {
+                        } else if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                        {
                             (None, Some(reason))
+                        } else {
+                            (None, None)
                         }
                     };
                     if !first_ok {
@@ -2970,6 +2974,7 @@ impl LiveUccdBackend {
                                     ) || self
                                         .cooler_suspending
                                         .load(Ordering::SeqCst)
+                                        || self.shutdown_wait_expired.load(Ordering::SeqCst)
                                     {
                                         false
                                     } else {
@@ -3362,7 +3367,8 @@ impl LiveUccdBackend {
                         Err(err) => {
                             if let Some((prev_start, prev_end)) = eff_prev_ec {
                                 let unchanged = !(self.is_ec_poisoned()
-                                    || self.cooler_suspending.load(Ordering::SeqCst))
+                                    || self.cooler_suspending.load(Ordering::SeqCst)
+                                    || self.shutdown_wait_expired.load(Ordering::SeqCst))
                                     && self.platform.read_charge_thresholds().ok()
                                         == Some((prev_start, prev_end));
                                 let restored = unchanged
@@ -3371,10 +3377,14 @@ impl LiveUccdBackend {
                                     );
                                 if restored {
                                     clean_rollback = Some("EC charge threshold write failed");
-                                } else {
+                                } else if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                                {
                                     degraded_rollback = Some("EC charge threshold write failed");
                                 }
-                            } else {
+                            } else if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                            {
                                 degraded_rollback = Some("EC charge threshold write failed");
                             }
                             Err(ActionError::retryable(
@@ -3385,6 +3395,7 @@ impl LiveUccdBackend {
                         Ok(()) => {
                             let readback_ok = if self.is_ec_poisoned()
                                 || self.cooler_suspending.load(Ordering::SeqCst)
+                                || self.write_aborted_by_shutdown()
                             {
                                 false
                             } else {
@@ -3404,11 +3415,15 @@ impl LiveUccdBackend {
                                     if restored {
                                         clean_rollback =
                                             Some("EC charge threshold readback mismatch");
-                                    } else {
+                                    } else if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                                    {
                                         degraded_rollback =
                                             Some("EC charge threshold readback mismatch");
                                     }
-                                } else {
+                                } else if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                                {
                                     degraded_rollback =
                                         Some("EC charge threshold readback mismatch");
                                 }
@@ -3427,6 +3442,7 @@ impl LiveUccdBackend {
                                     {
                                         if self.is_ec_poisoned()
                                             || self.cooler_suspending.load(Ordering::SeqCst)
+                                            || self.shutdown_wait_expired.load(Ordering::SeqCst)
                                         {
                                             false
                                         } else if let Ok((cur_s, cur_e)) =
@@ -3502,37 +3518,39 @@ impl LiveUccdBackend {
                                     let end_sup =
                                         end_seq_ctl.seq.load(Ordering::SeqCst) != my_end_seq;
                                     if start_sup != end_sup {
-                                        let restored =
-                                            if let Some((prev_start, prev_end)) = eff_prev_ec {
-                                                if self.is_ec_poisoned()
-                                                    || self.cooler_suspending.load(Ordering::SeqCst)
-                                                {
-                                                    false
-                                                } else if let Ok((cur_s, cur_e)) =
-                                                    self.platform.read_charge_thresholds()
-                                                {
-                                                    let (rb_s, rb_e) = if !start_sup {
-                                                        (prev_start, cur_e)
-                                                    } else {
-                                                        (cur_s, prev_end)
-                                                    };
-                                                    if rb_s < rb_e {
-                                                        self.restore_ec_charge_pair_hardware(
-                                                            rb_s, rb_e, true,
-                                                        )
-                                                    } else if cur_s == start && cur_e == end {
-                                                        self.restore_ec_charge_pair_hardware(
-                                                            prev_start, prev_end, true,
-                                                        )
-                                                    } else {
-                                                        false
-                                                    }
+                                        let restored = if let Some((prev_start, prev_end)) =
+                                            eff_prev_ec
+                                        {
+                                            if self.is_ec_poisoned()
+                                                || self.cooler_suspending.load(Ordering::SeqCst)
+                                                || self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                            {
+                                                false
+                                            } else if let Ok((cur_s, cur_e)) =
+                                                self.platform.read_charge_thresholds()
+                                            {
+                                                let (rb_s, rb_e) = if !start_sup {
+                                                    (prev_start, cur_e)
+                                                } else {
+                                                    (cur_s, prev_end)
+                                                };
+                                                if rb_s < rb_e {
+                                                    self.restore_ec_charge_pair_hardware(
+                                                        rb_s, rb_e, true,
+                                                    )
+                                                } else if cur_s == start && cur_e == end {
+                                                    self.restore_ec_charge_pair_hardware(
+                                                        prev_start, prev_end, true,
+                                                    )
                                                 } else {
                                                     false
                                                 }
                                             } else {
                                                 false
-                                            };
+                                            }
+                                        } else {
+                                            false
+                                        };
                                         if !restored
                                             && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                                             && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -3554,11 +3572,15 @@ impl LiveUccdBackend {
                                         if restored {
                                             clean_rollback =
                                                 Some("failed to persist charge threshold pair");
-                                        } else {
+                                        } else if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                                        {
                                             degraded_rollback =
                                                 Some("failed to persist charge threshold pair");
                                         }
-                                    } else {
+                                    } else if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                                    {
                                         degraded_rollback =
                                             Some("failed to persist charge threshold pair");
                                     }
@@ -3753,12 +3775,14 @@ impl LiveUccdBackend {
         prev_end: u8,
         allow_during_shutdown_rollback: bool,
     ) -> bool {
-        let shutdown_blocked = if allow_during_shutdown_rollback {
-            self.shutdown_wait_expired.load(Ordering::SeqCst)
-        } else {
-            self.write_aborted_by_shutdown()
+        let shutdown_blocked = || {
+            if allow_during_shutdown_rollback {
+                self.shutdown_wait_expired.load(Ordering::SeqCst)
+            } else {
+                self.write_aborted_by_shutdown()
+            }
         };
-        if shutdown_blocked
+        if shutdown_blocked()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
         {
@@ -3767,7 +3791,11 @@ impl LiveUccdBackend {
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
         let res = self.platform.set_charge_thresholds(prev_start, prev_end);
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-        if res.is_err() || self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+        if res.is_err()
+            || shutdown_blocked()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+        {
             return false;
         }
         match self.platform.read_charge_thresholds() {

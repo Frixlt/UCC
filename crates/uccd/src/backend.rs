@@ -3111,7 +3111,10 @@ impl LiveUccdBackend {
                 fallback_auto: !self.fan_control_enabled.load(Ordering::SeqCst),
             });
         }
-        if !self.write_aborted_by_shutdown() {
+        if !self.write_aborted_by_shutdown()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.is_ec_poisoned()
+        {
             self.primed_read_only.store(true, Ordering::SeqCst);
         }
     }
@@ -3971,6 +3974,7 @@ impl LiveUccdBackend {
                     &cur_target,
                     &effective_base_id,
                     reapply_pending,
+                    Some(&self.mode_reapply_pending),
                     Some((&self.profile_commit_epoch, commit_epoch)),
                     Some((&self.base_profile_sync_seq, base_sync_seq)),
                 );

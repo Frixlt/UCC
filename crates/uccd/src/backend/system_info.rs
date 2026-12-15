@@ -687,10 +687,24 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_driver_health_json_impl(&self) -> String {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        let _op_guard = if sysfs_blocked() {
+            None
+        } else {
+            self.enter_worker_hw_op()
+        };
+        let allow_sysfs = || _op_guard.is_some() && !sysfs_blocked();
         let mut issues = Vec::<String>::new();
         let kind = self.platform.kind();
         let is_host_root = self.sys_root == Path::new("/");
         let dev_node_exists = |rel: &str| {
+            if !allow_sysfs() {
+                return false;
+            }
             let path = self.sys_root.join(rel);
             if is_host_root {
                 path.exists()
@@ -708,11 +722,11 @@ impl LiveUccdBackend {
             ) {
             let uwcc_rs_dir = self.sys_root.join("sys/module/uwcc_rs");
             let uwcc_dir = self.sys_root.join("sys/module/uwcc");
-            let uwcc_rs_exists =
-                self.sysfs.exists(&uwcc_rs_dir) || self.sysfs.read_dir(&uwcc_rs_dir).is_ok();
+            let uwcc_rs_exists = allow_sysfs()
+                && (self.sysfs.exists(&uwcc_rs_dir) || self.sysfs.read_dir(&uwcc_rs_dir).is_ok());
             let module_exists = uwcc_rs_exists
-                || self.sysfs.exists(&uwcc_dir)
-                || self.sysfs.read_dir(&uwcc_dir).is_ok();
+                || (allow_sysfs()
+                    && (self.sysfs.exists(&uwcc_dir) || self.sysfs.read_dir(&uwcc_dir).is_ok()));
             let module_name = if uwcc_rs_exists { "uwcc_rs" } else { "uwcc" };
             let dev_exists = dev_node_exists("dev/uwcc");
             let uwcc_active = if kind == ucc_hardware::PlatformBackendKind::Uwcc {
@@ -755,9 +769,10 @@ impl LiveUccdBackend {
                 );
             }
         } else {
-            let module_exists = self
-                .sysfs
-                .exists(&self.sys_root.join("sys/module/tuxedo_io"));
+            let module_exists = allow_sysfs()
+                && self
+                    .sysfs
+                    .exists(&self.sys_root.join("sys/module/tuxedo_io"));
             let dev_exists = dev_node_exists("dev/tuxedo_io");
             if is_host_root {
                 if !module_exists {
@@ -792,12 +807,15 @@ impl LiveUccdBackend {
         if !is_windows_wmi {
             let board_name: std::borrow::Cow<'_, str> = match self.cached_system_info.get() {
                 Some(c) => std::borrow::Cow::Borrowed(c.2.as_str()),
-                None => std::borrow::Cow::Owned(self.read_dmi_field("board_name")),
+                None if allow_sysfs() => std::borrow::Cow::Owned(self.read_dmi_field("board_name")),
+                None => std::borrow::Cow::Borrowed(""),
             };
-            if matches!(
-                board_name.as_ref(),
-                "YAOSHI Series-X6AR55xY" | "X6AR55xY" | "X6AR5xxY"
-            ) {
+            if allow_sysfs()
+                && matches!(
+                    board_name.as_ref(),
+                    "YAOSHI Series-X6AR55xY" | "X6AR55xY" | "X6AR5xxY"
+                )
+            {
                 let leds_dir = self.sys_root.join("sys/class/leds");
                 let has_sysfs_kbd = self.sysfs.read_dir(&leds_dir).is_ok_and(|entries| {
                     entries.iter().any(|p| {
@@ -811,12 +829,13 @@ impl LiveUccdBackend {
                 if !has_kbd {
                     issues.push("Не обнаружен драйвер RGB-клавиатуры ITE 8291.".to_string());
                 }
-                let has_sysfs_lightbar = self
-                    .sysfs
-                    .exists(&leds_dir.join("rgb:lightbar/multi_intensity"))
-                    || self
+                let has_sysfs_lightbar = allow_sysfs()
+                    && (self
                         .sysfs
-                        .exists(&leds_dir.join("lightbar/multi_intensity"));
+                        .exists(&leds_dir.join("rgb:lightbar/multi_intensity"))
+                        || self
+                            .sysfs
+                            .exists(&leds_dir.join("lightbar/multi_intensity")));
                 let has_lightbar = has_sysfs_lightbar
                     || (is_uwcc && self.lock_mutex(&self.lightbar_ctrl).is_available());
                 if !has_lightbar {
@@ -827,15 +846,21 @@ impl LiveUccdBackend {
 
         let kernel_owned: Option<String>;
         let kernel: &str = if is_host_root {
-            HOST_KERNEL_RELEASE
-                .get_or_init(|| {
-                    self.sysfs
-                        .read(&self.sys_root.join("proc/sys/kernel/osrelease"))
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default()
-                })
-                .as_str()
-        } else {
+            if let Some(cached) = HOST_KERNEL_RELEASE.get() {
+                cached.as_str()
+            } else if allow_sysfs() {
+                HOST_KERNEL_RELEASE
+                    .get_or_init(|| {
+                        self.sysfs
+                            .read(&self.sys_root.join("proc/sys/kernel/osrelease"))
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default()
+                    })
+                    .as_str()
+            } else {
+                ""
+            }
+        } else if allow_sysfs() {
             kernel_owned = Some(
                 self.sysfs
                     .read(&self.sys_root.join("proc/sys/kernel/osrelease"))
@@ -843,6 +868,8 @@ impl LiveUccdBackend {
                     .unwrap_or_default(),
             );
             kernel_owned.as_deref().unwrap_or_default()
+        } else {
+            ""
         };
         // #50: Detect stale running `uccd` userspace or `uwcc_rs` kernel module after package upgrade.
         let running_uccd_version = env!("CARGO_PKG_VERSION").to_string();
@@ -875,7 +902,7 @@ impl LiveUccdBackend {
             }
         }
 
-        let loaded_driver_srcversion = if is_uwcc {
+        let loaded_driver_srcversion = if is_uwcc && allow_sysfs() {
             self.sysfs
                 .read(
                     &self
@@ -888,14 +915,14 @@ impl LiveUccdBackend {
         } else {
             None
         };
-        let installed_driver_srcversion = if is_uwcc {
+        let installed_driver_srcversion = if is_uwcc && allow_sysfs() {
             self.sysfs
                 .read(&self.sys_root.join("run/ucc/installed_uwcc_srcversion"))
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
-                    if is_host_root && uwcc_module_exists && !kernel.is_empty() {
+                    if is_host_root && uwcc_module_exists && !kernel.is_empty() && allow_sysfs() {
                         self.query_modinfo_srcversion_cached(kernel, uwcc_module_name)
                     } else {
                         None

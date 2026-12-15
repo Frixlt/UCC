@@ -1695,15 +1695,17 @@ impl LiveUccdBackend {
             active.clone()
         };
         self.sync_latest_committed_profile(&updated);
-        self.emit_profile_changed(&updated);
+        if !durability_unknown && !self.is_tx_journal_blocked() {
+            self.emit_profile_changed(&updated);
+            if was_auto {
+                self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
+                    status: "manual".to_string(),
+                });
+            }
+        }
         drop(reconcile_guard);
         if durability_unknown {
             self.facade.mark_journal_durability_unknown();
-        }
-        if was_auto {
-            self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
-                status: "manual".to_string(),
-            });
         }
         !self.is_tx_journal_blocked()
     }

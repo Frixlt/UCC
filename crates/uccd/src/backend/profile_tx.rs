@@ -424,7 +424,7 @@ impl LiveUccdBackend {
         let mut cur = self
             .pending_facade_partial_degraded_epoch
             .load(Ordering::SeqCst);
-        while cur != u64::MAX && cur <= commit_epoch {
+        while cur != u64::MAX && cur < commit_epoch {
             match self.pending_facade_partial_degraded_epoch.compare_exchange(
                 cur,
                 u64::MAX,
@@ -456,6 +456,7 @@ impl LiveUccdBackend {
                     revoke_profile_bound_leases,
                     true,
                     reapply_pending,
+                    Some(&self.mode_reapply_pending),
                     Some((&self.profile_commit_epoch, commit_epoch)),
                     base_seq_guard,
                 );
@@ -517,6 +518,7 @@ impl LiveUccdBackend {
                         }
                     }
                     let effective_pending = reapply_pending
+                        || self.mode_reapply_pending.load(Ordering::SeqCst)
                         || st.applied.durability_unknown
                         || self.is_tx_journal_blocked();
                     if st.applied.mode_reapply_pending != effective_pending {
@@ -4819,6 +4821,7 @@ impl LiveUccdBackend {
                                         &target_profile.id,
                                         &base_id,
                                         reapply_pending,
+                                        Some(&self.mode_reapply_pending),
                                         Some((&self.profile_commit_epoch, commit_epoch)),
                                         Some((&self.base_profile_sync_seq, base_sync_seq)),
                                     )
@@ -4827,6 +4830,7 @@ impl LiveUccdBackend {
                                     &target_profile.id,
                                     &base_id,
                                     reapply_pending,
+                                    Some(&self.mode_reapply_pending),
                                     Some((&self.profile_commit_epoch, commit_epoch)),
                                     Some((&self.base_profile_sync_seq, base_sync_seq)),
                                 )

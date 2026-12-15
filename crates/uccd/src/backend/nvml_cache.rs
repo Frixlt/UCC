@@ -538,15 +538,14 @@ impl LiveUccdBackend {
                 *base = applied_offset;
             }
         }
+        if !durability_unknown && !self.is_tx_journal_blocked() {
+            self.emit_profile_changed(&updated);
+        }
         drop(_reconcile_guard);
         if durability_unknown {
             self.facade.mark_journal_durability_unknown();
         }
-        if self.is_tx_journal_blocked() {
-            return false;
-        }
-        self.emit_profile_changed(&updated);
-        true
+        !self.is_tx_journal_blocked()
     }
 
     #[allow(dead_code)]

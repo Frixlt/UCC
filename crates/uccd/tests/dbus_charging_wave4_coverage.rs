@@ -1191,7 +1191,7 @@ fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
 
         assert!(!backend.set_charge_type("Custom"));
         if let Some(h) = sup_handle.lock().unwrap().take() {
-            let _ = h.join();
+            let _ = h.join().unwrap();
         }
         std::fs::remove_dir(&settings_path).unwrap();
     }
@@ -1400,7 +1400,7 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
             ":1.41",
         );
         for h in sup_handles.lock().unwrap().drain(..) {
-            let _ = h.join();
+            let _ = h.join().unwrap();
         }
         assert!(
             matches!(
