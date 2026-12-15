@@ -79,12 +79,14 @@ impl ClockVisitor<'_> {
             _ => {}
         }
     }
+    fn collect_type(&mut self, t: &syn::ItemType) { if matches!(&*t.ty, syn::Type::Path(tp) if tp.path.segments.last().is_some_and(|x| self.instants.contains(unraw_ident(&x.ident.to_string())))) { self.instants.insert(unraw_ident(&t.ident.to_string()).into()); } }
     #[rustfmt::skip]
     fn precollect(&mut self, items: &[Item]) {
         for i in items {
             if super::rust_ast::item_is_cfg_test(i) { continue; }
             match i {
                 Item::Use(u) => self.collect_use(&u.tree),
+                Item::Type(t) => self.collect_type(t),
                 Item::Mod(m) => if let Some((_, inner)) = &m.content { self.precollect(inner); },
                 _ => {}
             }
@@ -117,7 +119,7 @@ impl<'ast> Visit<'ast> for ClockVisitor<'_> {
     skip_cfg_test_visits!(no_item);
     fn visit_item(&mut self, i: &'ast Item) {
         if super::rust_ast::item_is_cfg_test(i) { return; }
-        if let Item::Use(u) = i { self.collect_use(&u.tree); }
+        match i { Item::Use(u) => self.collect_use(&u.tree), Item::Type(t) => self.collect_type(t), _ => {} }
         visit::visit_item(self, i);
     }
     fn visit_item_impl(&mut self, imp: &'ast ItemImpl) {

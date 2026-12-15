@@ -108,10 +108,12 @@ impl WaylandBuffer {
     ) -> Result<Self, SoftBufferError> {
         // Calculate size to use for shm pool
         let pool_size = get_pool_size(width, height)?;
-        let stride = width.checked_mul(4).ok_or_else(|| SoftBufferError::SizeOutOfRange {
-            width: NonZeroU32::new(width.max(1) as u32).unwrap(),
-            height: NonZeroU32::new(height.max(1) as u32).unwrap(),
-        })?;
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| SoftBufferError::SizeOutOfRange {
+                width: NonZeroU32::new(width.max(1) as u32).unwrap(),
+                height: NonZeroU32::new(height.max(1) as u32).unwrap(),
+            })?;
 
         // Create an `mmap` shared memory
         let tempfile = create_memfile();
@@ -155,10 +157,12 @@ impl WaylandBuffer {
         if self.width != width || self.height != height {
             // Grow pool, if needed, before destroying the existing buffer
             let size = get_pool_size(width, height)?;
-            let stride = width.checked_mul(4).ok_or_else(|| SoftBufferError::SizeOutOfRange {
-                width: NonZeroU32::new(width.max(1) as u32).unwrap(),
-                height: NonZeroU32::new(height.max(1) as u32).unwrap(),
-            })?;
+            let stride = width
+                .checked_mul(4)
+                .ok_or_else(|| SoftBufferError::SizeOutOfRange {
+                    width: NonZeroU32::new(width.max(1) as u32).unwrap(),
+                    height: NonZeroU32::new(height.max(1) as u32).unwrap(),
+                })?;
             if size > self.pool_size {
                 self.tempfile.set_len(size as u64).map_err(|e| {
                     SoftBufferError::PlatformError(

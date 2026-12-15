@@ -53,9 +53,18 @@ impl Drop for Buffer {
 }
 
 impl Buffer {
-    fn new(window_dc: Gdi::HDC, width: NonZeroI32, height: NonZeroI32) -> Self {
+    fn new(
+        window_dc: Gdi::HDC,
+        width: NonZeroI32,
+        height: NonZeroI32,
+    ) -> Result<Self, SoftBufferError> {
         let dc = Allocator::get().allocate(window_dc);
-        assert!(!dc.is_null());
+        if dc.is_null() {
+            return Err(SoftBufferError::PlatformError(
+                Some("CreateCompatibleDC failed".into()),
+                None,
+            ));
+        }
 
         // Create a new bitmap info struct.
         let bitmap_info = BitmapInfo {
@@ -102,12 +111,22 @@ impl Buffer {
                 0,
             )
         };
-        assert!(!bitmap.is_null());
-        let pixels = NonNull::new(pixels).unwrap();
+        let Some(pixels) = (!bitmap.is_null()).then(|| NonNull::new(pixels)).flatten() else {
+            if !bitmap.is_null() {
+                unsafe {
+                    Gdi::DeleteObject(bitmap);
+                }
+            }
+            Allocator::get().deallocate(dc);
+            return Err(SoftBufferError::PlatformError(
+                Some("CreateDIBSection failed".into()),
+                None,
+            ));
+        };
 
         let old_bitmap = unsafe { Gdi::SelectObject(dc, bitmap) };
 
-        Self {
+        Ok(Self {
             dc,
             bitmap,
             old_bitmap,
@@ -115,7 +134,7 @@ impl Buffer {
             height,
             pixels,
             presented: false,
-        }
+        })
     }
 
     #[inline]
@@ -268,7 +287,7 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for Win32Im
             }
         }
 
-        self.buffer = Some(Buffer::new(self.dc.0, width, height));
+        self.buffer = Some(Buffer::new(self.dc.0, width, height)?);
 
         Ok(())
     }

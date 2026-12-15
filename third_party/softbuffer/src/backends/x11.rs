@@ -327,6 +327,14 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W> fo
             width: width.into(),
             height,
         }))?;
+        (width.get() as usize)
+            .checked_mul(height.get() as usize)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|b| b.checked_next_power_of_two())
+            .ok_or(SoftBufferError::SizeOutOfRange {
+                width: width.into(),
+                height: height.into(),
+            })?;
 
         if self.size != Some((width, height)) {
             self.buffer_presented = false;

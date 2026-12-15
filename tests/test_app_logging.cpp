@@ -6,6 +6,7 @@
 #include <QLoggingCategory>
 #include <QFile>
 #include <QDir>
+#include <QFileInfo>
 #include <QTemporaryDir>
 #include <QSettings>
 #include <QProcess>
@@ -44,7 +45,7 @@ private slots:
  }
  void concurrentWritesAndForwarding() {
   if(readOnlyPreview) QSKIP("Preview has no file logging");
-  const auto previous=qInstallMessageHandler(sink);const auto restoreHandler=qScopeGuard([&]{AppLogging::shutdown();qInstallMessageHandler(previous);});forwarded=0;
+  const auto previous=qInstallMessageHandler(sink);auto restoreHandler=qScopeGuard([&]{AppLogging::shutdown();qInstallMessageHandler(previous);});forwarded=0;
   QVERIFY(AppLogging::setEnabled(true));
   std::vector<std::thread> threads;for(int t=0;t<4;++t) threads.emplace_back([t]{for(int i=0;i<50;++i) qDebug().noquote()<<QString("thread-%1-record-%2").arg(t).arg(i);});
   for(auto &thread:threads) thread.join();
@@ -57,7 +58,7 @@ private slots:
   QDir().mkpath(AppLogging::directory());
   for(int i=0;i<12;++i) {QFile old(AppLogging::directory()+QString("/ucc-gui-old-%1.log").arg(i));QVERIFY(old.open(QIODevice::WriteOnly));old.write("old");old.setFileTime(QDateTime::fromSecsSinceEpoch(1),QFileDevice::FileModificationTime);}
   QFile unrelated(AppLogging::directory()+"/keep.txt");QVERIFY(unrelated.open(QIODevice::WriteOnly));unrelated.close();
-  const auto previous=qInstallMessageHandler(sink);const auto restoreHandler=qScopeGuard([&]{AppLogging::shutdown();qInstallMessageHandler(previous);});QVERIFY(AppLogging::setEnabled(true));
+  const auto previous=qInstallMessageHandler(sink);auto restoreHandler=qScopeGuard([&]{AppLogging::shutdown();qInstallMessageHandler(previous);});QVERIFY(AppLogging::setEnabled(true));
   QVERIFY(QFile::exists(unrelated.fileName()));
   QCOMPARE(QDir(AppLogging::directory()).entryList({"ucc-gui-*.log"},QDir::Files).size(),AppLogging::maxFiles);
   const QString initial=AppLogging::currentFile();const QString record(256*1024,'x');

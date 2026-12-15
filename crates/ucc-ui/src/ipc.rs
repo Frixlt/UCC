@@ -130,7 +130,7 @@ impl Call {
             if s.len() > MAX {
                 return Err("IPC payload".into());
             }
-            if self.name().ends_with("JSON")
+            if (matches!(self, Self::Read(_)) && self.name().ends_with("JSON"))
                 || matches!(
                     self,
                     Self::Fan(_)

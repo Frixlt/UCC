@@ -130,7 +130,7 @@ impl<'ast> Visit<'ast> for IsolationV<'_> {
         visit::visit_path(self, p);
     }
     fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
-        if m.attrs.iter().any(|a| a.path().is_ident("path")) { self.1.push(format!("{}:{}: forbidden `#[path]`", self.0, m.span().start().line)); }
+        if m.attrs.iter().any(Self::attr_is_path) { self.1.push(format!("{}:{}: forbidden `#[path]`", self.0, m.span().start().line)); }
         visit::visit_item_mod(self, m);
     }
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
@@ -147,11 +147,28 @@ impl<'ast> Visit<'ast> for IsolationV<'_> {
 }
 #[rustfmt::skip]
 impl IsolationV<'_> {
-    fn walk_tokens(&mut self, ts: proc_macro2::TokenStream) {
+    fn tokens_have_path_attr(ts: proc_macro2::TokenStream) -> bool {
         use proc_macro2::TokenTree as T;
+        let toks: Vec<_> = ts.into_iter().collect();
+        match toks.first() {
+            Some(T::Ident(id)) if unraw_ident(&id.to_string()) == "path" => true,
+            Some(T::Ident(id)) if unraw_ident(&id.to_string()) == "cfg_attr" => toks.iter().any(|t| matches!(t, T::Group(g) if Self::cfg_attr_has_path(g.stream()))),
+            _ => false,
+        }
+    }
+    fn cfg_attr_has_path(ts: proc_macro2::TokenStream) -> bool {
+        use proc_macro2::TokenTree as T;
+        ts.into_iter().any(|t| match t { T::Ident(id) => unraw_ident(&id.to_string()) == "path", T::Group(g) => Self::cfg_attr_has_path(g.stream()), _ => false })
+    }
+    fn attr_is_path(a: &syn::Attribute) -> bool {
+        a.path().is_ident("path") || (a.path().is_ident("cfg_attr") && matches!(&a.meta, syn::Meta::List(l) if Self::cfg_attr_has_path(l.tokens.clone())))
+    }
+    fn walk_tokens(&mut self, ts: proc_macro2::TokenStream) {
+        use proc_macro2::{Delimiter, TokenTree as T};
         let toks: Vec<_> = ts.into_iter().collect();
         for (i, tt) in toks.iter().enumerate() {
             match tt {
+                T::Punct(p) if p.as_char() == '#' => { if let Some(T::Group(g)) = toks.get(i + 1) { if g.delimiter() == Delimiter::Bracket && Self::tokens_have_path_attr(g.stream()) { self.1.push(format!("{}:{}: forbidden `#[path]`", self.0, p.span().start().line)); } } }
                 T::Group(g) => self.walk_tokens(g.stream()),
                 T::Ident(id) => {
                     self.visit_ident(id);
