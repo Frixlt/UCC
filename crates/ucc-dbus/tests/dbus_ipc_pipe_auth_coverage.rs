@@ -2853,11 +2853,32 @@ mod dbus_and_auth_tests {
             .build()
             .await
             .unwrap();
-        let _ = barrier_proxy.get_power_state().await;
+        // True Profile-lane FIFO barrier (1 permit) + brief drain ensures the post-auth
+        // disconnect check for `eph_pre` has completed before asserting on `executed_actions`.
+        let barrier_req = make_action_request_json(
+            CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::SessionBound,
+                ttl_ms: Some(1_000),
+                payload: json!({}),
+            },
+            None,
+        );
+        let barrier_sender = barrier_conn.unique_name().unwrap().as_str().to_string();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = barrier_proxy
+            .execute_action_json(&barrier_req)
+            .await
+            .expect("Profile-lane barrier RPC must succeed");
         {
             let executed_pre = backend_pre.executed_actions.lock().unwrap();
+            assert_eq!(
+                executed_pre.len(),
+                1,
+                "only the active barrier caller ({barrier_sender}) should reach backend, got {executed_pre:?}"
+            );
             assert!(
-                executed_pre.is_empty(),
+                !executed_pre.iter().any(|(c, _)| c == &eph_pre_sender),
                 "TempProfile SessionBound lease for disconnected caller {eph_pre_sender} must NOT reach backend, got {executed_pre:?}"
             );
         }
@@ -2945,8 +2966,8 @@ mod dbus_and_auth_tests {
                 let _ = eph_proxy.execute_action_json(&q_req).await;
             });
             auth_q.wait_calls(target_auth_calls).await;
-            // Ensure queued waiter stays >25ms in Display lane before disconnect.
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            // Ensure queued waiter stays reliably >25ms in Display lane before disconnect.
+            tokio::time::sleep(Duration::from_millis(60)).await;
             h_q.abort();
             let _ = eph_q.close().await;
             wait_name_unowned(&_srv_q, &eph_q_sender).await;
@@ -2961,18 +2982,45 @@ mod dbus_and_auth_tests {
                     .expect("active holder Display-lane RPC must succeed");
                 assert!(!res.is_empty());
             }
-            // FIFO Display-lane barrier RPC: guarantees any earlier queued waiter on the semaphore has drained.
-            let barrier_res = holder_proxy
-                .execute_action_json(&disp_req)
-                .await
-                .expect("Display-lane barrier RPC must succeed");
-            assert!(!barrier_res.is_empty());
+            // Full 4-permit Display-lane saturation barrier: holding all 4 permits simultaneously
+            // proves any earlier queued waiter on the semaphore has completely drained.
+            backend.action_entered_count.store(0, Ordering::SeqCst);
+            backend.action_released.store(false, Ordering::SeqCst);
+            backend.block_action.store(true, Ordering::SeqCst);
+            let mut barriers = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let p = holder_proxy.clone();
+                let r = disp_req.clone();
+                barriers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = backend.action_entered.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if backend.action_entered_count.load(Ordering::SeqCst) >= 4 {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("all 4 Display-lane barrier RPCs must acquire permits");
+            backend.action_released.store(true, Ordering::SeqCst);
+            backend.action_gate.notify_waiters();
+            for h in barriers {
+                let res = h
+                    .await
+                    .expect("barrier task must not panic")
+                    .expect("Display-lane barrier RPC must succeed");
+                assert!(!res.is_empty());
+            }
             {
                 let executed = backend.executed_actions.lock().unwrap();
                 assert_eq!(
                     executed.len(),
-                    5,
-                    "only the 4 active holder requests + 1 barrier RPC should reach backend (with_deadline={with_deadline:?}), got {executed:?}"
+                    8,
+                    "only the 4 active holder requests + 4 barrier RPCs should reach backend (with_deadline={with_deadline:?}), got {executed:?}"
                 );
                 assert!(
                     !executed.iter().any(|(caller, req)| {

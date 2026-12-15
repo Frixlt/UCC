@@ -5320,12 +5320,98 @@ fn w21_05_charging_reconcile_fails_closed_on_sysfs_device_poison_without_ec_fall
 fn w21_06_and_w21_08_shutdown_blocks_live_hardware_readers_and_prime() {
     let tmp = tempfile::tempdir().unwrap();
     let sysfs = Arc::new(MockSysfs::new());
-    let (backend, _platform) =
+    let bl_dir = tmp.path().join("sys/class/backlight/intel_backlight");
+    sysfs.set_file(
+        bl_dir.join("max_brightness"),
+        "100
+",
+    );
+    sysfs.set_file(
+        bl_dir.join("brightness"),
+        "75
+",
+    );
+    sysfs.set_file(
+        bl_dir.join("actual_brightness"),
+        "75
+",
+    );
+    let bat_dir = tmp.path().join("sys/class/power_supply/BAT0");
+    sysfs.set_file(
+        bat_dir.join("type"),
+        "Battery
+",
+    );
+    sysfs.set_file(
+        bat_dir.join("charge_control_start_threshold"),
+        "40
+",
+    );
+    sysfs.set_file(
+        bat_dir.join("charge_control_end_threshold"),
+        "80
+",
+    );
+    sysfs.set_file(
+        bat_dir.join("charge_type"),
+        "Standard
+",
+    );
+    let cpu0_cpufreq = tmp.path().join("sys/devices/system/cpu/cpu0/cpufreq");
+    sysfs.set_file(
+        cpu0_cpufreq.join("cpuinfo_min_freq"),
+        "800000
+",
+    );
+    sysfs.set_file(
+        cpu0_cpufreq.join("cpuinfo_max_freq"),
+        "4800000
+",
+    );
+    sysfs.set_file(
+        cpu0_cpufreq.join("scaling_available_governors"),
+        "performance powersave
+",
+    );
+    sysfs.set_file(
+        cpu0_cpufreq.join("energy_performance_available_preferences"),
+        "default performance balance_performance power
+",
+    );
+
+    let (backend, platform) =
         build_test_backend_with_clock(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs), None);
+    platform.set_tdp(0, 45).unwrap();
+    platform.set_webcam(true).unwrap();
     backend.activate_hardware();
     backend.facade().mark_running(true);
 
-    // Shutdown must prevent live hardware reads in fan/webcam/display/cpu-power/kbd/prime paths.
+    // Non-vacuous pre-shutdown baselines: all live readers return real seeded data.
+    assert!(
+        backend.get_webcam_sw_status(),
+        "pre-shutdown webcam must read true"
+    );
+    assert_eq!(
+        backend.get_display_brightness(),
+        75,
+        "pre-shutdown brightness must read seeded 75"
+    );
+    let pre_cpu_power: serde_json::Value =
+        serde_json::from_str(&backend.get_cpu_power_values_json()).unwrap();
+    assert_eq!(
+        pre_cpu_power.get("pl1W").and_then(|v| v.as_i64()),
+        Some(45),
+        "pre-shutdown get_cpu_power_values_json must read seeded pl1W=45"
+    );
+    assert_eq!(backend.get_charge_start_threshold(), 40);
+    assert_eq!(backend.get_charge_end_threshold(), 80);
+    assert_eq!(backend.get_charge_type(), "Standard");
+    assert_ne!(backend.get_cpu_frequency_limits_json(), "{}");
+    assert_ne!(backend.get_available_governors(), "[]");
+    assert_ne!(backend.get_available_epps(), "[]");
+    assert_ne!(backend.odm_power_limits_json(), "[]");
+
+    // Shutdown must block all live EC and sysfs readers + prime_read_only.
     backend.begin_shutdown();
     backend.prime_read_only();
     assert!(!backend.get_webcam_sw_status());
@@ -5336,20 +5422,58 @@ fn w21_06_and_w21_08_shutdown_blocks_live_hardware_readers_and_prime() {
         cpu_power.get("pl1W").is_none(),
         "W21-08: get_cpu_power_values_json must not read live EC TDP during shutdown"
     );
-    let kbd_states = backend.get_keyboard_backlight_states_json();
+    assert_eq!(
+        backend.get_charge_start_threshold(),
+        -1,
+        "W22-06: get_charge_start_threshold must return -1 during shutdown"
+    );
+    assert_eq!(
+        backend.get_charge_end_threshold(),
+        -1,
+        "W22-06: get_charge_end_threshold must return -1 during shutdown"
+    );
+    assert_eq!(
+        backend.get_charge_type(),
+        "",
+        "W22-06: get_charge_type must return empty during shutdown"
+    );
+    assert_eq!(
+        backend.get_cpu_frequency_limits_json(),
+        "{}",
+        "W22-06: get_cpu_frequency_limits_json must return {{}} during shutdown"
+    );
+    assert_eq!(
+        backend.get_available_governors(),
+        "[]",
+        "W22-06: get_available_governors must return [] during shutdown"
+    );
+    assert_eq!(
+        backend.get_available_epps(),
+        "[]",
+        "W22-06: get_available_epps must return [] during shutdown"
+    );
+    assert_eq!(
+        backend.odm_power_limits_json(),
+        "[]",
+        "W22-06: odm_power_limits_json must return [] during shutdown"
+    );
+    let kbd_states: serde_json::Value =
+        serde_json::from_str(&backend.get_keyboard_backlight_states_json()).unwrap();
     assert!(
-        !kbd_states.is_empty(),
-        "W21-06: get_keyboard_backlight_states_json must return cleanly during shutdown"
+        kbd_states.is_array(),
+        "W21-06: get_keyboard_backlight_states_json must return valid JSON array during shutdown"
     );
 }
 
 #[test]
 fn w21_01_and_w21_10_activate_hardware_and_signals_respect_epochs() {
+    use uccd::DbusSignalEvent;
+
     let tmp = tempfile::tempdir().unwrap();
     let sysfs = Arc::new(MockSysfs::new());
-    let (backend, _platform) =
-        build_test_backend_with_clock(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs), None);
-    // Start a sleep epoch before activate_hardware: activate_hardware must respect suspend/shutdown abort.
+    let (backend, platform) =
+        build_test_backend_with_clock(tmp.path(), uniwill_caps(true), Arc::clone(&sysfs), None);
+    // Start a sleep epoch before activate_hardware: activate_hardware must respect suspend abort.
     backend.on_system_suspend();
     backend.activate_hardware();
     assert!(
@@ -5360,9 +5484,67 @@ fn w21_01_and_w21_10_activate_hardware_and_signals_respect_epochs() {
     backend.activate_hardware();
     backend.facade().mark_running(true);
 
-    // W21-10 & W21-11: enable_water_cooler and consume_mode_reapply_pending work cleanly without deadlock.
-    let _ = backend.enable_water_cooler(false);
-    assert!(!backend.consume_mode_reapply_pending());
+    // W21-10: Enable/disable water cooler must emit WaterCoolerStatusChanged matching live state.
+    let mut rx = backend.subscribe_signals();
+    if !backend.is_water_cooler_enabled() {
+        assert!(
+            backend.enable_water_cooler(true),
+            "W21-10: enable_water_cooler(true) must succeed when water_cooler_supported=true"
+        );
+        let mut saw_wc_enabled = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, DbusSignalEvent::WaterCoolerStatusChanged { ref status } if status == "enabled")
+            {
+                saw_wc_enabled = true;
+            }
+        }
+        assert!(
+            saw_wc_enabled,
+            "W21-10: enabling water cooler must emit WaterCoolerStatusChanged(enabled)"
+        );
+    }
+    assert!(
+        backend.enable_water_cooler(false),
+        "W21-10: enable_water_cooler(false) must succeed when water_cooler_supported=true"
+    );
+    let mut saw_wc_disabled = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, DbusSignalEvent::WaterCoolerStatusChanged { ref status } if status == "disabled")
+        {
+            saw_wc_disabled = true;
+        }
+    }
+    assert!(
+        saw_wc_disabled,
+        "W21-10: disabling water cooler must emit WaterCoolerStatusChanged(disabled)"
+    );
+
+    // W21-11: Trigger mode_reapply_pending=true via platform write failure during force reconcile,
+    // then verify consume_mode_reapply_pending() returns true once, emits cleared signal, and then false.
+    platform.set_fail_writes(true);
+    backend.reconcile_power_state(true);
+    platform.set_fail_writes(false);
+    assert!(
+        backend.consume_mode_reapply_pending(),
+        "W21-11: consume_mode_reapply_pending must return true when pending was latched"
+    );
+    let mut saw_reapply_cleared = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            DbusSignalEvent::ModeReapplyPendingChanged { pending: false }
+        ) {
+            saw_reapply_cleared = true;
+        }
+    }
+    assert!(
+        saw_reapply_cleared,
+        "W21-11: consume_mode_reapply_pending must emit ModeReapplyPendingChanged(false)"
+    );
+    assert!(
+        !backend.consume_mode_reapply_pending(),
+        "W21-11: second consume_mode_reapply_pending must return false"
+    );
 }
 
 #[test]

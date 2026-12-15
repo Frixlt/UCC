@@ -1058,14 +1058,42 @@ impl LiveUccdBackend {
         }
         let ts = super::unix_ms();
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
+            let ec_blocked = || {
+                self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+            };
+            let aborted_tick = || {
+                self.read_rw(&self.latest_fans)
+                    .clone()
+                    .unwrap_or_else(|| FanTickSnapshot {
+                        timestamp_ms: ts,
+                        temps_c: Vec::new(),
+                        speeds_percent: Vec::new(),
+                        calculated_speeds: Vec::new(),
+                        fallback_auto: true,
+                    })
+            };
             let num_fans = self.capabilities.device.number_of_fans;
             let mut temps = Vec::with_capacity(num_fans);
             let mut speeds = Vec::with_capacity(num_fans);
             let mut rpms = Vec::with_capacity(num_fans);
             for i in 0..num_fans {
+                if ec_blocked() {
+                    return aborted_tick();
+                }
                 temps.push(self.platform.read_fan_temp(i).ok());
+                if ec_blocked() {
+                    return aborted_tick();
+                }
                 speeds.push(self.platform.read_fan_speed_percent(i).ok());
+                if ec_blocked() {
+                    return aborted_tick();
+                }
                 rpms.push(self.platform.read_fan_rpm(i).ok());
+            }
+            if ec_blocked() {
+                return aborted_tick();
             }
             *self.write_rw(&self.latest_fan_rpms) = rpms;
             let tick = FanTickSnapshot {
@@ -1078,10 +1106,11 @@ impl LiveUccdBackend {
             *self.write_rw(&self.latest_fans) = Some(tick.clone());
             let cpu_temp_c = tick.temps_c.first().copied().flatten().map(f64::from);
             let gpu_temp_c = tick.temps_c.get(1).copied().flatten().map(f64::from);
-            if cpu_temp_c.is_some() || gpu_temp_c.is_some() {
+            if (cpu_temp_c.is_some() || gpu_temp_c.is_some()) && !ec_blocked() {
                 self.facade.record_thermal_sample(cpu_temp_c, gpu_temp_c);
             }
             if self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+                && !ec_blocked()
                 && self.try_recover_watchdog_fence_no_hw(None)
             {
                 self.notify_power_event();

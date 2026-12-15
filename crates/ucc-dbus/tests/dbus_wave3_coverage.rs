@@ -758,9 +758,10 @@ mod unix_dbus_tests {
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
 
-            // Deterministically wait for h2 to pass auth (ingress_now already sampled at 0ms).
+            // Deterministically wait for h2 to pass auth (ingress_now already sampled at 0ms)
+            // and enter the saturated Display lane semaphore while ScriptedClock is frozen at 0ms.
             auth.wait_calls(target_calls).await;
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
             // Advance clock past dl=1000ms before releasing the blockers.
             clock.set_offset(Duration::from_millis(1_500));
             gate.release();
@@ -794,7 +795,7 @@ mod unix_dbus_tests {
             let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
 
             auth.wait_calls(target_calls).await;
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
             // Advance clock by 50ms (> 25ms liveness threshold, < 1000ms deadline).
             clock.set_offset(Duration::from_millis(50));
             gate.release();
@@ -828,16 +829,16 @@ mod unix_dbus_tests {
             let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
 
             auth.wait_calls(target_calls).await;
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
             // Set clock to 10ms before dl=1000ms so alive_timeout = 10ms, and pause private dbus-daemon
-            // for 40ms so NameHasOwner deterministically hits SenderLiveness::TimedOut.
+            // for 80ms so NameHasOwner deterministically hits SenderLiveness::TimedOut on 2 vCPU.
             clock.set_sequence(vec![
                 Duration::from_millis(990),
                 Duration::from_millis(1_500),
             ]);
             bus.signal("STOP");
             gate.release();
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
             bus.signal("CONT");
 
             for h in blockers {
@@ -888,7 +889,7 @@ mod unix_dbus_tests {
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy2.execute_action_json(&req_c2).await });
             auth.wait_calls(target_calls).await;
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
 
             // Disconnect client2 while h2 is queued on the Display offload lane.
             let _ = client2.close().await;
@@ -907,16 +908,24 @@ mod unix_dbus_tests {
                 let _ = h.await.unwrap().expect("blocker finished");
             }
             let _ = h2.await;
-            // FIFO Display-lane barrier RPC on persistent proxy ensures h2's queued task has drained.
-            let _ = proxy
-                .execute_action_json(&display_req_no_dl)
-                .await
-                .expect("Subcase E barrier RPC");
+            // Full 4-permit Display-lane saturation barrier proves h2 has exited the Display lane.
+            let barrier_gate = backend.arm_n(DISPLAY_PERMITS);
+            let mut barriers = Vec::with_capacity(DISPLAY_PERMITS);
+            for _ in 0..DISPLAY_PERMITS {
+                let p = proxy.clone();
+                let r = display_req_no_dl.clone();
+                barriers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
+            }
+            backend.wait_until_blocked(DISPLAY_PERMITS).await;
+            barrier_gate.release();
+            for h in barriers {
+                let _ = h.await.unwrap().expect("Subcase E barrier RPC");
+            }
             let executed = backend.executed_senders.lock().unwrap();
             assert_eq!(
                 executed.len(),
-                DISPLAY_PERMITS + 1,
-                "Subcase E: only the {DISPLAY_PERMITS} active blockers + 1 barrier RPC should execute in backend, got {executed:?}"
+                DISPLAY_PERMITS * 2,
+                "Subcase E: only the {DISPLAY_PERMITS} active blockers + {DISPLAY_PERMITS} barrier RPCs should execute in backend, got {executed:?}"
             );
             assert!(
                 !executed.iter().any(|s| s == &client2_unique),

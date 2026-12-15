@@ -173,7 +173,7 @@ impl SettingsManager {
                     let obj = v.as_object()?;
                     let raw_id = obj.get("id").and_then(|id| id.as_str())?;
                     let id = raw_id.trim();
-                    if id.is_empty() {
+                    if id.is_empty() || settings.custom_fan_profiles.contains_key(id) {
                         return None;
                     }
                     validate_legacy_fan_profile_pump_safety(id, v, 0).ok()?;
@@ -1079,5 +1079,17 @@ mod tests {
             .parse_settings_json(valid)
             .expect("valid curves must parse");
         assert!(mgr.settings_to_json(&parsed).is_ok());
+
+        // W22-09: duplicate array-form customFanProfiles IDs must be rejected
+        let dup_arr = r#"{
+            "customFanProfiles": [
+                {"id": "dup", "name": "A", "json": {"manualFanSpeed": -1, "tableCPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 90}], "tableGPU": [{"temp": 45, "speed": 35}, {"temp": 85, "speed": 100}]}},
+                {"id": "dup", "name": "B", "json": {"manualFanSpeed": -1, "tableCPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 90}], "tableGPU": [{"temp": 45, "speed": 35}, {"temp": 85, "speed": 100}]}}
+            ]
+        }"#;
+        assert!(
+            mgr.parse_settings_json(dup_arr).is_none(),
+            "W22-09: duplicate customFanProfiles array ids must be rejected"
+        );
     }
 }

@@ -464,9 +464,18 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_display_modes_json_impl(&self) -> String {
-        if self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
-        {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return EMPTY_DISPLAY_MODES_JSON.to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return EMPTY_DISPLAY_MODES_JSON.to_string();
+        };
+        if sysfs_blocked() {
             return EMPTY_DISPLAY_MODES_JSON.to_string();
         }
         let drm_dir = self.sys_root.join("sys/class/drm");
@@ -897,9 +906,18 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_force_yuv420_output_switch_available_impl(&self) -> bool {
-        if self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
-        {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return false;
+        };
+        if sysfs_blocked() {
             return false;
         }
         let targets = self.configured_ycbcr_targets();
@@ -966,7 +984,17 @@ impl LiveUccdBackend {
             && !self.is_tx_journal_blocked()
             && self.allows_runtime_mutation()
             && self.platform.is_available();
-        let mux_res = if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+        let ec_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+        };
+        let _op_guard = if ec_blocked() {
+            None
+        } else {
+            self.enter_worker_hw_op()
+        };
+        let mux_res = if _op_guard.is_none() || ec_blocked() {
             Err(ucc_hardware::PlatformError::Unavailable)
         } else {
             self.platform.read_mux_state()
@@ -983,7 +1011,10 @@ impl LiveUccdBackend {
                     // Keep GetMuxStateJSON read-only with respect to `pending_mux_boot_mode` so an
                     // unverified OEM byte never poisons `prev_pending` in `set_mux_boot_mode_impl`.
                     tracked.or_else(|| {
-                        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+                        if self.write_aborted_by_shutdown()
+                            || self.cooler_suspending.load(Ordering::SeqCst)
+                            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+                        {
                             return None;
                         }
                         ucc_hardware::read_uniwill_oem_mux_mode(&self.sys_root).and_then(

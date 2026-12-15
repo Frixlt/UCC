@@ -18,6 +18,8 @@
 #include "FluentToggle.hpp"
 #include "PreviewMode.hpp"
 #include <QLineEdit>
+#include <QMainWindow>
+#include <QStatusBar>
 #include "FluentTheme.hpp"
 #include <QListWidget>
 #include "HardwareTab.hpp"
@@ -406,7 +408,7 @@ void DashboardTab::setupUI()
     m_waterCoolerReadOp.reset();
     const quint64 gen=m_wcFanWriteOp.begin();
     m_waterCoolerFanSelector->setEnabled(false);
-    auto onDone=[this,speed,gen](bool applied,const QString &){
+    auto onDone=[this,speed,gen](bool applied,const QString &err){
       if(!m_wcFanWriteOp.isCurrent(gen)) return;
       m_wcFanWriteOp.finish(gen);
       m_waterCoolerFanSelector->setEnabled(!readOnlyPreview && m_waterCoolerConnected && m_waterCoolerEnableCheckBox && m_waterCoolerEnableCheckBox->isChecked());
@@ -416,6 +418,14 @@ void DashboardTab::setupUI()
         emit waterCoolerManualChanged(speed<0, speed<0 ? "Water cooler automatic control enabled" : QString("Water cooler fan set to %1%").arg(speed));
       } else {
         refreshWaterCoolerStatus();
+        if (auto *mw = qobject_cast<QMainWindow *>(window())) {
+          if (auto *sb = mw->statusBar()) {
+            const QString msg = err.isEmpty()
+              ? tr("Failed to update water cooler fan speed")
+              : tr("Failed to update water cooler fan speed: %1").arg(err);
+            sb->showMessage(msg, 5000);
+          }
+        }
       }
     };
     if(speed<0)
@@ -431,7 +441,7 @@ void DashboardTab::setupUI()
     m_waterCoolerReadOp.reset();
     const quint64 gen=m_wcPumpWriteOp.begin();
     m_waterCoolerPumpSelector->setEnabled(false);
-    m_profileManager->getClient()->setWaterCoolerPumpVoltageAsync(voltage,this,[this,label,gen](bool applied,const QString &){
+    m_profileManager->getClient()->setWaterCoolerPumpVoltageAsync(voltage,this,[this,label,gen](bool applied,const QString &err){
       if(!m_wcPumpWriteOp.isCurrent(gen)) return;
       m_wcPumpWriteOp.finish(gen);
       m_waterCoolerPumpSelector->setEnabled(!readOnlyPreview && m_waterCoolerConnected && m_waterCoolerEnableCheckBox && m_waterCoolerEnableCheckBox->isChecked());
@@ -441,6 +451,14 @@ void DashboardTab::setupUI()
         emit waterCoolerManualChanged(false,"Water cooler pump set to "+label);
       } else {
         refreshWaterCoolerStatus();
+        if (auto *mw = qobject_cast<QMainWindow *>(window())) {
+          if (auto *sb = mw->statusBar()) {
+            const QString msg = err.isEmpty()
+              ? tr("Failed to set water cooler pump voltage")
+              : tr("Failed to set water cooler pump voltage: %1").arg(err);
+            sb->showMessage(msg, 5000);
+          }
+        }
       }
     });
   });

@@ -824,6 +824,11 @@ pub fn merge_tcc(
                             "Missing id in customFanProfiles array entry".to_string(),
                         )
                     })?;
+                if custom_fans.contains_key(id) {
+                    return Err(ConfigError::Validation(format!(
+                        "Duplicate customFanProfiles entry id '{id}'"
+                    )));
+                }
                 validate_merge_tcc_custom_fan_entry(v)?;
                 let mut cloned_obj = entry_obj.clone();
                 cloned_obj.insert("id".to_string(), Value::String(id.to_string()));
@@ -1307,6 +1312,11 @@ pub fn convert_offline_import(
                             "Ambiguous keyboardBacklightStates mix with missing ledId".to_string(),
                         )
                     })?;
+                if map.contains_key(&led_id) {
+                    return Err(ConfigError::Validation(format!(
+                        "Duplicate keyboardBacklightStates ledId {led_id}"
+                    )));
+                }
                 map.insert(led_id, obj.clone());
             }
             Some(map)

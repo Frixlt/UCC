@@ -470,12 +470,21 @@ impl LiveUccdBackend {
             "perfProfilesAvailable": self.capabilities.perf_profiles_available,
         });
         if let Some(obj) = payload.as_object_mut() {
-            let tcc_offset_res =
-                if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
-                    Err(ucc_hardware::PlatformError::Unavailable)
-                } else {
-                    self.platform.read_tcc_offset()
-                };
+            let ec_blocked = || {
+                self.write_aborted_by_shutdown()
+                    || self.is_ec_poisoned()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+            };
+            let _op_guard = if ec_blocked() {
+                None
+            } else {
+                self.enter_worker_hw_op()
+            };
+            let tcc_offset_res = if _op_guard.is_none() || ec_blocked() {
+                Err(ucc_hardware::PlatformError::Unavailable)
+            } else {
+                self.platform.read_tcc_offset()
+            };
             let tcc_supported = !matches!(
                 tcc_offset_res,
                 Err(ucc_hardware::PlatformError::Unsupported(_)
@@ -508,9 +517,7 @@ impl LiveUccdBackend {
                     obj.insert("realRpm".to_string(), val);
                 }
                 Some(None) => {}
-                None if !self.is_ec_poisoned()
-                    && !self.cooler_suspending.load(Ordering::SeqCst) =>
-                {
+                None if _op_guard.is_some() && !ec_blocked() => {
                     let rpms = self.sample_fan_rpms(self.capabilities.device.number_of_fans);
                     if rpms.iter().any(Option::is_some) {
                         obj.insert("realRpm".to_string(), json!(rpms));
@@ -518,7 +525,7 @@ impl LiveUccdBackend {
                 }
                 None => {}
             }
-            if !self.is_ec_poisoned() && !self.cooler_suspending.load(Ordering::SeqCst) {
+            if _op_guard.is_some() && !ec_blocked() {
                 if let Ok(mux) = self.platform.read_mux_state() {
                     obj.insert(
                         "mux".to_string(),
@@ -947,14 +954,27 @@ impl LiveUccdBackend {
             guard.as_ref().and_then(|snap| snap.dgpu.clone())
         };
 
-        let (ctgp_w, dynamic_boost_w) = if self.platform.is_available()
-            && !self.is_ec_poisoned()
-            && !self.cooler_suspending.load(Ordering::SeqCst)
-        {
-            (
-                self.platform.read_ctgp_watts().ok(),
-                self.read_platform_dynamic_boost().ok().map(i32::from),
-            )
+        let ec_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+        };
+        let (ctgp_w, dynamic_boost_w) = if self.platform.is_available() && !ec_blocked() {
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                if ec_blocked() {
+                    (None, None)
+                } else {
+                    let ctgp = self.platform.read_ctgp_watts().ok();
+                    let db = if ec_blocked() {
+                        None
+                    } else {
+                        self.read_platform_dynamic_boost().ok().map(i32::from)
+                    };
+                    (ctgp, db)
+                }
+            } else {
+                (None, None)
+            }
         } else {
             (None, None)
         };

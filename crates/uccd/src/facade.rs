@@ -1597,6 +1597,27 @@ impl UccdFacade {
         mode_reapply_pending: bool,
         commit_epoch_guard: Option<(&AtomicU64, u64)>,
     ) -> (bool, bool) {
+        self.sync_committed_base_profile_at_epoch_with_guards(
+            profile_id,
+            revoke_profile_bound_temp_profile,
+            revoke_profile_bound_temp_fan_curves,
+            mode_reapply_pending,
+            commit_epoch_guard,
+            None,
+        )
+    }
+
+    /// Epoch- and `base_profile_sync_seq`-guarded variant so a stale Phase 3 commit cannot
+    /// overwrite `desired.base_profile_id` after a concurrent deferred base update (`W22-01`).
+    pub fn sync_committed_base_profile_at_epoch_with_guards(
+        &self,
+        profile_id: &str,
+        revoke_profile_bound_temp_profile: bool,
+        revoke_profile_bound_temp_fan_curves: bool,
+        mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+        base_sync_seq_guard: Option<(&AtomicU64, u64)>,
+    ) -> (bool, bool) {
         if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
             if epoch_src.load(Ordering::SeqCst) != expected_epoch {
                 return (false, false);
@@ -1642,7 +1663,10 @@ impl UccdFacade {
                         .map(ToOwned::to_owned)
                 });
             let expected_committed = (!profile_id.is_empty()).then_some(profile_id);
-            let base_changed = st.desired.base_profile_id != profile_id;
+            let allow_base_update = base_sync_seq_guard.is_none_or(|(seq_src, expected_seq)| {
+                seq_src.load(Ordering::SeqCst) == expected_seq
+            });
+            let base_changed = allow_base_update && st.desired.base_profile_id != profile_id;
             let active_changed =
                 active_lease_target.is_none() && st.desired.active_profile_id != profile_id;
             let effective_pending = active_lease_target.is_some()
@@ -1678,7 +1702,9 @@ impl UccdFacade {
             {
                 return Err(());
             }
-            st.desired.base_profile_id = profile_id.to_string();
+            if allow_base_update {
+                st.desired.base_profile_id = profile_id.to_string();
+            }
             if active_lease_target.is_none() {
                 st.desired.active_profile_id = profile_id.to_string();
                 st.applied.committed_profile_id = expected_committed.map(str::to_owned);

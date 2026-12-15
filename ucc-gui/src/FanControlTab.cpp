@@ -918,7 +918,7 @@ void FanControlTab::onPumpVoltageChanged( int index )
   const quint64 gen = m_wcPumpOp.begin();
   updateManualControlState();
   m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerPumpVoltage" ), { voltage }, this,
-    [this, index, prevIndex, label, gen]( bool ok, const QString & ) {
+    [this, index, prevIndex, label, gen]( bool ok, const QString &err ) {
       if ( !m_wcPumpOp.isCurrent( gen ) ) return;
       m_wcPumpOp.finish( gen );
       updateManualControlState();
@@ -928,10 +928,23 @@ void FanControlTab::onPumpVoltageChanged( int index )
         m_lastAppliedPumpIndex = index;
         emit waterCoolerManualChanged( false, "Water cooler pump set to " + label );
       }
-      else if ( m_pumpVoltageCombo && prevIndex >= 0 && prevIndex < m_pumpVoltageCombo->count() )
+      else
       {
-        const QSignalBlocker blocked( m_pumpVoltageCombo );
-        m_pumpVoltageCombo->setCurrentIndex( prevIndex );
+        if ( m_pumpVoltageCombo && prevIndex >= 0 && prevIndex < m_pumpVoltageCombo->count() )
+        {
+          const QSignalBlocker blocked( m_pumpVoltageCombo );
+          m_pumpVoltageCombo->setCurrentIndex( prevIndex );
+        }
+        if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
+        {
+          if ( auto *sb = mw->statusBar() )
+          {
+            const QString msg = err.isEmpty()
+              ? tr( "Failed to set water cooler pump voltage" )
+              : tr( "Failed to set water cooler pump voltage: %1" ).arg( err );
+            sb->showMessage( msg, 5000 );
+          }
+        }
       }
     } );
 }
@@ -953,7 +966,7 @@ void FanControlTab::onFanSpeedChanged( int speed )
   const quint64 gen = m_wcFanOp.begin();
   updateManualControlState();
   m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerFanSpeed" ), { speed }, this,
-    [this, speed, prevSpeed, gen]( bool ok, const QString & ) {
+    [this, speed, prevSpeed, gen]( bool ok, const QString &err ) {
       if ( !m_wcFanOp.isCurrent( gen ) ) return;
       m_wcFanOp.finish( gen );
       updateManualControlState();
@@ -963,10 +976,23 @@ void FanControlTab::onFanSpeedChanged( int speed )
         m_lastAppliedFanSpeed = speed;
         emit waterCoolerManualChanged( false, QString( "Water cooler fan set to %1%" ).arg( speed ) );
       }
-      else if ( m_fanSpeedSlider )
+      else
       {
-        const QSignalBlocker blocked( m_fanSpeedSlider );
-        m_fanSpeedSlider->setValue( prevSpeed );
+        if ( m_fanSpeedSlider )
+        {
+          const QSignalBlocker blocked( m_fanSpeedSlider );
+          m_fanSpeedSlider->setValue( prevSpeed );
+        }
+        if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
+        {
+          if ( auto *sb = mw->statusBar() )
+          {
+            const QString msg = err.isEmpty()
+              ? tr( "Failed to set water cooler fan speed" )
+              : tr( "Failed to set water cooler fan speed: %1" ).arg( err );
+            sb->showMessage( msg, 5000 );
+          }
+        }
       }
     } );
 }

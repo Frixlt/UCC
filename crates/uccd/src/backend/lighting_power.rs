@@ -460,9 +460,16 @@ impl LiveUccdBackend {
             }
             guard.0
         };
-        if self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
-        {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return None;
+        }
+        let _op_guard = self.enter_worker_hw_op()?;
+        if sysfs_blocked() {
             return None;
         }
         let ps_dir = self.sys_root.join("sys/class/power_supply");
@@ -481,21 +488,40 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn detect_physical_power_source(&self) -> ProfileState {
-        if self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
-        {
-            return ProfileState::Ac;
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return *self.lock_mutex(&self.last_physical_power_source);
         }
-        if self.uses_real_sysfs_root() {
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return *self.lock_mutex(&self.last_physical_power_source);
+        };
+        if sysfs_blocked() {
+            return *self.lock_mutex(&self.last_physical_power_source);
+        }
+        let observed = if self.uses_real_sysfs_root() {
             match self.read_power_supply_entries_cached_arc() {
                 Some(entries) => {
+                    if sysfs_blocked() {
+                        return *self.lock_mutex(&self.last_physical_power_source);
+                    }
                     Self::detect_physical_power_source_from_entries(&self.sysfs, &entries)
                 }
-                None => ProfileState::Ac,
+                None => {
+                    if sysfs_blocked() {
+                        return *self.lock_mutex(&self.last_physical_power_source);
+                    }
+                    ProfileState::Ac
+                }
             }
         } else {
             Self::detect_physical_power_source_for(&self.sysfs, &self.sys_root)
-        }
+        };
+        *self.lock_mutex(&self.last_physical_power_source) = observed;
+        observed
     }
 
     pub(super) fn current_decision_state_for(

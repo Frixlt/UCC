@@ -568,7 +568,7 @@ impl UccdBackend for LiveUccdBackend {
                     None
                 } else {
                     drop(rpms);
-                    if let Some(_op_guard) = self.enter_hardware_op() {
+                    if let Some(_op_guard) = self.enter_worker_hw_op() {
                         if ec_blocked() {
                             None
                         } else {
@@ -584,7 +584,7 @@ impl UccdBackend for LiveUccdBackend {
         if ec_blocked() {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         };
         if ec_blocked() {
@@ -626,7 +626,7 @@ impl UccdBackend for LiveUccdBackend {
                     None
                 } else {
                     drop(rpms);
-                    if let Some(_op_guard) = self.enter_hardware_op() {
+                    if let Some(_op_guard) = self.enter_worker_hw_op() {
                         if ec_blocked() {
                             None
                         } else {
@@ -642,7 +642,7 @@ impl UccdBackend for LiveUccdBackend {
         if ec_blocked() {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         };
         if ec_blocked() {
@@ -684,7 +684,7 @@ impl UccdBackend for LiveUccdBackend {
                     None
                 } else {
                     drop(rpms);
-                    if let Some(_op_guard) = self.enter_hardware_op() {
+                    if let Some(_op_guard) = self.enter_worker_hw_op() {
                         if ec_blocked() {
                             None
                         } else {
@@ -700,7 +700,7 @@ impl UccdBackend for LiveUccdBackend {
         if ec_blocked() {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
             return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
         };
         if ec_blocked() {
@@ -1507,6 +1507,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_cpu_frequency_limits_json(&self) -> String {
+        let cpu_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsCpu)
+        };
+        if cpu_blocked() {
+            return "{}".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "{}".to_string();
+        };
+        if cpu_blocked() {
+            return "{}".to_string();
+        }
         let Some(first) = self.first_online_cpu_dir() else {
             return "{}".to_string();
         };
@@ -2123,12 +2137,29 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn odm_power_limits_json(&self) -> String {
-        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+        let ec_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+        };
+        if ec_blocked() {
+            return "[]".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if ec_blocked() {
             return "[]".to_string();
         }
         let mut entries = Vec::new();
         for idx in 0..self.capabilities.tdp_channels {
+            if ec_blocked() {
+                return "[]".to_string();
+            }
             if let Ok((min_w, max_w)) = self.platform.read_tdp_limits(idx) {
+                if ec_blocked() {
+                    return "[]".to_string();
+                }
                 let cur = self.platform.read_tdp(idx).unwrap_or(-1);
                 entries.push(json!({
                     "index": idx,
@@ -2388,16 +2419,28 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_charging_profiles_available(&self) -> String {
-        if self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
-        {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return "[]".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if sysfs_blocked() {
             return "[]".to_string();
         }
         if let Some((avail_path, _)) = self.charging_profile_paths() {
             let tokens = self.read_whitespace_tokens(&avail_path);
             return serde_json::to_string(&tokens).unwrap_or_else(|_| "[]".to_string());
         }
-        if self.is_ec_poisoned() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+        {
             return "[]".to_string();
         }
         let tokens = self.platform.charging_profiles_available();
@@ -2405,9 +2448,18 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_current_charging_profile(&self) -> String {
-        if self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
-        {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return String::new();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return String::new();
+        };
+        if sysfs_blocked() {
             return String::new();
         }
         if let Some((_, current_path)) = self.charging_profile_paths() {
@@ -2417,7 +2469,10 @@ impl UccdBackend for LiveUccdBackend {
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
         }
-        if self.is_ec_poisoned() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+        {
             return String::new();
         }
         self.platform.read_charging_profile().unwrap_or_default()
@@ -2498,6 +2553,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_charging_priorities_available(&self) -> String {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return "[]".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if sysfs_blocked() {
+            return "[]".to_string();
+        }
         let Some((avail_path, _)) = self.charging_priority_paths() else {
             return "[]".to_string();
         };
@@ -2506,6 +2575,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_current_charging_priority(&self) -> String {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return String::new();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return String::new();
+        };
+        if sysfs_blocked() {
+            return String::new();
+        }
         let Some((_, current_path)) = self.charging_priority_paths() else {
             return String::new();
         };
@@ -2575,6 +2658,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_charge_start_threshold(&self) -> i32 {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return -1;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return -1;
+        };
+        if sysfs_blocked() {
+            return -1;
+        }
         let Some(bat) = self.discover_battery_dir() else {
             return -1;
         };
@@ -2586,6 +2683,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_charge_end_threshold(&self) -> i32 {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return -1;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return -1;
+        };
+        if sysfs_blocked() {
+            return -1;
+        }
         let Some(bat) = self.discover_battery_dir() else {
             return -1;
         };
@@ -2717,6 +2828,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_charge_type(&self) -> String {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return String::new();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return String::new();
+        };
+        if sysfs_blocked() {
+            return String::new();
+        }
         let Some(bat) = self.discover_battery_dir() else {
             return String::new();
         };
@@ -2783,24 +2908,46 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fn_lock_supported(&self) -> bool {
-        if self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
-        {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return false;
+        };
+        if sysfs_blocked() {
             return false;
         }
         if self.discover_fn_lock_path().is_some() {
             return true;
         }
-        if !self.platform.is_available() || self.is_ec_poisoned() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.platform.is_available()
+            || self.is_ec_poisoned()
+        {
             return false;
         }
         self.platform.read_fn_lock().is_ok()
     }
 
     fn get_fn_lock_status(&self) -> bool {
-        if self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
-        {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return false;
+        };
+        if sysfs_blocked() {
             return false;
         }
         if let Some(path) = self.discover_fn_lock_path() {
@@ -2810,7 +2957,11 @@ impl UccdBackend for LiveUccdBackend {
                 .ok()
                 .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"));
         }
-        if !self.platform.is_available() || self.is_ec_poisoned() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.platform.is_available()
+            || self.is_ec_poisoned()
+        {
             return false;
         }
         self.platform.read_fn_lock().unwrap_or(false)
@@ -3119,6 +3270,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_available_governors(&self) -> String {
+        let cpu_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsCpu)
+        };
+        if cpu_blocked() {
+            return "[]".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if cpu_blocked() {
+            return "[]".to_string();
+        }
         let Some(first) = self.first_online_cpu_dir() else {
             return "[]".to_string();
         };
@@ -3128,6 +3293,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_available_epps(&self) -> String {
+        let cpu_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsCpu)
+        };
+        if cpu_blocked() {
+            return "[]".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if cpu_blocked() {
+            return "[]".to_string();
+        }
         let Some(first) = self.first_online_cpu_dir() else {
             return "[]".to_string();
         };

@@ -773,6 +773,7 @@ pub struct LiveUccdBackend {
     pub(super) charging_commit_state: Mutex<ChargingCommittedState>,
     pub(super) disconnected_senders: Mutex<DisconnectedSendersState>,
     pub(super) cpu_policy_applied_rev: Mutex<Option<(u64, ProfileState)>>,
+    pub(super) last_physical_power_source: Mutex<ProfileState>,
     pub(super) last_power_state: Mutex<Option<String>>,
     pub(super) last_applied_profile_state: Mutex<Option<String>>,
     pub(super) last_effective_mode: Mutex<Option<ProfileState>>,
@@ -1229,6 +1230,7 @@ impl LiveUccdBackend {
             charging_commit_state: Mutex::new(ChargingCommittedState::default()),
             disconnected_senders: Mutex::new(DisconnectedSendersState::default()),
             cpu_policy_applied_rev: Mutex::new(None),
+            last_physical_power_source: Mutex::new(initial_phys),
             last_power_state: Mutex::new(None),
             last_applied_profile_state: Mutex::new(None),
             last_effective_mode: Mutex::new(None),
@@ -2325,11 +2327,15 @@ impl LiveUccdBackend {
                                     *base = enabled;
                                 }
                             }
+                            let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
                             drop(_reconcile_guard);
                             if durability_unknown {
                                 self.facade.mark_journal_durability_unknown();
                             }
-                            if !durability_unknown && !self.is_tx_journal_blocked() {
+                            if !durability_unknown
+                                && !self.is_tx_journal_blocked()
+                                && self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
+                            {
                                 self.emit_profile_changed(&updated);
                             }
                         } else {
@@ -2441,12 +2447,28 @@ impl LiveUccdBackend {
 
     /// Reads real tachometer RPMs for all configured fans (entries are `None` when unsupported).
     pub(super) fn sample_fan_rpms(&self, num_fans: usize) -> Vec<Option<u32>> {
-        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+        let ec_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+        };
+        if ec_blocked() {
             return vec![None; num_fans];
         }
-        (0..num_fans)
-            .map(|i| self.platform.read_fan_rpm(i).ok())
-            .collect()
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return vec![None; num_fans];
+        };
+        if ec_blocked() {
+            return vec![None; num_fans];
+        }
+        let mut rpms = Vec::with_capacity(num_fans);
+        for i in 0..num_fans {
+            if ec_blocked() {
+                return vec![None; num_fans];
+            }
+            rpms.push(self.platform.read_fan_rpm(i).ok());
+        }
+        rpms
     }
 
     pub(super) fn fan_map(ts_ms: i64, temp: i32, speed: i32) -> HashMap<String, OwnedValue> {

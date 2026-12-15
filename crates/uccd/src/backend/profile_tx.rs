@@ -416,6 +416,7 @@ impl LiveUccdBackend {
         emit_signal: bool,
         commit_epoch: u64,
         tx_committed_active_rev: Option<u64>,
+        committed_base_sync_seq: Option<u64>,
     ) {
         if self.profile_commit_epoch.load(Ordering::SeqCst) != commit_epoch {
             return;
@@ -434,14 +435,17 @@ impl LiveUccdBackend {
         ) {
             let revoke_profile_bound_leases = matches!(temp_profile_op, TempProfileOp::Clear)
                 && (persist_state_updates.is_some() || delete_profile_id.is_some());
+            let base_seq_guard = committed_base_sync_seq
+                .map(|expected_seq| (&self.base_profile_sync_seq, expected_seq));
             let (synced, emitted) = self
                 .facade
-                .sync_committed_base_profile_at_epoch_with_options(
+                .sync_committed_base_profile_at_epoch_with_guards(
                     &committed_profile.id,
                     revoke_profile_bound_leases,
                     true,
                     reapply_pending,
                     Some((&self.profile_commit_epoch, commit_epoch)),
+                    base_seq_guard,
                 );
             // R4-W5-1 / R4-W6-1: When `execute_profile_tx` already wrote `committed_profile.id`
             // into `StateStore::desired.active_profile_id`, `sync_committed_base_profile_at_epoch`
@@ -1096,6 +1100,14 @@ impl LiveUccdBackend {
                         *self.write_rw(&self.temp_profile_name) = Some((id.clone(), *from_lease));
                     }
                 }
+                let updates_base = self.txn_updates_base_profile(
+                    temp_profile_op,
+                    persist_state_updates,
+                    delete_profile_id,
+                    target_state_key,
+                );
+                let committed_base_sync_seq = updates_base
+                    .then(|| self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1);
                 let new_epoch = self
                     .profile_commit_epoch
                     .fetch_add(1, Ordering::SeqCst)
@@ -1110,6 +1122,7 @@ impl LiveUccdBackend {
                     emit_signal,
                     new_epoch,
                     None,
+                    committed_base_sync_seq,
                 );
             }
             return ApplyOutcome::Committed;
@@ -3333,6 +3346,7 @@ impl LiveUccdBackend {
                 .values()
                 .find(|p| p.id == committed_profile.id)
                 .map(|p| p.name.clone());
+            let pre_tx_base_sync_seq = self.base_profile_sync_seq.load(Ordering::SeqCst);
             let pre_tx_snap = self.facade.state_store().load();
             let updates_base_profile = self.txn_updates_base_profile(
                 temp_profile_op,
@@ -4185,17 +4199,31 @@ impl LiveUccdBackend {
             // (before releasing `hw_reconcile_lock`) so any stale predecessor preempted before
             // its post-unlock `execute_profile_tx` is deterministically rejected as superseded,
             // while failed/rolled-back transactions never raise `latest_profile_gen`.
+            let committed_base_sync_seq = updates_base_profile
+                .then(|| self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1);
             self.last_committed_profile_gen
                 .fetch_max(tx_generation, Ordering::SeqCst);
             self.facade.tx_engine().advance_profile_gen(tx_generation);
             drop(guard);
 
-            // W11-02: Publish transaction state to `StateStore` ONLY after releasing
-            // `hw_reconcile_lock` (and `config_manager`), guarded by `new_epoch`.
+            // W11-02 / W22-01: Publish transaction state to `StateStore` ONLY after releasing
+            // `hw_reconcile_lock` (and `config_manager`), guarded by `new_epoch` and
+            // `base_profile_sync_seq`.
             let mut tx_committed_active_rev: Option<u64> = None;
             let mut post_unlock_tx_unknown = false;
             let mut tx_durability_unknown = false;
             if self.profile_commit_epoch.load(Ordering::SeqCst) == new_epoch {
+                let pre_exec_base_sync_seq = self.base_profile_sync_seq.load(Ordering::SeqCst);
+                let pre_exec_base_id = if pre_exec_base_sync_seq != pre_tx_base_sync_seq {
+                    self.facade
+                        .state_store()
+                        .load()
+                        .desired
+                        .base_profile_id
+                        .clone()
+                } else {
+                    pre_tx_snap.desired.base_profile_id.clone()
+                };
                 let tx_report = self
                     .facade
                     .execute_profile_tx(tx_req, || ucc_daemon_core::PersistOutcome::Durable);
@@ -4228,12 +4256,12 @@ impl LiveUccdBackend {
                                     };
                                     let mut changed = false;
                                     if st.desired.revisions.profile_gen == tx_generation {
-                                        if st.desired.base_profile_id == committed_profile.id
-                                            && st.desired.base_profile_id
-                                                != pre_tx_snap.desired.base_profile_id
+                                        if self.base_profile_sync_seq.load(Ordering::SeqCst)
+                                            == pre_exec_base_sync_seq
+                                            && st.desired.base_profile_id == committed_profile.id
+                                            && st.desired.base_profile_id != pre_exec_base_id
                                         {
-                                            st.desired.base_profile_id =
-                                                pre_tx_snap.desired.base_profile_id.clone();
+                                            st.desired.base_profile_id = pre_exec_base_id.clone();
                                             changed = true;
                                         }
                                         if revert_active_to_pre_tx
@@ -4256,6 +4284,33 @@ impl LiveUccdBackend {
                                         Err(())
                                     }
                                 });
+                        // W22-01: If a concurrent deferred base update or non-active delete bumped
+                        // `base_profile_sync_seq` while `execute_profile_tx` was in flight, re-read
+                        // the authoritative persisted base profile and restore it in `StateStore`.
+                        let seq_after = self.base_profile_sync_seq.load(Ordering::SeqCst);
+                        if seq_after != pre_exec_base_sync_seq
+                            && self.profile_commit_epoch.load(Ordering::SeqCst) == new_epoch
+                            && !self.is_tx_journal_blocked()
+                        {
+                            let live_base = self.base_profile_id_for_current_power_state();
+                            let _ = self.facade.state_store().try_commit_transition_result(
+                                None,
+                                |st| {
+                                    if self.profile_commit_epoch.load(Ordering::SeqCst) != new_epoch
+                                        || self.base_profile_sync_seq.load(Ordering::SeqCst)
+                                            != seq_after
+                                    {
+                                        return Err(());
+                                    }
+                                    if st.desired.base_profile_id != live_base {
+                                        st.desired.base_profile_id = live_base.clone();
+                                        Ok(())
+                                    } else {
+                                        Err(())
+                                    }
+                                },
+                            );
+                        }
                         if !revert_active_to_pre_tx {
                             let post_tx_snap = self.facade.state_store().load();
                             if post_tx_snap.desired.active_profile_id == committed_profile.id
@@ -4311,6 +4366,34 @@ impl LiveUccdBackend {
                         }
                     }
                 }
+                if !post_unlock_tx_unknown
+                    && tx_report.outcome == ucc_contracts::TxOutcome::Committed
+                    && updates_base_profile
+                    && committed_base_sync_seq.is_some_and(|expected_seq| {
+                        self.base_profile_sync_seq.load(Ordering::SeqCst) != expected_seq
+                    })
+                    && self.profile_commit_epoch.load(Ordering::SeqCst) == new_epoch
+                    && !self.is_tx_journal_blocked()
+                {
+                    let seq_after = self.base_profile_sync_seq.load(Ordering::SeqCst);
+                    let live_base = self.base_profile_id_for_current_power_state();
+                    let _ = self
+                        .facade
+                        .state_store()
+                        .try_commit_transition_result(None, |st| {
+                            if self.profile_commit_epoch.load(Ordering::SeqCst) != new_epoch
+                                || self.base_profile_sync_seq.load(Ordering::SeqCst) != seq_after
+                            {
+                                return Err(());
+                            }
+                            if st.desired.base_profile_id != live_base {
+                                st.desired.base_profile_id = live_base.clone();
+                                Ok(())
+                            } else {
+                                Err(())
+                            }
+                        });
+                }
                 if !post_unlock_tx_unknown && !self.is_tx_journal_blocked() {
                     self.publish_committed_profile_unlocked(
                         committed_profile,
@@ -4321,6 +4404,7 @@ impl LiveUccdBackend {
                         emit_signal,
                         new_epoch,
                         tx_committed_active_rev,
+                        committed_base_sync_seq,
                     );
                 }
             }
@@ -5119,7 +5203,11 @@ impl LiveUccdBackend {
                 };
             },
         );
-        if committed.is_some() && !self.is_tx_journal_blocked() && new_enabled != prev_enabled {
+        if committed.is_some()
+            && !self.is_tx_journal_blocked()
+            && new_enabled != prev_enabled
+            && self.water_cooler_enabled.load(Ordering::SeqCst) == new_enabled
+        {
             self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                 status: if new_enabled { "enabled" } else { "disabled" }.to_string(),
             });

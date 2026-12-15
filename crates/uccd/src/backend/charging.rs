@@ -1254,13 +1254,14 @@ impl LiveUccdBackend {
             }
         }
         if let Some(prof) = unmanaged_prof {
-            if sysfs_poisoned {
+            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
                 ok = false;
             } else if let Some((_, cur_path)) = self.charging_profile_paths() {
                 if !self.write_charging_token_checked(&cur_path, &prof, false) {
                     ok = false;
                 }
-            } else if self.write_aborted_by_shutdown()
+            } else if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+                || self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_ec_poisoned()
             {
@@ -1281,7 +1282,7 @@ impl LiveUccdBackend {
             }
         }
         if let Some(prio) = unmanaged_prio {
-            if sysfs_poisoned {
+            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
                 ok = false;
             } else if let Some((_, cur_path)) = self.charging_priority_paths() {
                 if !self.write_charging_token_checked(&cur_path, &prio, false) {
@@ -2494,7 +2495,18 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_charge_start_available_thresholds_impl(&self) -> String {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return "[]".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if sysfs_blocked() {
             return "[]".to_string();
         }
         let Some(bat) = self.discover_battery_dir() else {
@@ -2523,7 +2535,18 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_charge_end_available_thresholds_impl(&self) -> String {
-        if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return "[]".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if sysfs_blocked() {
             return "[]".to_string();
         }
         let Some(bat) = self.discover_battery_dir() else {
