@@ -4556,9 +4556,8 @@ impl LiveUccdBackend {
                 || self.lock_mutex(&self.last_applied_profile_state).as_deref() != Some(state_str)
         };
         let wc_connected = policy_state_dec.water_cooler_connected;
-        let (prev_policy_was_some, policy_json_to_commit) = {
+        let policy_json_to_commit = {
             let prev_guard = self.lock_mutex(&self.last_policy_json);
-            let prev_was_some = prev_guard.is_some();
             let needs_serialize = state_changed
                 || effective_changed
                 || !prev_guard.as_deref().is_some_and(|prev| {
@@ -4574,12 +4573,12 @@ impl LiveUccdBackend {
                 drop(prev_guard);
                 let next_json = self.current_decision_for(phys_src).status.to_string();
                 if prev_clone.as_deref() != Some(next_json.as_str()) {
-                    (prev_was_some, Some(next_json))
+                    Some(next_json)
                 } else {
-                    (prev_was_some, None)
+                    None
                 }
             } else {
-                (prev_was_some, None)
+                None
             }
         };
         let prev_pd_rev = *self.lock_mutex(&self.last_power_device_revision);
@@ -5234,11 +5233,13 @@ impl LiveUccdBackend {
             if policy_guard.revision() == policy_state_dec.revision
                 && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
                 && self.detect_physical_power_source() == phys_src
+                && last.as_deref() != Some(policy_json.as_str())
             {
+                let had_prev = last.is_some();
                 *last = Some(policy_json.clone());
                 drop(last);
                 drop(policy_guard);
-                if prev_policy_was_some {
+                if had_prev {
                     self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
                 }
             }
