@@ -49,15 +49,26 @@ impl LidDisplayHandler {
         }
     }
 
+    fn normalize_lid_action(raw: &str) -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "screen_off" => Some("screen_off"),
+            "ignore" => Some("ignore"),
+            "suspend" => Some("suspend"),
+            "hibernate" => Some("hibernate"),
+            "poweroff" => Some("poweroff"),
+            "lock" => Some("lock"),
+            _ => None,
+        }
+    }
+
     pub fn active_profile_changed(&mut self, json: &str) {
         if let Ok(val) = serde_json::from_str::<Value>(json) {
             self.profile_lid_action = val
                 .get("display")
                 .and_then(|d| d.get("lidCloseAction"))
                 .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase);
+                .and_then(Self::normalize_lid_action)
+                .map(str::to_string);
         }
     }
 
@@ -65,7 +76,12 @@ impl LidDisplayHandler {
         if let Some(ref action) = self.profile_lid_action {
             return action.as_str();
         }
-        if let Some(s) = self.lid_config.get(source).and_then(|v| v.as_str()) {
+        if let Some(s) = self
+            .lid_config
+            .get(source)
+            .and_then(|v| v.as_str())
+            .and_then(Self::normalize_lid_action)
+        {
             return s;
         }
         if source == "bat" {
@@ -305,6 +321,30 @@ mod tests {
 
         handler.device_settings_changed(r#"{"lid":{"ac":"screen_off"}}"#);
         handler.active_profile_changed(r#"{"display":{"lidCloseAction":"ignore"}}"#);
+        assert!(handler.on_lid_state_changed(true, &monitors).is_empty());
+    }
+
+    #[test]
+    fn normalizes_and_validates_lid_actions_with_fallback() {
+        let mut handler = LidDisplayHandler::new(RefreshBackend::Hyprland);
+        let monitors = vec!["eDP-1".to_string()];
+
+        // Whitespace and mixed-case lid_config action is normalized.
+        handler.device_settings_changed(r#"{"lid":{"ac":"  SCREEN_OFF  "}}"#);
+        assert!(handler.on_lid_state_changed(false, &monitors).is_empty());
+        let close_cmds = handler.on_lid_state_changed(true, &monitors);
+        assert_eq!(close_cmds.len(), 1);
+        assert_eq!(close_cmds[0].1, vec!["dispatch", "dpms", "off", "eDP-1"]);
+        let _ = handler.on_lid_state_changed(false, &monitors);
+
+        // Invalid profile lidCloseAction is ignored and falls back to lid_config.
+        handler.active_profile_changed(r#"{"display":{"lidCloseAction":"invalid_action"}}"#);
+        let close_cmds2 = handler.on_lid_state_changed(true, &monitors);
+        assert_eq!(close_cmds2.len(), 1);
+        let _ = handler.on_lid_state_changed(false, &monitors);
+
+        // Invalid lid_config action falls back to default ("ignore" on AC).
+        handler.device_settings_changed(r#"{"lid":{"ac":"bogus"}}"#);
         assert!(handler.on_lid_state_changed(true, &monitors).is_empty());
     }
 }

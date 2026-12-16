@@ -2105,3 +2105,71 @@ fn dbus_diagnostics_unsupported_temp_profile_resume_fallback_aliases_and_power_r
         assert!(!backend.register_power_request_with_sender(":1.78", "req_susp", "reason", "ac"));
     }
 }
+
+#[test]
+fn charging_apply_for_profile_double_failure_marks_degraded_and_reapply_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_mgr = ConfigManager::with_custom_path(tmp.path().join("settings.json"));
+    let mut settings = ucc_config::create_default_settings();
+    settings.charge_start_threshold = Some(50);
+    settings.charge_end_threshold = Some(85);
+    cfg_mgr.save(&settings).unwrap();
+
+    let raw_sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &raw_sysfs);
+    let hook_sysfs = Arc::new(HookSysfs::new(raw_sysfs.clone()));
+    let platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+    seed_platform_defaults(&platform);
+    let backend = build_backend_with(tmp.path(), platform, hook_sysfs.clone(), build_lighting());
+    backend.activate_hardware();
+    assert!(backend.was_hardware_activated());
+
+    // Reset hardware thresholds so resume must re-apply end=85 then start=50,
+    // inject failure on start=50 AND on rollback restore of end=80.
+    raw_sysfs.set_file(
+        tmp.path()
+            .join("sys/class/power_supply/BAT0/charge_control_start_threshold"),
+        "40",
+    );
+    raw_sysfs.set_file(
+        tmp.path()
+            .join("sys/class/power_supply/BAT0/charge_control_end_threshold"),
+        "80",
+    );
+    hook_sysfs.set_write_hook(
+        tmp.path()
+            .join("sys/class/power_supply/BAT0/charge_control_start_threshold"),
+        Some(Box::new(|val| {
+            if val == "50" {
+                Some(io::Error::other("injected start write fail on resume"))
+            } else {
+                None
+            }
+        })),
+    );
+    hook_sysfs.set_write_hook(
+        tmp.path()
+            .join("sys/class/power_supply/BAT0/charge_control_end_threshold"),
+        Some(Box::new(|val| {
+            if val == "80" {
+                Some(io::Error::other("injected end rollback write fail"))
+            } else {
+                None
+            }
+        })),
+    );
+
+    backend.on_system_suspend();
+    backend.on_system_resume();
+
+    let snap = backend.facade().state_store().snapshot();
+    assert!(
+        snap.applied.mode_reapply_pending,
+        "double failure (apply + rollback) must set mode_reapply_pending"
+    );
+    assert_eq!(
+        snap.transition_status,
+        ucc_daemon_core::TransitionStatus::PartialDegraded,
+        "double failure (apply + rollback) must set TransitionStatus::PartialDegraded"
+    );
+}

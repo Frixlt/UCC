@@ -44,120 +44,31 @@ pub fn default_sleep_state_path() -> PathBuf {
     ucc_config::default_runtime_dir().join("sleep-state.json")
 }
 
+#[cfg(windows)]
+fn map_config_reparse_err(err: ucc_config::ConfigError) -> std::io::Error {
+    match err {
+        ucc_config::ConfigError::PermissionDenied(msg) => {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+        }
+        ucc_config::ConfigError::Io(io_err) => io_err,
+        other => std::io::Error::other(other.to_string()),
+    }
+}
+
 /// Walks existing ancestor components of `dir` on Windows and rejects any
 /// symlink, NTFS junction / reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`), or
 /// non-directory component before creating or opening files beneath it (`R20-R2`).
 #[cfg(windows)]
 pub(crate) fn verify_windows_ancestors_no_reparse(dir: &Path) -> std::io::Result<()> {
-    use std::path::Component;
-    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "Refusing to traverse parent-directory component in {}",
-                dir.display()
-            ),
-        ));
-    }
-    let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        match comp {
-            Component::Prefix(_) | Component::RootDir => {
-                cur.push(comp);
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "Refusing to traverse parent-directory component in {}",
-                        dir.display()
-                    ),
-                ));
-            }
-            Component::Normal(_) => {
-                cur.push(comp);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                format!(
-                                    "Refusing to traverse reparse-point or non-directory ancestor {}",
-                                    cur.display()
-                                ),
-                            ));
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        break;
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-    }
-    Ok(())
+    ucc_config::verify_ancestors_no_reparse(dir).map_err(map_config_reparse_err)
 }
 
 #[cfg(windows)]
 pub(crate) fn create_windows_dir_all_no_reparse(dir: &Path) -> std::io::Result<()> {
-    use std::path::Component;
     if dir.as_os_str().is_empty() {
         return Ok(());
     }
-    verify_windows_ancestors_no_reparse(dir)?;
-    let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        match comp {
-            Component::Prefix(_) | Component::RootDir => cur.push(comp),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "Refusing to create directory with parent-directory component in {}",
-                        dir.display()
-                    ),
-                ));
-            }
-            Component::Normal(_) => {
-                cur.push(comp);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                format!(
-                                    "Refusing to traverse reparse-point or non-directory {}",
-                                    cur.display()
-                                ),
-                            ));
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        match fs::create_dir(&cur) {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                            Err(e) => return Err(e),
-                        }
-                        let meta = fs::symlink_metadata(&cur)?;
-                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                format!(
-                                    "Refusing to use reparse-point or non-directory {}",
-                                    cur.display()
-                                ),
-                            ));
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-    }
-    Ok(())
+    ucc_config::create_dir_all_no_reparse(dir, 0o700).map_err(map_config_reparse_err)
 }
 
 #[cfg(not(unix))]

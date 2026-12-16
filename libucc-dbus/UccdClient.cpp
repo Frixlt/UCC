@@ -25,6 +25,7 @@
 #include <QDBusMessage>
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
+#include <QDBusReply>
 #include <QDebug>
 #include <QJsonArray>
 #include <QJsonDocument>

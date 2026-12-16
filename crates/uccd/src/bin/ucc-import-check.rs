@@ -271,6 +271,34 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
                     ));
                 }
             }
+            if let Some(raw_voltage) = obj.get("manualPumpVoltage") {
+                if !raw_voltage.is_null() {
+                    let Some(voltage) = raw_voltage.as_i64() else {
+                        return Err(format!(
+                            "Invalid manualPumpVoltage (expected integer) in customFanProfiles.{id}.json"
+                        ));
+                    };
+                    if !matches!(voltage, -1 | 0 | 2 | 3 | 4) {
+                        return Err(format!(
+                            "Invalid manualPumpVoltage {voltage} in customFanProfiles.{id}.json (allowed: -1, 0, 2, 3, 4; V12/1 is forbidden)"
+                        ));
+                    }
+                }
+            }
+            if let Some(raw_speed) = obj.get("manualFanSpeed") {
+                if !raw_speed.is_null() {
+                    let Some(speed) = raw_speed.as_i64() else {
+                        return Err(format!(
+                            "Invalid manualFanSpeed (expected integer) in customFanProfiles.{id}.json"
+                        ));
+                    };
+                    if speed != -1 && !(0..=100).contains(&speed) {
+                        return Err(format!(
+                            "Invalid manualFanSpeed {speed} in customFanProfiles.{id}.json (allowed: -1 or 0..=100)"
+                        ));
+                    }
+                }
+            }
             for (curve_key, max_speed) in [
                 ("tableCPU", 100i64),
                 ("cpu", 100i64),

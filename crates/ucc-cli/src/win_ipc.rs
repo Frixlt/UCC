@@ -272,6 +272,12 @@ impl Win32IpcProxy {
                                     *guard = Some(reconnected);
                                     Ok(resp)
                                 }
+                                Ok(resp) if resp.id == 0 && !resp.ok => {
+                                    let reason = resp.error.unwrap_or_else(|| {
+                                        "server rejected IPC request before decode".to_string()
+                                    });
+                                    Err(map_named_pipe_error(NamedPipeError::InvalidFrame(reason)))
+                                }
                                 Ok(resp) => Err(map_named_pipe_error(
                                     NamedPipeError::InvalidFrame(format!(
                                         "mismatched IPC response id (expected {id}, got {})",

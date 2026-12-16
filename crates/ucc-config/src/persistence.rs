@@ -316,7 +316,7 @@ pub fn verify_ancestors_no_reparse(dir: &Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn create_dir_all_no_reparse(dir: &Path, unix_mode: u32) -> Result<(), ConfigError> {
+pub fn create_dir_all_no_reparse(dir: &Path, unix_mode: u32) -> Result<(), ConfigError> {
     use std::path::Component;
     verify_ancestors_no_reparse(dir)?;
     let mut cur = PathBuf::new();
@@ -1321,7 +1321,28 @@ fn write_atomic_with_gate_inner(
         }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            create_dir_all_no_reparse(parent, if is_root_euid() { 0o755 } else { 0o700 })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true);
+                builder.mode(if is_root_euid() { 0o755 } else { 0o700 });
+                builder.create(parent).map_err(|create_err| {
+                    if create_err.kind() == std::io::ErrorKind::PermissionDenied {
+                        ConfigError::PermissionDenied(format!(
+                            "Cannot create configuration directory {}: {}",
+                            parent.display(),
+                            create_err
+                        ))
+                    } else {
+                        ConfigError::Io(create_err)
+                    }
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                create_dir_all_no_reparse(parent, if is_root_euid() { 0o755 } else { 0o700 })?;
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             return Err(ConfigError::PermissionDenied(format!(
@@ -2107,6 +2128,9 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
 
     #[cfg(not(unix))]
     {
+        if verify_ancestors_no_reparse(dir).is_err() {
+            return Ok(0);
+        }
         let mut count = 0;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;

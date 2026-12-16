@@ -637,31 +637,60 @@ impl LiveUccdBackend {
                 self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                 let w_res = self.sysfs.write(&ctgp_path, &offset.to_string());
                 self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                if w_res.is_ok() {
-                    let readback_ok = !aborted()
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
-                        && self
-                            .sysfs
-                            .read(&ctgp_path)
-                            .ok()
-                            .and_then(|s| s.trim().parse::<i32>().ok())
-                            == Some(offset);
-                    if readback_ok {
-                        self.lock_mutex(&self.nvml_power_cache).power_offset = Some(offset);
-                        return NvmlApplyOutcome::Applied(offset);
-                    }
-                    if let Some(prev) = prev_sysfs {
-                        if prev != offset
-                            && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                match w_res {
+                    Ok(()) => {
+                        let readback_res = if !aborted()
                             && !self.cooler_suspending.load(Ordering::SeqCst)
                             && !self
                                 .is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
                         {
-                            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                            let _ = self.sysfs.write(&ctgp_path, &prev.to_string());
-                            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                            Some(self.sysfs.read(&ctgp_path))
+                        } else {
+                            None
+                        };
+                        let readback_val = readback_res
+                            .as_ref()
+                            .and_then(|r| r.as_ref().ok())
+                            .and_then(|s| s.trim().parse::<i32>().ok());
+                        if readback_val == Some(offset) {
+                            self.lock_mutex(&self.nvml_power_cache).power_offset = Some(offset);
+                            return NvmlApplyOutcome::Applied(offset);
                         }
+                        tracing::debug!(
+                            path = %ctgp_path.display(),
+                            expected = offset,
+                            readback = ?readback_res,
+                            "Sysfs cTGP readback verification failed"
+                        );
+                        if let Some(prev) = prev_sysfs {
+                            if prev != offset
+                                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                                && !self.is_domain_poisoned(
+                                    ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                )
+                            {
+                                self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                                if let Err(rb_err) = self.sysfs.write(&ctgp_path, &prev.to_string())
+                                {
+                                    tracing::debug!(
+                                        path = %ctgp_path.display(),
+                                        prev,
+                                        error = ?rb_err,
+                                        "Sysfs cTGP rollback write failed"
+                                    );
+                                }
+                                self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            path = %ctgp_path.display(),
+                            offset,
+                            error = ?err,
+                            "Sysfs cTGP write failed"
+                        );
                     }
                 }
                 return NvmlApplyOutcome::Failed;
@@ -693,38 +722,62 @@ impl LiveUccdBackend {
                 self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                 let res = self.platform.set_ctgp_watts(target_w);
                 self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                if res.is_ok() {
-                    let verified = !aborted()
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && !self.is_ec_poisoned()
-                        && match self.platform.read_ctgp_watts() {
-                            Ok(actual_w) => actual_w == target_w,
-                            Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
-                            Err(_) => false,
-                        };
-                    if verified {
-                        self.lock_mutex(&self.nvml_power_cache).power_offset = Some(clamped_offset);
-                        return NvmlApplyOutcome::Applied(clamped_offset);
-                    }
-                    if let Some(pw) = prev_w {
-                        if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                match res {
+                    Ok(()) => {
+                        let readback = if !aborted()
                             && !self.cooler_suspending.load(Ordering::SeqCst)
                             && !self.is_ec_poisoned()
                         {
-                            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                            let _ = self.platform.set_ctgp_watts(pw);
-                            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                            Some(self.platform.read_ctgp_watts())
+                        } else {
+                            None
+                        };
+                        let verified = match &readback {
+                            Some(Ok(actual_w)) => *actual_w == target_w,
+                            Some(Err(ucc_hardware::PlatformError::Unsupported(_))) => true,
+                            Some(Err(_)) | None => false,
+                        };
+                        if verified {
+                            self.lock_mutex(&self.nvml_power_cache).power_offset =
+                                Some(clamped_offset);
+                            return NvmlApplyOutcome::Applied(clamped_offset);
                         }
+                        if let Some(pw) = prev_w {
+                            if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                                && !self.is_ec_poisoned()
+                            {
+                                self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                                if let Err(rb_err) = self.platform.set_ctgp_watts(pw) {
+                                    tracing::warn!(
+                                        prev_w = pw,
+                                        error = ?rb_err,
+                                        "Platform cTGP rollback write failed"
+                                    );
+                                }
+                                self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        tracing::warn!(
+                            offset,
+                            target_w,
+                            min_w,
+                            max_w,
+                            readback = ?readback,
+                            "Platform cTGP readback verification failed"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            offset,
+                            target_w,
+                            min_w,
+                            max_w,
+                            error = ?err,
+                            "Platform cTGP write failed"
+                        );
                     }
                 }
-                tracing::warn!(
-                    offset,
-                    target_w,
-                    min_w,
-                    max_w,
-                    error = ?res.err(),
-                    "Platform cTGP write failed"
-                );
                 return NvmlApplyOutcome::Failed;
             }
         }

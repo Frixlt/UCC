@@ -79,8 +79,18 @@ fn parse_custom_fan_profile_only(id: &str, outer_name: &str, raw: &Value) -> Opt
         "waterCoolerFan",
         "tablePump",
         "pump",
+        "manualPumpVoltage",
+        "manualFanSpeed",
     ];
-    let raw_obj = raw.as_object()?;
+    let owned_parsed;
+    let raw_obj = match raw {
+        Value::Object(map) => map,
+        Value::String(raw_str) => {
+            owned_parsed = serde_json::from_str::<Value>(raw_str).ok()?;
+            owned_parsed.as_object()?
+        }
+        _ => return None,
+    };
     let id_trimmed = id.trim();
     if id_trimmed.is_empty()
         || !ucc_dbus::is_valid_profile_label(id_trimmed)
@@ -92,6 +102,22 @@ fn parse_custom_fan_profile_only(id: &str, outer_name: &str, raw: &Value) -> Opt
     }
     if !raw_obj.keys().all(|k| ALLOWED_KEYS.contains(&k.as_str())) {
         return None;
+    }
+    if let Some(raw_voltage) = raw_obj.get("manualPumpVoltage") {
+        if !raw_voltage.is_null() {
+            let voltage = raw_voltage.as_i64()?;
+            if !matches!(voltage, -1 | 0 | 2 | 3 | 4) {
+                return None;
+            }
+        }
+    }
+    if let Some(raw_speed) = raw_obj.get("manualFanSpeed") {
+        if !raw_speed.is_null() {
+            let speed = raw_speed.as_i64()?;
+            if speed != -1 && !(0..=100).contains(&speed) {
+                return None;
+            }
+        }
     }
     let mut obj = raw_obj.clone();
     if obj

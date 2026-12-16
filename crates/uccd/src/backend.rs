@@ -115,11 +115,7 @@ pub(crate) fn join_thread_with_deadline(
         backoff_ms = (backoff_ms * 2).min(10);
     }
     if let Err(payload) = handle.join() {
-        let msg = payload
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_string())
-            .or_else(|| payload.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "panic payload".to_string());
+        let msg = ucc_dbus::panic_payload_str(payload.as_ref());
         tracing::error!(worker = name, panic = %msg, "OS worker thread panicked before join");
     }
 }
@@ -3977,11 +3973,7 @@ impl LiveUccdBackend {
                     false
                 }
                 Err(payload) => {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("non-string panic payload");
+                    let msg = ucc_dbus::panic_payload_str(payload.as_ref());
                     tracing::error!(panic = %msg, "fan lease reconciler worker panicked");
                     false
                 }
@@ -5058,13 +5050,7 @@ impl LiveUccdBackend {
         }
         let mut degraded = false;
         let log_panic = |op: &str, payload: &(dyn std::any::Any + Send)| {
-            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                *s
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.as_str()
-            } else {
-                "non-string panic payload"
-            };
+            let msg = ucc_dbus::panic_payload_str(payload);
             tracing::error!(operation = op, panic = %msg, "P0 shutdown hardware handoff callback panicked");
         };
         let pwup_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

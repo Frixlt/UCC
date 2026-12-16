@@ -541,14 +541,26 @@ fn deep_09_ctgp_direct_setter_rejects_noop_sysfs_and_nvml_readback() {
     );
     std::fs::write(&c_source, source).unwrap();
     let so_path = nvml_root.path().join("fixture_nvml.so");
-    let cc = std::process::Command::new("cc")
+    let mut cc_child = std::process::Command::new("cc")
         .arg("-shared")
         .arg("-fPIC")
         .arg("-o")
         .arg(&so_path)
         .arg(&c_source)
-        .status()
+        .spawn()
         .unwrap();
+    let cc_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let cc = loop {
+        if let Some(status) = cc_child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= cc_deadline {
+            let _ = cc_child.kill();
+            let _ = cc_child.wait();
+            panic!("cc compile timed out after 30s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(cc.success());
     let gpu = nvml_root.path().join("sys/bus/pci/devices/0000:01:00.0");
     let nodes = [

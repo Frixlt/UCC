@@ -1875,8 +1875,8 @@ async fn main() {
             let p_stream = match p_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(_)) => {
-                    warn!("Failed or timed out subscribing to ProfileChanged");
+                Some(Err(err)) => {
+                    warn!(error = ?err, "Failed or timed out subscribing to ProfileChanged");
                     sub_ok = false;
                     None
                 }
@@ -1884,8 +1884,8 @@ async fn main() {
             let pol_stream = match pol_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(_)) => {
-                    warn!("Failed or timed out subscribing to PowerPolicyChanged");
+                Some(Err(err)) => {
+                    warn!(error = ?err, "Failed or timed out subscribing to PowerPolicyChanged");
                     sub_ok = false;
                     None
                 }
@@ -1893,8 +1893,8 @@ async fn main() {
             let dev_stream = match dev_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(_)) => {
-                    warn!("Failed or timed out subscribing to PowerDeviceStatusChanged");
+                Some(Err(err)) => {
+                    warn!(error = ?err, "Failed or timed out subscribing to PowerDeviceStatusChanged");
                     sub_ok = false;
                     None
                 }
@@ -1902,8 +1902,8 @@ async fn main() {
             let lb_stream = match lb_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(_)) => {
-                    warn!("Failed or timed out subscribing to LightbarSettingsChanged");
+                Some(Err(err)) => {
+                    warn!(error = ?err, "Failed or timed out subscribing to LightbarSettingsChanged");
                     sub_ok = false;
                     None
                 }
@@ -1911,8 +1911,8 @@ async fn main() {
             let own_stream = match own_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(_)) => {
-                    warn!("Failed or timed out subscribing to uccd owner changes");
+                Some(Err(err)) => {
+                    warn!(error = ?err, "Failed or timed out subscribing to uccd owner changes");
                     sub_ok = false;
                     None
                 }
@@ -1936,8 +1936,8 @@ async fn main() {
                         own_stream,
                         Some(owner),
                     )),
-                    Some(Err(_)) => {
-                        warn!("Failed or timed out resolving uccd D-Bus owner");
+                    Some(Err(err)) => {
+                        warn!(error = ?err, "Failed or timed out resolving uccd D-Bus owner");
                         Err(false)
                     }
                 }
@@ -2026,10 +2026,11 @@ async fn main() {
                 }
             }
         }
-        Some(Err(_)) => {
+        Some(Err(err)) => {
             drop_shared_uccd_conn!();
             let delay = uccd_backoff.next_delay();
             warn!(
+                error = ?err,
                 "Failed to connect to uccd D-Bus service at startup; retrying in {:?}",
                 delay
             );

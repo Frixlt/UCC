@@ -77,22 +77,15 @@ impl Rules {
 
 #[tokio::test]
 async fn primary_polkit_denial_does_not_fall_back_to_legacy_allow() {
-    assert_ne!(
-        std::str::from_utf8(
-            &tokio::process::Command::new("id")
-                .arg("-u")
-                .output()
-                .await
-                .unwrap()
-                .stdout
-        )
+    let euid: u32 = std::fs::read_to_string("/proc/self/status")
         .unwrap()
-        .trim()
-        .parse::<u32>()
-        .unwrap(),
-        0,
-        "audit requires unprivileged caller"
-    );
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(euid, 0, "audit requires unprivileged caller");
     let bus = PrivateDbusDaemon::start().await;
     let conn = Builder::address(bus.address.as_str())
         .unwrap()

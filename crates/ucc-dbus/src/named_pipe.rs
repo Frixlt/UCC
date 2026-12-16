@@ -1480,11 +1480,7 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                             );
                         }
                         Err(payload) => {
-                            let msg = payload
-                                .downcast_ref::<&str>()
-                                .copied()
-                                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                                .unwrap_or("non-string panic payload");
+                            let msg = crate::panic_payload_str(payload.as_ref());
                             tracing::error!(
                                 "Named Pipe worker thread panicked while serving client session: {msg}"
                             );
@@ -1568,8 +1564,7 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
 #[cfg(windows)]
 mod win32 {
     use super::*;
-    use std::ffi::{c_void, OsStr};
-    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::c_void;
     use std::ptr;
 
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;

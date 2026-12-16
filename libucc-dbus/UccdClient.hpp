@@ -22,7 +22,6 @@
 #include <QDBusInterface>
 #include <QDBusConnection>
 #include <QDBusPendingCallWatcher>
-#include <QDBusReply>
 #include <QDBusServiceWatcher>
 #include <QVariantList>
 #include <string>

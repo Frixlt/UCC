@@ -581,11 +581,7 @@ where
     match rx.await {
         Ok(Ok(val)) => Ok(val),
         Ok(Err(payload)) => {
-            let reason = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("non-string panic payload");
+            let reason = crate::panic_payload_str(payload.as_ref());
             tracing::error!(label, ?lane, reason, "D-Bus offload worker panicked");
             Err(format!("{label} offload worker panicked ({lane:?})"))
         }

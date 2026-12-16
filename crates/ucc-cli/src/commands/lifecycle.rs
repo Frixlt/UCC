@@ -297,6 +297,11 @@ fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Resul
         }
         #[cfg(windows)]
         {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                ucc_config::verify_ancestors_no_reparse(parent).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+                })?;
+            }
             use std::os::windows::fs::OpenOptionsExt;
             let mut opts = std::fs::OpenOptions::new();
             opts.read(true)

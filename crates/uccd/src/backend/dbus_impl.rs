@@ -4215,11 +4215,7 @@ impl UccdBackend for LiveUccdBackend {
             }
 
             handle.join().unwrap_or_else(|payload| {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("non-string panic payload");
+                let msg = ucc_dbus::panic_payload_str(payload.as_ref());
                 tracing::error!(
                     correlation_id,
                     panic = %msg,

@@ -317,6 +317,81 @@ fn m8_6_corpus_rejects_corrupt_brightness_curves_leds_and_unsafe_devices() {
     let p_unk_pt = dir.path().join("unknown_pt_key.json");
     std::fs::write(&p_unk_pt, serde_json::to_string(&unknown_pt_key).unwrap()).unwrap();
     assert!(!run_import_check(&p_unk_pt, &caps_path).status.success());
+
+    // 9. Accepts valid manualPumpVoltage (0), manualFanSpeed (50), and stringified JSON object
+    //    in customFanProfiles.<id>.json; rejects forbidden V12 (1), out-of-range speed (101),
+    //    malformed string, and non-object string ("[]").
+    let mut valid_manual = baseline_ucc_v03_settings();
+    valid_manual["customFanProfiles"]["custom-fan"]["json"]["manualPumpVoltage"] = json!(0);
+    valid_manual["customFanProfiles"]["custom-fan"]["json"]["manualFanSpeed"] = json!(50);
+    let p_valid_manual = dir.path().join("valid_manual_fan.json");
+    std::fs::write(
+        &p_valid_manual,
+        serde_json::to_string(&valid_manual).unwrap(),
+    )
+    .unwrap();
+    let out_valid_manual = run_import_check(&p_valid_manual, &caps_path);
+    assert!(
+        out_valid_manual.status.success(),
+        "valid manualPumpVoltage/manualFanSpeed should pass, stderr: {}",
+        String::from_utf8_lossy(&out_valid_manual.stderr)
+    );
+
+    let mut valid_str_json = baseline_ucc_v03_settings();
+    let fan_obj_str = serde_json::to_string(&json!({
+        "tableCPU": [{ "temp": 0, "speed": 25 }, { "temp": 100, "speed": 90 }],
+        "tableGPU": [{ "temp": 0, "speed": 25 }, { "temp": 100, "speed": 90 }],
+        "manualPumpVoltage": 2,
+        "manualFanSpeed": -1
+    }))
+    .unwrap();
+    valid_str_json["customFanProfiles"]["custom-fan"]["json"] = json!(fan_obj_str);
+    let p_valid_str = dir.path().join("valid_str_fan.json");
+    std::fs::write(
+        &p_valid_str,
+        serde_json::to_string(&valid_str_json).unwrap(),
+    )
+    .unwrap();
+    let out_valid_str = run_import_check(&p_valid_str, &caps_path);
+    assert!(
+        out_valid_str.status.success(),
+        "valid stringified customFanProfiles json should pass, stderr: {}",
+        String::from_utf8_lossy(&out_valid_str.stderr)
+    );
+
+    let mut bad_v12 = baseline_ucc_v03_settings();
+    bad_v12["customFanProfiles"]["custom-fan"]["json"]["manualPumpVoltage"] = json!(1);
+    let p_bad_v12 = dir.path().join("bad_v12_pump.json");
+    std::fs::write(&p_bad_v12, serde_json::to_string(&bad_v12).unwrap()).unwrap();
+    assert!(!run_import_check(&p_bad_v12, &caps_path).status.success());
+
+    let mut bad_manual_speed = baseline_ucc_v03_settings();
+    bad_manual_speed["customFanProfiles"]["custom-fan"]["json"]["manualFanSpeed"] = json!(101);
+    let p_bad_speed = dir.path().join("bad_manual_speed.json");
+    std::fs::write(
+        &p_bad_speed,
+        serde_json::to_string(&bad_manual_speed).unwrap(),
+    )
+    .unwrap();
+    assert!(!run_import_check(&p_bad_speed, &caps_path).status.success());
+
+    let mut malformed_str = baseline_ucc_v03_settings();
+    malformed_str["customFanProfiles"]["custom-fan"]["json"] = json!("{not valid");
+    let p_malformed_str = dir.path().join("malformed_str_fan.json");
+    std::fs::write(
+        &p_malformed_str,
+        serde_json::to_string(&malformed_str).unwrap(),
+    )
+    .unwrap();
+    assert!(!run_import_check(&p_malformed_str, &caps_path)
+        .status
+        .success());
+
+    let mut array_str = baseline_ucc_v03_settings();
+    array_str["customFanProfiles"]["custom-fan"]["json"] = json!("[]");
+    let p_array_str = dir.path().join("array_str_fan.json");
+    std::fs::write(&p_array_str, serde_json::to_string(&array_str).unwrap()).unwrap();
+    assert!(!run_import_check(&p_array_str, &caps_path).status.success());
 }
 
 fn run_output_with_timeout(

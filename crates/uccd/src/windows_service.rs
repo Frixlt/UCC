@@ -1149,8 +1149,7 @@ where
 #[cfg(windows)]
 mod win32_scm {
     use super::*;
-    use std::ffi::{c_void, OsStr};
-    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::c_void;
     use std::ptr;
     use std::sync::OnceLock;
 
@@ -1332,7 +1331,7 @@ mod win32_scm {
         .unwrap_or_else(|payload| {
             tracing::error!(
                 "Windows SCM service control handler panicked: {}",
-                super::ucc_dbus::panic_payload_str(payload.as_ref())
+                ucc_dbus::panic_payload_str(payload.as_ref())
             );
             ERROR_CALL_NOT_IMPLEMENTED
         })
@@ -1414,7 +1413,7 @@ mod win32_scm {
                     Err(payload) => {
                         tracing::error!(
                             "Windows SCM service runner panicked: {}",
-                            super::ucc_dbus::panic_payload_str(payload.as_ref())
+                            ucc_dbus::panic_payload_str(payload.as_ref())
                         );
                         1
                     }
@@ -1438,7 +1437,7 @@ mod win32_scm {
         })) {
             tracing::error!(
                 "Windows SCM service_main panicked: {}",
-                super::ucc_dbus::panic_payload_str(payload.as_ref())
+                ucc_dbus::panic_payload_str(payload.as_ref())
             );
         }
     }
