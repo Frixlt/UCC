@@ -10,7 +10,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use ucc_config::{
@@ -385,6 +387,7 @@ impl Wave4Sysfs {
             .insert(substr.to_string(), Box::new(f));
     }
 
+    #[cfg(target_os = "linux")]
     fn on_write_matching_until(
         &self,
         substr: &str,
@@ -818,6 +821,7 @@ fn save_profile(backend: &LiveUccdBackend, p: &UccProfile) {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn acquire_temp_profile_lease_ttl(backend: &LiveUccdBackend, profile_id: &str) {
     let req = ActionRequest {
         id: ActionId::new("core.profile.set_temp"),
