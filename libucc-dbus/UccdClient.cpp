@@ -75,7 +75,7 @@ ResolvedDbusTarget resolveDbusTarget()
 int methodTimeoutMs( const QString &method )
 {
   // Polkit-gated Control and ManageHardware setters can wait up to 30 s for an
-  // interactive authentication dialog; give them a 35 s D-Bus timeout so they
+  // interactive authentication dialog; give them a 45 s D-Bus timeout so they
   // do not time out prematurely. Kept sorted for O(log N) binary_search.
   static constexpr std::array< QLatin1String, 53 > kPolkitMethods = {
     QLatin1String( "AddCustomProfile" ),
@@ -1409,7 +1409,7 @@ std::optional< QJsonObject > readJsonObject( QDBusInterface *iface, const QStrin
 }
 
 std::optional< int > readJsonInt( QDBusInterface *iface, const QString &method, const QString &key,
-                                  bool allowNegative = false, bool roundFractional = false )
+                                  bool allowNegative = false )
 {
   const auto obj = readJsonObject( iface, method );
   if ( !obj )
@@ -1420,15 +1420,14 @@ std::optional< int > readJsonInt( QDBusInterface *iface, const QString &method, 
     return std::nullopt;
 
   const double d = v.toDouble();
-  if ( !std::isfinite( d ) || ( !roundFractional && std::trunc( d ) != d ) )
+  if ( !std::isfinite( d ) || std::trunc( d ) != d )
     return std::nullopt;
 
-  const double rounded = roundFractional ? std::round( d ) : d;
-  if ( rounded < static_cast< double >( std::numeric_limits< int >::min() )
-       || rounded > static_cast< double >( std::numeric_limits< int >::max() ) )
+  if ( d < static_cast< double >( std::numeric_limits< int >::min() )
+       || d > static_cast< double >( std::numeric_limits< int >::max() ) )
     return std::nullopt;
 
-  const int val = static_cast< int >( rounded );
+  const int val = static_cast< int >( d );
   return ( allowNegative || val >= 0 ) ? std::optional< int >( val ) : std::nullopt;
 }
 

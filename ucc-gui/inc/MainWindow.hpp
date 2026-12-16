@@ -120,10 +120,8 @@ namespace ucc
   private:
     void setupUI();
     void setupProfilesPage();
-    void setupLightingPage( const QString &boardName = QString(), const QString &laptopModel = QString() );
-    void setupKeyboardBacklightPage( QTabWidget *targetTabs = nullptr,
-                                     const QString &boardName = QString(),
-                                     const QString &laptopModel = QString() );
+    void setupLightingPage();
+    void setupKeyboardBacklightPage( QTabWidget *targetTabs = nullptr );
     void refreshKeyboardBacklightCapabilitiesAsync();
     void applyKeyboardBacklightInfo( const QString &infoJson );
     void connectKeyboardHardwareSignals();

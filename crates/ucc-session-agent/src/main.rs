@@ -888,13 +888,27 @@ impl SessionState {
                 tokio::time::timeout(rpc_timeout, proxy.get_active_profile_json()),
                 tokio::time::timeout(rpc_timeout, proxy.get_power_policy_json()),
             );
-            let Ok(Ok(prof_raw)) = prof_res else {
-                warn!("Aborting refresh apply: active profile re-query failed or timed out");
-                return;
+            let prof_raw = match prof_res {
+                Ok(Ok(raw)) => raw,
+                Ok(Err(err)) => {
+                    warn!(error = ?err, "Aborting refresh apply: active profile re-query failed");
+                    return;
+                }
+                Err(_) => {
+                    warn!("Aborting refresh apply: active profile re-query timed out");
+                    return;
+                }
             };
-            let Ok(Ok(policy_raw)) = policy_res else {
-                warn!("Aborting refresh apply: power policy re-query failed or timed out");
-                return;
+            let policy_raw = match policy_res {
+                Ok(Ok(raw)) => raw,
+                Ok(Err(err)) => {
+                    warn!(error = ?err, "Aborting refresh apply: power policy re-query failed");
+                    return;
+                }
+                Err(_) => {
+                    warn!("Aborting refresh apply: power policy re-query timed out");
+                    return;
+                }
             };
             if parse_non_empty_json_object(&prof_raw).is_none()
                 || parse_non_empty_json_object(&policy_raw).is_none()
@@ -2064,32 +2078,34 @@ async fn main() {
     }
     let mut power_notice_deadline: Option<tokio::time::Instant> = None;
 
-    let spawn_monitor = || {
-        let mut child = Command::new("dbus-monitor")
-            .args([
-                "--session",
-                "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
-        let stdout = child.stdout.take()?;
-        Some((child, stdout))
-    };
+    let spawn_monitor =
+        || -> std::io::Result<(tokio::process::Child, tokio::process::ChildStdout)> {
+            let mut child = Command::new("dbus-monitor")
+                .args([
+                    "--session",
+                    "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| std::io::Error::other("dbus-monitor stdout unavailable"))?;
+            Ok((child, stdout))
+        };
 
     let mut monitor_backoff =
         ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(60));
-    let mut monitor_state = spawn_monitor();
-    let mut monitor_started_at: Option<Instant> = monitor_state.as_ref().map(|_| Instant::now());
-    let mut restart_at: Option<tokio::time::Instant> = if monitor_state.is_none() {
-        let delay = monitor_backoff.next_delay();
-        warn!("Failed to spawn dbus-monitor; retrying in {:?}", delay);
-        Some(tokio::time::Instant::now() + delay)
-    } else {
-        None
+    let (mut monitor_state, mut monitor_started_at, mut restart_at) = match spawn_monitor() {
+        Ok(state) => (Some(state), Some(Instant::now()), None),
+        Err(err) => {
+            let delay = monitor_backoff.next_delay();
+            warn!(error = %err, "Failed to spawn dbus-monitor; retrying in {:?}", delay);
+            (None, None, Some(tokio::time::Instant::now() + delay))
+        }
     };
     let mut buf = [0u8; 4096];
     let mut lightbar_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -2458,6 +2474,11 @@ async fn main() {
                             continue;
                         }
                         consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
+                        tracing::debug!(
+                            error = ?err,
+                            consecutive_rpc_errors,
+                            "Failed to poll driver health from uccd"
+                        );
                         if consecutive_rpc_errors >= 2 {
                             disconnect_uccd!("consecutive uccd RPC failures on health poll", true);
                         }
@@ -2924,12 +2945,18 @@ async fn main() {
             } => {
                 restart_at = None;
                 parser.reset();
-                monitor_state = spawn_monitor();
-                monitor_started_at = monitor_state.as_ref().map(|_| Instant::now());
-                if monitor_state.is_none() {
-                    let delay = monitor_backoff.next_delay();
-                    warn!("Failed to respawn dbus-monitor; retrying in {:?}", delay);
-                    restart_at = Some(tokio::time::Instant::now() + delay);
+                match spawn_monitor() {
+                    Ok(state) => {
+                        monitor_state = Some(state);
+                        monitor_started_at = Some(Instant::now());
+                    }
+                    Err(err) => {
+                        monitor_state = None;
+                        monitor_started_at = None;
+                        let delay = monitor_backoff.next_delay();
+                        warn!(error = %err, "Failed to respawn dbus-monitor; retrying in {:?}", delay);
+                        restart_at = Some(tokio::time::Instant::now() + delay);
+                    }
                 }
             }
             read_res = async {

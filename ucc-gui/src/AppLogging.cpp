@@ -23,7 +23,7 @@ namespace {
 struct State {
   std::recursive_mutex mutex;
   QFile file;
-  QString path,error;
+  QString error;
   QtMessageHandler previous=nullptr;
   bool enabled=false;
   unsigned sequence=0;
@@ -93,7 +93,7 @@ void pruneFiles(int dirFd, const QString &dirPath, const QString &activeFileName
   }
 }
 bool openFile() {
-  auto &s=state();s.file.close();s.writtenBytes=0;s.path.clear();
+  auto &s=state();s.file.close();s.writtenBytes=0;
   const QString dirPath = directory();
   const int dirFd = openVerifiedLogsDirFd(dirPath, s.error);
   if(dirFd < 0) return false;
@@ -102,14 +102,12 @@ bool openFile() {
   const QByteArray encodedName = QFile::encodeName(fileName);
   const int fd = ::openat(dirFd, encodedName.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if(fd < 0) {
-    s.path.clear();
     s.error=QString::fromLocal8Bit(std::strerror(errno));
     ::close(dirFd);
     return false;
   }
   s.file.setFileName(candidatePath);
   if(!s.file.open(fd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle)) {
-    s.path.clear();
     s.error=s.file.errorString();
     ::close(fd);
     ::unlinkat(dirFd, encodedName.constData(), 0);
@@ -119,7 +117,6 @@ bool openFile() {
   const QString now = timestamp();
   const auto header=(now+" INFO UCC "+QString::fromUtf8(UCC_VERSION_FULL)+"; commit="+QString::fromUtf8(UCC_RELEASE)+"; Qt="+QString::fromLatin1(qVersion())+"; PID="+QString::number(QCoreApplication::applicationPid())+"\n"+now+" INFO File logging enabled: DEBUG, INFO, WARNING, CRITICAL, FATAL\n").toUtf8();
   if(s.file.write(header)!=header.size() || !s.file.flush()) {
-    s.path.clear();
     s.error=s.file.errorString();
     s.file.close();
     s.writtenBytes=0;
@@ -127,7 +124,6 @@ bool openFile() {
     ::close(dirFd);
     return false;
   }
-  s.path=candidatePath;
   s.writtenBytes=header.size();
   s.error.clear();
   pruneFiles(dirFd, dirPath, fileName);
@@ -201,7 +197,6 @@ bool ensureDirectoryReady(QString *errorOut) {
   ::close(dirFd);
   return true;
 }
-QString currentFile() {auto &s=state();std::lock_guard lock(s.mutex);return s.path;}
 QString lastError() {auto &s=state();std::lock_guard lock(s.mutex);return s.error;}
 bool isEnabled() {auto &s=state();std::lock_guard lock(s.mutex);return s.enabled && s.file.isOpen();}
 bool setEnabled(bool enabled) {

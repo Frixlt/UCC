@@ -15,7 +15,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::watch;
-use tracing::warn;
+use tracing::{debug, warn};
 use zbus::export::futures_core::Stream;
 use zbus::zvariant::Value as ZValue;
 
@@ -328,13 +328,26 @@ pub async fn query_compositor_config(backend: RefreshBackend) -> Option<Value> {
         RefreshBackend::Kde => ("kscreen-doctor", &["-j"]),
         RefreshBackend::Unsupported => return None,
     };
-    let output = run_compositor_command(cmd, args, true).await.ok()?;
+    let output = match run_compositor_command(cmd, args, true).await {
+        Ok(output) => output,
+        Err(err) => {
+            debug!(cmd, error = %err, "Compositor config query failed to run");
+            return None;
+        }
+    };
     if !output.status.success() {
+        debug!(cmd, status = ?output.status.code(), "Compositor config query exited non-zero");
         return None;
     }
     match backend {
         RefreshBackend::Hyprland => hyprland_configuration(&output.stdout),
-        RefreshBackend::Kde => serde_json::from_slice::<Value>(&output.stdout).ok(),
+        RefreshBackend::Kde => match serde_json::from_slice::<Value>(&output.stdout) {
+            Ok(val) => Some(val),
+            Err(err) => {
+                debug!(cmd, error = %err, "Failed to parse KDE compositor config JSON");
+                None
+            }
+        },
         RefreshBackend::Unsupported => None,
     }
 }

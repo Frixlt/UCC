@@ -514,11 +514,9 @@ void MainWindow::setupUI()
   connect( m_tabs, &QTabWidget::currentChanged, this, &MainWindow::onTabChanged );
 
   // System hardware info is fetched asynchronously in fetchStartupCapabilities() (#71).
-  QString laptopModel, boardName, cpuModel, dGpuModel, iGpuModel;
-
   // Now create DashboardTab (daemon-backed water cooler; no controller pointer)
   m_dashboardTab = new DashboardTab( m_systemMonitor.get(), m_profileManager.get(), m_waterCoolerSupported,
-                                     cpuModel, dGpuModel, iGpuModel, this );
+                                     {}, {}, {}, this );
   m_tabs->addTab( m_dashboardTab, "Dashboard" );
   setupProfilesPage();
 
@@ -529,7 +527,7 @@ void MainWindow::setupUI()
   m_monitorTab = new MonitorTab( m_UccdClient.get(), this );
   m_tabs->addTab( m_monitorTab, "Monitor" );
 
-  setupLightingPage( boardName, laptopModel );
+  setupLightingPage();
   auto *powerDevices=new PowerDevicesTab(m_UccdClient.get(),this);
   connect(powerDevices, &PowerDevicesTab::message, this, [this](const QString &text){
     if (m_closing) return;
@@ -704,7 +702,7 @@ void MainWindow::setupUI()
   navigation->setCurrentRow(0);
 }
 
-void MainWindow::setupLightingPage( const QString &boardName, const QString &laptopModel )
+void MainWindow::setupLightingPage()
 {
   auto *lightingPage = new QWidget( this );
   auto *lightingLayout = new QVBoxLayout( lightingPage );
@@ -728,7 +726,7 @@ void MainWindow::setupLightingPage( const QString &boardName, const QString &lap
   m_lightingTabs->setMovable( false );
   m_lightingTabs->tabBar()->hide();
 
-  setupKeyboardBacklightPage( m_lightingTabs, boardName, laptopModel );
+  setupKeyboardBacklightPage( m_lightingTabs );
 
   auto *lightbar = new LightbarTab( m_UccdClient.get(), m_lightingTabs );
   connect( lightbar, &LightbarTab::message, this,

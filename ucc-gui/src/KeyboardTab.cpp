@@ -120,9 +120,7 @@ void MainWindow::connectKeyboardBacklightPageWidgets()
            this, &MainWindow::onRemoveKeyboardProfileClicked );
 }
 
-void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs,
-                                             const QString &boardName,
-                                             const QString &laptopModel )
+void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
 {
   auto *page=new QWidget();auto *pageLayout=new QVBoxLayout(page);pageLayout->setContentsMargins(0,0,0,0);
   auto *scroll=new QScrollArea(page);scroll->setWidgetResizable(true);pageLayout->addWidget(scroll);
@@ -165,10 +163,6 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs,
   auto *lightingTitle=new QLabel("Keyboard backlight");lightingTitle->setObjectName("cardTitle");lightingLayout->addWidget(lightingTitle);
   mainLayout->addWidget(lightingCard);
 
-  if ( !boardName.isEmpty() )
-    m_boardName = boardName;
-  if ( !laptopModel.isEmpty() )
-    m_laptopModel = laptopModel;
   m_keyboardWidget = keyboardWidget;
   m_keyboardLightingLayout = lightingLayout;
   m_keyboardStatusLabel = new QLabel( "Keyboard backlight not available." );
@@ -557,11 +551,11 @@ void MainWindow::onKeyboardVisualizerColorsChanged()
     return;
   }
 
-  // Get the color data from the visualizer once and reuse for labels + hardware write
-  const QJsonArray statesArray = m_keyboardVisualizer->getJSONState();
   updateKeyboardAppearanceLabels( true );
   if ( m_initializing || readOnlyPreview )
     return;
+
+  const QJsonArray statesArray = m_keyboardVisualizer->getJSONState();
 
   m_keyboardProfileDirty = true;
 
