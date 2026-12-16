@@ -120,8 +120,11 @@ where
     {
         Ok(rt) => rt,
         Err(e) => {
-            format::write_stderr_line(&format!("Failed to initialize async runtime: {e}"));
-            return 1;
+            return format::err_json(
+                &format!("Failed to initialize async runtime: {e}"),
+                cli.json,
+                1,
+            );
         }
     };
     rt.block_on(dispatch_async_command(cli, command))
@@ -461,4 +464,17 @@ async fn run_dbus_command(command: Commands, json: bool) -> i32 {
     };
 
     result.err().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_cli_sync;
+
+    #[test]
+    fn run_cli_sync_handles_offline_commands_without_tokio_runtime() {
+        assert_eq!(run_cli_sync(["ucc-cli", "--version"]), 0);
+        assert_eq!(run_cli_sync(["ucc-cli", "version", "--json"]), 0);
+        assert_eq!(run_cli_sync(["ucc-cli", "completions", "bash"]), 0);
+        assert_eq!(run_cli_sync(["ucc-cli", "reset", "--json"]), 1);
+    }
 }

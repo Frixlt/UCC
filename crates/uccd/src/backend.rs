@@ -5558,4 +5558,112 @@ mod r4_w3_2_tests {
         assert!(backend.record_in_flight_webcam_baseline(101, false, fresh_wc_seq));
         assert_eq!(backend.lookup_other_in_flight_webcam(999), Some(false));
     }
+
+    #[test]
+    fn opt_arc_snapshots_preserve_cow_isolation_and_ptr_eq() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (backend, _platform) = make_r4_test_backend(&tmp);
+
+        // Seed latest_telemetry with a dGPU power limit and disable live polling so
+        // `poll_telemetry_once_arc()` hits the fallback `Arc::clone` path.
+        backend
+            .sensor_data_collection
+            .store(false, Ordering::SeqCst);
+        let now = backend.clock.now();
+        let seeded = Arc::new(TelemetrySnapshot {
+            timestamp_ms: 1234,
+            collected_at: now,
+            cpu: ucc_hardware::CpuTelemetrySnapshot {
+                temp_c: Some(50.0),
+                freq_mhz: Some(3200),
+                power_w: Some(15.0),
+                max_power_limit_w: Some(45.0),
+                collected_at: now,
+            },
+            igpu: None,
+            dgpu: Some(ucc_hardware::DGpuSnapshot {
+                vendor: ucc_hardware::GpuVendor::Nvidia,
+                bdf: Some("0000:01:00.0".to_string()),
+                is_sleeping: false,
+                from_cache: false,
+                d0_metrics_usage: true,
+                temp_c: Some(45.0),
+                core_freq_mhz: None,
+                max_core_freq_mhz: None,
+                vram_freq_mhz: None,
+                power_w: Some(25.0),
+                default_power_limit_w: Some(140.0),
+                max_power_limit_w: Some(175.0),
+                enforced_power_limit_w: Some(140.0),
+                compute_util_pct: Some(10),
+                memory_util_pct: None,
+                vram_used_mib: None,
+                vram_total_mib: None,
+                perf_limit_reason: None,
+                encoder_util_pct: None,
+                decoder_util_pct: None,
+                current_pstate: None,
+                gr_clock_offset_mhz: None,
+                mem_clock_offset_mhz: None,
+                core_voltage_mv: None,
+                collected_at: now,
+            }),
+        });
+        *backend.write_rw(&backend.latest_telemetry) = Some(Arc::clone(&seeded));
+
+        let held_1 = backend.poll_telemetry_once_arc();
+        let held_2 = backend.poll_telemetry_once_arc();
+        assert!(Arc::ptr_eq(&held_1, &seeded));
+        assert!(Arc::ptr_eq(&held_1, &held_2));
+
+        // `invalidate_nvml_power_caches` uses `Arc::make_mut`, so `held_1` must remain untouched.
+        backend.invalidate_nvml_power_caches();
+        assert_eq!(
+            held_1.dgpu.as_ref().unwrap().default_power_limit_w,
+            Some(140.0)
+        );
+        let after = backend.poll_telemetry_once_arc();
+        assert!(!Arc::ptr_eq(&held_1, &after));
+        assert_eq!(after.dgpu.as_ref().unwrap().default_power_limit_w, None);
+
+        // `tick_fans_once_arc` also reuses cached `Arc<FanTickSnapshot>` via `Arc::ptr_eq` when suspended/blocked.
+        let fan_1 = backend.tick_fans_once_arc();
+        backend.cooler_suspending.store(true, Ordering::SeqCst);
+        let fan_2 = backend.tick_fans_once_arc();
+        let fan_3 = backend.tick_fans_once_arc();
+        assert!(Arc::ptr_eq(&fan_1, &fan_2));
+        assert!(Arc::ptr_eq(&fan_2, &fan_3));
+    }
+
+    #[test]
+    fn opt_wait_in_flight_hw_ops_until_tracks_waiters_and_wakes_on_drop() {
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let (backend, _platform) = make_r4_test_backend(&tmp);
+        let backend = Arc::new(backend);
+
+        assert!(
+            backend.wait_in_flight_hw_ops_until(backend.clock.now() + Duration::from_millis(50))
+        );
+        assert_eq!(backend.in_flight_ops_waiters.load(Ordering::SeqCst), 0);
+
+        let guard = backend.enter_worker_hw_op().expect("hw op guard");
+        // Timeout path must clean up `in_flight_ops_waiters` via `WaiterGuard`.
+        let timed_out =
+            backend.wait_in_flight_hw_ops_until(backend.clock.now() + Duration::from_millis(15));
+        assert!(!timed_out);
+        assert_eq!(backend.in_flight_ops_waiters.load(Ordering::SeqCst), 0);
+
+        // Waiter in background thread must wake promptly when the last `HardwareOpGuard` drops.
+        let b2 = Arc::clone(&backend);
+        let handle = std::thread::spawn(move || {
+            b2.wait_in_flight_hw_ops_until(b2.clock.now() + Duration::from_secs(2))
+        });
+        while backend.in_flight_ops_waiters.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        drop(guard);
+        assert!(handle.join().unwrap());
+        assert_eq!(backend.in_flight_ops_waiters.load(Ordering::SeqCst), 0);
+    }
 }

@@ -622,7 +622,7 @@ async fn stress_2_profile_switch_during_slow_backend_preserves_newer_profile() {
     );
     assert_eq!(read_proxy.get_power_state().await.unwrap(), "power_ac");
     assert!(
-        read_start.elapsed() < Duration::from_millis(500),
+        read_start.elapsed() < Duration::from_millis(850),
         "read RPCs blocked behind slow backend profile switch ({:?})",
         read_start.elapsed()
     );

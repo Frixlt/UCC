@@ -155,12 +155,3 @@ pub async fn run_cli_on_bus_timeout(
     .expect("ucc-cli timeout wrapper timed out")
     .expect("failed to spawn ucc-cli binary under timeout")
 }
-
-#[allow(dead_code)]
-pub async fn run_cmd_output(cmd: &mut tokio::process::Command) -> Output {
-    cmd.kill_on_drop(true);
-    tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
-        .await
-        .expect("ucc-cli command timed out")
-        .expect("failed to spawn ucc-cli binary")
-}

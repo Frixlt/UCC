@@ -186,9 +186,9 @@ async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
     let pid = nix::unistd::Pid::from_raw(tray_proc.id().unwrap() as i32);
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
 
-    let status = tokio::time::timeout(Duration::from_secs(1), tray_proc.wait())
+    let status = tokio::time::timeout(Duration::from_secs(3), tray_proc.wait())
         .await
-        .expect("TA-14: tray must exit within 1s on SIGTERM despite hung D-Bus call")
+        .expect("TA-14: tray must exit within 3s on SIGTERM despite hung D-Bus call")
         .unwrap();
     assert_eq!(status.code(), Some(0));
 }

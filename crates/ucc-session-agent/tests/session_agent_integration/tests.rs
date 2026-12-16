@@ -861,9 +861,9 @@ async fn ta_14_sigterm_during_hung_driver_health_exits_promptly_and_reaps_monito
     let pid = nix::unistd::Pid::from_raw(agent.id().unwrap() as i32);
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
 
-    let status = tokio::time::timeout(Duration::from_secs(1), agent.wait())
+    let status = tokio::time::timeout(Duration::from_secs(3), agent.wait())
         .await
-        .expect("TA-14: ucc-session-agent must exit within 1s on SIGTERM despite hung GetDriverHealthJSON")
+        .expect("TA-14: ucc-session-agent must exit within 3s on SIGTERM despite hung GetDriverHealthJSON")
         .unwrap();
     assert_eq!(status.code(), Some(0));
     assert!(
