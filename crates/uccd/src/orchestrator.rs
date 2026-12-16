@@ -300,12 +300,12 @@ fn spawn_periodic_worker(
     match std::thread::Builder::new()
         .name(thread_name.to_string())
         .spawn(move || {
-            let mut next_tick = std::time::Instant::now() + interval;
+            let mut next_tick = backend.clock.now() + interval;
             loop {
                 {
                     let mut stopped = worker_stop.0.lock().unwrap_or_else(|e| e.into_inner());
                     while !*stopped {
-                        let now = std::time::Instant::now();
+                        let now = backend.clock.now();
                         let Some(remaining) = next_tick.checked_duration_since(now) else {
                             break;
                         };
@@ -322,7 +322,7 @@ fn spawn_periodic_worker(
                         break;
                     }
                 }
-                let now = std::time::Instant::now();
+                let now = backend.clock.now();
                 next_tick = match next_tick.checked_add(interval) {
                     Some(t) if t > now => t,
                     _ => now + interval,
@@ -1274,7 +1274,7 @@ impl DaemonRuntime {
                     .name("uccd-worker-tel".to_string())
                     .spawn(move || {
                         let tel_interval = Duration::from_millis(800);
-                        let mut next_tick = std::time::Instant::now() + tel_interval;
+                        let mut next_tick = tel_backend.clock.now() + tel_interval;
                         loop {
                             if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
                                 || tel_backend.is_shutting_down()
@@ -1292,13 +1292,13 @@ impl DaemonRuntime {
                                     }
                                     seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
                                 }
-                                next_tick = std::time::Instant::now() + tel_interval;
+                                next_tick = tel_backend.clock.now() + tel_interval;
                                 continue;
                             }
                             {
                                 let mut stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
                                 while !*stopped && !tel_backend.is_shutting_down() {
-                                    let now = std::time::Instant::now();
+                                    let now = tel_backend.clock.now();
                                     let Some(remaining) = next_tick.checked_duration_since(now)
                                     else {
                                         break;
@@ -1316,7 +1316,7 @@ impl DaemonRuntime {
                                     break;
                                 }
                             }
-                            let now = std::time::Instant::now();
+                            let now = tel_backend.clock.now();
                             next_tick = match next_tick.checked_add(tel_interval) {
                                 Some(t) if t > now => t,
                                 _ => now + tel_interval,

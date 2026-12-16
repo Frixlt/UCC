@@ -659,6 +659,7 @@ fn verify_and_create_dir_all_no_reparse_enforce_ancestor_security() {
     assert!(nested_new.is_dir());
 }
 
+#[cfg(unix)]
 fn run_output_with_timeout(
     cmd: &mut std::process::Command,
     timeout: std::time::Duration,
