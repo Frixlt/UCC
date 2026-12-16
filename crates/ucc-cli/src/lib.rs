@@ -253,8 +253,11 @@ where
         Commands::Man => {
             let mut buf = Vec::new();
             if let Err(e) = cli::generate_manpage(&mut buf) {
-                format::write_stderr_line(&format!("Error generating manpage: {e}"));
-                return Err(1);
+                return Err(format::err_json(
+                    &format!("Error generating manpage: {e}"),
+                    cli.json,
+                    1,
+                ));
             }
             return Err(format::write_stdout_bytes(&buf).err().unwrap_or(0));
         }
