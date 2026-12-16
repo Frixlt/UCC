@@ -395,7 +395,10 @@ void SystemMonitor::setDisplayBrightness( int brightness )
     if (!self || generation != m_controlWriteGen) return;
     m_brightnessPending = false;
     ++m_brightnessRevision;
-    if (success) m_displayBrightness = target;
+    if (success)
+      m_displayBrightness = target;
+    else
+      qWarning() << "Failed to set display brightness to" << target;
     if (m_queuedBrightness >= 0 && m_queuedBrightness != target) {
       setDisplayBrightness(m_queuedBrightness);
       return;
@@ -415,13 +418,15 @@ void SystemMonitor::setWebcamEnabled( bool enabled )
   ++m_webcamRevision;
   const auto generation = m_controlWriteGen;
   QPointer< SystemMonitor > self( this );
-  m_client->setWebcamEnabledAsync( target, this, [this, self, target, generation]( bool ok, const QString & ) {
+  m_client->setWebcamEnabledAsync( target, this, [this, self, target, generation]( bool ok, const QString &errMsg ) {
     if ( !self || generation != m_controlWriteGen )
       return;
     m_webcamPending = false;
     ++m_webcamRevision;
     if ( ok )
       m_webcamEnabled = target;
+    else
+      qWarning() << "Failed to set webcam enabled to" << target << ":" << errMsg;
     if ( m_queuedWebcamEnabled.has_value() && *m_queuedWebcamEnabled != target )
     {
       const bool next = *m_queuedWebcamEnabled;
@@ -444,13 +449,15 @@ void SystemMonitor::setFnLock( bool enabled )
   ++m_fnLockRevision;
   const auto generation = m_controlWriteGen;
   QPointer< SystemMonitor > self( this );
-  m_client->setFnLockAsync( target, this, [this, self, target, generation]( bool ok, const QString & ) {
+  m_client->setFnLockAsync( target, this, [this, self, target, generation]( bool ok, const QString &errMsg ) {
     if ( !self || generation != m_controlWriteGen )
       return;
     m_fnLockPending = false;
     ++m_fnLockRevision;
     if ( ok )
       m_fnLock = target;
+    else
+      qWarning() << "Failed to set Fn lock to" << target << ":" << errMsg;
     if ( m_queuedFnLock.has_value() && *m_queuedFnLock != target )
     {
       const bool next = *m_queuedFnLock;

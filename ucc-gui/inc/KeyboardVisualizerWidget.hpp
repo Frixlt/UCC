@@ -64,7 +64,7 @@ public:
   /**
    * @brief Update the colors of keys from JSON state array
    */
-  void updateFromJSON( const QJsonArray &states, int overrideBrightness = -1 );
+  void updateFromJSON( const QJsonArray &states );
 
   /**
    * @brief Get current keyboard state as JSON array

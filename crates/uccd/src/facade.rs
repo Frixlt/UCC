@@ -1167,22 +1167,7 @@ impl UccdFacade {
         self.compute_pending_temp_profile_target(now_ns, now_boot, base_profile_id)
     }
 
-    /// Lazily resolves `base_profile_id` only when an active state transition or reconciliation is
-    /// actually needed, avoiding sysfs/policy reads on idle ticks (`#55`).
-    #[must_use]
-    pub fn pending_expired_temp_profile_target_lazy(
-        &self,
-        lease_expired_cleanup: bool,
-        base_profile_id_fn: impl FnOnce() -> String,
-    ) -> Option<(String, String)> {
-        self.pending_expired_temp_profile_target_lazy_with_mismatch(
-            lease_expired_cleanup,
-            false,
-            base_profile_id_fn,
-        )
-    }
-
-    /// Variant of [`Self::pending_expired_temp_profile_target_lazy`] that also heals hardware
+    /// Variant of `pending_expired_temp_profile_target_lazy_with_mismatch` that heals hardware
     /// drift when an active `TempProfile` lease is held in `StateStore` (`R10-A2-01`).
     #[must_use]
     pub fn pending_expired_temp_profile_target_lazy_with_mismatch(
@@ -1304,26 +1289,7 @@ impl UccdFacade {
         )
     }
 
-    /// Commits a reconciled legacy (non-lease) temporary profile retry when no `TempProfile`
-    /// lease is currently active (`R21-R3-02`).
-    pub fn commit_reconciled_legacy_temp_profile_with_pending(
-        &self,
-        target_id: &str,
-        base_profile_id: &str,
-        mode_reapply_pending: bool,
-    ) -> bool {
-        self.commit_reconciled_temp_profile_inner(
-            target_id,
-            base_profile_id,
-            mode_reapply_pending,
-            None,
-            None,
-            None,
-            true,
-        )
-    }
-
-    /// Epoch-guarded variant of `commit_reconciled_legacy_temp_profile_with_pending` (`W11-08`).
+    /// Epoch-guarded commit for reconciled legacy (non-lease) temporary profile retries (`W11-08`).
     pub fn commit_reconciled_legacy_temp_profile_with_pending_at_epoch(
         &self,
         target_id: &str,

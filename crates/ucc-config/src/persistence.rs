@@ -1322,27 +1322,10 @@ fn write_atomic_with_gate_inner(
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut builder = fs::DirBuilder::new();
-                builder.recursive(true);
-                builder.mode(if is_root_euid() { 0o755 } else { 0o700 });
-                builder.create(parent).map_err(|create_err| {
-                    if create_err.kind() == std::io::ErrorKind::PermissionDenied {
-                        ConfigError::PermissionDenied(format!(
-                            "Cannot create configuration directory {}: {}",
-                            parent.display(),
-                            create_err
-                        ))
-                    } else {
-                        ConfigError::Io(create_err)
-                    }
-                })?;
-            }
+            let mode = if is_root_euid() { 0o755 } else { 0o700 };
             #[cfg(not(unix))]
-            {
-                create_dir_all_no_reparse(parent, 0o700)?;
-            }
+            let mode = 0o700;
+            create_dir_all_no_reparse(parent, mode)?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             return Err(ConfigError::PermissionDenied(format!(

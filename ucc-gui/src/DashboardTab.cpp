@@ -366,7 +366,8 @@ void DashboardTab::setupUI()
   gpuDetailsVBox->addWidget(m_gpuPowerLimitsContainer);
   m_dGpuExtraRow->hide();dLayout->addStretch(1);dLayout->addWidget(m_dGpuExtraHSep);dLayout->addWidget(m_dGpuExtraRow);gpuLayout->addWidget(m_dGpuGaugeContainer,1);
   m_iGpuGaugeContainer=new QWidget;auto *iLayout=new QVBoxLayout(m_iGpuGaugeContainer);iLayout->setContentsMargins(0,0,0,0);iLayout->setSpacing(0);iLayout->setAlignment(Qt::AlignTop);
-  addMetrics(iLayout,m_iGpuTempLabel,m_iGpuFanSpeedLabel,m_iGpuFrequencyLabel,m_iGpuPowerLabel);iLayout->addStretch(1);m_iGpuGaugeContainer->hide();gpuLayout->addWidget(m_iGpuGaugeContainer,1);metrics->addWidget(gpu,1);
+  QLabel *iGpuFanSpeedLabel=nullptr;
+  addMetrics(iLayout,m_iGpuTempLabel,iGpuFanSpeedLabel,m_iGpuFrequencyLabel,m_iGpuPowerLabel);iLayout->addStretch(1);m_iGpuGaugeContainer->hide();gpuLayout->addWidget(m_iGpuGaugeContainer,1);metrics->addWidget(gpu,1);
   layout->addLayout(metrics);
   m_waterCoolerHeader=title("Water cooler");m_waterCoolerHeader->setVisible(m_waterCoolerSupported);
   m_waterCoolerStatusLabel=new QLabel("Disconnected");

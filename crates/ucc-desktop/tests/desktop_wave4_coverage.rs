@@ -504,3 +504,49 @@ async fn tray_select_profile_fdo_disconnected_marks_service_unavailable() {
 
     terminate_and_wait(tray).await;
 }
+
+#[tokio::test]
+async fn tray_skips_startup_fetch_snapshot_when_uccd_has_no_owner() {
+    let bus = DbusDaemonGuard::spawn().await;
+    let client_conn = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_ucc-desktop-tray");
+    let mut child = std::process::Command::new(bin)
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+        .env("UCCD_DBUS_SESSION", "1")
+        .env("UCC_DBUS_TIMEOUT_MS", "500")
+        .env("UCC_READ_ONLY_PREVIEW", "0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ucc-desktop-tray");
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
+    let tray = ChildGuard(child);
+
+    let sni_name = wait_for_bus_name_prefix(
+        &client_conn,
+        "org.kde.StatusNotifierItem-",
+        Duration::from_secs(5),
+    )
+    .await;
+    wait_for_menu_label(
+        &client_conn,
+        &sni_name,
+        "Service unavailable",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    terminate_and_wait(tray).await;
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut std::io::BufReader::new(stderr_pipe), &mut stderr)
+        .expect("read tray stderr");
+    assert!(
+        !stderr.contains("Initial uccd service absent"),
+        "expected startup fetch_snapshot to be skipped when com.uniwill.uccd has no owner; stderr={stderr:?}"
+    );
+}

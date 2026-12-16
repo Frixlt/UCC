@@ -232,7 +232,9 @@ void UccdClient::setDisplayBrightnessAsync(int brightness, std::function<void(bo
     QStringLiteral("SetDisplayBrightness"),
     { brightness },
     context,
-    [ready = std::move(ready)](bool ok, const QString &) {
+    [ready = std::move(ready)](bool ok, const QString &errMsg) {
+      if (!ok && !errMsg.isEmpty())
+        qWarning() << "SetDisplayBrightness failed:" << errMsg;
       if (ready) ready(ok);
     });
 }
@@ -768,6 +770,7 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsyncImpl(
       if ( finished->isError() || reply.type() != QDBusMessage::ReplyMessage )
       {
         const QString errMsg = finished->error().isValid() ? finished->error().message() : reply.errorMessage();
+        qWarning() << "D-Bus bool call" << method << "failed:" << errMsg;
         cb( false, errMsg );
         return;
       }
@@ -777,12 +780,16 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsyncImpl(
         if ( allowEmptyReply )
           cb( true, QString() );
         else
+        {
+          qWarning() << "D-Bus bool call" << method << "returned an empty reply";
           cb( false, QStringLiteral( "Empty reply for %1" ).arg( method ) );
+        }
         return;
       }
       const QVariant &front = replyArgs.front();
       if ( front.metaType().id() != QMetaType::Bool )
       {
+        qWarning() << "D-Bus bool call" << method << "returned unexpected non-boolean reply";
         cb( false, QStringLiteral( "Unexpected non-boolean reply for %1" ).arg( method ) );
         return;
       }
@@ -839,18 +846,21 @@ QDBusPendingCallWatcher *UccdClient::callStringAsync(
       if ( finished->isError() || reply.type() != QDBusMessage::ReplyMessage )
       {
         const QString errMsg = finished->error().isValid() ? finished->error().message() : reply.errorMessage();
+        qWarning() << "D-Bus string call" << method << "failed:" << errMsg;
         cb( std::nullopt, errMsg );
         return;
       }
       const QVariantList replyArgs = reply.arguments();
       if ( replyArgs.isEmpty() )
       {
+        qWarning() << "D-Bus string call" << method << "returned an empty reply";
         cb( std::nullopt, QStringLiteral( "Empty reply for %1" ).arg( method ) );
         return;
       }
       const QVariant &front = replyArgs.front();
       if ( front.metaType().id() != QMetaType::QString )
       {
+        qWarning() << "D-Bus string call" << method << "returned unexpected non-string reply";
         cb( std::nullopt, QStringLiteral( "Unexpected non-string reply for %1" ).arg( method ) );
         return;
       }

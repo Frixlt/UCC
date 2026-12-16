@@ -31,7 +31,10 @@ impl TempDirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("{prefix}_{}_{nanos}_{seq}", std::process::id()));
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }

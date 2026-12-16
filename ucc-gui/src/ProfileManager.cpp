@@ -181,8 +181,7 @@ void ProfileManager::refreshAsync()
         return;
       }
 
-      {
-        if ( data.contains( QStringLiteral( "ODMPowerLimitsJSON" ) ) )
+      if ( data.contains( QStringLiteral( "ODMPowerLimitsJSON" ) ) )
         {
           const QJsonDocument doc = QJsonDocument::fromJson(
             data.value( QStringLiteral( "ODMPowerLimitsJSON" ) ).toString().toUtf8() );
@@ -248,13 +247,12 @@ void ProfileManager::refreshAsync()
           }
         }
 
-        if ( customKbGen == m_customKeyboardProfilesGen && data.contains( QStringLiteral( "GetCustomKeyboardProfilesJSON" ) ) )
-        {
-          parseNamedJsonArray(
-            data.value( QStringLiteral( "GetCustomKeyboardProfilesJSON" ) ).toString().toUtf8(),
-            m_customKeyboardProfilesData );
-          emit customKeyboardProfilesChanged();
-        }
+      if ( customKbGen == m_customKeyboardProfilesGen && data.contains( QStringLiteral( "GetCustomKeyboardProfilesJSON" ) ) )
+      {
+        parseNamedJsonArray(
+          data.value( QStringLiteral( "GetCustomKeyboardProfilesJSON" ) ).toString().toUtf8(),
+          m_customKeyboardProfilesData );
+        emit customKeyboardProfilesChanged();
       }
 
       if ( data.contains( QStringLiteral( "GetDefaultProfilesJSON" ) ) )
@@ -287,7 +285,7 @@ void ProfileManager::refreshAsync()
           if ( hasPowerState && !powerStateStr.isEmpty() && powerStateStr != m_powerState )
             m_powerState = powerStateStr;
 
-          applyActiveProfileState( hasActiveProfileJson, activeProfileJsonStr, true, true );
+          applyActiveProfileState( hasActiveProfileJson, activeProfileJsonStr, true );
         }
         updateActiveProfileIndex();
         emit refreshCompleted();
@@ -337,19 +335,17 @@ void ProfileManager::updateProfiles()
   updateAllProfiles();
 
   // Query daemon for current power state
-  {
-    try {
-      if ( auto state = m_client->getPowerState() )
+  try {
+    if ( auto state = m_client->getPowerState() )
+    {
+      const QString newState = QString::fromStdString( *state );
+      if ( newState != m_powerState )
       {
-        const QString newState = QString::fromStdString( *state );
-        if ( newState != m_powerState )
-        {
-          m_powerState = newState;
-        }
+        m_powerState = newState;
       }
-    } catch ( const std::exception &e ) {
-      qWarning() << "Failed to get power state:" << e.what();
     }
+  } catch ( const std::exception &e ) {
+    qWarning() << "Failed to get power state:" << e.what();
   }
 
   // Query the daemon's live active profile first (authoritative for running,
@@ -373,13 +369,12 @@ void ProfileManager::updateProfiles()
     qWarning() << "Failed to get active profile: unknown exception";
   }
 
-  applyActiveProfileState( hasActiveProfileJson, activeProfileJsonStr, true, true );
+  applyActiveProfileState( hasActiveProfileJson, activeProfileJsonStr, true );
   updateActiveProfileIndex();
 }
 
 void ProfileManager::applyActiveProfileState( bool hasActiveProfileJson,
                                               const QString &activeProfileJsonStr,
-                                              bool allowActiveIdUpdate,
                                               bool allowStateMapFallback )
 {
   const QString prevKbId = m_activeKeyboardProfileId;
@@ -408,29 +403,24 @@ void ProfileManager::applyActiveProfileState( bool hasActiveProfileJson,
 
   if ( hasParsedObj && !parsedId.isEmpty() )
   {
-    if ( allowActiveIdUpdate && m_activeProfileId != parsedId )
+    if ( m_activeProfileId != parsedId )
     {
       m_activeProfileId = parsedId;
       m_activeProfileDisplayName.clear();
       m_activeKeyboardProfileId.clear();
       m_activeFanProfileId.clear();
-      m_activeProfileSnapshot = QJsonObject();
-      m_activeProfileSnapshotId.clear();
       emitActiveChanged = true;
     }
-    if ( m_activeProfileId == parsedId )
+    if ( m_activeProfileDisplayName != parsedName )
     {
-      if ( m_activeProfileDisplayName != parsedName )
-      {
-        m_activeProfileDisplayName = parsedName;
-        if ( !profileObjectById( m_activeProfileId ).has_value() )
-          emitActiveChanged = true;
-      }
-      m_activeProfileSnapshot = parsedObj;
-      m_activeProfileSnapshotId = m_activeProfileId;
+      m_activeProfileDisplayName = parsedName;
+      if ( !profileObjectById( m_activeProfileId ).has_value() )
+        emitActiveChanged = true;
     }
+    m_activeProfileSnapshot = parsedObj;
+    m_activeProfileSnapshotId = m_activeProfileId;
   }
-  else if ( allowActiveIdUpdate && allowStateMapFallback && !m_powerState.isEmpty() )
+  else if ( allowStateMapFallback && !m_powerState.isEmpty() )
   {
     if ( const QString mapped = resolveStateMapToProfileId( m_powerState ); !mapped.isEmpty() )
     {
@@ -771,7 +761,7 @@ void ProfileManager::onPowerStateChanged( const QString &state )
     [this, self, seq]( std::optional< QVariant > val ) {
       if ( !self || seq != m_activeProfileRequestSeq || !m_connected || !m_client || !m_client->isConnected() || !val )
         return;
-      applyActiveProfileState( true, val->toString(), true, false );
+      applyActiveProfileState( true, val->toString(), false );
       updateActiveProfileIndex();
     } );
 }

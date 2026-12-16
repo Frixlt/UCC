@@ -442,10 +442,7 @@ mod unix_impl {
     }
 }
 
-fn write_stderr_line(msg: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(), "{msg}");
-}
+use uccd::write_stderr_line;
 
 #[cfg(unix)]
 fn main() {

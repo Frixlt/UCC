@@ -547,10 +547,7 @@ fn write_stdout_line(line: &str) {
     let _ = write_stdout_lines(&[line]);
 }
 
-fn write_stderr_line(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
-}
+use uccd::write_stderr_line;
 
 fn print_usage(prog: &str) -> i32 {
     let header = format!("Usage: {prog} [OPTIONS]");

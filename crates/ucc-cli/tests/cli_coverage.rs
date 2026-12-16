@@ -12,8 +12,10 @@ use std::sync::{Arc, Mutex};
 struct TempDir(std::path::PathBuf);
 impl TempDir {
     fn new() -> std::io::Result<Self> {
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "ucc-cli-cov-{}-{}",
+            "ucc-cli-cov-{}-{}-{seq}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -112,11 +112,12 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
     if(readOnlyPreview || m_op.busy || m_testOp.busy || !m_client || !m_client->isConnected()) return;
     const auto testGen=m_testOp.begin();
     m_test->setEnabled(false);
-    m_client->triggerLightbarAnimationAsync(true,this,[this,testGen](bool ok,const QString &) {
+    m_client->triggerLightbarAnimationAsync(true,this,[this,testGen](bool ok,const QString &errMsg) {
       if(!m_testOp.isCurrent(testGen)) return;
       m_testOp.finish(testGen);
       m_test->setEnabled(m_available && !readOnlyPreview && !m_op.busy && !m_testOp.busy && m_client && m_client->isConnected());
-      emit message(ok ? "Lightbar animation started" : "Animation did not start; check hardware, control enable and the current power mode");
+      if(!ok && !errMsg.isEmpty()) qWarning() << "TriggerLightbarAnimation failed:" << errMsg;
+      emit message(ok ? QStringLiteral("Lightbar animation started") : (errMsg.isEmpty() ? QStringLiteral("Animation did not start; check hardware, control enable and the current power mode") : QStringLiteral("Animation did not start: %1").arg(errMsg)));
       showStatus();
     });
   });

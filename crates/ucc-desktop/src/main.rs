@@ -1571,9 +1571,7 @@ async fn main() {
     }
     let read_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READ_RPCS));
     let (mut connected, mut state) = match conn_pair.as_ref() {
-        Some((_, proxy))
-            if uccd_owner.is_some() || owner_stream.is_none() || owner_lookup_pending =>
-        {
+        Some((_, proxy)) if uccd_owner.is_some() => {
             match fetch_snapshot(proxy, &read_sem, &shutdown_rx, &mut snapshot_cache).await {
                 Ok(snap) => {
                     owner_lookup_pending = false;
@@ -2154,12 +2152,7 @@ async fn main() {
                         }
                     }
                 }
-                if conn_pair.is_some()
-                    && (connected
-                        || uccd_owner.is_some()
-                        || owner_stream.is_none()
-                        || owner_lookup_pending)
-                {
+                if conn_pair.is_some() && (connected || uccd_owner.is_some()) {
                     refresh_from_proxy!();
                 }
             }

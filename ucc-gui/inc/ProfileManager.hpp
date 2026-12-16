@@ -118,7 +118,6 @@ signals:
 private:
   void applyActiveProfileState( bool hasActiveProfileJson,
                                 const QString &activeProfileJsonStr,
-                                bool allowActiveIdUpdate,
                                 bool allowStateMapFallback );
   void updateProfiles();
   void onProfileChanged( const std::string &profileId,

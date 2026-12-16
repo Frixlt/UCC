@@ -257,46 +257,79 @@ impl LiveUccdBackend {
                     tracing::warn!(
                         "update_settings: ConfigManager::save durability uncertain after rename: {err}"
                     );
-                    let tx_id = self.next_journal_tx_id.fetch_add(1, Ordering::AcqRel);
-                    let entry = ucc_contracts::JournalEntry {
-                        op_id: ucc_contracts::OpId(1),
-                        resource: ucc_contracts::ResourceKey::new("settings:config"),
-                        expected_resource_rev: self.facade.state_store().load().published_revision,
-                        baseline_value: ucc_contracts::ResourceValue::Text(
-                            "settings.json".to_string(),
-                        ),
-                        target_value: ucc_contracts::ResourceValue::Text(
-                            "settings.json".to_string(),
-                        ),
-                        state: ucc_contracts::WriteState::OutcomeUnknown,
+                    let tx_id = {
+                        let mut cur = self.next_journal_tx_id.load(Ordering::Acquire);
+                        loop {
+                            let Some(next) =
+                                (cur != u64::MAX).then(|| cur.checked_add(1)).flatten()
+                            else {
+                                tracing::warn!("TxJournal tx_id space exhausted; latching journal recovery blocked");
+                                break None;
+                            };
+                            match self.next_journal_tx_id.compare_exchange_weak(
+                                cur,
+                                next,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => break Some(cur),
+                                Err(actual) => cur = actual,
+                            }
+                        }
                     };
-                    let mut io_state = self.lock_mutex(&self.tx_journal_io_lock);
-                    if let Err(dir_err) = self.ensure_tx_journal_parent_dir() {
-                        let parent_display = self
-                            .tx_journal
-                            .path()
-                            .parent()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default();
-                        tracing::warn!(
-                            path = %parent_display,
-                            error = %dir_err,
-                            "Cannot create TxJournal directory"
-                        );
+                    if let Some(tx_id) = tx_id {
+                        let entry = ucc_contracts::JournalEntry {
+                            op_id: ucc_contracts::OpId(1),
+                            resource: ucc_contracts::ResourceKey::new("settings:config"),
+                            expected_resource_rev: self
+                                .facade
+                                .state_store()
+                                .load()
+                                .published_revision,
+                            baseline_value: ucc_contracts::ResourceValue::Text(
+                                "settings.json".to_string(),
+                            ),
+                            target_value: ucc_contracts::ResourceValue::Text(
+                                "settings.json".to_string(),
+                            ),
+                            state: ucc_contracts::WriteState::OutcomeUnknown,
+                        };
+                        let mut io_state = self.lock_mutex(&self.tx_journal_io_lock);
+                        if !io_state.1 {
+                            if let Err(dir_err) = self.ensure_tx_journal_parent_dir() {
+                                io_state.1 = false;
+                                let parent_display = self
+                                    .tx_journal
+                                    .path()
+                                    .parent()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default();
+                                tracing::warn!(
+                                    path = %parent_display,
+                                    error = %dir_err,
+                                    "Cannot create TxJournal directory"
+                                );
+                            } else {
+                                io_state.1 = true;
+                            }
+                        }
+                        if io_state.1 {
+                            if let Err(jerr) = self
+                                .tx_journal
+                                .append_durable_batch(tx_id, std::slice::from_ref(&entry))
+                            {
+                                io_state.1 = false;
+                                tracing::warn!(
+                                    tx_id,
+                                    error = %jerr,
+                                    "Failed to persist OutcomeUnknown TxJournal record for settings.json"
+                                );
+                            } else {
+                                io_state.0 = io_state.0.saturating_add(1);
+                            }
+                        }
+                        drop(io_state);
                     }
-                    if let Err(jerr) = self
-                        .tx_journal
-                        .append_durable_batch(tx_id, std::slice::from_ref(&entry))
-                    {
-                        io_state.1 = false;
-                        tracing::warn!(
-                            tx_id,
-                            error = %jerr,
-                            "Failed to persist OutcomeUnknown TxJournal record for settings.json"
-                        );
-                    }
-                    io_state.0 = io_state.0.saturating_add(1);
-                    drop(io_state);
                     // W8-01: Latch the atomic fence immediately before `on_commit()` and
                     // `drop(mgr)` so no callback or concurrent writer observes an unblocked
                     // journal before the caller flushes `StateStore` outside outer locks.

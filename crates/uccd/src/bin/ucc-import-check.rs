@@ -422,10 +422,7 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
     }))
 }
 
-fn write_stderr_line(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
-}
+use uccd::write_stderr_line;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

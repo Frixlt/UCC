@@ -379,13 +379,14 @@ void MainWindow::setupUI()
       const quint64 gen = m_powerModeOp.begin();
       powerModeGuard->setEnabled(false);
       m_UccdClient->setManualPowerModeAsync(powerModeGuard->itemData(index).toString().toStdString(), this,
-        [this, gen, powerModeGuard, refreshPowerPolicy](bool ok, const QString &) {
+        [this, gen, powerModeGuard, refreshPowerPolicy](bool ok, const QString &errMsg) {
           if (m_closing || !m_powerModeOp.isCurrent(gen)) return;
           m_powerModeOp.finish(gen);
           if (!powerModeGuard) return;
           powerModeGuard->setEnabled(m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview);
           if (!ok) {
-            statusBar()->showMessage("Could not change power mode");
+            qWarning() << "SetManualPowerMode failed:" << errMsg;
+            statusBar()->showMessage(errMsg.isEmpty() ? QStringLiteral("Could not change power mode") : QStringLiteral("Could not change power mode: %1").arg(errMsg));
             refreshPowerPolicy();
           }
         });
@@ -4714,7 +4715,7 @@ void MainWindow::onKeyboardProfileComboRenamed()
   updateKeyboardProfileButtonStates();
 
   m_profileManager->renameKeyboardProfileAsync( keyboardProfileId, newName, this,
-    [this, saveGen, keyboardProfileId, oldName, newName]( bool ok, const QString & ) {
+    [this, saveGen, keyboardProfileId, oldName, newName]( bool ok, const QString &errMsg ) {
       if ( m_closing || !m_keyboardMutationOp.isCurrent( saveGen ) ) return;
       m_keyboardMutationOp.finish( saveGen );
       updateKeyboardProfileButtonStates();
@@ -4725,9 +4726,10 @@ void MainWindow::onKeyboardProfileComboRenamed()
           m_keyboardProfileCombo->setItemText( curIdx, newName );
         statusBar()->showMessage( QString("Keyboard profile renamed from '%1' to '%2'").arg( oldName, newName ) );
       } else {
+        qWarning() << "Rename keyboard profile failed:" << errMsg;
         if ( m_keyboardProfileCombo->currentData().toString() == keyboardProfileId )
           m_keyboardProfileCombo->setEditText( oldName );
-        statusBar()->showMessage( "Failed to rename keyboard profile", 3000 );
+        statusBar()->showMessage( errMsg.isEmpty() ? QStringLiteral( "Failed to rename keyboard profile" ) : QStringLiteral( "Failed to rename keyboard profile: %1" ).arg( errMsg ), 3000 );
       }
     } );
 }
@@ -4796,7 +4798,7 @@ void MainWindow::onRemoveFanProfileClicked()
     const quint64 fanMutGen = m_fanMutationOp.begin();
     updateButtonStates();
     m_profileManager->deleteFanProfileAsync( fanProfileId, this,
-      [this, fanProfileId, currentProfile, fanMutGen]( bool ok, const QString & ) {
+      [this, fanProfileId, currentProfile, fanMutGen]( bool ok, const QString &errMsg ) {
         if ( m_closing || !m_fanMutationOp.isCurrent( fanMutGen ) ) return;
         m_fanMutationOp.finish( fanMutGen );
         updateButtonStates();
@@ -4819,7 +4821,8 @@ void MainWindow::onRemoveFanProfileClicked()
           }
           statusBar()->showMessage( QString("Fan profile '%1' removed").arg(currentProfile) );
         } else {
-          QMessageBox::warning(this, "Remove Failed", "Failed to remove custom fan profile.");
+          qWarning() << "Delete fan profile failed:" << errMsg;
+          QMessageBox::warning(this, "Remove Failed", errMsg.isEmpty() ? QStringLiteral("Failed to remove custom fan profile.") : QStringLiteral("Failed to remove custom fan profile: %1").arg(errMsg));
         }
       } );
   }
@@ -5191,7 +5194,7 @@ void MainWindow::onCopyFanProfileClicked()
     // Save it under the new name with a new ID
     QString newId = QUuid::createUuid().toString( QUuid::WithoutBraces );
     m_profileManager->setFanProfileAsync( newId, profileName, trimmed, this,
-      [this, newId, profileName, fanMutGen]( bool ok, const QString & ) {
+      [this, newId, profileName, fanMutGen]( bool ok, const QString &errMsg ) {
       if ( m_closing || !m_fanMutationOp.isCurrent( fanMutGen ) ) return;
       m_fanMutationOp.finish( fanMutGen );
       updateButtonStates();
@@ -5207,7 +5210,8 @@ void MainWindow::onCopyFanProfileClicked()
           m_profileFanProfileCombo->addItem( profileName, newId );
         statusBar()->showMessage( QString("Copied fan profile to '%1'").arg(profileName) );
       } else {
-        QMessageBox::warning(this, "Error", "Failed to copy profile to new custom profile.");
+        qWarning() << "Copy fan profile failed:" << errMsg;
+        QMessageBox::warning(this, "Error", errMsg.isEmpty() ? QStringLiteral("Failed to copy profile to new custom profile.") : QStringLiteral("Failed to copy profile to new custom profile: %1").arg(errMsg));
       }
     } );
   };
@@ -5256,7 +5260,7 @@ void MainWindow::onApplyFanProfilesClicked()
   statusBar()->showMessage( "Applying fan profiles..." );
 
   m_pendingFanApplyWatcher = m_UccdClient->callBoolAsync( QStringLiteral( "ApplyFanProfiles" ), { json }, this,
-    [this, fanApplyGen]( bool ok, const QString & ) {
+    [this, fanApplyGen]( bool ok, const QString &errMsg ) {
       if ( m_closing || !m_fanApplyOp.isCurrent( fanApplyGen ) )
         return;
       m_pendingFanApplyWatcher.clear();
@@ -5273,8 +5277,9 @@ void MainWindow::onApplyFanProfilesClicked()
       }
       else
       {
+        qWarning() << "ApplyFanProfiles failed:" << errMsg;
         statusBar()->showMessage( "Failed to apply fan profiles", 4000 );
-        QMessageBox::warning( this, "Apply Failed", "Failed to apply fan profiles. Check service logs or connection." );
+        QMessageBox::warning( this, "Apply Failed", errMsg.isEmpty() ? QStringLiteral( "Failed to apply fan profiles. Check service logs or connection." ) : QStringLiteral( "Failed to apply fan profiles: %1" ).arg( errMsg ) );
       }
     } );
 }

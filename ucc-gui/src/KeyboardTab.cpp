@@ -61,7 +61,7 @@ void MainWindow::syncKeyboardVisualizerLayout()
   if ( !savedState.isEmpty() )
   {
     const QSignalBlocker blocker( m_keyboardVisualizer );
-    m_keyboardVisualizer->updateFromJSON( savedState, -1 );
+    m_keyboardVisualizer->updateFromJSON( savedState );
   }
   if ( layoutIdx >= 0 )
     m_keyboardLightingLayout->insertWidget( layoutIdx, m_keyboardVisualizer );
@@ -664,7 +664,7 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
   if ( visualizerUpdated )
   {
     const QSignalBlocker blocker( m_keyboardVisualizer );
-    m_keyboardVisualizer->updateFromJSON( statesArray, -1 );
+    m_keyboardVisualizer->updateFromJSON( statesArray );
   }
 
   // Send the states to hardware, wrapped with the keyboard profile ID

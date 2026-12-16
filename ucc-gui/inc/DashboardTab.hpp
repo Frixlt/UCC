@@ -139,7 +139,6 @@ private slots:
     QLabel *m_cpuPowerLabel = nullptr;
     QLabel *m_gpuPowerLabel = nullptr;
     QLabel *m_iGpuTempLabel = nullptr;
-    QLabel *m_iGpuFanSpeedLabel = nullptr;
     QLabel *m_iGpuFrequencyLabel = nullptr;
     QLabel *m_iGpuPowerLabel = nullptr;
     // Extended dGPU metrics (second row, NVIDIA-only)
