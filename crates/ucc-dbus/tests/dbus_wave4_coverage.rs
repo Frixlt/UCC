@@ -168,6 +168,8 @@ struct ScriptedClock {
     base: Instant,
     offsets: Mutex<Vec<Duration>>,
     index: AtomicUsize,
+    total_calls: AtomicUsize,
+    notify: tokio::sync::Notify,
 }
 
 #[cfg(unix)]
@@ -178,7 +180,25 @@ impl ScriptedClock {
             base: Instant::now(),
             offsets: Mutex::new(offsets),
             index: AtomicUsize::new(0),
+            total_calls: AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
         }
+    }
+
+    async fn wait_calls(&self, target: usize) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.total_calls.load(Ordering::SeqCst) >= target {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for ScriptedClock::now calls");
     }
 }
 
@@ -191,6 +211,8 @@ impl MonotonicClock for ScriptedClock {
             .get(idx)
             .copied()
             .unwrap_or_else(|| *guard.last().unwrap());
+        self.total_calls.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
         self.base + offset
     }
 }
@@ -756,7 +778,8 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
             Duration::from_millis(0),
             Duration::from_millis(50),
         ]));
-        let iface = UccdInterface::new_with_backend_authorizer(backend, auth).with_clock(clock);
+        let iface = UccdInterface::new_with_backend_authorizer(backend, auth)
+            .with_clock(Arc::clone(&clock) as Arc<dyn ucc_dbus::clock::MonotonicClock>);
 
         let svc_name = "com.uniwill.uccd.Wave4LivenessTimeout";
         let _server = zbus::connection::Builder::address(daemon.address.as_str())
@@ -822,7 +845,8 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
                 .unwrap(),
             "9th call should reach UccdInterface before freezing dbus-daemon"
         );
-        tokio::task::yield_now().await;
+        // Wait for the 9th call to fail try_acquire_owned() and sample wait_start via clock.now().
+        clock.wait_calls(1).await;
 
         // SIGSTOP the daemon, then release the first call so the second call wakes up and
         // attempts the 4s `sender_is_alive_with_timeout` check against the frozen daemon.

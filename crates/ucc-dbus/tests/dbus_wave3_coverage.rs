@@ -127,6 +127,8 @@ struct ScriptedClock {
     base: Instant,
     offsets: Mutex<Vec<Duration>>,
     index: AtomicUsize,
+    total_calls: AtomicUsize,
+    notify: tokio::sync::Notify,
 }
 
 #[cfg(unix)]
@@ -137,7 +139,29 @@ impl ScriptedClock {
             base: Instant::now(),
             offsets: Mutex::new(offsets),
             index: AtomicUsize::new(0),
+            total_calls: AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
         }
+    }
+
+    fn call_count(&self) -> usize {
+        self.total_calls.load(Ordering::SeqCst)
+    }
+
+    async fn wait_calls(&self, target: usize) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.total_calls.load(Ordering::SeqCst) >= target {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for ScriptedClock::now calls");
     }
 
     fn set_offset(&self, offset: Duration) {
@@ -164,6 +188,8 @@ impl MonotonicClock for ScriptedClock {
             .get(idx)
             .copied()
             .unwrap_or_else(|| *guard.last().unwrap());
+        self.total_calls.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
         self.base + off
     }
 }
@@ -775,14 +801,15 @@ mod unix_dbus_tests {
             backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
             let target_calls = auth.calls.load(Ordering::SeqCst) + 1;
+            let target_clock_calls = clock.call_count() + 2;
             let proxy_c2 = proxy.clone();
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
 
-            // Deterministically wait for h2 to pass auth (ingress_now already sampled at 0ms)
-            // and enter the saturated Display lane semaphore while ScriptedClock is frozen at 0ms.
+            // Deterministically wait for h2 to pass auth, fail try_acquire_owned, and sample
+            // wait_start (2nd ScriptedClock::now() call) before mutating clock/releasing gate.
             auth.wait_calls(target_calls).await;
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            clock.wait_calls(target_clock_calls).await;
             // Advance clock past dl=1000ms before releasing the blockers.
             clock.set_offset(Duration::from_millis(1_500));
             gate.release();
@@ -811,12 +838,13 @@ mod unix_dbus_tests {
             backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
             let target_calls = auth.calls.load(Ordering::SeqCst) + 1;
+            let target_clock_calls = clock.call_count() + 2;
             let proxy_c2 = proxy.clone();
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
 
             auth.wait_calls(target_calls).await;
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            clock.wait_calls(target_clock_calls).await;
             // Advance clock by 50ms (> 25ms liveness threshold, < 1000ms deadline).
             clock.set_offset(Duration::from_millis(50));
             gate.release();
@@ -845,21 +873,24 @@ mod unix_dbus_tests {
             backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
             let target_calls = auth.calls.load(Ordering::SeqCst) + 1;
+            let target_clock_calls = clock.call_count() + 2;
             let proxy_c2 = proxy.clone();
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
 
             auth.wait_calls(target_calls).await;
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            clock.wait_calls(target_clock_calls).await;
             // Set clock to 10ms before dl=1000ms so alive_timeout = 10ms, and pause private dbus-daemon
-            // for 80ms so NameHasOwner deterministically hits SenderLiveness::TimedOut on 2 vCPU.
+            // until after h2 wakes from acquire_owned (3rd clock call) and the 10ms timeout expires.
+            let post_acquire_clock_calls = clock.call_count() + 1;
             clock.set_sequence(vec![
                 Duration::from_millis(990),
                 Duration::from_millis(1_500),
             ]);
             bus.signal("STOP").await;
             gate.release();
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            clock.wait_calls(post_acquire_clock_calls).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
             bus.signal("CONT").await;
 
             for h in blockers {
@@ -907,10 +938,11 @@ mod unix_dbus_tests {
             backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
             let target_calls = auth.calls.load(Ordering::SeqCst) + 1;
+            let target_clock_calls = clock.call_count() + 2;
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy2.execute_action_json(&req_c2).await });
             auth.wait_calls(target_calls).await;
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            clock.wait_calls(target_clock_calls).await;
 
             // Disconnect client2 while h2 is queued on the Display offload lane.
             let _ = client2.close().await;

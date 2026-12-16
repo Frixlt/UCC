@@ -476,7 +476,7 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         uccd_state.lock().unwrap().lightbar_settings_calls > 0,
         "timed out waiting for initial GetLightbarSettingsJSON seed call"
     );
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     // 1. Uncached path + DND inhibited (lines 2739-2740, 2743-2744).
     {
@@ -495,7 +495,7 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         uccd_state.lock().unwrap().lightbar_settings_calls > lb_calls_before,
         "timed out waiting for uncached GetLightbarSettingsJSON call"
     );
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(
         uccd_state.lock().unwrap().lb_notify_calls,
         0,
@@ -521,7 +521,7 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         uccd_state.lock().unwrap().lightbar_settings_calls > lb_calls_before,
         "timed out waiting for failing GetLightbarSettingsJSON call"
     );
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     // 3. Uncached path + UnknownMethod + legacy TriggerLightbarAnimation failure (line 2767).
     {

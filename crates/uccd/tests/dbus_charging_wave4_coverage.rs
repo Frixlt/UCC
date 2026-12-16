@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 use ucc_config::{default_office_profile, ConfigManager};
@@ -1261,15 +1261,15 @@ fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
                     let b_sup = Arc::clone(&b_clone);
                     let sup_ready = Arc::new(Barrier::new(2));
                     let sup_ready_c = Arc::clone(&sup_ready);
+                    let sup_tid = Arc::new(AtomicI32::new(0));
+                    let sup_tid_c = Arc::clone(&sup_tid);
                     let handle = std::thread::spawn(move || {
+                        sup_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::SeqCst);
                         sup_ready_c.wait();
                         b_sup.set_charge_type("Fast")
                     });
                     sup_ready.wait();
-                    for _ in 0..8 {
-                        std::thread::yield_now();
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+                    wait_tid_blocked(&sup_tid);
                     b_clone.mark_suspending_immediate();
                     *sup_handle_c.lock().unwrap() = Some(handle);
                 }
@@ -1475,19 +1475,23 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
                         let sup_ready = Arc::new(Barrier::new(3));
                         let r1 = Arc::clone(&sup_ready);
                         let r2 = Arc::clone(&sup_ready);
+                        let tid1 = Arc::new(AtomicI32::new(0));
+                        let tid1_c = Arc::clone(&tid1);
+                        let tid2 = Arc::new(AtomicI32::new(0));
+                        let tid2_c = Arc::clone(&tid2);
                         let h1 = std::thread::spawn(move || {
+                            tid1_c.store(nix::unistd::gettid().as_raw(), Ordering::SeqCst);
                             r1.wait();
                             b_s.set_charge_start_threshold(45)
                         });
                         let h2 = std::thread::spawn(move || {
+                            tid2_c.store(nix::unistd::gettid().as_raw(), Ordering::SeqCst);
                             r2.wait();
                             b_e.set_charge_end_threshold(85)
                         });
                         sup_ready.wait();
-                        for _ in 0..8 {
-                            std::thread::yield_now();
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
+                        wait_tid_blocked(&tid1);
+                        wait_tid_blocked(&tid2);
                         sup_handles_c.lock().unwrap().push(h1);
                         sup_handles_c.lock().unwrap().push(h2);
                     }

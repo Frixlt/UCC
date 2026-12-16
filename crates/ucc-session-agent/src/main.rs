@@ -819,7 +819,9 @@ impl SessionState {
                 .await;
             return;
         };
-        if RefreshAdvisor::apply_command_candidates(self.backend, &plan).is_empty() {
+        if RefreshAdvisor::apply_command_candidates_for_config(self.backend, &plan, false)
+            .is_empty()
+        {
             self.invalidate_pending_refresh(notif, shutdown_rx, true)
                 .await;
             return;
@@ -942,7 +944,31 @@ impl SessionState {
                 return;
             }
             if let Some(cmd) = backend.command_name() {
-                let candidates = RefreshAdvisor::apply_command_candidates(backend, &fresh_plan);
+                let prefer_lua = if backend == RefreshBackend::Hyprland {
+                    match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::task::spawn_blocking(RefreshAdvisor::hyprland_lua_config_present),
+                    )
+                    .await
+                    {
+                        Ok(Ok(present)) => present,
+                        Ok(Err(err)) => {
+                            warn!("Hyprland Lua config probe task failed: {err}");
+                            false
+                        }
+                        Err(_) => {
+                            warn!("Hyprland Lua config probe timed out after 2s");
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                let candidates = RefreshAdvisor::apply_command_candidates_for_config(
+                    backend,
+                    &fresh_plan,
+                    prefer_lua,
+                );
                 if candidates.is_empty() {
                     warn!(
                         "Skipping refresh apply for {}@{}: command arguments rejected by validator",

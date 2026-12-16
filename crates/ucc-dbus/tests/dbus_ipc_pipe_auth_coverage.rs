@@ -2690,7 +2690,7 @@ mod dbus_and_auth_tests {
 
         // Allow the 2s cancel timeout to elapse and invalidate the cached Polkit proxy,
         // then verify a subsequent check rebuilds the proxy and succeeds.
-        tokio::time::sleep(Duration::from_millis(2_150)).await;
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
         allow_immediately.store(true, Ordering::SeqCst);
         let auth = PolkitAuthorizer::new();
         let recovered = tokio::time::timeout(
@@ -2928,10 +2928,51 @@ mod dbus_and_auth_tests {
 
         // Part 2: Caller queues > 25ms behind saturated Display lane, disconnects, and lane releases ->
         // hits acquire_lane_permit liveness check with deadline (230-255) and without deadline (266-268).
+        struct QueuedWaitClock {
+            base: Instant,
+            offset_ms: std::sync::atomic::AtomicU64,
+            calls: AtomicUsize,
+            notify: tokio::sync::Notify,
+        }
+        impl QueuedWaitClock {
+            fn new() -> Self {
+                Self {
+                    base: Instant::now(),
+                    offset_ms: std::sync::atomic::AtomicU64::new(0),
+                    calls: AtomicUsize::new(0),
+                    notify: tokio::sync::Notify::new(),
+                }
+            }
+            async fn wait_calls(&self, target: usize) {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let notified = self.notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if self.calls.load(Ordering::SeqCst) >= target {
+                            break;
+                        }
+                        notified.await;
+                    }
+                })
+                .await
+                .expect("timed out waiting for QueuedWaitClock::now");
+            }
+        }
+        impl MonotonicClock for QueuedWaitClock {
+            fn now(&self) -> Instant {
+                let off = self.offset_ms.load(Ordering::SeqCst);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.notify.notify_waiters();
+                self.base + Duration::from_millis(off)
+            }
+        }
+
         for with_deadline in [Some(2_000u64), None] {
             let backend = Arc::new(InterfaceCoverageBackend::new());
             backend.block_action.store(true, Ordering::SeqCst);
             let auth_q = Arc::new(CountingAuthorizer::new());
+            let clock_q = Arc::new(QueuedWaitClock::new());
             let bus_q = unique_bus_name(if with_deadline.is_some() { "qd" } else { "qn" });
             let _srv_q = Builder::address(daemon.address.as_str())
                 .unwrap()
@@ -2942,7 +2983,8 @@ mod dbus_and_auth_tests {
                     UccdInterface::new_with_backend_authorizer(
                         backend.clone(),
                         Arc::clone(&auth_q) as Arc<dyn Authorizer>,
-                    ),
+                    )
+                    .with_clock(Arc::clone(&clock_q) as Arc<dyn MonotonicClock>),
                 )
                 .unwrap()
                 .build()
@@ -3009,8 +3051,11 @@ mod dbus_and_auth_tests {
                 let _ = eph_proxy.execute_action_json(&q_req).await;
             });
             auth_q.wait_calls(target_auth_calls).await;
-            // Ensure queued waiter stays reliably >25ms in Display lane before disconnect.
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            // Wait deterministically for h_q to sample wait_start after try_acquire_owned fails,
+            // then advance the injected clock by 60ms (> 25ms liveness threshold).
+            let expected_clock_calls = if with_deadline.is_some() { 2 } else { 1 };
+            clock_q.wait_calls(expected_clock_calls).await;
+            clock_q.offset_ms.store(60, Ordering::SeqCst);
             h_q.abort();
             let _ = eph_q.close().await;
             wait_name_unowned(&_srv_q, &eph_q_sender).await;
