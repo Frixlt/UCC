@@ -662,6 +662,7 @@ async fn r4_r7_02_bare_cli_and_json_missing_subcommand_exit_cleanly() {
     );
 }
 
+#[cfg(unix)]
 async fn wait_child_status_async(
     child: &mut std::process::Child,
     timeout: std::time::Duration,

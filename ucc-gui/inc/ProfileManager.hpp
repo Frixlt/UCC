@@ -90,7 +90,10 @@ public:
 
 public slots:
   void refresh( bool reloadSettings = true );
-  void refreshAsync();
+  void refreshAsync( bool reloadSettings = true );
+  void setActiveProfile( const QString &profileId );
+  bool saveProfile( const QString &profileJSON );
+  void deleteProfile( const QString &profileId );
   std::vector< int > getHardwarePowerLimits();
   bool isCustomProfile( const QString &profileId ) const;
 

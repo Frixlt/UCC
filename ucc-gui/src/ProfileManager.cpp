@@ -137,8 +137,9 @@ void ProfileManager::refresh( bool reloadSettings )
   updateProfiles();
 }
 
-void ProfileManager::refreshAsync()
+void ProfileManager::refreshAsync( bool reloadSettings )
 {
+  Q_UNUSED( reloadSettings );
   const quint64 gen = ++m_refreshGen;
   if ( !m_connected || !m_client || !m_client->isConnected() )
     return;
@@ -503,6 +504,92 @@ QString ProfileManager::profileNameById( const QString &profileId ) const
       return obj["name"].toString();
   }
   return QString();
+}
+
+
+void ProfileManager::setActiveProfile( const QString &profileId )
+{
+  const quint64 seq = ++m_activeProfileRequestSeq;
+  auto finish = [this, profileId, seq]( bool success, const QString &errMsg ) {
+    if ( seq != m_activeProfileRequestSeq )
+      return;
+
+    if ( success )
+    {
+      if ( m_activeProfileId != profileId )
+      {
+        m_activeProfileId = profileId;
+        m_activeProfileDisplayName.clear();
+        m_activeProfileSnapshot = QJsonObject();
+        m_activeProfileSnapshotId.clear();
+        m_activeKeyboardProfileId.clear();
+        m_activeFanProfileId.clear();
+        m_activeAutoControlWC.reset();
+        m_pendingUnknownProfileId.clear();
+        emit activeProfileChanged();
+      }
+      updateAllProfiles();
+      updateActiveProfileIndex();
+    }
+    else
+    {
+      updateAllProfiles();
+      updateActiveProfileIndex();
+      emit error( errMsg.isEmpty()
+        ? QString( "Failed to activate profile: " + profileId )
+        : QString( "Failed to activate profile %1: %2" ).arg( profileId, errMsg ) );
+    }
+  };
+
+  m_client->setActiveProfileAsync( profileId.toStdString(), this, std::move( finish ) );
+}
+
+bool ProfileManager::saveProfile( const QString &profileJSON )
+{
+  QJsonDocument doc = QJsonDocument::fromJson( profileJSON.toUtf8() );
+  if ( !doc.isObject() )
+  {
+    emit error( "Invalid profile JSON" );
+    return false;
+  }
+
+  QJsonObject profileObj = doc.object();
+  QString profileId = profileObj.value( "id" ).toString();
+  QString profileName = profileObj.value( "name" ).toString();
+
+  if ( profileId.isEmpty() || profileName.isEmpty() )
+  {
+    emit error( "Profile missing id or name" );
+    return false;
+  }
+
+  if ( !m_connected || !m_client->saveCustomProfile( profileJSON.toStdString() ) )
+  {
+    emit error( "Failed to save profile via uccd" );
+    return false;
+  }
+
+  ++m_profileMutationSeq;
+  loadCustomProfilesFromSettings();
+  updateAllProfiles();
+  updateActiveProfileIndex();
+  qDebug() << "Profile saved:" << profileName;
+  return true;
+}
+
+void ProfileManager::deleteProfile( const QString &profileId )
+{
+  if ( !m_connected || !m_client->deleteCustomProfile( profileId.toStdString() ) )
+  {
+    emit error( "Failed to delete profile via uccd: " + profileId );
+    return;
+  }
+
+  ++m_profileMutationSeq;
+  loadCustomProfilesFromSettings();
+  updateAllProfiles();
+  updateActiveProfileIndex();
+  qDebug() << "Profile deleted:" << profileId;
 }
 
 // Save / delete / create profiles

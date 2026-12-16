@@ -15,6 +15,7 @@
  */
 
 #include "MonitorTab.hpp"
+#include <QSignalBlocker>
 #include "PreviewMode.hpp"
 #include "FluentTheme.hpp"
 #include "AsyncRead.hpp"

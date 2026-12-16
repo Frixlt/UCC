@@ -853,6 +853,7 @@ fn acquire_temp_profile_lease_ttl(backend: &LiveUccdBackend, profile_id: &str) {
 // ============================================================================
 
 #[test]
+#[cfg(target_os = "linux")]
 fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
     // A. compute_pending_temp_profile_target active lease closure (lines 829-834).
     {
@@ -2329,6 +2330,7 @@ fn phase3_persistence_state_map_delete_reconcile_and_journal_edges() {
 // ============================================================================
 
 #[test]
+#[cfg(target_os = "linux")]
 fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
     #[derive(Clone, Copy, Debug)]
     enum ContentionMode {

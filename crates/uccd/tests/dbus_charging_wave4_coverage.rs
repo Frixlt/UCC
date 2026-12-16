@@ -995,6 +995,7 @@ fn charging_apply_for_profile_rollback_and_unmanaged_baseline_restore() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn charging_direct_u8_write_fail_settings_fail_and_journal_block_under_lock() {
     // 1. write_charging_u8_checked fails -> L1477-1482 restores prev_hw.
     {
@@ -1110,6 +1111,7 @@ fn charging_direct_u8_write_fail_settings_fail_and_journal_block_under_lock() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn wait_tid_blocked(tid: &std::sync::atomic::AtomicI32) {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let raw_tid = loop {
@@ -1142,6 +1144,7 @@ fn wait_tid_blocked(tid: &std::sync::atomic::AtomicI32) {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
     // 1. write_charging_token_checked fails -> L1608-1610 restores prev_hw.
     {
@@ -1286,6 +1289,7 @@ fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn charging_platform_profile_journal_block_under_lock_and_reconcile_ec_poisoned() {
     // 1. Journal becomes blocked while waiting on hw_reconcile_lock -> L1789-1797.
     {
@@ -1373,6 +1377,7 @@ fn charging_platform_profile_journal_block_under_lock_and_reconcile_ec_poisoned(
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
     // 1. Journal becomes blocked while waiting on hw_reconcile_lock -> L1970-1973.
     {
@@ -1631,6 +1636,7 @@ fn dbus_arbited_reentry_mismatch_pmsc_blocked_and_fan_data_ec_blocked() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn dbus_webcam_brightness_lightbar_wc_under_lock_gates_and_rollback_errors() {
     // 1. Webcam UnderHwLock gate after read_webcam (L643).
     {

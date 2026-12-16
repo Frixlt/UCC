@@ -983,6 +983,7 @@ async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
     assert_eq!(output.status.code(), Some(143));
 }
 
+#[cfg(unix)]
 async fn wait_child_output_async(
     child: &mut std::process::Child,
     timeout: std::time::Duration,

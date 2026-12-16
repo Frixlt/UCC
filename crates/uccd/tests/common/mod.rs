@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![allow(dead_code)]
 
-#[cfg(unix)]
 use std::process::Command;
 
 /// Returns `true` when an environment variable is set to a non-empty value

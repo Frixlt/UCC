@@ -15,6 +15,7 @@
  */
 
 #include "MainWindow.hpp"
+#include <QDebug>
 #include "AsyncRead.hpp"
 #include "FluentTheme.hpp"
 #include "PreviewMode.hpp"

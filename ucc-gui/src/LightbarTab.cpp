@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "LightbarTab.hpp"
+#include <QDebug>
 #include "FluentTheme.hpp"
 #include "PreviewMode.hpp"
 #include "AsyncRead.hpp"

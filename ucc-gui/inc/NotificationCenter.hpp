@@ -14,6 +14,7 @@ public:
   NotificationCenter(QPushButton *bell, QWidget *parent);
   void addEvent(const QString &section, const QString &message,
                 const QDateTime &time = QDateTime::currentDateTime());
+  int eventCount() const { return m_events.size(); }
   int unreadCount() const;
   void markAllRead();
   void clearAll();

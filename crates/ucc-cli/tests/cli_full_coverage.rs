@@ -1084,6 +1084,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
     }
 }
 
+#[cfg(unix)]
 async fn wait_child_status_async(
     child: &mut std::process::Child,
     timeout: std::time::Duration,
@@ -1105,6 +1106,7 @@ async fn wait_child_status_async(
     }
 }
 
+#[cfg(unix)]
 async fn wait_child_output_async(
     child: &mut std::process::Child,
     timeout: std::time::Duration,

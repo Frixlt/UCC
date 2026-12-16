@@ -15,6 +15,7 @@
  */
 
 #include "FanControlTab.hpp"
+#include <QGridLayout>
 #include "PreviewMode.hpp"
 #include "FluentToggle.hpp"
 #include "FluentTheme.hpp"

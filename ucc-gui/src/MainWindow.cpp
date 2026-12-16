@@ -26,6 +26,7 @@
 #include "FluentSidebar.hpp"
 #include "FluentEntrance.hpp"
 #include "PreviewMode.hpp"
+#include "DesktopPreferences.hpp"
 #include "BatterySettingsWidget.hpp"
 #include <QTabBar>
 #include <QDialog>
