@@ -19,8 +19,10 @@ use ucc_config::{
     default_office_profile, default_quiet_profile, ConfigManager, PROFILE_ID_OFFICE,
     PROFILE_ID_QUIET,
 };
+use ucc_contracts::WriteState;
+#[cfg(target_os = "linux")]
 use ucc_contracts::{
-    ActionId, ActionPayload, ActionRequest, CoreCommand, LeaseScope, PrivilegeLevel, WriteState,
+    ActionId, ActionPayload, ActionRequest, CoreCommand, LeaseScope, PrivilegeLevel,
     CONTRACT_VERSION,
 };
 use ucc_core::UccProfile;
