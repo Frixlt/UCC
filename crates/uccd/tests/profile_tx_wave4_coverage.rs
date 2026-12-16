@@ -937,6 +937,37 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
     {
         let rig = build_rig(true);
         let facade = rig.backend.facade();
+        fn wait_tid_blocked(tid: &std::sync::atomic::AtomicI32) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let raw_tid = loop {
+                let v = tid.load(Ordering::Acquire);
+                if v > 0 {
+                    break v;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for thread tid"
+                );
+                std::thread::yield_now();
+            };
+            let stat_path = format!("/proc/self/task/{raw_tid}/stat");
+            while std::time::Instant::now() < deadline {
+                if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+                    if let Some(rparen) = stat.rfind(") ") {
+                        if let Some(&state_byte) = stat.as_bytes().get(rparen + 2) {
+                            if state_byte == b'S' || state_byte == b'D' {
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         let wait_caller_started = |started: &AtomicBool, gate: &Gate, label: &str| {
             for _ in 0..500 {
                 if started.load(Ordering::Acquire) {
@@ -968,7 +999,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         let epoch_c = Arc::clone(&epoch);
         let caller_started = Arc::new(AtomicBool::new(false));
         let caller_started_c = Arc::clone(&caller_started);
+        let caller_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let caller_tid_c = Arc::clone(&caller_tid);
         let caller = std::thread::spawn(move || {
+            caller_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             caller_started_c.store(true, Ordering::Release);
             facade_c.commit_reconciled_temp_profile_with_pending_at_epoch(
                 PROFILE_ID_OFFICE,
@@ -978,11 +1012,7 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             )
         });
         wait_caller_started(&caller_started, &gate, "C1 caller");
-        // StateStore's internal std::sync::Mutex has no pre-lock hook; brief yield lets caller block on it.
-        for _ in 0..8 {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        wait_tid_blocked(&caller_tid);
         gate.release();
         holder.join().unwrap();
         assert!(!caller.join().unwrap());
@@ -1012,7 +1042,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         let facade_c2 = Arc::clone(facade);
         let caller2_started = Arc::new(AtomicBool::new(false));
         let caller2_started_c = Arc::clone(&caller2_started);
+        let caller2_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let caller2_tid_c = Arc::clone(&caller2_tid);
         let caller2 = std::thread::spawn(move || {
+            caller2_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             caller2_started_c.store(true, Ordering::Release);
             facade_c2.commit_reconciled_temp_profile_with_pending_at_epoch(
                 PROFILE_ID_OFFICE,
@@ -1022,11 +1055,7 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             )
         });
         wait_caller_started(&caller2_started, &gate2, "C2 caller");
-        // StateStore's internal std::sync::Mutex has no pre-lock hook; brief yield lets caller block on it.
-        for _ in 0..8 {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        wait_tid_blocked(&caller2_tid);
         gate2.release();
         holder2.join().unwrap();
         assert!(!caller2.join().unwrap());
@@ -1048,7 +1077,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         let epoch_c3 = Arc::clone(&epoch3);
         let caller3_started = Arc::new(AtomicBool::new(false));
         let caller3_started_c = Arc::clone(&caller3_started);
+        let caller3_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let caller3_tid_c = Arc::clone(&caller3_tid);
         let caller3 = std::thread::spawn(move || {
+            caller3_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             caller3_started_c.store(true, Ordering::Release);
             facade_c3.sync_committed_base_profile_at_epoch_with_emission(
                 PROFILE_ID_QUIET,
@@ -1058,11 +1090,7 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             )
         });
         wait_caller_started(&caller3_started, &gate3, "C3 caller");
-        // StateStore's internal std::sync::Mutex has no pre-lock hook; brief yield lets caller block on it.
-        for _ in 0..8 {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        wait_tid_blocked(&caller3_tid);
         gate3.release();
         holder3.join().unwrap();
         assert_eq!(caller3.join().unwrap(), (false, false));
@@ -2367,9 +2395,12 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
         }));
         let b_tid = Arc::new(std::sync::OnceLock::new());
         let b_tid_set = Arc::clone(&b_tid);
+        let b_os_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let b_os_tid_c = Arc::clone(&b_os_tid);
         let b_b = Arc::clone(&rig.backend);
         let id_b = p_waiter.id.clone();
         let h_b = std::thread::spawn(move || {
+            b_os_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             let _ = b_tid_set.set(std::thread::current().id());
             b_b.set_active_profile(&id_b)
         });
@@ -2381,11 +2412,25 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(waiter_done_p2.load(Ordering::SeqCst));
-        // Wait for Thread B to finish its KB Phase 2 call and park on `hw_reconcile_lock` (std::sync::Mutex has no pre-lock hook).
-        for _ in 0..8 {
-            std::thread::yield_now();
+        // Wait for Thread B to finish its KB Phase 2 call and park on `hw_reconcile_lock`.
+        let deadline_b = std::time::Instant::now() + Duration::from_secs(2);
+        let raw_b_tid = b_os_tid.load(Ordering::Acquire);
+        if raw_b_tid > 0 {
+            let stat_path = format!("/proc/self/task/{raw_b_tid}/stat");
+            while std::time::Instant::now() < deadline_b {
+                if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+                    if let Some(rparen) = stat.rfind(") ") {
+                        if matches!(stat.as_bytes().get(rparen + 2), Some(b'S' | b'D')) {
+                            break;
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
-        std::thread::sleep(Duration::from_millis(50));
 
         // Release Thread A to finish rollback (bumping kb/cpu/charging/brightness seqs) and drop
         // `hw_reconcile_lock`, arming the exact Phase 3 hook for Thread B right before release.

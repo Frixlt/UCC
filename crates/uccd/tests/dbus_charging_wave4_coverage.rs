@@ -1094,19 +1094,50 @@ fn charging_direct_u8_write_fail_settings_fail_and_journal_block_under_lock() {
         let b2 = Arc::clone(&backend);
         let t2_ready = Arc::new(Barrier::new(2));
         let t2_ready_c = Arc::clone(&t2_ready);
+        let t2_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let t2_tid_c = Arc::clone(&t2_tid);
         let t2 = std::thread::spawn(move || {
+            t2_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             t2_ready_c.wait();
             b2.set_charge_start_threshold(50)
         });
         t2_ready.wait();
-        for _ in 0..8 {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        wait_tid_blocked(&t2_tid);
         release.wait();
 
         let _ = t1.join().unwrap();
         assert!(!t2.join().unwrap());
+    }
+}
+
+fn wait_tid_blocked(tid: &std::sync::atomic::AtomicI32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let raw_tid = loop {
+        let v = tid.load(Ordering::Acquire);
+        if v > 0 {
+            break v;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for thread tid"
+        );
+        std::thread::yield_now();
+    };
+    let stat_path = format!("/proc/self/task/{raw_tid}/stat");
+    while std::time::Instant::now() < deadline {
+        if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+            if let Some(rparen) = stat.rfind(") ") {
+                if let Some(&state_byte) = stat.as_bytes().get(rparen + 2) {
+                    if state_byte == b'S' || state_byte == b'D' {
+                        return;
+                    }
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(20));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -1184,15 +1215,15 @@ fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
         let b2 = Arc::clone(&backend);
         let t2_ready = Arc::new(Barrier::new(2));
         let t2_ready_c = Arc::clone(&t2_ready);
+        let t2_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let t2_tid_c = Arc::clone(&t2_tid);
         let t2 = std::thread::spawn(move || {
+            t2_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             t2_ready_c.wait();
             b2.set_charge_type("Custom")
         });
         t2_ready.wait();
-        for _ in 0..8 {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        wait_tid_blocked(&t2_tid);
         release.wait();
 
         let _ = t1.join().unwrap();
@@ -1301,15 +1332,15 @@ fn charging_platform_profile_journal_block_under_lock_and_reconcile_ec_poisoned(
         let b2 = Arc::clone(&backend);
         let t2_ready = Arc::new(Barrier::new(2));
         let t2_ready_c = Arc::clone(&t2_ready);
+        let t2_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let t2_tid_c = Arc::clone(&t2_tid);
         let t2 = std::thread::spawn(move || {
+            t2_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             t2_ready_c.wait();
             b2.set_charging_profile("stationary")
         });
         t2_ready.wait();
-        for _ in 0..8 {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        wait_tid_blocked(&t2_tid);
         release.wait();
 
         let _ = t1.join().unwrap();
@@ -1374,7 +1405,10 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
         let b2 = Arc::clone(&backend);
         let t2_ready = Arc::new(Barrier::new(2));
         let t2_ready_c = Arc::clone(&t2_ready);
+        let t2_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let t2_tid_c = Arc::clone(&t2_tid);
         let t2 = std::thread::spawn(move || {
+            t2_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             t2_ready_c.wait();
             exec_core_cmd(
                 &b2,
@@ -1386,10 +1420,7 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
             )
         });
         t2_ready.wait();
-        for _ in 0..8 {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        wait_tid_blocked(&t2_tid);
         release.wait();
 
         let _ = t1.join().unwrap();
@@ -1699,19 +1730,23 @@ fn dbus_webcam_brightness_lightbar_wc_under_lock_gates_and_rollback_errors() {
         let ready = Arc::new(Barrier::new(3));
         let r_disp = Arc::clone(&ready);
         let r_wc = Arc::clone(&ready);
+        let tid_disp = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let tid_disp_c = Arc::clone(&tid_disp);
+        let tid_wc = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let tid_wc_c = Arc::clone(&tid_wc);
         let t_disp = std::thread::spawn(move || {
+            tid_disp_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             r_disp.wait();
             b_disp.set_display_brightness(45)
         });
         let t_wc = std::thread::spawn(move || {
+            tid_wc_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             r_wc.wait();
             b_wc.enable_water_cooler(false)
         });
         ready.wait();
-        for _ in 0..8 {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        wait_tid_blocked(&tid_disp);
+        wait_tid_blocked(&tid_wc);
         release.wait();
 
         let _ = t1.join().unwrap();
