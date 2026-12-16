@@ -749,14 +749,33 @@ impl LiveUccdBackend {
         if trimmed.is_empty() {
             return None;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        let normalized_id = match lower.as_str() {
-            "balanced" | "balanced [built-in]" | "fan-balanced" => "fan-balanced",
-            "silent" | "silent [built-in]" | "fan-silent" => "fan-silent",
-            "quiet" | "quiet [built-in]" | "fan-quiet" => "fan-quiet",
-            "cool" | "cool [built-in]" | "fan-cool" => "fan-cool",
-            "freezy" | "freezy [built-in]" | "fan-freezy" => "fan-freezy",
-            _ => trimmed,
+        let normalized_id = if trimmed.eq_ignore_ascii_case("balanced")
+            || trimmed.eq_ignore_ascii_case("balanced [built-in]")
+            || trimmed.eq_ignore_ascii_case("fan-balanced")
+        {
+            "fan-balanced"
+        } else if trimmed.eq_ignore_ascii_case("silent")
+            || trimmed.eq_ignore_ascii_case("silent [built-in]")
+            || trimmed.eq_ignore_ascii_case("fan-silent")
+        {
+            "fan-silent"
+        } else if trimmed.eq_ignore_ascii_case("quiet")
+            || trimmed.eq_ignore_ascii_case("quiet [built-in]")
+            || trimmed.eq_ignore_ascii_case("fan-quiet")
+        {
+            "fan-quiet"
+        } else if trimmed.eq_ignore_ascii_case("cool")
+            || trimmed.eq_ignore_ascii_case("cool [built-in]")
+            || trimmed.eq_ignore_ascii_case("fan-cool")
+        {
+            "fan-cool"
+        } else if trimmed.eq_ignore_ascii_case("freezy")
+            || trimmed.eq_ignore_ascii_case("freezy [built-in]")
+            || trimmed.eq_ignore_ascii_case("fan-freezy")
+        {
+            "fan-freezy"
+        } else {
+            trimmed
         };
         let builtins = builtin_fan_profiles_cached();
         if let Some(fp) = builtins.iter().find(|fp| {
@@ -792,13 +811,13 @@ impl LiveUccdBackend {
 
     pub(super) fn resolve_profile_with_fan_preset(&self, p: &UccProfile) -> UccProfile {
         let mut out = p.clone();
-        let fp_key = out.fan.fan_profile.trim().to_string();
+        let fp_key = p.fan.fan_profile.trim();
         if fp_key.is_empty() {
             return out;
         }
         // User-defined custom fan profiles are authoritative over stale embedded curve tables
         // inside saved UCC profiles (e.g. edited Watercool Settings curves saved after profile creation).
-        if let Some(custom) = self.resolve_custom_fan_profile(&fp_key) {
+        if let Some(custom) = self.resolve_custom_fan_profile(fp_key) {
             Self::apply_fan_tables_to_profile(&mut out, &custom, true);
             return out;
         }
@@ -807,7 +826,7 @@ impl LiveUccdBackend {
             || out.fan.table_water_cooler_fan.is_empty()
             || out.fan.table_pump.is_empty()
         {
-            if let Some(preset) = self.resolve_named_fan_profile(&fp_key) {
+            if let Some(preset) = self.resolve_named_fan_profile(fp_key) {
                 Self::apply_fan_tables_to_profile(&mut out, &preset, false);
             }
         }
@@ -881,10 +900,10 @@ impl LiveUccdBackend {
     }
 
     fn fan_profile_from_owned_fan_control(&self, fan: ucc_core::ProfileFanControl) -> FanProfile {
-        let fp_key = fan.fan_profile.trim().to_string();
+        let fp_key = fan.fan_profile.trim();
         let mut fp = FanProfile::new(&fan.fan_profile, &fan.fan_profile);
         if !fp_key.is_empty() {
-            if let Some(custom) = self.resolve_custom_fan_profile(&fp_key) {
+            if let Some(custom) = self.resolve_custom_fan_profile(fp_key) {
                 fp.table_cpu = if custom.table_cpu.is_empty() {
                     fan.table_cpu
                 } else {
@@ -920,7 +939,7 @@ impl LiveUccdBackend {
             || fp.table_water_cooler_fan.is_empty()
             || fp.table_pump.is_empty()
         {
-            if let Some(preset) = self.resolve_named_fan_profile(&fp_key) {
+            if let Some(preset) = self.resolve_named_fan_profile(fp_key) {
                 if !preset.table_cpu.is_empty() && fp.table_cpu.is_empty() {
                     fp.table_cpu = preset.table_cpu;
                 }
@@ -1060,6 +1079,14 @@ impl LiveUccdBackend {
     }
 
     pub fn tick_fans_once(&self) -> FanTickSnapshot {
+        (*self.tick_fans_once_arc()).clone()
+    }
+
+    pub(crate) fn tick_fans_once_in_place(&self) {
+        let _ = self.tick_fans_once_arc();
+    }
+
+    pub fn tick_fans_once_arc(&self) -> Arc<FanTickSnapshot> {
         let lifecycle = self.facade.state_store().load().observed.lifecycle;
         let watchdog_fenced_recovery = self.thermal_watchdog_fenced.load(Ordering::SeqCst)
             && matches!(
@@ -1077,16 +1104,15 @@ impl LiveUccdBackend {
             || (!self.allows_runtime_mutation() && !watchdog_fenced_recovery)
             || (require_claimed && self.facade.allows_claimed_runtime_mutation().is_none())
         {
-            return self
-                .read_rw(&self.latest_fans)
-                .clone()
-                .unwrap_or_else(|| FanTickSnapshot {
+            return self.read_rw(&self.latest_fans).clone().unwrap_or_else(|| {
+                Arc::new(FanTickSnapshot {
                     timestamp_ms: super::unix_ms(),
                     temps_c: Vec::new(),
                     speeds_percent: Vec::new(),
                     calculated_speeds: Vec::new(),
                     fallback_auto: true,
-                });
+                })
+            });
         }
         let ts = super::unix_ms();
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
@@ -1096,15 +1122,15 @@ impl LiveUccdBackend {
                     || self.is_ec_poisoned()
             };
             let aborted_tick = || {
-                self.read_rw(&self.latest_fans)
-                    .clone()
-                    .unwrap_or_else(|| FanTickSnapshot {
+                self.read_rw(&self.latest_fans).clone().unwrap_or_else(|| {
+                    Arc::new(FanTickSnapshot {
                         timestamp_ms: ts,
                         temps_c: Vec::new(),
                         speeds_percent: Vec::new(),
                         calculated_speeds: Vec::new(),
                         fallback_auto: true,
                     })
+                })
             };
             let num_fans = self.capabilities.device.number_of_fans;
             let mut temps = Vec::with_capacity(num_fans);
@@ -1128,14 +1154,14 @@ impl LiveUccdBackend {
                 return aborted_tick();
             }
             *self.write_rw(&self.latest_fan_rpms) = rpms;
-            let tick = FanTickSnapshot {
+            let tick = Arc::new(FanTickSnapshot {
                 timestamp_ms: ts,
                 temps_c: temps,
                 calculated_speeds: speeds.clone(),
                 speeds_percent: speeds,
                 fallback_auto: !self.fan_control_enabled.load(Ordering::SeqCst),
-            };
-            *self.write_rw(&self.latest_fans) = Some(tick.clone());
+            });
+            *self.write_rw(&self.latest_fans) = Some(Arc::clone(&tick));
             let cpu_temp_c = tick.temps_c.first().copied().flatten().map(f64::from);
             let gpu_temp_c = tick.temps_c.get(1).copied().flatten().map(f64::from);
             if (cpu_temp_c.is_some() || gpu_temp_c.is_some()) && !ec_blocked() {
@@ -1174,16 +1200,15 @@ impl LiveUccdBackend {
             || (require_claimed && claimed_epoch.is_none())
         {
             drop(ctrl);
-            return self
-                .read_rw(&self.latest_fans)
-                .clone()
-                .unwrap_or_else(|| FanTickSnapshot {
+            return self.read_rw(&self.latest_fans).clone().unwrap_or_else(|| {
+                Arc::new(FanTickSnapshot {
                     timestamp_ms: ts,
                     temps_c: Vec::new(),
                     speeds_percent: Vec::new(),
                     calculated_speeds: Vec::new(),
                     fallback_auto: true,
-                });
+                })
+            });
         }
         let epoch_invalidated = || {
             claimed_epoch.is_some_and(|expected_epoch| {
@@ -1246,7 +1271,7 @@ impl LiveUccdBackend {
             || epoch_invalidated()
             || (!self.allows_runtime_mutation() && !watchdog_fenced_recovery)
         {
-            return tick;
+            return Arc::new(tick);
         }
 
         let cpu_temp_c = tick.temps_c.first().copied().flatten().map(f64::from);
@@ -1525,7 +1550,8 @@ impl LiveUccdBackend {
             .max(self.capabilities.device.number_of_fans);
         let rpms = self.sample_fan_rpms(num_fans);
         *self.write_rw(&self.latest_fan_rpms) = rpms;
-        *self.write_rw(&self.latest_fans) = Some(tick.clone());
+        let tick = Arc::new(tick);
+        *self.write_rw(&self.latest_fans) = Some(Arc::clone(&tick));
 
         if self.water_cooler_enabled.load(Ordering::SeqCst) {
             let primary_cpu_unreadable = self.capabilities.device.number_of_fans > 0
@@ -2645,7 +2671,7 @@ impl LiveUccdBackend {
             drop(temp_guard);
         }
 
-        let _ = self.tick_fans_once();
+        self.tick_fans_once_in_place();
         true
     }
 
@@ -2695,7 +2721,7 @@ impl LiveUccdBackend {
                 self.emit_profile_changed(&updated);
             }
         }
-        let _ = self.tick_fans_once();
+        self.tick_fans_once_in_place();
         true
     }
 
@@ -2885,7 +2911,7 @@ impl LiveUccdBackend {
             if self.water_cooler_enabled.load(Ordering::SeqCst) {
                 self.replay_active_cooler_profile();
             }
-            let _ = self.tick_fans_once();
+            self.tick_fans_once_in_place();
         }
         if self.facade.needs_temp_fan_curves_reconcile() {
             self.notify_power_event();

@@ -4442,11 +4442,11 @@ impl LiveUccdBackend {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                     }
                 }
-                let _ = self.tick_fans_once();
+                self.tick_fans_once_in_place();
                 return ApplyOutcome::OutcomeUnknown;
             }
         }
-        let _ = self.tick_fans_once();
+        self.tick_fans_once_in_place();
         ApplyOutcome::Committed
     }
 
@@ -4523,10 +4523,14 @@ impl LiveUccdBackend {
         // hardware with TempProfileOp::Clear; when all leases were revoked, let the single
         // transaction below restore the base profile cleanly without re-entrant double apply.
         let surviving_lease_target = self.facade.active_temp_profile_lease_target();
-        let temp_profile_snapshot = self.read_rw(&self.temp_profile_name).clone();
-        let has_temp_profile = temp_profile_snapshot.is_some();
-        let has_legacy_temp_profile = matches!(temp_profile_snapshot, Some((_, false)));
-        let stale_lease_temp_profile = matches!(temp_profile_snapshot, Some((_, true)));
+        let (has_temp_profile, has_legacy_temp_profile, stale_lease_temp_profile) = {
+            let guard = self.read_rw(&self.temp_profile_name);
+            match guard.as_ref() {
+                Some((_, false)) => (true, true, false),
+                Some((_, true)) => (true, false, true),
+                None => (false, false, false),
+            }
+        };
         let mode_reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst);
         let retry_legacy_temp_profile = surviving_lease_target.is_none()
             && has_legacy_temp_profile
@@ -4649,7 +4653,8 @@ impl LiveUccdBackend {
                 let apply_state = dec.profile_state.as_str().to_string();
                 let phys_fallback = dec.effective.as_str().to_string();
                 let (target_profile, has_expected_stored) = if retry_legacy_temp_profile {
-                    let temp_id = temp_profile_snapshot
+                    let temp_id = self
+                        .read_rw(&self.temp_profile_name)
                         .as_ref()
                         .map(|(id, _)| id.clone())
                         .unwrap_or_default();

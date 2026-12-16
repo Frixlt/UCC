@@ -131,9 +131,11 @@ impl LiveUccdBackend {
             return "[]".to_string();
         }
         if self.sys_root == Path::new("/") {
-            let mut topo = self.lock_mutex(&self.cached_real_topology);
-            let t = topo.get_or_insert_with(CpuTopology::default);
-            let cores = t.read();
+            let cores = {
+                let mut topo = self.lock_mutex(&self.cached_real_topology);
+                let t = topo.get_or_insert_with(CpuTopology::default);
+                t.read()
+            };
             if !cores.is_empty() {
                 return serde_json::to_string(&cores).unwrap_or_else(|_| "[]".to_string());
             }
@@ -673,8 +675,10 @@ impl LiveUccdBackend {
 
         self.capture_initial_cpu_defaults();
         let cpu_root = self.sys_root.join("sys/devices/system/cpu");
-        let mut rollback: Vec<(PathBuf, String)> = Vec::new();
-        let mut managed_paths: HashSet<PathBuf> = HashSet::new();
+        let mut rollback: Vec<(PathBuf, String)> =
+            Vec::with_capacity(all_cpus.len().saturating_mul(4));
+        let mut managed_paths: HashSet<PathBuf> =
+            HashSet::with_capacity(all_cpus.len().saturating_mul(4));
         let mut fully_applied = true;
         self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
         let res = (|| -> Result<(), String> {

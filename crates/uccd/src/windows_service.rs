@@ -330,7 +330,7 @@ impl PowerEventDispatcher {
                                     worker_backend.reconcile_power_state(false);
                                 }
                                 worker_backend.reconcile_expired_temp_profile_leases();
-                                let _ = worker_backend.tick_fans_once();
+                                worker_backend.tick_fans_once_in_place();
                                 poll_windows_telemetry_tick(&worker_backend);
                             }
                         }
@@ -837,7 +837,7 @@ fn poll_windows_telemetry_tick(backend: &LiveUccdBackend) {
     if !backend.get_sensor_data_collection_status() || backend.is_telemetry_poll_blocked() {
         return;
     }
-    let snap = backend.poll_telemetry_once();
+    let snap = backend.poll_telemetry_once_arc();
     if backend.is_telemetry_poll_blocked() {
         return;
     }
@@ -937,7 +937,7 @@ fn spawn_periodic_worker(backend: Arc<LiveUccdBackend>) -> PeriodicWorkerStopGua
                                 worker_backend.reconcile_power_state(false);
                             }
                             worker_backend.reconcile_expired_temp_profile_leases();
-                            let _ = worker_backend.tick_fans_once();
+                            worker_backend.tick_fans_once_in_place();
                             poll_windows_telemetry_tick(&worker_backend);
                         }
                     }

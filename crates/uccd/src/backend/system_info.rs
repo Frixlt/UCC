@@ -1129,10 +1129,7 @@ impl LiveUccdBackend {
             return UNKNOWN_DGPU_JSON.to_string();
         }
 
-        let dgpu_snapshot = {
-            let guard = self.read_rw(&self.latest_telemetry);
-            guard.as_ref().and_then(|snap| snap.dgpu.clone())
-        };
+        let telemetry_snapshot = self.read_rw(&self.latest_telemetry).clone();
 
         let ec_blocked = || {
             self.write_aborted_by_shutdown()
@@ -1159,7 +1156,7 @@ impl LiveUccdBackend {
             (None, None)
         };
 
-        if let Some(ref sample) = dgpu_snapshot {
+        if let Some(sample) = telemetry_snapshot.as_ref().and_then(|s| s.dgpu.as_ref()) {
             return dgpu_to_legacy_json_string(sample, ctgp_w, dynamic_boost_w);
         }
 
@@ -1185,11 +1182,8 @@ impl LiveUccdBackend {
         const UNKNOWN_IGPU_JSON: &str = r#"{"vendor":"unknown","temp":-1.0,"coreFrequency":-1.0,"maxCoreFrequency":-1.0,"powerDraw":-1.0}"#;
 
         if self.sensor_data_collection.load(Ordering::SeqCst) {
-            let igpu_snapshot = {
-                let guard = self.read_rw(&self.latest_telemetry);
-                guard.as_ref().and_then(|snap| snap.igpu.clone())
-            };
-            if let Some(ref sample) = igpu_snapshot {
+            let telemetry_snapshot = self.read_rw(&self.latest_telemetry).clone();
+            if let Some(sample) = telemetry_snapshot.as_ref().and_then(|s| s.igpu.as_ref()) {
                 return igpu_to_legacy_json_string(sample);
             }
         }

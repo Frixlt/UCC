@@ -324,13 +324,16 @@ pub(crate) fn unix_ms() -> i64 {
 
 pub(crate) struct HardwareOpGuard {
     pair: Arc<(Mutex<usize>, Condvar)>,
+    waiters: Arc<AtomicUsize>,
 }
 
 impl Drop for HardwareOpGuard {
     fn drop(&mut self) {
         let mut count = self.pair.0.lock().unwrap_or_else(|e| e.into_inner());
         *count = count.saturating_sub(1);
-        if *count == 0 {
+        let should_notify = *count == 0 && self.waiters.load(Ordering::SeqCst) > 0;
+        drop(count);
+        if should_notify {
             self.pair.1.notify_all();
         }
     }
@@ -666,12 +669,12 @@ pub struct LiveUccdBackend {
 
     pub(super) history: Arc<MetricsHistoryStore>,
     pub(super) telemetry: Arc<Mutex<TelemetryCollector>>,
-    pub(super) latest_telemetry: RwLock<Option<TelemetrySnapshot>>,
+    pub(super) latest_telemetry: RwLock<Option<Arc<TelemetrySnapshot>>>,
 
     pub(super) fan_controller: Arc<Mutex<FanController>>,
     pub(super) temporary_fan_curves: Mutex<Option<TemporaryFanCurves>>,
     pub(super) temporary_saved_fan_profile_id: Mutex<Option<String>>,
-    pub(super) latest_fans: RwLock<Option<FanTickSnapshot>>,
+    pub(super) latest_fans: RwLock<Option<Arc<FanTickSnapshot>>>,
     pub(super) latest_fan_rpms: RwLock<Vec<Option<u32>>>,
     pub(super) fan_control_enabled: AtomicBool,
     pub(super) deadman_cycle_seq: AtomicU64,
@@ -730,6 +733,7 @@ pub struct LiveUccdBackend {
     pub(super) activation_wait: Arc<(Mutex<bool>, Condvar)>,
     pub(super) activation_waiters: AtomicUsize,
     pub(super) in_flight_ops_wait: Arc<(Mutex<usize>, Condvar)>,
+    pub(super) in_flight_ops_waiters: Arc<AtomicUsize>,
     pub(super) nvml: Arc<OnceLock<Arc<NvmlWrapper>>>,
     pub(super) nvml_permanently_unavailable: Arc<AtomicBool>,
     pub(super) nvml_initial_probe_done: Arc<AtomicBool>,
@@ -1200,6 +1204,7 @@ impl LiveUccdBackend {
             activation_wait: Arc::new((Mutex::new(false), Condvar::new())),
             activation_waiters: AtomicUsize::new(0),
             in_flight_ops_wait: Arc::new((Mutex::new(0), Condvar::new())),
+            in_flight_ops_waiters: Arc::new(AtomicUsize::new(0)),
             nvml,
             nvml_permanently_unavailable: Arc::new(AtomicBool::new(false)),
             nvml_initial_probe_done: Arc::new(AtomicBool::new(false)),
@@ -1429,8 +1434,10 @@ impl LiveUccdBackend {
     /// Wakes the lightbar worker thread immediately (animation or bounded recovery retry).
     pub(super) fn wake_lightbar_worker(&self) {
         let (lock, cvar) = &*self.lightbar_wake;
-        let mut seq = self.lock_mutex(lock);
-        *seq = seq.wrapping_add(1);
+        {
+            let mut seq = self.lock_mutex(lock);
+            *seq = seq.wrapping_add(1);
+        }
         cvar.notify_all();
     }
 
@@ -1797,7 +1804,7 @@ impl LiveUccdBackend {
         }
         let fan_enabled = self.fan_control_enabled.load(Ordering::SeqCst);
         if fan_enabled {
-            let _ = self.tick_fans_once();
+            self.tick_fans_once_in_place();
         } else {
             let need_tick = self
                 .run_arbited_write(
@@ -1827,7 +1834,7 @@ impl LiveUccdBackend {
                 )
                 .unwrap_or(false);
             if need_tick {
-                let _ = self.tick_fans_once();
+                self.tick_fans_once_in_place();
             }
         }
     }
@@ -2584,8 +2591,10 @@ impl LiveUccdBackend {
     /// Wakes `uccd-worker-tel` when `sensor_data_collection` changes or on shutdown (`M15.9`).
     pub fn notify_telemetry_wake(&self) {
         let (lock, cvar) = &*self.telemetry_wake;
-        let mut seq = self.lock_mutex(lock);
-        *seq = seq.wrapping_add(1);
+        {
+            let mut seq = self.lock_mutex(lock);
+            *seq = seq.wrapping_add(1);
+        }
         cvar.notify_all();
     }
 
@@ -2600,8 +2609,10 @@ impl LiveUccdBackend {
     pub fn notify_power_event(&self) {
         self.invalidate_power_supply_cache();
         let (lock, cvar) = &*self.power_wake;
-        let mut seq = self.lock_mutex(lock);
-        *seq = seq.wrapping_add(1);
+        {
+            let mut seq = self.lock_mutex(lock);
+            *seq = seq.wrapping_add(1);
+        }
         cvar.notify_all();
     }
 
@@ -2934,10 +2945,8 @@ impl LiveUccdBackend {
             .to_string();
         let power_policy_json = self.current_decision().status.to_string();
         let power_device_json = self.power_devices.status().to_string();
-        let lightbar_json = self
-            .lock_mutex(&self.lightbar_ctrl)
-            .settings_json()
-            .to_string();
+        let lightbar_val = self.lock_mutex(&self.lightbar_ctrl).settings_json();
+        let lightbar_json = lightbar_val.to_string();
         let wc_status = if self.water_cooler_enabled.load(Ordering::SeqCst) {
             "enabled"
         } else {
@@ -3026,6 +3035,7 @@ impl LiveUccdBackend {
         *count += 1;
         Some(HardwareOpGuard {
             pair: Arc::clone(&self.in_flight_ops_wait),
+            waiters: Arc::clone(&self.in_flight_ops_waiters),
         })
     }
 
@@ -3037,14 +3047,26 @@ impl LiveUccdBackend {
         *count += 1;
         Some(HardwareOpGuard {
             pair: Arc::clone(&self.in_flight_ops_wait),
+            waiters: Arc::clone(&self.in_flight_ops_waiters),
         })
     }
 
     /// Waits for in-flight hardware operations until `deadline`, returning `true` if all
     /// operations drained cleanly before the deadline.
     pub fn wait_in_flight_hw_ops_until(&self, deadline: Instant) -> bool {
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         let (lock, cvar) = &*self.in_flight_ops_wait;
         let mut count = self.lock_mutex(lock);
+        if *count == 0 {
+            return true;
+        }
+        self.in_flight_ops_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiter_guard = WaiterGuard(&self.in_flight_ops_waiters);
         while *count > 0 {
             let now = self.clock.now();
             if now >= deadline {
@@ -3195,13 +3217,13 @@ impl LiveUccdBackend {
                 return;
             }
             *self.write_rw(&self.latest_fan_rpms) = rpms;
-            *self.write_rw(&self.latest_fans) = Some(FanTickSnapshot {
+            *self.write_rw(&self.latest_fans) = Some(Arc::new(FanTickSnapshot {
                 timestamp_ms: unix_ms(),
                 temps_c: temps,
                 calculated_speeds: speeds.clone(),
                 speeds_percent: speeds,
                 fallback_auto: !self.fan_control_enabled.load(Ordering::SeqCst),
-            });
+            }));
         }
         if !self.write_aborted_by_shutdown()
             && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -3408,7 +3430,7 @@ impl LiveUccdBackend {
             if should_abort() {
                 return;
             }
-            let _ = self.tick_fans_once();
+            self.tick_fans_once_in_place();
         }
         if !should_abort() {
             self.refresh_nvml_power_telemetry_if_cleared();
@@ -4154,15 +4176,16 @@ impl LiveUccdBackend {
         false
     }
 
-    /// Runs one synchronous hardware telemetry poll and stores latest snapshot + history.
-    pub fn poll_telemetry_once(&self) -> TelemetrySnapshot {
+    /// Runs one synchronous hardware telemetry poll and stores latest snapshot + history,
+    /// returning a shared `Arc<TelemetrySnapshot>` without deep-cloning GPU/BDF strings.
+    pub fn poll_telemetry_once_arc(&self) -> Arc<TelemetrySnapshot> {
         self.reconcile_expired_temp_profile_leases();
         let fallback_snap = || {
             if let Some(prev) = self.read_rw(&self.latest_telemetry).clone() {
                 return prev;
             }
             let now = self.clock.now();
-            TelemetrySnapshot {
+            Arc::new(TelemetrySnapshot {
                 timestamp_ms: unix_ms(),
                 collected_at: now,
                 cpu: ucc_hardware::CpuTelemetrySnapshot {
@@ -4174,7 +4197,7 @@ impl LiveUccdBackend {
                 },
                 igpu: None,
                 dgpu: None,
-            }
+            })
         };
         if self.is_telemetry_poll_blocked() || !self.sensor_data_collection.load(Ordering::SeqCst) {
             return fallback_snap();
@@ -4209,10 +4232,10 @@ impl LiveUccdBackend {
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
         {
-            return snap;
+            return Arc::new(snap);
         }
         self.record_nvidia_baseline_if_needed(&snap, cache_epoch);
-        let cache_valid = {
+        let (snap_arc, cache_valid) = {
             let mut latest = self.write_rw(&self.latest_telemetry);
             let valid = self.lock_mutex(&self.nvml_power_cache).cache_epoch == cache_epoch;
             if !valid {
@@ -4222,13 +4245,19 @@ impl LiveUccdBackend {
                     dgpu.enforced_power_limit_w = None;
                 }
             }
-            *latest = Some(snap.clone());
-            valid
+            let arc = Arc::new(snap);
+            *latest = Some(Arc::clone(&arc));
+            (arc, valid)
         };
         if cache_valid {
-            self.reapply_nvml_ctgp_if_pending(Some(&snap));
+            self.reapply_nvml_ctgp_if_pending(Some(&snap_arc));
         }
-        snap
+        snap_arc
+    }
+
+    /// Runs one synchronous hardware telemetry poll and stores latest snapshot + history.
+    pub fn poll_telemetry_once(&self) -> TelemetrySnapshot {
+        (*self.poll_telemetry_once_arc()).clone()
     }
 
     /// Advances and returns the monotonic sleep/resume epoch so stale detached

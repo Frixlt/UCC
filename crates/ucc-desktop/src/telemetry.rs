@@ -484,6 +484,9 @@ impl SessionReader {
                         path_buf.push(&self.paths.proc);
                         path_buf.push(&pid_str);
 
+                        if !self.holds_nvidia_device_at(&mut path_buf) {
+                            continue;
+                        }
                         let Some(before_start_time) =
                             Self::process_start_time_at(&mut path_buf, &mut text_buf, euid)
                         else {

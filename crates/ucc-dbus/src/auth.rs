@@ -405,19 +405,19 @@ async fn get_or_create_polkit_proxy(
     Ok(proxy)
 }
 
-fn control_polkit_semaphore() -> &'static Arc<Semaphore> {
-    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| Arc::new(Semaphore::new(4)))
+fn control_polkit_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(4))
 }
 
-fn manage_hardware_polkit_semaphore() -> &'static Arc<Semaphore> {
-    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| Arc::new(Semaphore::new(4)))
+fn manage_hardware_polkit_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(4))
 }
 
-fn read_polkit_semaphore() -> &'static Arc<Semaphore> {
-    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_READ_POLKIT)))
+fn read_polkit_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_READ_POLKIT))
 }
 
 #[derive(Debug, Default)]
@@ -507,26 +507,26 @@ impl Drop for SenderQueueSlot {
 }
 
 impl SenderAuthGuard {
-    async fn acquire(uid_key: &str, action: AuthAction) -> Option<Self> {
+    async fn acquire(uid_key: String, action: AuthAction) -> Option<Self> {
         match action {
             AuthAction::Control => {
                 let mut map = sender_inflight_auth()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let entry = if let Some(entry) = map.get_mut(uid_key) {
+                let entry = if let Some(entry) = map.get_mut(&uid_key) {
                     entry
                 } else {
                     if map.len() >= MAX_TRACKED_AUTH_SENDERS {
                         return None;
                     }
-                    map.entry(uid_key.to_string()).or_default()
+                    map.entry(uid_key.clone()).or_default()
                 };
                 if entry.control >= MAX_PER_SENDER_INTERACTIVE_AUTH {
                     return None;
                 }
                 entry.control += 1;
                 return Some(Self {
-                    sender: uid_key.to_string(),
+                    sender: uid_key,
                     action,
                     _read_permit: None,
                 });
@@ -535,20 +535,20 @@ impl SenderAuthGuard {
                 let mut map = sender_inflight_auth()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let entry = if let Some(entry) = map.get_mut(uid_key) {
+                let entry = if let Some(entry) = map.get_mut(&uid_key) {
                     entry
                 } else {
                     if map.len() >= MAX_TRACKED_AUTH_SENDERS {
                         return None;
                     }
-                    map.entry(uid_key.to_string()).or_default()
+                    map.entry(uid_key.clone()).or_default()
                 };
                 if entry.manage_hardware >= MAX_PER_SENDER_INTERACTIVE_AUTH {
                     return None;
                 }
                 entry.manage_hardware += 1;
                 return Some(Self {
-                    sender: uid_key.to_string(),
+                    sender: uid_key,
                     action,
                     _read_permit: None,
                 });
@@ -560,20 +560,20 @@ impl SenderAuthGuard {
             let mut map = sender_read_inflight_auth()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let entry = if let Some(entry) = map.get_mut(uid_key) {
+            let entry = if let Some(entry) = map.get_mut(&uid_key) {
                 entry
             } else {
                 if map.len() >= MAX_TRACKED_AUTH_SENDERS {
                     return None;
                 }
-                map.entry(uid_key.to_string()).or_default()
+                map.entry(uid_key.clone()).or_default()
             };
             if entry.read_queued >= MAX_PER_SENDER_READ_QUEUED {
                 return None;
             }
             entry.read_queued += 1;
             SenderQueueSlot {
-                sender_key: uid_key.to_string(),
+                sender_key: uid_key,
                 sem: Arc::clone(&entry.read_sem),
                 transferred: false,
             }
@@ -790,12 +790,16 @@ impl PolkitAuthorizer {
         // D-Bus connections cannot multiply interactive Polkit prompts (`M-SEC-03`), while keeping
         // non-interactive `Read` quotas scoped per D-Bus connection (plus a per-UID ceiling so one
         // UID opening many connections cannot exhaust all global Read permits) (`t_sec_ipc03`).
-        let uid_key = format!("{server_guid}:uid:{uid}");
+        let uid_key = if action == AuthAction::Read {
+            Some(format!("{server_guid}:uid:{uid}"))
+        } else {
+            None
+        };
         let quota_key = match action {
             AuthAction::Read => format!("{server_guid}:read:{sender}"),
-            AuthAction::Control | AuthAction::ManageHardware => uid_key.clone(),
+            AuthAction::Control | AuthAction::ManageHardware => format!("{server_guid}:uid:{uid}"),
         };
-        let Some(_sender_guard) = SenderAuthGuard::acquire(&quota_key, action).await else {
+        let Some(_sender_guard) = SenderAuthGuard::acquire(quota_key, action).await else {
             tracing::warn!(
                 "Rejecting Polkit check for uid {} (sender '{}'): concurrent {:?} limit exceeded",
                 uid,
@@ -804,8 +808,8 @@ impl PolkitAuthorizer {
             );
             return false;
         };
-        let _uid_read_guard = if action == AuthAction::Read {
-            let Some(guard) = UidReadAuthGuard::acquire(&uid_key).await else {
+        let _uid_read_guard = if let Some(ref uid_key) = uid_key {
+            let Some(guard) = UidReadAuthGuard::acquire(uid_key).await else {
                 tracing::warn!(
                     "Rejecting Polkit Read check for uid {} (sender '{}'): per-UID Read limit ({MAX_PER_UID_READ_AUTH}) exceeded",
                     uid,
@@ -840,7 +844,7 @@ impl PolkitAuthorizer {
             AuthAction::Control => {
                 match tokio::time::timeout(
                     Duration::from_secs(5),
-                    Arc::clone(control_polkit_semaphore()).acquire_owned(),
+                    control_polkit_semaphore().acquire(),
                 )
                 .await
                 {
@@ -851,7 +855,7 @@ impl PolkitAuthorizer {
             AuthAction::ManageHardware => {
                 match tokio::time::timeout(
                     Duration::from_secs(5),
-                    Arc::clone(manage_hardware_polkit_semaphore()).acquire_owned(),
+                    manage_hardware_polkit_semaphore().acquire(),
                 )
                 .await
                 {
@@ -859,11 +863,11 @@ impl PolkitAuthorizer {
                     _ => return false,
                 }
             }
-            AuthAction::Read => match Arc::clone(read_polkit_semaphore()).try_acquire_owned() {
+            AuthAction::Read => match read_polkit_semaphore().try_acquire() {
                 Ok(permit) => permit,
                 Err(_) => match tokio::time::timeout(
                     Duration::from_secs(2),
-                    Arc::clone(read_polkit_semaphore()).acquire_owned(),
+                    read_polkit_semaphore().acquire(),
                 )
                 .await
                 {
@@ -1120,7 +1124,7 @@ mod tests {
         let mut weak_sem: Option<Weak<Semaphore>> = None;
 
         for iter in 0..100 {
-            let guard = SenderAuthGuard::acquire(&sender_key, AuthAction::Read)
+            let guard = SenderAuthGuard::acquire(sender_key.clone(), AuthAction::Read)
                 .await
                 .expect("read auth guard acquire must succeed");
             if iter == 0 {
@@ -1152,7 +1156,7 @@ mod tests {
         for _ in 0..8 {
             let key = sender_key.clone();
             tasks.push(tokio::spawn(async move {
-                let guard = SenderAuthGuard::acquire(&key, AuthAction::Read).await;
+                let guard = SenderAuthGuard::acquire(key, AuthAction::Read).await;
                 if let Some(_g) = guard {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     true
@@ -1172,15 +1176,15 @@ mod tests {
             "8 concurrent read auth checks must all succeed within per-sender cap"
         );
 
-        let g1 = SenderAuthGuard::acquire(&sender_key, AuthAction::Control).await;
-        let g2 = SenderAuthGuard::acquire(&sender_key, AuthAction::Control).await;
-        let g3 = SenderAuthGuard::acquire(&sender_key, AuthAction::Control).await;
+        let g1 = SenderAuthGuard::acquire(sender_key.clone(), AuthAction::Control).await;
+        let g2 = SenderAuthGuard::acquire(sender_key.clone(), AuthAction::Control).await;
+        let g3 = SenderAuthGuard::acquire(sender_key.clone(), AuthAction::Control).await;
         assert!(g1.is_some() && g2.is_some());
         assert!(
             g3.is_none(),
             "interactive auth limit ({MAX_PER_SENDER_INTERACTIVE_AUTH}) must stay enforced"
         );
-        let mh1 = SenderAuthGuard::acquire(&sender_key, AuthAction::ManageHardware).await;
+        let mh1 = SenderAuthGuard::acquire(sender_key, AuthAction::ManageHardware).await;
         assert!(
             mh1.is_some(),
             "ManageHardware quota must stay isolated from saturated Control quota"

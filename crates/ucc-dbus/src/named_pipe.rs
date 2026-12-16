@@ -636,22 +636,18 @@ fn default_privileged_reserved(max_workers: usize) -> usize {
     }
 }
 
-fn client_quota_key(principal: &str) -> String {
-    if let Some((_, after_sid)) = principal.split_once(":sid:") {
-        let sid = after_sid
+fn client_quota_key(principal: &str) -> &str {
+    if let Some(idx) = principal.find(":sid:") {
+        let after = &principal[idx + 1..];
+        return after
             .split(":pid:")
             .next()
-            .unwrap_or(after_sid)
+            .unwrap_or(after)
             .split(":conn:")
             .next()
-            .unwrap_or(after_sid);
-        return format!("sid:{sid}");
+            .unwrap_or(after);
     }
-    principal
-        .split(":conn:")
-        .next()
-        .unwrap_or(principal)
-        .to_string()
+    principal.split(":conn:").next().unwrap_or(principal)
 }
 
 fn decrement_key_count(map: &mut HashMap<String, usize>, key: &str) {
@@ -718,20 +714,22 @@ impl WorkerPermit {
                         state.active_unprivileged, self.pool.max_unprivileged
                     ));
                 }
-                let client_active = state.unprivileged_by_client.get(&key).copied().unwrap_or(0);
+                let client_active = state.unprivileged_by_client.get(key).copied().unwrap_or(0);
                 if client_active >= self.pool.max_per_unprivileged_client {
                     return Err(format!(
                         "per-client connection quota ({}/{}) exhausted for {key}",
                         client_active, self.pool.max_per_unprivileged_client
                     ));
                 }
-                let old = std::mem::replace(&mut self.kind, PermitKind::Unprivileged(key.clone()));
+                let key_owned = key.to_string();
+                let old =
+                    std::mem::replace(&mut self.kind, PermitKind::Unprivileged(key_owned.clone()));
                 state.active_unidentified = state.active_unidentified.saturating_sub(1);
                 if let PermitKind::Unidentified(Some(pre_key)) = old {
                     decrement_key_count(&mut state.active_by_pre_read_key, &pre_key);
                 }
                 state.active_unprivileged += 1;
-                *state.unprivileged_by_client.entry(key).or_insert(0) += 1;
+                *state.unprivileged_by_client.entry(key_owned).or_insert(0) += 1;
                 self.pool.cvar.notify_all();
                 Ok(())
             }
@@ -752,35 +750,36 @@ impl WorkerPermit {
                         self.pool.max_unprivileged
                     ));
                 }
-                let client_active = state.unprivileged_by_client.get(&key).copied().unwrap_or(0);
+                let client_active = state.unprivileged_by_client.get(key).copied().unwrap_or(0);
                 if client_active >= self.pool.max_per_unprivileged_client {
                     return Err(format!(
                         "per-client connection quota ({}/{}) exhausted for {key}",
                         client_active, self.pool.max_per_unprivileged_client
                     ));
                 }
-                self.kind = PermitKind::Unprivileged(key.clone());
+                let key_owned = key.to_string();
+                self.kind = PermitKind::Unprivileged(key_owned.clone());
                 state.active_unprivileged += 1;
-                *state.unprivileged_by_client.entry(key).or_insert(0) += 1;
+                *state.unprivileged_by_client.entry(key_owned).or_insert(0) += 1;
                 self.pool.cvar.notify_all();
                 Ok(())
             }
             PermitKind::Unprivileged(old_key) => {
                 if caller.is_privileged {
-                    let old_key = old_key.clone();
+                    decrement_key_count(&mut state.unprivileged_by_client, old_key);
                     self.kind = PermitKind::Privileged;
                     state.active_unprivileged = state.active_unprivileged.saturating_sub(1);
-                    decrement_key_count(&mut state.unprivileged_by_client, &old_key);
+                    drop(state);
                     self.pool.cvar.notify_all();
                     return Ok(());
                 }
                 let new_key = client_quota_key(&caller.principal);
-                if *old_key == new_key {
+                if old_key == new_key {
                     return Ok(());
                 }
                 let client_active = state
                     .unprivileged_by_client
-                    .get(&new_key)
+                    .get(new_key)
                     .copied()
                     .unwrap_or(0);
                 if client_active >= self.pool.max_per_unprivileged_client {
@@ -789,13 +788,14 @@ impl WorkerPermit {
                         client_active, self.pool.max_per_unprivileged_client
                     ));
                 }
-                let old_key = old_key.clone();
-                decrement_key_count(&mut state.unprivileged_by_client, &old_key);
+                decrement_key_count(&mut state.unprivileged_by_client, old_key);
+                let new_key_owned = new_key.to_string();
                 *state
                     .unprivileged_by_client
-                    .entry(new_key.clone())
+                    .entry(new_key_owned.clone())
                     .or_insert(0) += 1;
-                self.kind = PermitKind::Unprivileged(new_key);
+                self.kind = PermitKind::Unprivileged(new_key_owned);
+                drop(state);
                 self.pool.cvar.notify_all();
                 Ok(())
             }
@@ -905,7 +905,7 @@ impl BoundedWorkerPool {
                 Some(client_quota_key(&id.principal))
             }
         });
-        let req_kind = match (caller, unpriv_key.as_deref()) {
+        let req_kind = match (caller, unpriv_key) {
             (Some(_), None) => AcquireKind::Privileged,
             (Some(_), Some(key)) => AcquireKind::Unprivileged(key),
             (None, _) => AcquireKind::Unidentified(pre_read_key),
@@ -940,8 +940,12 @@ impl BoundedWorkerPool {
             (Some(_), None) => PermitKind::Privileged,
             (Some(_), Some(key)) => {
                 state.active_unprivileged += 1;
-                *state.unprivileged_by_client.entry(key.clone()).or_insert(0) += 1;
-                PermitKind::Unprivileged(key)
+                let key_owned = key.to_string();
+                *state
+                    .unprivileged_by_client
+                    .entry(key_owned.clone())
+                    .or_insert(0) += 1;
+                PermitKind::Unprivileged(key_owned)
             }
             (None, _) => {
                 state.active_unidentified += 1;

@@ -105,7 +105,49 @@ fn is_write_command(command: &Commands) -> bool {
 /// 0 = success
 /// 1 = argument, permission, or execution error
 /// 2 = D-Bus connection or transport failure
+pub fn run_cli_sync<I, T>(args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let (cli, command) = match prepare_cli(args) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            format::write_stderr_line(&format!("Failed to initialize async runtime: {e}"));
+            return 1;
+        }
+    };
+    rt.block_on(dispatch_async_command(cli, command))
+}
+
 pub async fn run_cli<I, T>(args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let (cli, command) = match prepare_cli(args) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+    dispatch_async_command(cli, command).await
+}
+
+async fn dispatch_async_command(cli: Cli, command: Commands) -> i32 {
+    if let Commands::Run(args) = &command {
+        return commands::lifecycle::run_wrapped_command(args, cli.json).await;
+    }
+    // Box the D-Bus dispatch future so `run_cli` stays small on the stack in debug builds.
+    Box::pin(run_dbus_command(command, cli.json)).await
+}
+
+fn prepare_cli<I, T>(args: I) -> Result<(Cli, Commands), i32>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -156,46 +198,46 @@ where
         found
     };
 
-    let cli = match Cli::try_parse_from(&args_vec) {
+    let mut cli = match Cli::try_parse_from(&args_vec) {
         Ok(c) => c,
         Err(err) => {
             let rendered = err.to_string();
             if err.kind() == ErrorKind::DisplayVersion && json_requested {
-                return format::write_stdout_line(concat!(
+                return Err(format::write_stdout_line(concat!(
                     r#"{"version":""#,
                     env!("CARGO_PKG_VERSION"),
                     r#""}"#
                 ))
                 .err()
-                .unwrap_or(0);
+                .unwrap_or(0));
             }
             if err.kind() == ErrorKind::DisplayHelp || err.kind() == ErrorKind::DisplayVersion {
-                return format::write_stdout_str(&rendered).err().unwrap_or(0);
+                return Err(format::write_stdout_str(&rendered).err().unwrap_or(0));
             }
             if err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
                 if json_requested {
-                    return format::err_json("No subcommand provided", true, 1);
+                    return Err(format::err_json("No subcommand provided", true, 1));
                 }
                 let _ = format::write_stdout_str(&rendered);
-                return 1;
+                return Err(1);
             }
-            return format::err_json(rendered.trim_end(), json_requested, 1);
+            return Err(format::err_json(rendered.trim_end(), json_requested, 1));
         }
     };
 
-    let Some(command) = cli.command else {
+    let Some(command) = cli.command.take() else {
         if cli.json {
-            return format::err_json("No subcommand provided", true, 1);
+            return Err(format::err_json("No subcommand provided", true, 1));
         }
         let mut cmd = Cli::command();
         let mut buf = Vec::new();
         if let Err(e) = cmd.write_help(&mut buf) {
             format::write_stderr_line(&format!("Error rendering help: {e}"));
-            return 1;
+            return Err(1);
         }
         buf.push(b'\n');
         let _ = format::write_stdout_bytes(&buf);
-        return 1;
+        return Err(1);
     };
 
     // Commands that don't need D-Bus connection
@@ -203,15 +245,15 @@ where
         Commands::Completions { shell } => {
             let mut buf = Vec::new();
             cli::generate_completions(*shell, &mut buf);
-            return format::write_stdout_bytes(&buf).err().unwrap_or(0);
+            return Err(format::write_stdout_bytes(&buf).err().unwrap_or(0));
         }
         Commands::Man => {
             let mut buf = Vec::new();
             if let Err(e) = cli::generate_manpage(&mut buf) {
                 format::write_stderr_line(&format!("Error generating manpage: {e}"));
-                return 1;
+                return Err(1);
             }
-            return format::write_stdout_bytes(&buf).err().unwrap_or(0);
+            return Err(format::write_stdout_bytes(&buf).err().unwrap_or(0));
         }
         Commands::Version => {
             let line = if cli.json {
@@ -219,30 +261,26 @@ where
             } else {
                 concat!("ucc-cli ", env!("CARGO_PKG_VERSION"))
             };
-            return format::write_stdout_line(line).err().unwrap_or(0);
+            return Err(format::write_stdout_line(line).err().unwrap_or(0));
         }
         Commands::Export(args) => {
-            return commands::lifecycle::run_export(args, cli.json)
+            return Err(commands::lifecycle::run_export(args, cli.json)
                 .err()
-                .unwrap_or(0);
+                .unwrap_or(0));
         }
         Commands::Import(args) => {
             if !args.dry_run {
-                if let Err(code) = client::ensure_writable(cli.json) {
-                    return code;
-                }
+                client::ensure_writable(cli.json)?;
             }
-            return commands::lifecycle::run_import(args, cli.json)
+            return Err(commands::lifecycle::run_import(args, cli.json)
                 .err()
-                .unwrap_or(0);
+                .unwrap_or(0));
         }
         Commands::Run(args) => {
             if args.profile.is_some() {
-                if let Err(code) = client::ensure_writable(cli.json) {
-                    return code;
-                }
+                client::ensure_writable(cli.json)?;
             }
-            return commands::lifecycle::run_wrapped_command(args, cli.json).await;
+            return Ok((cli, command));
         }
         _ => {}
     }
@@ -250,11 +288,11 @@ where
     // Validate cross-argument invariants locally before touching D-Bus.
     if let Commands::Reset(args) = &command {
         if !args.safe {
-            return format::err_json(
+            return Err(format::err_json(
                 "Pass --safe to confirm reverting manual fan overrides and restoring the balanced safe profile",
                 cli.json,
                 1,
-            );
+            ));
         }
     }
     if let Commands::Charging {
@@ -265,7 +303,7 @@ where
             || !ucc_dbus::CHARGE_END_THRESHOLD_RANGE.contains(end)
             || *start >= *end
         {
-            return format::err_json(
+            return Err(format::err_json(
                 &format!(
                     "invalid charging thresholds ({start}, {end}): expected start ({}..={}) and end ({}..={}) with start < end",
                     ucc_dbus::CHARGE_START_THRESHOLD_RANGE.start(),
@@ -275,7 +313,7 @@ where
                 ),
                 cli.json,
                 1,
-            );
+            ));
         }
     }
 
@@ -284,14 +322,14 @@ where
     } = &command
     {
         if *action == cli::HotkeyActionArg::Firmware && *key != cli::HotkeyKeyArg::ModeButton {
-            return format::err_json(
+            return Err(format::err_json(
                 &format!(
                     "Action 'firmware' is only valid for 'mode_button' (use 'default' for '{}').",
                     key.as_str()
                 ),
                 cli.json,
                 1,
-            );
+            ));
         }
     }
 
@@ -299,7 +337,7 @@ where
         Commands::Profile {
             action: Some(cli::ProfileAction::Set { id, .. }),
         } if id.trim().is_empty() => {
-            return format::err_json("Profile ID cannot be empty", cli.json, 1);
+            return Err(format::err_json("Profile ID cannot be empty", cli.json, 1));
         }
         Commands::Profile {
             action: Some(cli::ProfileAction::Apply { json } | cli::ProfileAction::Save { json }),
@@ -307,11 +345,15 @@ where
             let val = match serde_json::from_str::<serde_json::Value>(json) {
                 Ok(v) => v,
                 Err(err) => {
-                    return format::err_json(&format!("Invalid JSON payload: {err}"), cli.json, 1);
+                    return Err(format::err_json(
+                        &format!("Invalid JSON payload: {err}"),
+                        cli.json,
+                        1,
+                    ));
                 }
             };
             if let Err(err) = ucc_contracts::validate_profile_pump_safety(&val) {
-                return format::err_json(&err.message, cli.json, 1);
+                return Err(format::err_json(&err.message, cli.json, 1));
             }
         }
         Commands::Fan {
@@ -320,11 +362,15 @@ where
             let val = match serde_json::from_str::<serde_json::Value>(json) {
                 Ok(v) => v,
                 Err(err) => {
-                    return format::err_json(&format!("Invalid JSON payload: {err}"), cli.json, 1);
+                    return Err(format::err_json(
+                        &format!("Invalid JSON payload: {err}"),
+                        cli.json,
+                        1,
+                    ));
                 }
             };
             if let Err(err) = ucc_contracts::validate_fan_profile_pump_safety(&val, 0) {
-                return format::err_json(&err.message, cli.json, 1);
+                return Err(format::err_json(&err.message, cli.json, 1));
             }
         }
         _ => {}
@@ -332,9 +378,7 @@ where
 
     // Block write commands early when UCC_READ_ONLY_PREVIEW is active.
     if is_write_command(&command) {
-        if let Err(code) = client::ensure_writable(cli.json) {
-            return code;
-        }
+        client::ensure_writable(cli.json)?;
     }
 
     if let Commands::Cpu { action } = &command {
@@ -346,18 +390,17 @@ where
             Some(cli::CpuAction::Frequency { .. }) => Some("frequency"),
             _ => None,
         } {
-            return format::err_json(
+            return Err(format::err_json(
                 &format!(
                     "Setting CPU {kind} directly via D-Bus is unsupported; configure via profile"
                 ),
                 cli.json,
                 1,
-            );
+            ));
         }
     }
 
-    // Box the D-Bus dispatch future so `run_cli` stays small on the stack in debug builds.
-    Box::pin(run_dbus_command(command, cli.json)).await
+    Ok((cli, command))
 }
 
 async fn run_dbus_command(command: Commands, json: bool) -> i32 {

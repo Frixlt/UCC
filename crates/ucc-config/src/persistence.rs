@@ -1669,6 +1669,7 @@ fn write_atomic_with_gate_inner(
                     if meta.len() > MAX_CONFIG_FILE_BYTES as u64 {
                         true
                     } else {
+                        target_bytes.reserve((meta.len() as usize).min(MAX_CONFIG_FILE_BYTES));
                         f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
                             .read_to_end(&mut target_bytes)?;
                         target_bytes.len() > MAX_CONFIG_FILE_BYTES
@@ -1729,7 +1730,9 @@ fn write_atomic_with_gate_inner(
                             {
                                 return false;
                             }
-                            let mut buf = Vec::new();
+                            let mut buf = Vec::with_capacity(
+                                (meta.len() as usize).min(MAX_CONFIG_FILE_BYTES),
+                            );
                             if f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
                                 .read_to_end(&mut buf)
                                 .is_err()

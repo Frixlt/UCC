@@ -1331,7 +1331,7 @@ impl DaemonRuntime {
                             };
                             if let Err(payload) =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    let snap = tel_backend.poll_telemetry_once();
+                                    let snap = tel_backend.poll_telemetry_once_arc();
                                     if tel_backend.is_telemetry_poll_blocked() {
                                         return;
                                     }
@@ -1376,7 +1376,7 @@ impl DaemonRuntime {
                 Arc::clone(&worker_stop),
                 Arc::clone(&backend),
                 |b| {
-                    b.tick_fans_once();
+                    b.tick_fans_once_in_place();
                 },
             ) {
                 os_workers.push(w);

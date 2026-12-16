@@ -137,7 +137,8 @@ impl LiveUccdBackend {
         // Acquire `latest_telemetry` before `nvml_power_cache` (matching `poll_telemetry_once`
         // lock DAG) so snapshot clearing and epoch/baseline invalidation are atomic.
         let mut latest = self.write_rw(&self.latest_telemetry);
-        if let Some(ref mut snap) = *latest {
+        if let Some(ref mut snap_arc) = *latest {
+            let snap = std::sync::Arc::make_mut(snap_arc);
             if let Some(ref mut dgpu) = snap.dgpu {
                 dgpu.default_power_limit_w = None;
                 dgpu.max_power_limit_w = None;

@@ -1097,15 +1097,13 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_lightbar_settings_json(&self) -> String {
-        self.lock_mutex(&self.lightbar_ctrl)
-            .settings_json()
-            .to_string()
+        let val = self.lock_mutex(&self.lightbar_ctrl).settings_json();
+        val.to_string()
     }
 
     fn get_lightbar_status_json(&self) -> String {
-        self.lock_mutex(&self.lightbar_ctrl)
-            .status_json()
-            .to_string()
+        let val = self.lock_mutex(&self.lightbar_ctrl).status_json();
+        val.to_string()
     }
 
     fn set_lightbar_settings_json(&self, json_str: &str) -> bool {
@@ -2150,7 +2148,7 @@ impl UccdBackend for LiveUccdBackend {
         if ec_blocked() {
             return "[]".to_string();
         }
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(self.capabilities.tdp_channels);
         for idx in 0..self.capabilities.tdp_channels {
             if ec_blocked() {
                 return "[]".to_string();

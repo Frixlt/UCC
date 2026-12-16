@@ -470,7 +470,7 @@ impl LiveUccdBackend {
         if !file.metadata().ok()?.is_file() {
             return None;
         }
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(256);
         file.take(4096).read_to_end(&mut buf).ok()?;
         if buf.len() >= 128 {
             Some(buf)
@@ -576,6 +576,7 @@ impl LiveUccdBackend {
                     if !comp_modes.is_empty() {
                         mode_source = "compositor";
                         resolved_from_compositor = true;
+                        order.reserve(comp_modes.len());
                         for ((w, h), mut rates) in comp_modes {
                             rates.sort_unstable_by(|a, b| b.cmp(a));
                             rates.dedup();
@@ -901,7 +902,7 @@ impl LiveUccdBackend {
         let Some(entries) = ycbcr else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(entries.len());
         for (idx, entry) in entries.into_iter().enumerate() {
             let default_card = idx as i32;
             match entry {
