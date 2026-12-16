@@ -8,6 +8,8 @@
 //! - Extended live EC JSON fields in `GetCpuPowerValuesJSON`, `GetDGpuInfoValuesJSON`, and `GetSystemInfoJSON`.
 //! - `GetModeButtonAction` / `SetModeButtonAction` validation, persistence, and EC `set_mode_enable`.
 
+mod common;
+
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -1260,16 +1262,16 @@ fn rca_ssot_mutation_gate_blocks_mutators_across_blocked_states() {
         if matches!(state, BlockedState::ReadOnlyPreview) && !is_preview_child {
             // Isolate process-wide `UCC_READ_ONLY_PREVIEW` env mutation in a single-test subprocess
             // so concurrent tests in this binary never observe transient read-only preview state.
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "rca_ssot_mutation_gate_blocks_mutators_across_blocked_states",
-                    "--nocapture",
-                ])
-                .env("UCC_TEST_RCA_GATE_PREVIEW_CHILD", "1")
-                .env_remove("UCC_READ_ONLY_PREVIEW")
-                .output()
-                .unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "rca_ssot_mutation_gate_blocks_mutators_across_blocked_states",
+                "--nocapture",
+            ])
+            .env("UCC_TEST_RCA_GATE_PREVIEW_CHILD", "1")
+            .env_remove("UCC_READ_ONLY_PREVIEW");
+            let out =
+                common::run_output_with_timeout(cmd, std::time::Duration::from_secs(15)).unwrap();
             assert!(out.status.success(), "{label}: subprocess failed: {out:?}");
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(

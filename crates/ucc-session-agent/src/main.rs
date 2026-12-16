@@ -1239,7 +1239,9 @@ async fn main() {
         return;
     }
 
-    tracing_subscriber::fmt::init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
     // Register SIGTERM synchronously before acquiring single-instance lock.
     let (shutdown_rx, shutdown_task) = install_shutdown_watch();
@@ -3006,14 +3008,20 @@ async fn main() {
                                         Some(Ok(s)) => {
                                             serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
                                         }
-                                        Some(Err(_)) => Value::Null,
+                                        Some(Err(err)) => {
+                                            debug!(error = ?err, "Failed to fetch lightbar settings; using defaults");
+                                            Value::Null
+                                        }
                                     };
                                     let policy = match policy_res {
                                         None => return,
                                         Some(Ok(s)) => {
                                             serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
                                         }
-                                        Some(Err(_)) => Value::Null,
+                                        Some(Err(err)) => {
+                                            debug!(error = ?err, "Failed to fetch power policy; using defaults");
+                                            Value::Null
+                                        }
                                     };
                                     let cfg = LightbarNotifyConfig::from_value(&settings);
                                     let mode = parse_policy_mode_value(&policy);

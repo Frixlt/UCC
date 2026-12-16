@@ -776,7 +776,7 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
     let conn_watch = connection.clone();
     let runtime = match DaemonRuntime::start_on_connection_cancellable(
         connection,
-        "com.uniwill.uccd",
+        ucc_dbus::DBUS_SERVICE,
         backend,
         authorizer,
         true,
@@ -814,7 +814,7 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         let mut lost_stream = std::pin::pin!(lost_stream);
-        if let Ok(bus_name) = zbus::names::BusName::try_from("com.uniwill.uccd") {
+        if let Ok(bus_name) = zbus::names::BusName::try_from(ucc_dbus::DBUS_SERVICE) {
             let still_owned = match dbus_proxy.get_name_owner(bus_name).await {
                 Ok(owner) => conn_watch
                     .unique_name()
@@ -822,14 +822,20 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
                 Err(_) => false,
             };
             if !still_owned {
-                warn!("No longer own D-Bus name com.uniwill.uccd after NameLost subscribe; initiating shutdown");
+                warn!(
+                    service = ucc_dbus::DBUS_SERVICE,
+                    "No longer own D-Bus name after NameLost subscribe; initiating shutdown"
+                );
                 return;
             }
         }
         while let Some(sig) = std::future::poll_fn(|cx| lost_stream.as_mut().poll_next(cx)).await {
             if let Ok(args) = sig.args() {
-                if args.name.as_str() == "com.uniwill.uccd" {
-                    warn!("Lost D-Bus name com.uniwill.uccd; initiating shutdown");
+                if args.name.as_str() == ucc_dbus::DBUS_SERVICE {
+                    warn!(
+                        service = ucc_dbus::DBUS_SERVICE,
+                        "Lost D-Bus name; initiating shutdown"
+                    );
                     return;
                 }
             }
@@ -858,7 +864,11 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
 
     runtime.shutdown(Duration::from_secs(5)).await;
     if lost_bus {
-        return Err("Lost D-Bus connection or com.uniwill.uccd bus name".into());
+        return Err(format!(
+            "Lost D-Bus connection or {} bus name",
+            ucc_dbus::DBUS_SERVICE
+        )
+        .into());
     }
     info!("uccd daemon stopped");
     Ok(())

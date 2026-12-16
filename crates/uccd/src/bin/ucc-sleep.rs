@@ -316,8 +316,9 @@ mod unix_impl {
             match rx.recv_timeout(Duration::from_secs(5)) {
                 Ok(res) => {
                     if let Err(err) = handle.join() {
+                        let panic_msg = ucc_dbus::format_panic_payload(err);
                         super::write_stderr_line(&format!(
-                            "Warning: ucc-sleep-dbus thread panicked: {err:?}"
+                            "Warning: ucc-sleep-dbus thread panicked: {panic_msg}"
                         ));
                     }
                     res

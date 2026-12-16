@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 #[cfg(unix)]
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Returns `true` when an environment variable is set to a non-empty value
 /// other than `"0"` or `"false"` (case-insensitive, trimmed).
@@ -48,12 +48,10 @@ pub fn require_run_isolation() -> bool {
 /// Probes whether `unshare -r -m` can mount a read-only `tmpfs` over `/run`.
 #[cfg(unix)]
 pub fn unshare_ro_run_supported() -> bool {
-    Command::new("unshare")
-        .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"]);
+    run_output_with_timeout(cmd, std::time::Duration::from_secs(10))
+        .is_ok_and(|o| o.status.success())
 }
 
 /// Builds a `Command` that executes `program` (optionally under `timeout <dur>`)
@@ -111,13 +109,38 @@ pub fn run_output_with_timeout(
     mut cmd: Command,
     timeout: std::time::Duration,
 ) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
     use std::process::Stdio;
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait()? {
-            Some(_) => return child.wait_with_output(),
+            Some(status) => {
+                let stdout = stdout_handle.join().unwrap_or_default();
+                let stderr = stderr_handle.join().unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
             None => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();

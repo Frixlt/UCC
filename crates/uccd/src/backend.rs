@@ -69,7 +69,10 @@ pub(crate) fn drain_reader_thread(
     match rx.recv_timeout(timeout) {
         Ok(bytes) => {
             if let Err(err) = handle.join() {
-                tracing::warn!(?err, "{label} stdout reader thread panicked");
+                tracing::warn!(
+                    panic = %ucc_dbus::format_panic_payload(err),
+                    "{label} stdout reader thread panicked"
+                );
             }
             Some(bytes)
         }
@@ -79,7 +82,10 @@ pub(crate) fn drain_reader_thread(
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             if let Err(err) = handle.join() {
-                tracing::warn!(?err, "{label} stdout reader thread panicked");
+                tracing::warn!(
+                    panic = %ucc_dbus::format_panic_payload(err),
+                    "{label} stdout reader thread panicked"
+                );
             } else {
                 tracing::warn!("{label} stdout reader thread disconnected unexpectedly");
             }

@@ -1310,18 +1310,16 @@ async fn orchestrator_logind_prepare_for_sleep_timeout_and_lid_seed_cancellation
 #[test]
 fn ucc_sleep_end_to_end_prepare_resume_dbus_targets_and_snapshot_matrix() {
     // Gracefully skip if unprivileged user+mount namespaces or dbus-run-session are unavailable.
-    let ns_probe = Command::new("unshare")
-        .args([
-            "-r",
-            "-m",
-            "sh",
-            "-c",
-            "[ -e /usr/bin/systemctl ] && mount -t tmpfs tmpfs /run && ([ ! -d /sys/devices ] || mount -t tmpfs tmpfs /sys/devices) && command -v dbus-run-session >/dev/null",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let mut ns_cmd = Command::new("unshare");
+    ns_cmd.args([
+        "-r",
+        "-m",
+        "sh",
+        "-c",
+        "[ -e /usr/bin/systemctl ] && mount -t tmpfs tmpfs /run && ([ ! -d /sys/devices ] || mount -t tmpfs tmpfs /sys/devices) && command -v dbus-run-session >/dev/null",
+    ]);
+    let ns_probe = common::run_output_with_timeout(ns_cmd, Duration::from_secs(10))
+        .is_ok_and(|o| o.status.success());
     if !ns_probe {
         assert!(
             !common::require_userns_tests(),
@@ -1687,7 +1685,9 @@ async fn uccd_main_session_bus_name_contention_and_clean_sigterm() {
         .env("HOME", tmp2.path());
     let out2 = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio::task::spawn_blocking(move || cmd2.output()),
+        tokio::task::spawn_blocking(move || {
+            common::run_output_with_timeout(cmd2, Duration::from_secs(14))
+        }),
     )
     .await
     .expect("second uccd instance timed out")

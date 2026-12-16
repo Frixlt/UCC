@@ -482,18 +482,16 @@ async fn m8_tx_preview_mode_blocks_brightness_and_hardware_writes() {
     if std::env::var_os("UCC_TEST_PREVIEW_REG_CHILD").is_none() {
         let out = tokio::time::timeout(
             Duration::from_secs(15),
-            tokio::task::spawn_blocking(|| {
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "transactions::m8_tx_preview_mode_blocks_brightness_and_hardware_writes",
-                        "--nocapture",
-                    ])
-                    .env("UCC_TEST_PREVIEW_REG_CHILD", "1")
-                    .env("UCC_READ_ONLY_PREVIEW", "1")
-                    .output()
-                    .unwrap()
-            }),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "transactions::m8_tx_preview_mode_blocks_brightness_and_hardware_writes",
+                    "--nocapture",
+                ])
+                .env("UCC_TEST_PREVIEW_REG_CHILD", "1")
+                .env("UCC_READ_ONLY_PREVIEW", "1")
+                .kill_on_drop(true)
+                .output(),
         )
         .await
         .expect("preview child test timed out")

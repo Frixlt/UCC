@@ -18,7 +18,6 @@
 #include "PowerDevicesTab.hpp"
 #include "LightbarTab.hpp"
 #include "SessionProcessesWidget.hpp"
-#include "DesktopPreferences.hpp"
 #include <QVBoxLayout>
 #include "FluentTheme.hpp"
 #include "NotificationCenter.hpp"

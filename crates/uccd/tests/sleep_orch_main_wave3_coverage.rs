@@ -1061,7 +1061,9 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
         stop_cmd.arg("--stop").env("XDG_RUNTIME_DIR", tmp.path());
         let stop_out = tokio::time::timeout(
             Duration::from_secs(15),
-            tokio::task::spawn_blocking(move || stop_cmd.output()),
+            tokio::task::spawn_blocking(move || {
+                common::run_output_with_timeout(stop_cmd, Duration::from_secs(14))
+            }),
         )
         .await
         .expect("uccd --stop timed out")
