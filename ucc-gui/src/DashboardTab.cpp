@@ -86,17 +86,12 @@ namespace ucc
 {
 
 DashboardTab::DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profileManager, bool waterCoolerSupported,
-                            const QString &cpuModel,
-                            const QString &dGpuModel, const QString &iGpuModel,
                             QWidget *parent )
   : QWidget( parent )
   , m_systemMonitor( systemMonitor )
   , m_profileManager( profileManager )
   , m_uccdClient( profileManager ? profileManager->getClient() : nullptr )
   , m_waterCoolerSupported( waterCoolerSupported )
-  , m_cpuModel( cpuModel )
-  , m_dGpuModel( dGpuModel )
-  , m_iGpuModel( iGpuModel )
 {
   setupUI();
   connectSignals();
@@ -325,7 +320,7 @@ void DashboardTab::setupUI()
   };
   auto *cpu=FluentTheme::createCard();auto *cpuLayout=new QVBoxLayout(cpu);cpuLayout->setContentsMargins(16,16,16,16);cpuLayout->setSpacing(0);
   auto *cpuHead=title("CPU");cpuHead->setMinimumHeight(24);cpuLayout->addWidget(cpuHead);cpuLayout->addSpacing(4);
-  m_cpuModelLabel=muted(m_cpuModel.isEmpty() ? "Processor" : m_cpuModel);m_cpuModelLabel->setMinimumHeight(28);m_cpuModelLabel->setAlignment(Qt::AlignLeft|Qt::AlignTop);cpuLayout->addWidget(m_cpuModelLabel);
+  m_cpuModelLabel=muted("Processor");m_cpuModelLabel->setMinimumHeight(28);m_cpuModelLabel->setAlignment(Qt::AlignLeft|Qt::AlignTop);cpuLayout->addWidget(m_cpuModelLabel);
   addMetrics(cpuLayout,m_cpuTempLabel,m_fanSpeedLabel,m_cpuFrequencyLabel,m_cpuPowerLabel,&m_fanRpmLabel,"cpuFanRpmLabel");
   m_cpuLimitsSpacer=new QWidget;m_cpuLimitsSpacer->setFixedHeight(12);m_cpuLimitsSpacer->hide();
   m_cpuLimitsRow=new QWidget;m_cpuLimitsRow->setObjectName("cpuLimitsRow");m_cpuLimitsRow->setAttribute(Qt::WA_StyledBackground);
@@ -339,7 +334,7 @@ void DashboardTab::setupUI()
   auto *gpu=FluentTheme::createCard();auto *gpuLayout=new QVBoxLayout(gpu);gpuLayout->setContentsMargins(16,16,16,16);gpuLayout->setSpacing(0);
   auto *gpuHeader=new QWidget;gpuHeader->setMinimumHeight(24);auto *gpuHead=new QHBoxLayout(gpuHeader);gpuHead->setContentsMargins(0,0,0,0);gpuHead->addWidget(title("GPU"),1);
   m_gpuToggleButton=new QPushButton("Show iGPU");m_gpuToggleButton->setStyleSheet("padding: 3px 8px; min-height: 14px;");m_gpuToggleButton->hide();gpuHead->addWidget(m_gpuToggleButton);gpuLayout->addWidget(gpuHeader);gpuLayout->addSpacing(4);
-  m_gpuHeaderLabel=muted(!m_dGpuModel.isEmpty() ? m_dGpuModel : m_iGpuModel.isEmpty() ? "Graphics processor" : m_iGpuModel);
+  m_gpuHeaderLabel=muted("Graphics processor");
   m_gpuHeaderLabel->setMinimumHeight(28);m_gpuHeaderLabel->setAlignment(Qt::AlignLeft|Qt::AlignTop);gpuLayout->addWidget(m_gpuHeaderLabel);
   m_dGpuGaugeContainer=new QWidget;auto *dLayout=new QVBoxLayout(m_dGpuGaugeContainer);dLayout->setContentsMargins(0,0,0,0);dLayout->setSpacing(0);
   addMetrics(dLayout,m_gpuTempLabel,m_gpuFanSpeedLabel,m_gpuFrequencyLabel,m_gpuPowerLabel,&m_gpuFanRpmLabel,"gpuFanRpmLabel");

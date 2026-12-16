@@ -90,7 +90,7 @@ public:
 
 public slots:
   void refresh( bool reloadSettings = true );
-  void refreshAsync( bool reloadSettings = true );
+  void refreshAsync();
   std::vector< int > getHardwarePowerLimits();
   bool isCustomProfile( const QString &profileId ) const;
 
@@ -120,7 +120,7 @@ private:
                                 const QString &activeProfileJsonStr,
                                 bool allowActiveIdUpdate,
                                 bool allowStateMapFallback );
-  void updateProfiles( bool forceRefresh = false );
+  void updateProfiles();
   void onProfileChanged( const std::string &profileId,
                          const std::string &keyboardProfileId,
                          const std::string &fanProfileId );

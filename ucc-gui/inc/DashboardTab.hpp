@@ -49,10 +49,7 @@ namespace ucc
 
   public:
     explicit DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profileManager, bool waterCoolerSupported,
-                          const QString &cpuModel = {},
-                          const QString &dGpuModel = {},
-                          const QString &iGpuModel = {},
-                          QWidget *parent = nullptr );
+                           QWidget *parent = nullptr );
     ~DashboardTab() override = default;
 
     /** Update the water-cooler enable checkbox without re-triggering signals. */

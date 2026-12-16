@@ -121,7 +121,7 @@ namespace ucc
     void setupUI();
     void setupProfilesPage();
     void setupLightingPage();
-    void setupKeyboardBacklightPage( QTabWidget *targetTabs = nullptr );
+    void setupKeyboardBacklightPage();
     void refreshKeyboardBacklightCapabilitiesAsync();
     void applyKeyboardBacklightInfo( const QString &infoJson );
     void connectKeyboardHardwareSignals();
@@ -140,7 +140,7 @@ namespace ucc
     void onUccdConnectionChanged( bool connected );
     void resetAllAsyncOps( bool includePowerMode = true );
     void loadProfileDetails( const QString &profileId );
-    void updateKeyboardEditorFromProfile( const QString &keyboardProfileId, bool force = false );
+    void updateKeyboardEditorFromProfile( const QString &keyboardProfileId );
     void updateFanEditorFromProfile( const QString &fanProfileId );
     QString buildProfileJSON() const;
     void markChanged();

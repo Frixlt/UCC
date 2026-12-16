@@ -120,7 +120,7 @@ void MainWindow::connectKeyboardBacklightPageWidgets()
            this, &MainWindow::onRemoveKeyboardProfileClicked );
 }
 
-void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
+void MainWindow::setupKeyboardBacklightPage()
 {
   auto *page=new QWidget();auto *pageLayout=new QVBoxLayout(page);pageLayout->setContentsMargins(0,0,0,0);
   auto *scroll=new QScrollArea(page);scroll->setWidgetResizable(true);pageLayout->addWidget(scroll);
@@ -171,10 +171,7 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
   updateKeyboardProfileButtonStates();
 
   mainLayout->addStretch();
-  if ( targetTabs )
-    targetTabs->addTab( page, "Keyboard" );
-  else
-    m_tabs->addTab( page, "Keyboard and Hardware" );
+  m_lightingTabs->addTab( page, "Keyboard" );
 }
 
 void MainWindow::refreshKeyboardBacklightCapabilitiesAsync()

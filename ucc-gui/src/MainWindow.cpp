@@ -198,7 +198,7 @@ MainWindow::MainWindow( QWidget *parent )
   m_initializing = false;
 
   if ( m_UccdClient && m_UccdClient->isConnected() )
-    m_profileManager->refreshAsync( true );
+    m_profileManager->refreshAsync();
 
   // Start monitoring since dashboard is the first tab
   updateMonitoringActivity();
@@ -515,8 +515,7 @@ void MainWindow::setupUI()
 
   // System hardware info is fetched asynchronously in fetchStartupCapabilities() (#71).
   // Now create DashboardTab (daemon-backed water cooler; no controller pointer)
-  m_dashboardTab = new DashboardTab( m_systemMonitor.get(), m_profileManager.get(), m_waterCoolerSupported,
-                                     {}, {}, {}, this );
+  m_dashboardTab = new DashboardTab( m_systemMonitor.get(), m_profileManager.get(), m_waterCoolerSupported, this );
   m_tabs->addTab( m_dashboardTab, "Dashboard" );
   setupProfilesPage();
 
@@ -726,7 +725,7 @@ void MainWindow::setupLightingPage()
   m_lightingTabs->setMovable( false );
   m_lightingTabs->tabBar()->hide();
 
-  setupKeyboardBacklightPage( m_lightingTabs );
+  setupKeyboardBacklightPage();
 
   auto *lightbar = new LightbarTab( m_UccdClient.get(), m_lightingTabs );
   connect( lightbar, &LightbarTab::message, this,
@@ -2691,9 +2690,9 @@ void MainWindow::onCpuCoresChanged( int value )
 
 // Sub-profile sync helpers: update combo + editor without writing to hardware
 
-void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfileId, bool force )
+void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfileId )
 {
-  if ( !force && ( m_keyboardProfileDirty || m_keyboardMutationOp.busy ) )
+  if ( m_keyboardProfileDirty || m_keyboardMutationOp.busy )
     return;
 
   selectComboByData( m_keyboardProfileCombo, keyboardProfileId );
