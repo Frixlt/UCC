@@ -3046,14 +3046,16 @@ mod dbus_and_auth_tests {
                 CoreCommand::SetDisplayBrightness { percent: 60 },
                 with_deadline,
             );
-            let target_auth_calls = auth_q.calls.load(Ordering::SeqCst) + 1;
+            let target_auth_calls = auth_q.calls.load(Ordering::SeqCst) + 2;
+            let base_clock_calls = clock_q.calls.load(Ordering::SeqCst);
             let h_q = tokio::spawn(async move {
                 let _ = eph_proxy.execute_action_json(&q_req).await;
             });
             auth_q.wait_calls(target_auth_calls).await;
             // Wait deterministically for h_q to sample wait_start after try_acquire_owned fails,
             // then advance the injected clock by 60ms (> 25ms liveness threshold).
-            let expected_clock_calls = if with_deadline.is_some() { 2 } else { 1 };
+            let expected_clock_calls =
+                base_clock_calls + if with_deadline.is_some() { 12 } else { 5 };
             clock_q.wait_calls(expected_clock_calls).await;
             clock_q.offset_ms.store(60, Ordering::SeqCst);
             h_q.abort();

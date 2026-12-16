@@ -850,12 +850,14 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
 
         // SIGSTOP the daemon, then release the first call so the second call wakes up and
         // attempts the 4s `sender_is_alive_with_timeout` check against the frozen daemon.
+        // `dbus-daemon` must be resumed after the 4s timeout expires so it can forward the
+        // D-Bus error reply back to `proxy2`; use a 6s delay (2s margin over 4s).
         daemon.signal("STOP").await;
         release.open();
 
         let pid = daemon.pid();
         let resume_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(4500)).await;
+            tokio::time::sleep(Duration::from_millis(6000)).await;
             let _ = tokio::process::Command::new("/bin/kill")
                 .args(["-s", "CONT", &pid.to_string()])
                 .status()

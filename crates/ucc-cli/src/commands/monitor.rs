@@ -82,8 +82,8 @@ pub async fn run_monitor(
         return Err(err_json("--interval must be >= 1", json_mode, 1));
     }
     let mut remaining = args.count;
-    let interval = Duration::from_secs(args.interval);
-    let mut first = true;
+    let mut ticker = tokio::time::interval(Duration::from_secs(args.interval));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut json_row = json_mode.then(|| {
         json!({
             "cpu": {
@@ -102,10 +102,7 @@ pub async fn run_monitor(
     });
 
     while args.count <= 0 || remaining > 0 {
-        if !first {
-            tokio::time::sleep(interval).await;
-        }
-        first = false;
+        ticker.tick().await;
 
         let (cpu, gpu) = match client.try_get_monitor_metrics().await {
             Ok(pair) => pair,

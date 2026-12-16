@@ -217,28 +217,29 @@ pub(crate) async fn spawn_isolated_dbus() -> (tempfile::TempDir, String, tokio::
         ),
     )
     .unwrap();
-    let child = Command::new("dbus-daemon")
+    let mut child = Command::new("dbus-daemon")
         .arg(format!("--config-file={}", cfg.display()))
         .arg("--nofork")
+        .arg("--print-address=1")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .expect("dbus-daemon must be installed for integration tests");
 
-    let addr = format!("unix:path={}", sock.display());
-    for _ in 0..250 {
-        if sock.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        sock.exists(),
-        "dbus-daemon socket did not appear at {} within 5s",
-        sock.display()
-    );
+    let stdout = child.stdout.take().expect("dbus-daemon stdout piped");
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut line = String::new();
+    let n = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line),
+    )
+    .await
+    .expect("timed out waiting for dbus-daemon --print-address")
+    .expect("failed reading dbus-daemon --print-address");
+    assert!(n > 0, "dbus-daemon exited before printing address");
+    let addr = line.trim().to_string();
     (dir, addr, child)
 }
 

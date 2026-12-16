@@ -299,31 +299,45 @@ fn spawn_periodic_worker(
 ) -> Option<(&'static str, std::thread::JoinHandle<()>)> {
     match std::thread::Builder::new()
         .name(thread_name.to_string())
-        .spawn(move || loop {
-            {
-                let mut stopped = worker_stop.0.lock().unwrap_or_else(|e| e.into_inner());
-                if *stopped {
-                    break;
+        .spawn(move || {
+            let mut next_tick = std::time::Instant::now() + interval;
+            loop {
+                {
+                    let mut stopped = worker_stop.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*stopped {
+                        let now = std::time::Instant::now();
+                        let Some(remaining) = next_tick.checked_duration_since(now) else {
+                            break;
+                        };
+                        let (guard, wait_res) = worker_stop
+                            .1
+                            .wait_timeout(stopped, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        stopped = guard;
+                        if wait_res.timed_out() {
+                            break;
+                        }
+                    }
+                    if *stopped {
+                        break;
+                    }
                 }
-                let (guard, _) = worker_stop
-                    .1
-                    .wait_timeout(stopped, interval)
-                    .unwrap_or_else(|e| e.into_inner());
-                stopped = guard;
-                if *stopped {
+                let now = std::time::Instant::now();
+                next_tick = match next_tick.checked_add(interval) {
+                    Some(t) if t > now => t,
+                    _ => now + interval,
+                };
+                let Some(_op_guard) = backend.enter_worker_hw_op() else {
                     break;
+                };
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&backend)))
+                {
+                    error!(
+                        "Periodic worker '{thread_name}' panicked: {}",
+                        format_panic_payload(payload)
+                    );
                 }
-            }
-            let Some(_op_guard) = backend.enter_worker_hw_op() else {
-                break;
-            };
-            if let Err(payload) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&backend)))
-            {
-                error!(
-                    "Periodic worker '{thread_name}' panicked: {}",
-                    format_panic_payload(payload)
-                );
             }
         }) {
         Ok(handle) => Some((thread_name, handle)),
@@ -1258,80 +1272,98 @@ impl DaemonRuntime {
                 let tel_backend = Arc::clone(&backend);
                 match std::thread::Builder::new()
                     .name("uccd-worker-tel".to_string())
-                    .spawn(move || loop {
-                        if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
-                            || tel_backend.is_shutting_down()
-                        {
-                            break;
-                        }
-                        if !tel_backend.get_sensor_data_collection_status() {
-                            let (lock, cvar) = &*tel_backend.telemetry_wake;
-                            let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                if tel_backend.is_shutting_down()
-                                    || tel_backend.get_sensor_data_collection_status()
-                                {
+                    .spawn(move || {
+                        let tel_interval = Duration::from_millis(800);
+                        let mut next_tick = std::time::Instant::now() + tel_interval;
+                        loop {
+                            if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                || tel_backend.is_shutting_down()
+                            {
+                                break;
+                            }
+                            if !tel_backend.get_sensor_data_collection_status() {
+                                let (lock, cvar) = &*tel_backend.telemetry_wake;
+                                let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if tel_backend.is_shutting_down()
+                                        || tel_backend.get_sensor_data_collection_status()
+                                    {
+                                        break;
+                                    }
+                                    seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
+                                }
+                                next_tick = std::time::Instant::now() + tel_interval;
+                                continue;
+                            }
+                            {
+                                let mut stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
+                                while !*stopped && !tel_backend.is_shutting_down() {
+                                    let now = std::time::Instant::now();
+                                    let Some(remaining) = next_tick.checked_duration_since(now)
+                                    else {
+                                        break;
+                                    };
+                                    let (guard, wait_res) = stop
+                                        .1
+                                        .wait_timeout(stopped, remaining)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    stopped = guard;
+                                    if wait_res.timed_out() {
+                                        break;
+                                    }
+                                }
+                                if *stopped || tel_backend.is_shutting_down() {
                                     break;
                                 }
-                                seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
                             }
-                            continue;
-                        }
-                        {
-                            let stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
-                            if *stopped || tel_backend.is_shutting_down() {
+                            let now = std::time::Instant::now();
+                            next_tick = match next_tick.checked_add(tel_interval) {
+                                Some(t) if t > now => t,
+                                _ => now + tel_interval,
+                            };
+                            if !tel_backend.get_sensor_data_collection_status()
+                                || tel_backend.is_telemetry_poll_blocked()
+                            {
+                                continue;
+                            }
+                            let Some(_op_guard) = tel_backend.enter_worker_hw_op() else {
                                 break;
+                            };
+                            if let Err(payload) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let snap = tel_backend.poll_telemetry_once();
+                                    if tel_backend.is_telemetry_poll_blocked() {
+                                        return;
+                                    }
+                                    let cpu_temp = snap.cpu.temp_c;
+                                    let igpu_temp = snap
+                                        .igpu
+                                        .as_ref()
+                                        .and_then(|g| g.temp_c)
+                                        .filter(|t| t.is_finite());
+                                    let dgpu_temp = snap
+                                        .dgpu
+                                        .as_ref()
+                                        .and_then(|g| g.temp_c)
+                                        .filter(|t| t.is_finite());
+                                    let gpu_temp = match (igpu_temp, dgpu_temp) {
+                                        (Some(a), Some(b)) => Some(a.max(b)),
+                                        (Some(a), None) => Some(a),
+                                        (None, Some(b)) => Some(b),
+                                        (None, None) => None,
+                                    };
+                                    if cpu_temp.is_some() || gpu_temp.is_some() {
+                                        tel_backend
+                                            .facade()
+                                            .record_thermal_sample(cpu_temp, gpu_temp);
+                                    }
+                                }))
+                            {
+                                error!(
+                                    "Worker thread uccd-worker-tel panicked: {}",
+                                    format_panic_payload(payload)
+                                );
                             }
-                            let (guard, _) = stop
-                                .1
-                                .wait_timeout(stopped, Duration::from_millis(800))
-                                .unwrap_or_else(|e| e.into_inner());
-                            if *guard || tel_backend.is_shutting_down() {
-                                break;
-                            }
-                        }
-                        if !tel_backend.get_sensor_data_collection_status()
-                            || tel_backend.is_telemetry_poll_blocked()
-                        {
-                            continue;
-                        }
-                        let Some(_op_guard) = tel_backend.enter_worker_hw_op() else {
-                            break;
-                        };
-                        if let Err(payload) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let snap = tel_backend.poll_telemetry_once();
-                                if tel_backend.is_telemetry_poll_blocked() {
-                                    return;
-                                }
-                                let cpu_temp = snap.cpu.temp_c;
-                                let igpu_temp = snap
-                                    .igpu
-                                    .as_ref()
-                                    .and_then(|g| g.temp_c)
-                                    .filter(|t| t.is_finite());
-                                let dgpu_temp = snap
-                                    .dgpu
-                                    .as_ref()
-                                    .and_then(|g| g.temp_c)
-                                    .filter(|t| t.is_finite());
-                                let gpu_temp = match (igpu_temp, dgpu_temp) {
-                                    (Some(a), Some(b)) => Some(a.max(b)),
-                                    (Some(a), None) => Some(a),
-                                    (None, Some(b)) => Some(b),
-                                    (None, None) => None,
-                                };
-                                if cpu_temp.is_some() || gpu_temp.is_some() {
-                                    tel_backend
-                                        .facade()
-                                        .record_thermal_sample(cpu_temp, gpu_temp);
-                                }
-                            }))
-                        {
-                            error!(
-                                "Worker thread uccd-worker-tel panicked: {}",
-                                format_panic_payload(payload)
-                            );
                         }
                     }) {
                     Ok(handle) => os_workers.push(("uccd-worker-tel", handle)),

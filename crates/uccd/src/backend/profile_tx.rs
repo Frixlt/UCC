@@ -5056,18 +5056,40 @@ impl LiveUccdBackend {
                 }
             }
         }
+        let snapshot_still_current_now = || {
+            self.detect_physical_power_source() == phys_src
+                && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+                && self.read_rw(&self.power_policy).revision() == policy_state_dec.revision
+        };
+        if !snapshot_still_current_now() {
+            return applied_profile_now;
+        }
+
         if !defer_temp_transition_side_effects && (force_apply || effective_changed) {
             *self.lock_mutex(&self.last_effective_mode) = Some(effective_mode);
         }
 
         if state_changed_for_side_effects {
-            *self.lock_mutex(&self.last_power_state) = Some(state_str.to_string());
-            if prev_state_was_some {
+            let mut guard = self.lock_mutex(&self.last_power_state);
+            let still_changed = guard.as_deref() != Some(state_str);
+            let was_some = guard.is_some();
+            if still_changed {
+                *guard = Some(state_str.to_string());
+            }
+            drop(guard);
+            if still_changed && was_some {
                 self.emit_signal(DbusSignalEvent::PowerStateChanged {
                     state: state_str.to_string(),
                 });
             }
         }
+
+        let mark_pd_dirty_if_unchanged = || {
+            let mut guard = self.lock_mutex(&self.last_power_device_revision);
+            if *guard == prev_pd_rev {
+                *guard = prev_pd_rev.map(|_| pd_rev.wrapping_sub(1));
+            }
+        };
 
         let cpu_overlay_pending =
             *self.lock_mutex(&self.cpu_policy_applied_rev) != Some((pd_rev, side_effect_mode));
@@ -5079,13 +5101,11 @@ impl LiveUccdBackend {
                     || !lifecycle_allows()
                     || self.is_tx_journal_blocked()
                 {
-                    *self.lock_mutex(&self.last_power_device_revision) =
-                        prev_pd_rev.map(|_| pd_rev.wrapping_sub(1));
+                    mark_pd_dirty_if_unchanged();
                     return applied_profile_now;
                 }
                 if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
-                    *self.lock_mutex(&self.last_power_device_revision) =
-                        prev_pd_rev.map(|_| pd_rev.wrapping_sub(1));
+                    mark_pd_dirty_if_unchanged();
                 } else {
                     let apply_pd = || {
                         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -5096,15 +5116,22 @@ impl LiveUccdBackend {
                             || !lifecycle_allows()
                             || self.is_tx_journal_blocked()
                         {
-                            *self.lock_mutex(&self.last_power_device_revision) =
-                                prev_pd_rev.map(|_| pd_rev.wrapping_sub(1));
+                            mark_pd_dirty_if_unchanged();
+                            return;
+                        }
+                        if self.power_devices.revision() != pd_rev || !snapshot_still_current_now()
+                        {
                             return;
                         }
                         self.power_devices.apply(side_effect_mode.mode_name());
-                        *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);
-                        if prev_pd_rev.is_some()
-                            && (pd_changed || effective_changed_for_side_effects)
-                        {
+                        let should_emit = {
+                            let mut guard = self.lock_mutex(&self.last_power_device_revision);
+                            let cur_prev = *guard;
+                            *guard = Some(pd_rev);
+                            cur_prev.is_some()
+                                && (cur_prev != Some(pd_rev) || effective_changed_for_side_effects)
+                        };
+                        if should_emit {
                             self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
                                 json: self.power_devices.status().to_string(),
                             });
@@ -5119,8 +5146,7 @@ impl LiveUccdBackend {
                             )
                             .is_none()
                         {
-                            *self.lock_mutex(&self.last_power_device_revision) =
-                                prev_pd_rev.map(|_| pd_rev.wrapping_sub(1));
+                            mark_pd_dirty_if_unchanged();
                         }
                     } else {
                         apply_pd();
