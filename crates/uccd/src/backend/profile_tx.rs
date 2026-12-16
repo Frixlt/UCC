@@ -3703,10 +3703,17 @@ impl LiveUccdBackend {
                 self.resolve_temp_profile_alias(lease_target)
             };
             if !is_lease_apply {
-                if let Some(lease_target) = self.facade.active_temp_profile_lease_target() {
+                if let Some((lease_target, lease_priority)) =
+                    self.facade.active_temp_profile_lease_target_with_priority()
+                {
+                    let is_safety_lease = lease_priority == ucc_contracts::LeasePriority::Safety;
                     let resolved_lease_id = resolve_lease_target_post_tx(&lease_target);
-                    deleting_leased_profile = delete_profile_id == Some(resolved_lease_id.as_str());
-                    if committed_profile.id != resolved_lease_id && !deleting_leased_profile {
+                    let updating_same_leased_profile = !is_safety_lease
+                        && persist_profile_update.is_some()
+                        && committed_profile.id == resolved_lease_id;
+                    deleting_leased_profile =
+                        !is_safety_lease && delete_profile_id == Some(resolved_lease_id.as_str());
+                    if !updating_same_leased_profile && !deleting_leased_profile {
                         deferred_by_active_lease = true;
                     }
                 }
@@ -3975,10 +3982,19 @@ impl LiveUccdBackend {
             let fan_device_clean = device_ok
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && !self.is_ec_poisoned()
+                && !self.is_tx_journal_blocked()
                 && txn_lifecycle_ok();
 
-            // UCC-05: Persist terminal TxJournal state strictly AFTER `apply_fan_and_device_state_locked`
-            // (and any in-tx TDP restore) and BEFORE publishing the committed profile.
+            // UCC-05 / Issue #73: Persist terminal TxJournal state strictly AFTER
+            // `apply_fan_and_device_state_locked` (and any in-tx TDP restore) and BEFORE
+            // publishing the committed profile. When `!fan_device_clean` (e.g. transient
+            // `set_fans_auto` or TDP-restore fault), record `OutcomeUnknown` for
+            // `profile:active` and `profile:fan_device` without latching `durability_unknown`:
+            // live state transitions to recoverable `PartialDegraded` (`mode_reapply_pending = true`,
+            // returning `Committed` -> `ActionOutcome::PartiallyApplied` on typed actions) so the
+            // next clean reconcile/apply writes `ConfirmedApplied` across all 3 resources, which
+            // `TxJournal::classify_unresolved` automatically uses to cover and clear this entry
+            // while still failing closed on crash/restart if the hardware handoff remained unrecovered.
             if let Some(jg) = journal_tx_guard.as_mut() {
                 let journal_ok = if fan_device_clean {
                     jg.finish_with_states(
@@ -4216,6 +4232,7 @@ impl LiveUccdBackend {
                 self.set_mode_reapply_pending(false);
             } else {
                 self.set_mode_reapply_pending(true);
+                self.notify_power_event();
             }
             // W12-01/W12-03: Advance `ProfileTxEngine::latest_profile_gen` ONLY on commit
             // (before releasing `hw_reconcile_lock`) so any stale predecessor preempted before
@@ -4560,9 +4577,9 @@ impl LiveUccdBackend {
                 || self.lock_mutex(&self.last_applied_profile_state).as_deref() != Some(state_str)
         };
         let wc_connected = policy_state_dec.water_cooler_connected;
-        let policy_json_to_commit = {
+        let policy_json_may_need_commit = {
             let prev_guard = self.lock_mutex(&self.last_policy_json);
-            let needs_serialize = state_changed
+            state_changed
                 || effective_changed
                 || !prev_guard.as_deref().is_some_and(|prev| {
                     policy_json_matches_meta(
@@ -4571,19 +4588,7 @@ impl LiveUccdBackend {
                         policy_state_dec.revision,
                         wc_connected,
                     )
-                });
-            if needs_serialize {
-                let prev_clone = prev_guard.clone();
-                drop(prev_guard);
-                let next_json = self.current_decision_for(phys_src).status.to_string();
-                if prev_clone.as_deref() != Some(next_json.as_str()) {
-                    Some(next_json)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+                })
         };
         let prev_pd_rev = *self.lock_mutex(&self.last_power_device_revision);
         let pd_changed = prev_pd_rev != Some(pd_rev);
@@ -5232,20 +5237,25 @@ impl LiveUccdBackend {
             }
         }
 
-        if let Some(policy_json) = policy_json_to_commit {
+        if policy_json_may_need_commit {
             let policy_guard = self.read_rw(&self.power_policy);
             let mut last = self.lock_mutex(&self.last_policy_json);
             if policy_guard.revision() == policy_state_dec.revision
                 && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
                 && self.detect_physical_power_source() == phys_src
-                && last.as_deref() != Some(policy_json.as_str())
             {
+                let policy_json = policy_guard
+                    .evaluate(phys_src, wc_connected)
+                    .status
+                    .to_string();
                 let had_prev = last.is_some();
-                *last = Some(policy_json.clone());
-                drop(last);
-                drop(policy_guard);
-                if had_prev {
-                    self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
+                if last.as_deref() != Some(policy_json.as_str()) {
+                    *last = Some(policy_json.clone());
+                    drop(last);
+                    drop(policy_guard);
+                    if had_prev {
+                        self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
+                    }
                 }
             }
         }

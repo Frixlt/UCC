@@ -83,7 +83,7 @@ impl Drop for TempDir {
 #[cfg(unix)]
 struct Wave4MockState {
     strings: Mutex<HashMap<String, String>>,
-    set_profile_delay_ms: Mutex<u64>,
+    set_profile_gate: Mutex<Option<Arc<Notify>>>,
     set_profile_entered: Arc<Notify>,
     set_profile_calls: Mutex<Vec<String>>,
 }
@@ -120,7 +120,7 @@ impl Wave4MockState {
         );
         Self {
             strings: Mutex::new(strings),
-            set_profile_delay_ms: Mutex::new(0),
+            set_profile_gate: Mutex::new(None),
             set_profile_entered: Arc::new(Notify::new()),
             set_profile_calls: Mutex::new(Vec::new()),
         }
@@ -177,10 +177,15 @@ impl Wave4Mock {
             .lock()
             .unwrap()
             .push(id.to_string());
-        self.state.set_profile_entered.notify_waiters();
-        let delay = *self.state.set_profile_delay_ms.lock().unwrap();
-        if delay > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
+        let gate = self.state.set_profile_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let released = gate.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            self.state.set_profile_entered.notify_waiters();
+            let _ = tokio::time::timeout(Duration::from_secs(10), released).await;
+        } else {
+            self.state.set_profile_entered.notify_waiters();
         }
         Ok(true)
     }
@@ -296,7 +301,7 @@ async fn lib_read_only_mode_gates_mutating_run_and_import_and_allows_non_mutatin
                 "--profile",
                 "__ucc_default_performance__",
                 "--",
-                "/bin/true",
+                "true",
             ])
             .output(),
     )
@@ -305,12 +310,12 @@ async fn lib_read_only_mode_gates_mutating_run_and_import_and_allows_non_mutatin
     .unwrap();
     assert_eq!(out.status.code(), Some(1));
 
-    // 2. `UCC_READ_ONLY=1` allows `run -- /bin/true` without `--profile` (`lib.rs:88` -> false)
+    // 2. `UCC_READ_ONLY=1` allows `run -- true` without `--profile` (`lib.rs:88` -> false)
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         cli_async_command_on_bus(&daemon.address, &svc)
             .env("UCC_READ_ONLY_PREVIEW", "1")
-            .args(["run", "--", "/bin/true"])
+            .args(["run", "--", "true"])
             .output(),
     )
     .await
@@ -427,8 +432,13 @@ fn lifecycle_export_import_migration_errors_default_config_and_live_target_fail_
 
     // 1. `run_export` with `config: None` -> exercises `resolve_config_manager(None)` (`lifecycle.rs:40, 54`)
     //    Only writes to our TempDir output file; zero host writes.
+    //    Handle hosts with or without an existing `/etc/ucc/settings.json` (which may be root-only
+    //    or hold host-specific settings) without false failures.
     let default_out = tmp.path().join("default_export.json");
-    run_export(
+    let host_has_config = ucc_config::ConfigManager::new()
+        .resolve_read_path()
+        .is_some();
+    let default_export_res = run_export(
         &ExportArgs {
             output: Some(default_out.clone()),
             platform: ExportPlatformArg::Auto,
@@ -436,9 +446,31 @@ fn lifecycle_export_import_migration_errors_default_config_and_live_target_fail_
             schema: "1.2".to_string(),
         },
         true,
+    );
+    if !host_has_config {
+        default_export_res.expect("export with default config manager should succeed");
+        assert!(default_out.exists());
+    } else {
+        match default_export_res {
+            Ok(()) => assert!(default_out.exists()),
+            Err(code) => assert_eq!(code, 1),
+        }
+    }
+
+    // Export an isolated valid v1.2 bundle in TempDir for subsequent import checks.
+    let isolated_src = tmp.path().join("isolated_settings.json");
+    let isolated_bundle = tmp.path().join("isolated_bundle.json");
+    std::fs::write(&isolated_src, r#"{"schemaVersion":"1.2"}"#).unwrap();
+    run_export(
+        &ExportArgs {
+            output: Some(isolated_bundle.clone()),
+            platform: ExportPlatformArg::Auto,
+            config: Some(isolated_src),
+            schema: "1.2".to_string(),
+        },
+        true,
     )
-    .expect("export with default config manager should succeed");
-    assert!(default_out.exists());
+    .expect("export from isolated temp config should succeed");
 
     // 2. `run_export` with unsupported embedded schemaVersion in source settings ->
     //    hits `upgrade_settings_v1_0_to_v1_2` Err (`lifecycle.rs:77`) and
@@ -498,23 +530,40 @@ fn lifecycle_export_import_migration_errors_default_config_and_live_target_fail_
 
     // 4. `run_import` with `--downgrade-to-v1-0 --dry-run` targeting the live system config path
     //    (`ucc_config::default_system_settings_path()`):
-    //    Exercises `live_target == true` in `check_scoped_journal` (`lifecycle.rs:566-569, 581-584`)
-    //    and `resolve_downgrade_guard` (`lifecycle.rs:617, 626-628, 642-648`), failing closed with
-    //    `DowngradeBlockedUnavailableTrustFloor` and zero host writes.
-    let live_err = run_import(
+    //    Exercises `live_target == true` in `check_scoped_journal` and `resolve_downgrade_guard`
+    //    with zero host writes. On hosts without `/var/lib/ucc/revocation_floor.json` (or system
+    //    revocation floor), this must fail closed with `Err(1)`; on hosts with UCC installed and a
+    //    readable durable trust floor, dry-run may either succeed cleanly or fail closed with `Err(1)`.
+    let sys_settings = ucc_config::default_system_settings_path();
+    let mut host_floor_paths = Vec::new();
+    if let Some(parent) = sys_settings.parent() {
+        host_floor_paths.push(parent.join(ucc_config::REVOCATION_FLOOR_FILENAME));
+    }
+    #[cfg(unix)]
+    host_floor_paths
+        .push(PathBuf::from("/var/lib/ucc").join(ucc_config::REVOCATION_FLOOR_FILENAME));
+    let host_has_floor = host_floor_paths.iter().any(|p| p.exists());
+    let live_res = run_import(
         &ImportArgs {
-            input: default_out,
-            config: Some(ucc_config::default_system_settings_path()),
+            input: isolated_bundle,
+            config: Some(sys_settings),
             downgrade_to_v1_0: true,
             dry_run: true,
         },
         true,
     );
-    assert_eq!(
-        live_err,
-        Err(1),
-        "live-target downgrade without durable revocation_floor.json must fail closed"
-    );
+    if !host_has_floor {
+        assert_eq!(
+            live_res,
+            Err(1),
+            "live-target downgrade without durable revocation_floor.json must fail closed"
+        );
+    } else {
+        assert!(
+            matches!(live_res, Ok(()) | Err(1)),
+            "live-target dry-run downgrade must succeed cleanly or fail closed with exit 1: {live_res:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -526,84 +575,65 @@ fn lifecycle_export_import_migration_errors_default_config_and_live_target_fail_
 async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
     let (daemon, svc, _conn, state) = spawn_mock_bus().await;
 
-    // 1. Pre-spawn SIGINT during `run --profile`: exits 130 and restores previous profile (`lifecycle.rs:931`)
-    *state.set_profile_delay_ms.lock().unwrap() = 300;
-    state.set_profile_calls.lock().unwrap().clear();
-    let entered_fut = state.set_profile_entered.notified();
-    tokio::pin!(entered_fut);
-    entered_fut.as_mut().enable();
-    let mut child = ChildGuard(
-        cli_command_on_bus(&daemon.address, &svc)
-            .args([
-                "run",
-                "--profile",
-                "__ucc_default_performance__",
-                "--",
-                "/bin/true",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    // 1 & 2. Pre-spawn SIGINT (exit 130) and SIGHUP (exit 129) during `run --profile`:
+    //    Park `SetActiveProfile` on a deterministic `Notify` gate, deliver the signal via
+    //    `libc::kill`, and only release the D-Bus call once the signal has been queued.
+    for (sig, sig_name, expected_code) in [(libc::SIGINT, "INT", 130), (libc::SIGHUP, "HUP", 129)] {
+        state.set_profile_calls.lock().unwrap().clear();
+        let gate = Arc::new(Notify::new());
+        *state.set_profile_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let entered_fut = state.set_profile_entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
+        let mut child = ChildGuard(
+            cli_command_on_bus(&daemon.address, &svc)
+                .args([
+                    "run",
+                    "--profile",
+                    "__ucc_default_performance__",
+                    "--",
+                    "true",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
 
-    tokio::time::timeout(Duration::from_secs(5), entered_fut)
-        .await
-        .expect("SetActiveProfile should be entered");
-    let _ = tokio::process::Command::new("/bin/kill")
-        .args(["-s", "INT", &child.0.id().to_string()])
-        .status()
-        .await;
-    let status = wait_child_status_async(&mut child.0, Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(status.code(), Some(130));
-    let calls = state.set_profile_calls.lock().unwrap().clone();
-    assert_eq!(
-        calls,
-        vec!["__ucc_default_performance__".to_string(), String::new()]
-    );
+        tokio::time::timeout(Duration::from_secs(5), entered_fut)
+            .await
+            .expect("SetActiveProfile should be entered");
+        let pid = libc::pid_t::try_from(child.0.id()).expect("child pid fits pid_t");
+        let rc = unsafe { libc::kill(pid, sig) };
+        assert_eq!(
+            rc,
+            0,
+            "failed to send SIG{sig_name} to pid {pid}: {}",
+            std::io::Error::last_os_error()
+        );
+        // Allow the child's Tokio signal driver to ingest the queued signal while SetActiveProfile
+        // remains deterministically parked on `gate`.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        gate.notify_one();
 
-    // 2. Pre-spawn SIGHUP during `run --profile`: exits 129 and restores previous profile (`lifecycle.rs:945`)
-    state.set_profile_calls.lock().unwrap().clear();
-    let entered_fut = state.set_profile_entered.notified();
-    tokio::pin!(entered_fut);
-    entered_fut.as_mut().enable();
-    let mut child = ChildGuard(
-        cli_command_on_bus(&daemon.address, &svc)
-            .args([
-                "run",
-                "--profile",
-                "__ucc_default_performance__",
-                "--",
-                "/bin/true",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+        let status = wait_child_status_async(&mut child.0, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(
+            status.code(),
+            Some(expected_code),
+            "expected exit code {expected_code} for pre-spawn SIG{sig_name}"
+        );
+        let calls = state.set_profile_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec!["__ucc_default_performance__".to_string(), String::new()]
+        );
+    }
 
-    tokio::time::timeout(Duration::from_secs(5), entered_fut)
-        .await
-        .expect("SetActiveProfile should be entered");
-    let _ = tokio::process::Command::new("/bin/kill")
-        .args(["-s", "HUP", &child.0.id().to_string()])
-        .status()
-        .await;
-    let status = wait_child_status_async(&mut child.0, Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert_eq!(status.code(), Some(129));
-    let calls = state.set_profile_calls.lock().unwrap().clone();
-    assert_eq!(
-        calls,
-        vec!["__ucc_default_performance__".to_string(), String::new()]
-    );
-
-    // 3. Post-spawn SIGINT forwarded to wrapped child (`lifecycle.rs:1061`) -> exit 130
-    *state.set_profile_delay_ms.lock().unwrap() = 0;
-    for (sig, expected_code) in [("INT", 130), ("HUP", 129)] {
+    // 3. Post-spawn SIGINT / SIGHUP forwarded to wrapped child -> exit 130 / 129
+    *state.set_profile_gate.lock().unwrap() = None;
+    for (sig, sig_name, expected_code) in [(libc::SIGINT, "INT", 130), (libc::SIGHUP, "HUP", 129)] {
         let mut child = ChildGuard(
             cli_command_on_bus(&daemon.address, &svc)
                 .args(["run", "--", "/bin/sh", "-c", "echo ready; exec sleep 30"])
@@ -629,14 +659,13 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
         .expect("join ready line reader");
         assert_eq!(line.trim(), "ready");
 
-        let status = tokio::process::Command::new("/bin/kill")
-            .args(["-s", sig, &child.0.id().to_string()])
-            .status()
-            .await
-            .expect("invoke /bin/kill");
-        assert!(
-            status.success(),
-            "failed to send SIG{sig} to child: {status}"
+        let pid = libc::pid_t::try_from(child.0.id()).expect("child pid fits pid_t");
+        let rc = unsafe { libc::kill(pid, sig) };
+        assert_eq!(
+            rc,
+            0,
+            "failed to send SIG{sig_name} to pid {pid}: {}",
+            std::io::Error::last_os_error()
         );
         let status = wait_child_status_async(&mut child.0, Duration::from_secs(10))
             .await
@@ -644,7 +673,7 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
         assert_eq!(
             status.code(),
             Some(expected_code),
-            "expected exit code {expected_code} for post-spawn SIG{sig}"
+            "expected exit code {expected_code} for post-spawn SIG{sig_name}"
         );
     }
 }

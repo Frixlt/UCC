@@ -4376,10 +4376,14 @@ void MainWindow::onApplyClicked()
 
 void MainWindow::onSaveClicked()
 {
-  if ( readOnlyPreview || m_saveOp.busy || !m_profileManager || !m_profileCombo )
+  if ( readOnlyPreview || m_saveOp.busy || !m_UccdClient || !m_UccdClient->isConnected() )
+    return;
+  if ( !m_profileManager || !m_profileCombo )
     return;
 
   const QString profileId = m_profileCombo->currentData().toString();
+  if ( profileId.isEmpty() )
+    return;
   const bool isCustom = m_profileManager->isCustomProfile( profileId );
 
   // Update stateMap for both checked power-state buttons and unchecked buttons previously mapped to this profile.

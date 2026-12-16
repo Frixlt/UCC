@@ -45,7 +45,7 @@ pub fn require_run_isolation() -> bool {
 }
 
 /// Probes whether `unshare -r -m` can mount a read-only `tmpfs` over `/run`.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn unshare_ro_run_supported() -> bool {
     let mut cmd = Command::new("unshare");
     cmd.args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"]);
@@ -61,7 +61,7 @@ pub fn unshare_ro_run_supported() -> bool {
 /// - Otherwise uses `unshare -r -m` with a read-only `tmpfs` mounted over `/run`
 ///   so `uccd` falls back to `$XDG_RUNTIME_DIR/uccd.pid`.
 /// - Returns `None` if `/run` cannot be isolated safely (e.g., root without userns).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn isolated_run_command(program: &str, timeout_dur: Option<&str>) -> Option<Command> {
     use nix::unistd::{access, geteuid, AccessFlags};
     let run_writable =
@@ -152,5 +152,67 @@ pub fn run_output_with_timeout(
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
+    }
+}
+
+#[cfg(unix)]
+pub struct PrivateDbusDaemon {
+    child: std::process::Child,
+    pub address: String,
+}
+
+#[cfg(unix)]
+impl PrivateDbusDaemon {
+    pub async fn spawn() -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        let child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("dbus-daemon must be installed to run private D-Bus daemon tests");
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().expect("piped stdout");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("failed reading dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
+        let address = line.trim().to_string();
+        assert!(!address.is_empty(), "empty dbus-daemon address");
+        daemon.address = address;
+        daemon
+    }
+
+    pub fn builder(&self) -> zbus::connection::Builder<'_> {
+        zbus::connection::Builder::address(self.address.as_str()).expect("private dbus address")
+    }
+
+    pub async fn connect(&self) -> zbus::Connection {
+        self.builder()
+            .build()
+            .await
+            .expect("connect to private dbus-daemon")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrivateDbusDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }

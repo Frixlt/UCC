@@ -697,7 +697,7 @@ fn t_hw_07_no_dgpu_returns_neutral_unknown_vendor() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
     let main_src =

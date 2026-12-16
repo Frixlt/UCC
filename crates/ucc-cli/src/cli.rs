@@ -11,6 +11,9 @@ use std::time::Duration;
 /// Maximum duration accepted by `--for` (24 hours, aligned with `ucc_contracts::MAX_LEASE_TTL_MS`).
 pub const MAX_PROFILE_DURATION_SECS: u64 = ucc_contracts::MAX_LEASE_TTL_MS / 1_000;
 
+/// Maximum polling interval accepted by `ucc-cli monitor --interval` (24 hours).
+pub const MAX_MONITOR_INTERVAL_SECS: u64 = 86_400;
+
 /// Parse a human-friendly positive duration (`30s`, `5m`, `1h30m`, `500ms`, or plain seconds).
 pub fn parse_duration_arg(raw: &str) -> Result<Duration, String> {
     let s = raw.trim();
@@ -417,12 +420,12 @@ pub struct MonitorArgs {
     )]
     pub count: i32,
 
-    /// Polling interval in seconds (>= 1)
+    /// Polling interval in seconds (1..=86400)
     #[arg(
         short = 'i',
         long = "interval",
         default_value_t = 2,
-        value_parser = clap::value_parser!(u64).range(1..)
+        value_parser = clap::value_parser!(u64).range(1..=MAX_MONITOR_INTERVAL_SECS)
     )]
     pub interval: u64,
 }
@@ -893,4 +896,33 @@ fn parse_toggle_arg(raw: &str) -> Result<String, String> {
         format!("invalid toggle value '{raw}' (expected on/off, true/false, 1/0)")
     })?;
     Ok(raw.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_interval_enforces_upper_bound() {
+        assert!(Cli::try_parse_from(["ucc-cli", "monitor", "--interval", "1"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "ucc-cli",
+            "monitor",
+            "--interval",
+            &MAX_MONITOR_INTERVAL_SECS.to_string(),
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["ucc-cli", "monitor", "--interval", "0"]).is_err());
+        assert!(Cli::try_parse_from([
+            "ucc-cli",
+            "monitor",
+            "--interval",
+            &(MAX_MONITOR_INTERVAL_SECS + 1).to_string(),
+        ])
+        .is_err());
+        assert!(
+            Cli::try_parse_from(["ucc-cli", "monitor", "--interval", &u64::MAX.to_string(),])
+                .is_err()
+        );
+    }
 }

@@ -2,8 +2,11 @@
 
 //! Shared isolated D-Bus daemon and CLI runner helpers for `ucc-cli` integration tests.
 
+#[cfg(unix)]
 use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Output, Stdio};
+#[cfg(unix)]
+use std::process::Stdio;
+use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zbus::connection::Builder;
@@ -142,16 +145,11 @@ pub async fn run_cli_on_bus_timeout(
         .saturating_add(5);
     tokio::time::timeout(
         std::time::Duration::from_secs(secs),
-        tokio::process::Command::new("timeout")
-            .arg(timeout_secs)
-            .arg(env!("CARGO_BIN_EXE_ucc-cli"))
+        cli_async_command_on_bus(address, bus_name)
             .args(args)
-            .env("DBUS_SESSION_BUS_ADDRESS", address)
-            .env("UCCD_DBUS_SERVICE", bus_name)
-            .kill_on_drop(true)
             .output(),
     )
     .await
-    .expect("ucc-cli timeout wrapper timed out")
-    .expect("failed to spawn ucc-cli binary under timeout")
+    .expect("ucc-cli command timed out")
+    .expect("failed to spawn ucc-cli binary")
 }

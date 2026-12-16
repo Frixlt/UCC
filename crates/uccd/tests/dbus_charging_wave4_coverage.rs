@@ -1143,6 +1143,9 @@ fn wait_tid_blocked(tid: &std::sync::atomic::AtomicI32) {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    panic!(
+        "timed out after 2s waiting for thread {raw_tid} to enter blocked state (S/D) in {stat_path}"
+    );
 }
 
 #[test]

@@ -57,8 +57,9 @@ async fn t_sec_04_offload_concurrency_is_bounded_under_slow_rpc_flood() {
         released: std::sync::atomic::AtomicBool::new(false),
         gate: Arc::new(tokio::sync::Notify::new()),
     });
+    let daemon = PrivateDbusDaemon::spawn().await;
     let bus_name = format!("org.test.uccd.sec04_{}", std::process::id());
-    let server = Builder::session()
+    let server = Builder::address(daemon.address.as_str())
         .unwrap()
         .name(bus_name.as_str())
         .unwrap()
@@ -69,7 +70,11 @@ async fn t_sec_04_offload_concurrency_is_bounded_under_slow_rpc_flood() {
         .await
         .unwrap();
 
-    let client_conn = zbus::Connection::session().await.unwrap();
+    let client_conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
     let proxy = UccdProxy::builder(&client_conn)
         .destination(bus_name.clone())
         .unwrap()
@@ -258,8 +263,9 @@ async fn t_sec_05_polkit_uses_system_bus_name_subject_and_non_interactive_read()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_sec_06_read_auth_denial_returns_clean_sentinel_values() {
+    let daemon = PrivateDbusDaemon::spawn().await;
     let bus_name = format!("org.test.uccd.sec06_{}", std::process::id());
-    let server = Builder::session()
+    let server = Builder::address(daemon.address.as_str())
         .unwrap()
         .name(bus_name.as_str())
         .unwrap()
@@ -274,7 +280,11 @@ async fn t_sec_06_read_auth_denial_returns_clean_sentinel_values() {
     .await
     .unwrap();
 
-    let client_conn = zbus::Connection::session().await.unwrap();
+    let client_conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
     let proxy = UccdProxy::builder(&client_conn)
         .destination(bus_name.clone())
         .unwrap()
@@ -310,9 +320,10 @@ async fn t_sec_06_read_auth_denial_returns_clean_sentinel_values() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_sec_07_auth_action_matrix_for_privileged_and_wc_methods() {
+    let daemon = PrivateDbusDaemon::spawn().await;
     let bus_name = format!("org.test.uccd.sec07_{}", std::process::id());
     let tracker = Arc::new(TrackingAuthorizer::new(true));
-    let server = Builder::session()
+    let server = Builder::address(daemon.address.as_str())
         .unwrap()
         .name(bus_name.as_str())
         .unwrap()
@@ -327,7 +338,11 @@ async fn t_sec_07_auth_action_matrix_for_privileged_and_wc_methods() {
     .await
     .unwrap();
 
-    let client_conn = zbus::Connection::session().await.unwrap();
+    let client_conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
     let proxy = UccdProxy::builder(&client_conn)
         .destination(bus_name.clone())
         .unwrap()
@@ -751,9 +766,10 @@ async fn t_sec_ipc03_fast_gui_reconnect_burst_of_32_reads_succeeds_without_false
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_sec_ipc03_oversized_json_payloads_rejected_before_auth_and_backend() {
+    let daemon = PrivateDbusDaemon::spawn().await;
     let auth = Arc::new(TrackingAuthorizer::new(true));
     let bus_name = format!("org.test.uccd.ipc03_json_{}", std::process::id());
-    let server = Builder::session()
+    let server = Builder::address(daemon.address.as_str())
         .unwrap()
         .name(bus_name.as_str())
         .unwrap()
@@ -764,7 +780,11 @@ async fn t_sec_ipc03_oversized_json_payloads_rejected_before_auth_and_backend() 
         .await
         .unwrap();
 
-    let client_conn = zbus::Connection::session().await.unwrap();
+    let client_conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
     let proxy = UccdProxy::builder(&client_conn)
         .destination(bus_name.clone())
         .unwrap()

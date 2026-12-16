@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Monitor command implementation.
 
-use crate::cli::MonitorArgs;
+use crate::cli::{MonitorArgs, MAX_MONITOR_INTERVAL_SECS};
 use crate::client::CliClient;
 use crate::format::err_json;
 use crate::outln;
@@ -78,8 +78,12 @@ pub async fn run_monitor(
             1,
         ));
     }
-    if args.interval < 1 {
-        return Err(err_json("--interval must be >= 1", json_mode, 1));
+    if !(1..=MAX_MONITOR_INTERVAL_SECS).contains(&args.interval) {
+        return Err(err_json(
+            &format!("--interval must be between 1 and {MAX_MONITOR_INTERVAL_SECS} seconds"),
+            json_mode,
+            1,
+        ));
     }
     let mut remaining = args.count;
     let mut ticker = tokio::time::interval(Duration::from_secs(args.interval));

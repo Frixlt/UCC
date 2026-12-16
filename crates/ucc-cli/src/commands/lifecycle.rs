@@ -285,6 +285,33 @@ const fn unix_read_nofollow_flags() -> i32 {
     libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY
 }
 
+#[cfg(windows)]
+fn normalize_parent_for_reparse_check(parent: &std::path::Path) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+    let abs = if parent.is_absolute() {
+        parent.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(parent)
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Ok(out)
+}
+
 fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let file = {
@@ -298,7 +325,8 @@ fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Resul
         #[cfg(windows)]
         {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                ucc_config::verify_ancestors_no_reparse(parent).map_err(|e| {
+                let normalized_parent = normalize_parent_for_reparse_check(parent)?;
+                ucc_config::verify_ancestors_no_reparse(&normalized_parent).map_err(|e| {
                     std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
                 })?;
             }

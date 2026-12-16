@@ -8,6 +8,9 @@
 //! 5. Bounded queues, request maps, disconnect cache, metrics history, and lane backpressure
 
 #[cfg(unix)]
+mod common;
+
+#[cfg(unix)]
 use serde_json::{json, Value};
 use std::path::Path;
 #[cfg(unix)]
@@ -377,7 +380,8 @@ impl PlatformBackend for BlockingProfilePlatform {
 async fn stress_1_burst_dbus_commands_no_deadlock_and_consistent_final_state() {
     let root = tempfile::tempdir().unwrap();
     let (backend, _, _) = build_default_backend(root.path(), true);
-    let conn = zbus::Connection::session().await.unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
     let bus_name = next_bus_name("burst");
     let runtime = DaemonRuntime::start_on_connection(
         conn.clone(),
@@ -547,7 +551,8 @@ async fn stress_2_profile_switch_during_slow_backend_preserves_newer_profile() {
     });
     let backend = build_backend_with_platform(root.path(), slow_platform, sysfs);
 
-    let conn = zbus::Connection::session().await.unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
     let bus_name = next_bus_name("slow_profile");
     let runtime = DaemonRuntime::start_on_connection(
         conn.clone(),
@@ -795,8 +800,9 @@ async fn stress_4_dbus_owner_disconnect_evicts_override_and_restores_power_state
     let root = tempfile::tempdir().unwrap();
     // Start on battery so client requests visibly elevate effective power state.
     let (backend, _, _) = build_default_backend(root.path(), false);
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let bus_name = next_bus_name("owner_disconnect");
-    let host_conn = zbus::Connection::session().await.unwrap();
+    let host_conn = daemon.connect().await;
     let runtime = DaemonRuntime::start_on_connection(
         host_conn.clone(),
         bus_name.clone(),
@@ -815,11 +821,11 @@ async fn stress_4_dbus_owner_disconnect_evicts_override_and_restores_power_state
     );
 
     // Client A acquires an AC override; Client B acquires a Type-C override.
-    let client_a_conn = zbus::Connection::session().await.unwrap();
+    let client_a_conn = daemon.connect().await;
     let client_a_owner = client_a_conn.unique_name().unwrap().as_str().to_string();
     let proxy_a = build_proxy(&client_a_conn, bus_name.clone()).await;
 
-    let client_b_conn = zbus::Connection::session().await.unwrap();
+    let client_b_conn = daemon.connect().await;
     let client_b_owner = client_b_conn.unique_name().unwrap().as_str().to_string();
     let proxy_b = build_proxy(&client_b_conn, bus_name.clone()).await;
 
@@ -1043,7 +1049,8 @@ async fn stress_5_bounded_queues_requests_history_and_lane_backpressure() {
         release: Arc::clone(&release),
     });
     let lane_backend = build_backend_with_platform(lane_root.path(), blocking_platform, lane_sysfs);
-    let conn = zbus::Connection::session().await.unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
     let bus_name = next_bus_name("bounded_lane");
     let runtime = DaemonRuntime::start_on_connection(
         conn.clone(),

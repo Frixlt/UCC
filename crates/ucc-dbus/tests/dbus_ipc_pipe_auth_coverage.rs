@@ -1899,10 +1899,11 @@ mod dbus_and_auth_tests {
         )
         .with_clock(clock);
 
+        let daemon = PrivateDbusDaemon::spawn().await;
         let backend = Arc::new(InterfaceCoverageBackend::new());
         let tracker = Arc::new(TrackingAuthorizer::new(true));
         let bus_name = unique_bus_name("direct");
-        let server = Builder::session()
+        let server = Builder::address(daemon.address.as_str())
             .unwrap()
             .name(bus_name.as_str())
             .unwrap()
@@ -1913,7 +1914,11 @@ mod dbus_and_auth_tests {
             .await
             .unwrap();
 
-        let client = zbus::Connection::session().await.unwrap();
+        let client = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
         let proxy = UccdProxy::builder(&client)
             .destination(bus_name.clone())
             .unwrap()
@@ -1943,7 +1948,7 @@ mod dbus_and_auth_tests {
 
         // Verify TriggerLightbarNotification denied path (interface.rs 1772).
         let denied_bus = unique_bus_name("denied");
-        let denied_server = Builder::session()
+        let denied_server = Builder::address(daemon.address.as_str())
             .unwrap()
             .name(denied_bus.as_str())
             .unwrap()
@@ -1973,9 +1978,10 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn interface_execute_action_all_lanes_validation_escalation_and_panic() {
+        let daemon = PrivateDbusDaemon::spawn().await;
         let backend = Arc::new(InterfaceCoverageBackend::new());
         let bus_name = unique_bus_name("lanes");
-        let server = Builder::session()
+        let server = Builder::address(daemon.address.as_str())
             .unwrap()
             .name(bus_name.as_str())
             .unwrap()
@@ -1986,7 +1992,11 @@ mod dbus_and_auth_tests {
             .await
             .unwrap();
 
-        let client = zbus::Connection::session().await.unwrap();
+        let client = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
         let proxy = UccdProxy::builder(&client)
             .destination(bus_name)
             .unwrap()

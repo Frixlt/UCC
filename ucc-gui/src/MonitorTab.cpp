@@ -1535,13 +1535,13 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       // Rubber-band zoom drag in progress
       if ( m_zoomDragging )
       {
-        m_zoomBand->setGeometry( QRect( m_zoomOrigin, me->pos() ).normalized() );
+        m_zoomBand->setGeometry( QRect( m_zoomOrigin, me->position().toPoint() ).normalized() );
         return true;
       }
 
-      m_lastCrosshairPos = me->pos();
+      m_lastCrosshairPos = me->position();
       m_cursorInPlot = true;
-      updateCrosshair( me->pos(), m_annotationsVisible );
+      updateCrosshair( me->position(), m_annotationsVisible );
       break;
     }
     case QEvent::MouseButtonPress:
@@ -1552,7 +1552,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       if ( me->button() == Qt::LeftButton
            && ( me->modifiers() & Qt::ControlModifier ) )
       {
-        m_zoomOrigin = me->pos();
+        m_zoomOrigin = me->position().toPoint();
         if ( !m_zoomBand )
           m_zoomBand = new QRubberBand( QRubberBand::Rectangle, m_unifiedChartView->viewport() );
         m_zoomBand->setGeometry( QRect( m_zoomOrigin, QSize() ) );
@@ -1564,9 +1564,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       if ( me->button() == Qt::LeftButton && m_annotationsVisible )
       {
         // Check if the click is on a sticky mark graphics item
-        const QPointF scenePos = m_unifiedChartView->mapToScene(
-            static_cast< int >( me->pos().x() ),
-            static_cast< int >( me->pos().y() ) );
+        const QPointF scenePos = m_unifiedChartView->mapToScene( me->position().toPoint() );
         const auto items = m_unifiedChart->scene()->items( scenePos );
         
         // If a graphics item was clicked (mark bg rect), let it through
@@ -1577,7 +1575,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
         }
         
         // No mark clicked; create a new one on empty space
-        crosshairClick( me->pos() );
+        crosshairClick( me->position() );
         return true;
       }
       break;
@@ -1591,7 +1589,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       {
         m_zoomDragging = false;
         m_zoomBand->hide();
-        const QRect rect = QRect( m_zoomOrigin, me->pos() ).normalized();
+        const QRect rect = QRect( m_zoomOrigin, me->position().toPoint() ).normalized();
         if ( rect.width() > 4 && rect.height() > 4 )
           applyZoomRect( rect );
         return true;
@@ -1600,7 +1598,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       if ( me->button() == Qt::RightButton )
       {
         m_annotationsVisible = !m_annotationsVisible;
-        updateCrosshair( me->pos(), m_annotationsVisible );
+        updateCrosshair( me->position(), m_annotationsVisible );
         return true;  // suppress context menu
       }
       break;

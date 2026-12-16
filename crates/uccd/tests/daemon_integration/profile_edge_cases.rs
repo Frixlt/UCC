@@ -71,7 +71,7 @@ async fn deep_01_charging_rpc_blocked_on_read_never_writes_after_shutdown_deadli
         |p| p,
     );
 
-    let conn = zbus::Connection::session().await.unwrap();
+    let conn = session_conn().await;
     let bus_name = format!(
         "com.uniwill.uccd.Deep01.p{}.n{}",
         std::process::id(),
@@ -134,7 +134,7 @@ async fn deep_02_saturated_charging_lane_does_not_block_lighting_or_replay_timed
         |p| p,
     );
 
-    let conn = zbus::Connection::session().await.unwrap();
+    let conn = session_conn().await;
     let bus_name = format!(
         "com.uniwill.uccd.Deep02.p{}.n{}",
         std::process::id(),
@@ -242,7 +242,7 @@ async fn deep_03_stalled_cpu_freq_priming_publishes_dbus_in_degraded_mode_withou
     let (backend, _, _, _) =
         build_backend_with_sysfs_gate(root.path(), Arc::clone(&ctrl), |_| {}, |p| p);
 
-    let conn = zbus::Connection::session().await.unwrap();
+    let conn = session_conn().await;
     let bus_name = format!(
         "com.uniwill.uccd.Deep03.p{}.n{}",
         std::process::id(),

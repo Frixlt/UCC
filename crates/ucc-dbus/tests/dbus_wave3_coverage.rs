@@ -98,13 +98,13 @@ impl PrivateDbusDaemon {
     }
 
     fn signal_sync(&self, sig: &str) {
-        let _ = Command::new("/bin/kill")
+        let _ = Command::new("kill")
             .args(["-s", sig, &self.pid().to_string()])
             .status();
     }
 
     async fn signal(&self, sig: &str) {
-        let _ = tokio::process::Command::new("/bin/kill")
+        let _ = tokio::process::Command::new("kill")
             .args(["-s", sig, &self.pid().to_string()])
             .status()
             .await;

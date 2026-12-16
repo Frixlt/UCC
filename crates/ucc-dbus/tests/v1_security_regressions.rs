@@ -2,6 +2,9 @@
 
 //! Mandatory v1.0.0 P0/P1 security and contract regression tests for `ucc-dbus`.
 
+#[cfg(unix)]
+mod common;
+
 use serde_json::json;
 #[cfg(unix)]
 use std::sync::atomic::AtomicBool;
@@ -399,9 +402,10 @@ async fn p0_p1_dbus_boundary_validation_and_mode_button_auth() {
         }
     }
 
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let service_name = format!("org.test.uccd.v1_reg_{}", std::process::id());
-    let server_conn = zbus::connection::Builder::session()
-        .unwrap()
+    let server_conn = daemon
+        .builder()
         .name(service_name.as_str())
         .unwrap()
         .build()
@@ -419,11 +423,7 @@ async fn p0_p1_dbus_boundary_validation_and_mode_button_auth() {
         .await
         .unwrap();
 
-    let client_conn = zbus::connection::Builder::session()
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let client_conn = daemon.connect().await;
     let proxy = UccdProxy::builder(&client_conn)
         .destination(service_name.as_str())
         .unwrap()
@@ -503,9 +503,10 @@ async fn p0_dbus_read_rpc_does_not_block_tokio_executor() {
         }
     }
 
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let service_name = format!("org.test.uccd.v1_nonblock_{}", std::process::id());
-    let server_conn = zbus::connection::Builder::session()
-        .unwrap()
+    let server_conn = daemon
+        .builder()
         .name(service_name.as_str())
         .unwrap()
         .build()
@@ -524,11 +525,7 @@ async fn p0_dbus_read_rpc_does_not_block_tokio_executor() {
         .await
         .unwrap();
 
-    let client_conn = zbus::connection::Builder::session()
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let client_conn = daemon.connect().await;
     let proxy = UccdProxy::builder(&client_conn)
         .destination(service_name.as_str())
         .unwrap()
@@ -822,9 +819,10 @@ async fn p1_dbus_boundary_hotkey_actions_auth_and_validation() {
     };
 
     // 1. Read denial on GetHotkeyActionsJSON must return "{}" without hitting backend
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let deny_service = format!("org.test.uccd.v1_hotkey_deny_{}", std::process::id());
-    let deny_server_conn = zbus::connection::Builder::session()
-        .unwrap()
+    let deny_server_conn = daemon
+        .builder()
         .name(deny_service.as_str())
         .unwrap()
         .build()
@@ -840,11 +838,7 @@ async fn p1_dbus_boundary_hotkey_actions_auth_and_validation() {
     .await
     .unwrap();
 
-    let client_conn = zbus::connection::Builder::session()
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let client_conn = daemon.connect().await;
     let deny_proxy = UccdProxy::builder(&client_conn)
         .destination(deny_service.as_str())
         .unwrap()
@@ -869,8 +863,8 @@ async fn p1_dbus_boundary_hotkey_actions_auth_and_validation() {
 
     // 2. Authorized service: invalid & oversized (>64 bytes) key/action rejected BEFORE Polkit
     let allow_service = format!("org.test.uccd.v1_hotkey_allow_{}", std::process::id());
-    let allow_server_conn = zbus::connection::Builder::session()
-        .unwrap()
+    let allow_server_conn = daemon
+        .builder()
         .name(allow_service.as_str())
         .unwrap()
         .build()

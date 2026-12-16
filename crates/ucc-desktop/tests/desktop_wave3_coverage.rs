@@ -330,19 +330,36 @@ fn tray_startup_times_out_connecting_to_stalled_session_bus() {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
 
+    struct AcceptThreadGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for AcceptThreadGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     // Accept the socket connection and hold it open without speaking D-Bus SASL so the
     // tray's session D-Bus startup connect hits the timeout branch (lines 1345-1346).
-    let accept_thread = std::thread::spawn(move || {
-        let mut held = Vec::new();
-        listener.set_nonblocking(true).ok();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !stop_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            if let Ok((stream, _)) = listener.accept() {
-                held.push(stream);
+    let accept_guard = AcceptThreadGuard {
+        stop,
+        handle: Some(std::thread::spawn(move || {
+            let mut held = Vec::new();
+            listener.set_nonblocking(true).ok();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !stop_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                if let Ok((stream, _)) = listener.accept() {
+                    held.push(stream);
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    });
+        })),
+    };
 
     let bus_addr = format!("unix:path={}", sock_path.display());
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ucc-desktop-tray"))
@@ -392,8 +409,7 @@ fn tray_startup_times_out_connecting_to_stalled_session_bus() {
         stderr: err_reader.join().unwrap_or_default(),
     };
 
-    stop.store(true, Ordering::SeqCst);
-    let _ = accept_thread.join();
+    drop(accept_guard);
 
     assert_eq!(
         output.status.code(),

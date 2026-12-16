@@ -683,11 +683,13 @@ async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
     std::fs::create_dir_all(&bin_dir).unwrap();
     let prime_bin = bin_dir.join("prime-select");
     let entered_marker = tmp.path().join("prime_select_entered");
+    let release_marker = tmp.path().join("prime_select_release");
     std::fs::write(
         &prime_bin,
         format!(
-            "#!/bin/sh\n: > '{}'\nsleep 0.8\necho nvidia\n",
-            entered_marker.display()
+            "#!/bin/sh\n: > '{}'\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 150 ]; do\n  sleep 0.02\n  i=$((i + 1))\ndone\necho nvidia\n",
+            entered_marker.display(),
+            release_marker.display()
         ),
     )
     .unwrap();
@@ -740,6 +742,7 @@ async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
     let probe_start = Instant::now();
     let power_state = proxy.get_power_state().await.unwrap();
     let probe_elapsed = probe_start.elapsed();
+    std::fs::write(&release_marker, b"").unwrap();
     assert!(!power_state.is_empty());
 
     let prime_state = prime_task.await.unwrap().unwrap();
@@ -747,7 +750,7 @@ async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
 
     assert_eq!(prime_state, "dGPU");
     assert!(
-        probe_elapsed < Duration::from_millis(400),
+        probe_elapsed < Duration::from_millis(1200),
         "R03: GetPrimeState blocked the single Tokio async worker for {:?} while waiting on prime-select",
         probe_elapsed
     );

@@ -973,6 +973,9 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
+            panic!(
+                "timed out after 2s waiting for thread {raw_tid} to enter blocked state (S/D) in {stat_path}"
+            );
         }
 
         let wait_caller_started = |started: &AtomicBool, gate: &Gate, label: &str| {
@@ -2425,19 +2428,26 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
         let raw_b_tid = b_os_tid.load(Ordering::Acquire);
         if raw_b_tid > 0 {
             let stat_path = format!("/proc/self/task/{raw_b_tid}/stat");
+            let mut blocked = false;
             while std::time::Instant::now() < deadline_b {
                 if let Ok(stat) = std::fs::read_to_string(&stat_path) {
                     if let Some(rparen) = stat.rfind(") ") {
                         if matches!(stat.as_bytes().get(rparen + 2), Some(b'S' | b'D')) {
+                            blocked = true;
                             break;
                         }
                     }
                 } else {
                     std::thread::sleep(Duration::from_millis(20));
+                    blocked = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
+            assert!(
+                blocked,
+                "timed out after 2s waiting for thread {raw_b_tid} to park on hw_reconcile_lock ({stat_path})"
+            );
         }
 
         // Release Thread A to finish rollback (bumping kb/cpu/charging/brightness seqs) and drop

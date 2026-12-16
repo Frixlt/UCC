@@ -175,12 +175,59 @@ pub(crate) fn unique_bus_name(base: &str) -> &'static str {
     Box::leak(format!("{base}.p{}.n{seq}", std::process::id()).into_boxed_str())
 }
 
+struct SharedPrivateBus {
+    _child: std::process::Child,
+    _stdin: std::process::ChildStdin,
+    address: String,
+}
+
+fn shared_private_bus_address() -> &'static str {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    static BUS: std::sync::OnceLock<SharedPrivateBus> = std::sync::OnceLock::new();
+    BUS.get_or_init(|| {
+        let script = r#"dbus-daemon --session --nofork --nopidfile --print-address=1 </dev/null &
+pid=$!
+trap 'kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null' EXIT TERM INT
+cat >/dev/null"#;
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sh and dbus-daemon must be installed to run daemon_integration tests");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let res = reader.read_line(&mut line).map(|_| line);
+            let _ = tx.send(res);
+        });
+        let line = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out reading private dbus-daemon address")
+            .expect("failed reading private dbus-daemon address");
+        let address = line.trim().to_string();
+        assert!(!address.is_empty(), "empty private dbus-daemon address");
+        SharedPrivateBus {
+            _child: child,
+            _stdin: stdin,
+            address,
+        }
+    })
+    .address
+    .as_str()
+}
+
 pub(crate) async fn session_conn() -> zbus::Connection {
-    zbus::connection::Builder::session()
-        .unwrap()
+    zbus::connection::Builder::address(shared_private_bus_address())
+        .expect("private dbus address")
         .build()
         .await
-        .unwrap()
+        .expect("connect to private dbus-daemon")
 }
 
 static TEST_TRACING_INIT: std::sync::Once = std::sync::Once::new();

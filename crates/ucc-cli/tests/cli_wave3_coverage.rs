@@ -905,11 +905,14 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
         tokio::time::timeout(Duration::from_secs(3), entered)
             .await
             .expect("SetActiveProfile should be called");
-        let pid = child.0.id().to_string();
-        let _ = tokio::process::Command::new("/bin/kill")
-            .args(["-s", "TERM", &pid])
-            .status()
-            .await;
+        let pid = libc::pid_t::try_from(child.0.id()).expect("child pid fits pid_t");
+        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+        assert_eq!(
+            rc,
+            0,
+            "failed to send SIGTERM to pid {pid}: {}",
+            std::io::Error::last_os_error()
+        );
 
         // Remove delay for the restore call so exit is immediate.
         *state.set_profile_delay_ms.lock().unwrap() = 0;
@@ -966,15 +969,13 @@ async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
     }
     assert!(ready_file.exists(), "wrapped child did not become ready");
 
-    let pid = child.0.id().to_string();
-    let status = tokio::process::Command::new("/bin/kill")
-        .args(["-s", "TERM", &pid])
-        .status()
-        .await
-        .expect("invoke /bin/kill");
-    assert!(
-        status.success(),
-        "failed to send SIGTERM to pid {pid}: {status}"
+    let pid = libc::pid_t::try_from(child.0.id()).expect("child pid fits pid_t");
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    assert_eq!(
+        rc,
+        0,
+        "failed to send SIGTERM to pid {pid}: {}",
+        std::io::Error::last_os_error()
     );
 
     let output = wait_child_output_async(&mut child.0, Duration::from_secs(10))
