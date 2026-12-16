@@ -4601,21 +4601,22 @@ impl LiveUccdBackend {
                     {
                         self.emit_profile_changed(&committed);
                     }
-                    if self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
-                        && self.detect_physical_power_source() == committed_phys_src
                     {
                         let policy_guard = self.read_rw(&self.power_policy);
+                        let mut last = self.lock_mutex(&self.last_policy_json);
                         if policy_guard.revision() == dec_revision
                             && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+                            && self.detect_physical_power_source() == committed_phys_src
                         {
                             let policy_json = policy_guard
                                 .evaluate(committed_phys_src, wc_connected)
                                 .status
                                 .to_string();
-                            let mut last = self.lock_mutex(&self.last_policy_json);
                             let had_prev = last.is_some();
                             if last.as_deref() != Some(policy_json.as_str()) {
                                 *last = Some(policy_json.clone());
+                                drop(last);
+                                drop(policy_guard);
                                 if had_prev {
                                     self.emit_signal(DbusSignalEvent::PowerPolicyChanged {
                                         json: policy_json,

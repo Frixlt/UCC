@@ -2568,7 +2568,6 @@ impl LiveUccdBackend {
         if self.is_tx_journal_blocked() {
             return false;
         }
-        let effective_mode = self.current_decision().effective;
         if !self.is_vendor_unsupported()
             && !self.write_aborted_by_shutdown()
             && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -2590,8 +2589,11 @@ impl LiveUccdBackend {
                         && !self.is_tx_journal_blocked()
                         && self.power_devices.revision() == committed_pd_rev
                     {
+                        let effective_mode = self.current_decision().effective;
                         self.power_devices.apply(effective_mode.mode_name());
-                        if self.power_devices.revision() == committed_pd_rev {
+                        if self.power_devices.revision() == committed_pd_rev
+                            && self.current_decision().effective == effective_mode
+                        {
                             self.apply_wakeup_policy_from_settings(&val);
                             let mut last_rev = self.lock_mutex(&self.last_power_device_revision);
                             if self.power_devices.revision() == committed_pd_rev {

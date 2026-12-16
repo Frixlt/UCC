@@ -5066,17 +5066,33 @@ impl LiveUccdBackend {
         }
 
         if !defer_temp_transition_side_effects && (force_apply || effective_changed) {
-            *self.lock_mutex(&self.last_effective_mode) = Some(effective_mode);
+            let policy_guard = self.read_rw(&self.power_policy);
+            let mut guard = self.lock_mutex(&self.last_effective_mode);
+            if policy_guard.revision() != policy_state_dec.revision
+                || self.detect_physical_power_source() != phys_src
+                || self.water_cooler_connected.load(Ordering::SeqCst) != wc_connected
+            {
+                return applied_profile_now;
+            }
+            *guard = Some(effective_mode);
         }
 
         if state_changed_for_side_effects {
+            let policy_guard = self.read_rw(&self.power_policy);
             let mut guard = self.lock_mutex(&self.last_power_state);
+            if policy_guard.revision() != policy_state_dec.revision
+                || self.detect_physical_power_source() != phys_src
+                || self.water_cooler_connected.load(Ordering::SeqCst) != wc_connected
+            {
+                return applied_profile_now;
+            }
             let still_changed = guard.as_deref() != Some(state_str);
             let was_some = guard.is_some();
             if still_changed {
                 *guard = Some(state_str.to_string());
             }
             drop(guard);
+            drop(policy_guard);
             if still_changed && was_some {
                 self.emit_signal(DbusSignalEvent::PowerStateChanged {
                     state: state_str.to_string(),
@@ -5121,6 +5137,7 @@ impl LiveUccdBackend {
                         }
                         if self.power_devices.revision() != pd_rev || !snapshot_still_current_now()
                         {
+                            mark_pd_dirty_if_unchanged();
                             return;
                         }
                         self.power_devices.apply(side_effect_mode.mode_name());
@@ -5212,18 +5229,17 @@ impl LiveUccdBackend {
         }
 
         if let Some(policy_json) = policy_json_to_commit {
-            if self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+            let policy_guard = self.read_rw(&self.power_policy);
+            let mut last = self.lock_mutex(&self.last_policy_json);
+            if policy_guard.revision() == policy_state_dec.revision
+                && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
                 && self.detect_physical_power_source() == phys_src
             {
-                let policy_guard = self.read_rw(&self.power_policy);
-                if policy_guard.revision() == policy_state_dec.revision
-                    && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
-                {
-                    *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
-                    drop(policy_guard);
-                    if prev_policy_was_some {
-                        self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
-                    }
+                *last = Some(policy_json.clone());
+                drop(last);
+                drop(policy_guard);
+                if prev_policy_was_some {
+                    self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
                 }
             }
         }
