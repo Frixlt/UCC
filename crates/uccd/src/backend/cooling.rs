@@ -3734,4 +3734,121 @@ mod ble_pending_queue_tests {
         assert_eq!(q.pop_next(true, false), Some(led_new));
         assert_eq!(q.pop_next(true, false), None);
     }
+
+    #[test]
+    fn parse_custom_fan_profile_only_validates_manual_pump_v12_speed_and_stringified_json() {
+        let base_tables = serde_json::json!({
+            "name": "CustomWC",
+            "tableCPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 80}],
+            "tableGPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 80}],
+            "tableWaterCoolerFan": [{"temp": 30, "speed": 30}, {"temp": 60, "speed": 80}],
+            "tablePump": [{"temp": 30, "speed": 1}, {"temp": 60, "speed": 3}]
+        });
+
+        for valid_voltage in [
+            serde_json::json!(-1),
+            serde_json::json!(0),
+            serde_json::json!(2),
+            serde_json::json!(3),
+            serde_json::json!(4),
+            serde_json::Value::Null,
+        ] {
+            let mut obj = base_tables.clone();
+            obj.as_object_mut()
+                .unwrap()
+                .insert("manualPumpVoltage".to_string(), valid_voltage.clone());
+            assert!(
+                parse_custom_fan_profile_only("custom-wc", "CustomWC", &obj).is_some(),
+                "expected valid manualPumpVoltage {valid_voltage} to be accepted"
+            );
+        }
+
+        for valid_speed in [
+            serde_json::json!(-1),
+            serde_json::json!(0),
+            serde_json::json!(50),
+            serde_json::json!(100),
+            serde_json::Value::Null,
+        ] {
+            let mut obj = base_tables.clone();
+            obj.as_object_mut()
+                .unwrap()
+                .insert("manualFanSpeed".to_string(), valid_speed.clone());
+            assert!(
+                parse_custom_fan_profile_only("custom-wc", "CustomWC", &obj).is_some(),
+                "expected valid manualFanSpeed {valid_speed} to be accepted"
+            );
+        }
+
+        let mut stringified_obj = base_tables.clone();
+        stringified_obj
+            .as_object_mut()
+            .unwrap()
+            .insert("manualPumpVoltage".to_string(), serde_json::json!(2));
+        stringified_obj
+            .as_object_mut()
+            .unwrap()
+            .insert("manualFanSpeed".to_string(), serde_json::json!(65));
+        let stringified = Value::String(stringified_obj.to_string());
+        assert!(
+            parse_custom_fan_profile_only("custom-wc", "CustomWC", &stringified).is_some(),
+            "expected valid stringified JSON custom fan profile to be accepted"
+        );
+
+        // Forbidden V12 (1), out-of-range voltages, and non-integer types must be rejected.
+        for bad_voltage in [
+            serde_json::json!(1),
+            serde_json::json!(-2),
+            serde_json::json!(5),
+            serde_json::json!("2"),
+            serde_json::json!(2.5),
+            serde_json::json!(true),
+        ] {
+            let mut obj = base_tables.clone();
+            obj.as_object_mut()
+                .unwrap()
+                .insert("manualPumpVoltage".to_string(), bad_voltage.clone());
+            assert!(
+                parse_custom_fan_profile_only("custom-wc", "CustomWC", &obj).is_none(),
+                "expected invalid manualPumpVoltage {bad_voltage} to be rejected"
+            );
+            let as_str = Value::String(obj.to_string());
+            assert!(
+                parse_custom_fan_profile_only("custom-wc", "CustomWC", &as_str).is_none(),
+                "expected invalid stringified manualPumpVoltage {bad_voltage} to be rejected"
+            );
+        }
+
+        // Out-of-range or non-integer manualFanSpeed must be rejected.
+        for bad_speed in [
+            serde_json::json!(-2),
+            serde_json::json!(101),
+            serde_json::json!("50"),
+            serde_json::json!(50.5),
+            serde_json::json!(false),
+        ] {
+            let mut obj = base_tables.clone();
+            obj.as_object_mut()
+                .unwrap()
+                .insert("manualFanSpeed".to_string(), bad_speed.clone());
+            assert!(
+                parse_custom_fan_profile_only("custom-wc", "CustomWC", &obj).is_none(),
+                "expected invalid manualFanSpeed {bad_speed} to be rejected"
+            );
+        }
+
+        // Malformed JSON strings and non-object JSON strings must be rejected.
+        assert!(parse_custom_fan_profile_only(
+            "custom-wc",
+            "CustomWC",
+            &Value::String("{not-json".to_string())
+        )
+        .is_none());
+        assert!(parse_custom_fan_profile_only(
+            "custom-wc",
+            "CustomWC",
+            &Value::String("[]".to_string())
+        )
+        .is_none());
+    }
 }

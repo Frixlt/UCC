@@ -28,29 +28,13 @@ namespace ucc
 
 namespace
 {
-QStringList extractProfileNames( const QJsonArray &arr )
-{
-  QStringList names;
-  names.reserve( arr.size() );
-  for ( const auto &val : arr )
-  {
-    if ( !val.isObject() ) continue;
-    const QString name = val.toObject().value( QStringLiteral( "name" ) ).toString();
-    if ( !name.isEmpty() )
-      names.append( name );
-  }
-  return names;
-}
-
-bool parseNamedJsonArray( const QByteArray &raw, QJsonArray &outData, QStringList *outNames = nullptr )
+bool parseNamedJsonArray( const QByteArray &raw, QJsonArray &outData )
 {
   QJsonParseError parseErr;
   const QJsonDocument doc = QJsonDocument::fromJson( raw, &parseErr );
   if ( parseErr.error != QJsonParseError::NoError || !doc.isArray() )
     return false;
   outData = doc.array();
-  if ( outNames )
-    *outNames = extractProfileNames( outData );
   return true;
 }
 

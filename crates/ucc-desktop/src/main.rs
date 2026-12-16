@@ -72,6 +72,7 @@ fn install_shutdown_watch() -> (
     shared_install_shutdown_watch("ucc-desktop")
 }
 
+#[derive(Debug)]
 enum RpcError {
     Timeout,
     Dbus(zbus::Error),
@@ -173,6 +174,7 @@ async fn resolve_bus_name_owner(
     dest: zbus::names::BusName<'_>,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> Option<BusNameOwnerLookup> {
+    let dest_name = dest.to_string();
     let dbus_proxy = match run_rpc_raw_with_timeout_or_shutdown(
         shutdown_rx,
         rpc_timeout_duration(),
@@ -184,7 +186,14 @@ async fn resolve_bus_name_owner(
     {
         None => return None,
         Some(Ok(p)) => p,
-        Some(Err(_)) => return Some(BusNameOwnerLookup::Error),
+        Some(Err(err)) => {
+            tracing::debug!(
+                error = ?err,
+                dest = %dest_name,
+                "Failed to build D-Bus proxy for GetNameOwner"
+            );
+            return Some(BusNameOwnerLookup::Error);
+        }
     };
     if *shutdown_rx.borrow() {
         return None;
@@ -197,7 +206,18 @@ async fn resolve_bus_name_owner(
             match res {
                 Ok(Ok(owner)) => Some(BusNameOwnerLookup::Owned(owner.as_str().to_string())),
                 Ok(Err(zbus::fdo::Error::NameHasNoOwner(_))) => Some(BusNameOwnerLookup::NoOwner),
-                Ok(Err(_)) | Err(_) => Some(BusNameOwnerLookup::Error),
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        error = ?err,
+                        dest = %dest_name,
+                        "GetNameOwner RPC failed"
+                    );
+                    Some(BusNameOwnerLookup::Error)
+                }
+                Err(_) => {
+                    tracing::debug!(dest = %dest_name, "GetNameOwner RPC timed out");
+                    Some(BusNameOwnerLookup::Error)
+                }
             }
         }
     }

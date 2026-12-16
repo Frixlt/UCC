@@ -1082,7 +1082,7 @@ async fn resolve_bus_name_owner(
     conn: &Connection,
     dest: zbus::names::BusName<'_>,
     shutdown_rx: &watch::Receiver<bool>,
-) -> Option<Result<String, ()>> {
+) -> Option<Result<String, RpcCallError<zbus::Error>>> {
     let dbus_proxy = match run_rpc_or_shutdown(
         shutdown_rx,
         zbus::fdo::DBusProxy::builder(conn)
@@ -1093,12 +1093,13 @@ async fn resolve_bus_name_owner(
     {
         None => return None,
         Some(Ok(p)) => p,
-        Some(Err(_)) => return Some(Err(())),
+        Some(Err(err)) => return Some(Err(err)),
     };
     match run_rpc_or_shutdown(shutdown_rx, dbus_proxy.get_name_owner(dest)).await {
         None => None,
         Some(Ok(owner)) => Some(Ok(owner.as_str().to_string())),
-        Some(Err(_)) => Some(Err(())),
+        Some(Err(RpcCallError::Call(err))) => Some(Err(RpcCallError::Call(zbus::Error::from(err)))),
+        Some(Err(RpcCallError::Timeout)) => Some(Err(RpcCallError::Timeout)),
     }
 }
 
@@ -1628,6 +1629,7 @@ async fn main() {
                         }
                     }
                     Some(Err(err)) => {
+                        debug!(error = ?err, "Failed to build login1 D-Bus proxy");
                         if !err.is_access_denied() {
                             drop_conn = true;
                         }
@@ -1764,6 +1766,7 @@ async fn main() {
                         }
                     }
                     Some(Err(err)) => {
+                        debug!(error = ?err, "Failed to build UPower D-Bus proxy");
                         if !err.is_access_denied() {
                             drop_conn = true;
                         }

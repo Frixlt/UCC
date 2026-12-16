@@ -1341,7 +1341,7 @@ fn write_atomic_with_gate_inner(
             }
             #[cfg(not(unix))]
             {
-                create_dir_all_no_reparse(parent, if is_root_euid() { 0o755 } else { 0o700 })?;
+                create_dir_all_no_reparse(parent, 0o700)?;
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {

@@ -83,55 +83,12 @@ fn verify_non_unix_parent_dir(path: &Path, create_dir: bool) -> Result<Option<Pa
     verify_windows_ancestors_no_reparse(dir)
         .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
     if create_dir {
-        #[cfg(windows)]
-        create_windows_dir_all_no_reparse(dir).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::PermissionDenied {
+        ucc_config::create_dir_all_no_reparse(dir, 0o700).map_err(|err| match err {
+            ucc_config::ConfigError::PermissionDenied(_) => {
                 "Unsafe sleep snapshot directory".to_string()
-            } else {
-                "Cannot create sleep snapshot directory".to_string()
             }
+            _ => "Cannot create sleep snapshot directory".to_string(),
         })?;
-        #[cfg(not(windows))]
-        {
-            use std::path::Component;
-            let mut cur = PathBuf::new();
-            for comp in dir.components() {
-                match comp {
-                    Component::Prefix(_) | Component::RootDir => cur.push(comp),
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        return Err("Unsafe sleep snapshot directory".to_string());
-                    }
-                    Component::Normal(_) => {
-                        cur.push(comp);
-                        match fs::symlink_metadata(&cur) {
-                            Ok(meta) => {
-                                if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                                    return Err("Unsafe sleep snapshot directory".to_string());
-                                }
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                match fs::create_dir(&cur) {
-                                    Ok(()) => {}
-                                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                                    Err(_) => {
-                                        return Err(
-                                            "Cannot create sleep snapshot directory".to_string()
-                                        );
-                                    }
-                                }
-                                let meta = fs::symlink_metadata(&cur)
-                                    .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
-                                if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                                    return Err("Unsafe sleep snapshot directory".to_string());
-                                }
-                            }
-                            Err(_) => return Err("Unsafe sleep snapshot directory".to_string()),
-                        }
-                    }
-                }
-            }
-        }
     }
     let meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
