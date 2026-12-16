@@ -37,8 +37,6 @@
 #include <QGridLayout>
 #include <QLabel>
 #include <QFrame>
-#include <QPalette>
-#include <QColor>
 #include "CommonTypes.hpp"
 #include "AsyncRead.hpp"
 #include "DriverHealth.hpp"

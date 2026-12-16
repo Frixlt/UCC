@@ -232,14 +232,6 @@ impl std::fmt::Debug for PowerEventDispatcher {
     }
 }
 
-fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("non-string panic payload")
-}
-
 impl PowerEventDispatcher {
     fn new(backend: Arc<LiveUccdBackend>) -> Self {
         let queue = Arc::new((
@@ -353,7 +345,7 @@ impl PowerEventDispatcher {
                     if let Err(payload) = res {
                         tracing::error!(
                             "Windows SCM power event worker caught panic: {}",
-                            panic_payload_message(payload.as_ref())
+                            ucc_dbus::panic_payload_str(payload.as_ref())
                         );
                     }
                 }
@@ -953,7 +945,7 @@ fn spawn_periodic_worker(backend: Arc<LiveUccdBackend>) -> PeriodicWorkerStopGua
                 if let Err(payload) = res {
                     tracing::error!(
                         "Windows periodic worker caught panic: {}",
-                        panic_payload_message(payload.as_ref())
+                        ucc_dbus::panic_payload_str(payload.as_ref())
                     );
                 }
             }
@@ -1340,7 +1332,7 @@ mod win32_scm {
         .unwrap_or_else(|payload| {
             tracing::error!(
                 "Windows SCM service control handler panicked: {}",
-                super::panic_payload_message(payload.as_ref())
+                super::ucc_dbus::panic_payload_str(payload.as_ref())
             );
             ERROR_CALL_NOT_IMPLEMENTED
         })
@@ -1422,7 +1414,7 @@ mod win32_scm {
                     Err(payload) => {
                         tracing::error!(
                             "Windows SCM service runner panicked: {}",
-                            super::panic_payload_message(payload.as_ref())
+                            super::ucc_dbus::panic_payload_str(payload.as_ref())
                         );
                         1
                     }
@@ -1446,7 +1438,7 @@ mod win32_scm {
         })) {
             tracing::error!(
                 "Windows SCM service_main panicked: {}",
-                super::panic_payload_message(payload.as_ref())
+                super::ucc_dbus::panic_payload_str(payload.as_ref())
             );
         }
     }

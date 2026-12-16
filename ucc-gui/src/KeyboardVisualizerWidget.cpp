@@ -430,7 +430,6 @@ void KeyboardVisualizerWidget::selectButton(QPushButton *button, bool toggle)
   }
   if (zoneId >= 0 && zoneId < static_cast<int>(m_keys.size()))
     updateKeyAppearance(button, m_keys[zoneId].color, m_keys[zoneId].brightness);
-  emit keySelected(zoneId);
 }
 
 void KeyboardVisualizerWidget::showSelectionColorDialog()

@@ -43,6 +43,7 @@ fn r11_notification_parser_does_not_filter_prefix_colliding_bus_name() {
 #[test]
 fn r12_lid_handler_and_detector_handle_dsi_consistently_without_fake_edp1() {
     let mut handler = LidDisplayHandler::new(RefreshBackend::Hyprland);
+    handler.device_settings_changed(r#"{"lid":{"ac":"screen_off"}}"#);
     let monitors = vec!["DSI-1".to_string(), "HDMI-A-1".to_string()];
 
     // Initial seed produces no commands.
@@ -387,6 +388,7 @@ fn lid_handler_connector_matching_and_dpms_command_ordering() {
 
     // Hyprland backend: only internal connectors matched, preserving input slice ordering.
     let mut hypr = LidDisplayHandler::new(RefreshBackend::Hyprland);
+    hypr.device_settings_changed(r#"{"lid":{"ac":"screen_off"}}"#);
     assert!(!hypr.is_lid_closed());
     assert!(hypr.on_lid_state_changed(false, &monitors).is_empty());
 
@@ -465,6 +467,7 @@ fn lid_handler_connector_matching_and_dpms_command_ordering() {
 
     // KDE backend: kscreen-doctor disable/enable in matching connector order.
     let mut kde = LidDisplayHandler::new(RefreshBackend::Kde);
+    kde.device_settings_changed(r#"{"lid":{"ac":"screen_off"}}"#);
     assert!(kde.on_lid_state_changed(false, &monitors).is_empty());
     assert_eq!(
         kde.on_lid_state_changed(true, &monitors),

@@ -552,14 +552,9 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
         .args(["-s", "INT", &child.0.id().to_string()])
         .status()
         .await;
-    let status = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::task::spawn_blocking(move || child.0.wait()),
-    )
-    .await
-    .expect("wait child timed out")
-    .unwrap()
-    .unwrap();
+    let status = wait_child_status_async(&mut child.0, Duration::from_secs(10))
+        .await
+        .unwrap();
     assert_eq!(status.code(), Some(130));
     let calls = state.set_profile_calls.lock().unwrap().clone();
     assert_eq!(
@@ -594,14 +589,9 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
         .args(["-s", "HUP", &child.0.id().to_string()])
         .status()
         .await;
-    let status = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::task::spawn_blocking(move || child.0.wait()),
-    )
-    .await
-    .expect("wait child timed out")
-    .unwrap()
-    .unwrap();
+    let status = wait_child_status_async(&mut child.0, Duration::from_secs(10))
+        .await
+        .unwrap();
     assert_eq!(status.code(), Some(129));
     let calls = state.set_profile_calls.lock().unwrap().clone();
     assert_eq!(
@@ -646,14 +636,9 @@ async fn lifecycle_run_pre_spawn_and_post_spawn_sigint_and_sighup() {
             status.success(),
             "failed to send SIG{sig} to child: {status}"
         );
-        let status = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::task::spawn_blocking(move || child.0.wait()),
-        )
-        .await
-        .expect("wait child timed out")
-        .unwrap()
-        .unwrap();
+        let status = wait_child_status_async(&mut child.0, Duration::from_secs(10))
+            .await
+            .unwrap();
         assert_eq!(
             status.code(),
             Some(expected_code),
@@ -673,4 +658,25 @@ async fn r4_r7_02_bare_cli_and_json_missing_subcommand_exit_cleanly() {
         code_json, 1,
         "ucc-cli --json with no subcommand should exit with code 1"
     );
+}
+
+async fn wait_child_status_async(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child wait timed out",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }

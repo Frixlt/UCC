@@ -883,7 +883,7 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
         let entered = state.set_profile_entered.notified();
         tokio::pin!(entered);
         entered.as_mut().enable();
-        let child = ChildGuard(
+        let mut child = ChildGuard(
             cli_command_on_bus(&bus.address, &svc)
                 .args([
                     "run",
@@ -912,14 +912,9 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
         // Remove delay for the restore call so exit is immediate.
         *state.set_profile_delay_ms.lock().unwrap() = 0;
 
-        let output = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::task::spawn_blocking(move || child.wait_with_output()),
-        )
-        .await
-        .expect("wait ucc-cli timed out")
-        .unwrap()
-        .expect("wait ucc-cli");
+        let output = wait_child_output_async(&mut child.0, Duration::from_secs(10))
+            .await
+            .expect("wait ucc-cli");
         assert_eq!(output.status.code(), Some(143));
 
         let calls = state.set_profile_calls.lock().unwrap().clone();
@@ -952,7 +947,7 @@ async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
         "trap '' TERM; touch '{}'; exec sleep 30",
         ready_file.display()
     );
-    let child = ChildGuard(
+    let mut child = ChildGuard(
         cli_command_on_bus(&bus.address, &svc)
             .args(["run", "--", "sh", "-c", &script])
             .stdout(Stdio::piped())
@@ -980,13 +975,55 @@ async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
         "failed to send SIGTERM to pid {pid}: {status}"
     );
 
-    let output = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::task::spawn_blocking(move || child.wait_with_output()),
-    )
-    .await
-    .expect("wait ucc-cli timed out")
-    .unwrap()
-    .expect("wait ucc-cli");
+    let output = wait_child_output_async(&mut child.0, Duration::from_secs(10))
+        .await
+        .expect("wait ucc-cli");
     assert_eq!(output.status.code(), Some(143));
+}
+
+async fn wait_child_output_async(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = tokio::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child output wait timed out",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }

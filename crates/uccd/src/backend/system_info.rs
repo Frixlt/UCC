@@ -659,7 +659,7 @@ impl LiveUccdBackend {
             {
                 Ok(mut child) => {
                     const MAX_MODINFO_STDOUT_BYTES: u64 = 64 * 1024;
-                    const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+                    use crate::backend::READER_DRAIN_TIMEOUT;
                     let reader = child.stdout.take().and_then(|stdout| {
                         let (tx, rx) = std::sync::mpsc::channel();
                         std::thread::Builder::new()

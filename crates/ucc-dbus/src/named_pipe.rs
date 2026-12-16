@@ -3357,6 +3357,13 @@ mod win32 {
                     return Err(NamedPipeError::InvalidFrame(err.to_string()));
                 }
             };
+            if resp.id == 0 && !resp.ok {
+                self.handle = None;
+                let reason = resp
+                    .error
+                    .unwrap_or_else(|| "server rejected IPC request before decode".to_string());
+                return Err(NamedPipeError::InvalidFrame(reason));
+            }
             if resp.id != req.id {
                 self.handle = None;
                 return Err(NamedPipeError::InvalidFrame(format!(

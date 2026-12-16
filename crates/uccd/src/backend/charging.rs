@@ -2246,7 +2246,7 @@ impl LiveUccdBackend {
         {
             return;
         }
-        match self.apply_charging_settings_for_reconcile_inner(
+        let rollback_ok = match self.apply_charging_settings_for_reconcile_inner(
             profile,
             None,
             None,
@@ -2255,10 +2255,19 @@ impl LiveUccdBackend {
             allow_sysfs,
             allow_ec_fallback,
         ) {
-            Ok(rb) => self.record_committed_charging_for_profile(profile, Some(&rb)),
-            Err(rb) => {
-                let _ = self.restore_charging_rollback(&rb, None);
+            Ok(rb) => {
+                self.record_committed_charging_for_profile(profile, Some(&rb));
+                true
             }
+            Err(rb) => self.restore_charging_rollback(&rb, None),
+        };
+        drop(_reconcile_guard);
+        if !rollback_ok {
+            tracing::warn!(
+                profile_id = %profile.id,
+                "Charging apply and rollback both failed; marking charging state degraded"
+            );
+            self.mark_charging_degraded();
         }
     }
 

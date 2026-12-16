@@ -132,7 +132,7 @@ int methodTimeoutMs( const QString &method )
     QLatin1String( "UpdateCustomProfile" )
   };
   if ( std::binary_search( kPolkitMethods.begin(), kPolkitMethods.end(), method ) )
-    return 35000;
+    return 45000;
 
   // Read-only getters/queries and other non-Polkit methods must accommodate
   // uccd's UID lookup (4 s) + Polkit (5 s) budget (aligned with ucc-cli's
@@ -223,25 +223,6 @@ QString serializeStateMapJson( const std::map< std::string, std::string > &entri
   return QString::fromUtf8( QJsonDocument( obj ).toJson( QJsonDocument::Compact ) );
 }
 
-std::optional< std::vector< std::string > > parseJsonStringArray( const std::optional< QString > &jsonStr )
-{
-  if ( !jsonStr )
-    return std::nullopt;
-
-  const QJsonDocument doc = QJsonDocument::fromJson( jsonStr->toUtf8() );
-  if ( !doc.isArray() )
-    return std::nullopt;
-
-  const QJsonArray array = doc.array();
-  std::vector< std::string > items;
-  items.reserve( static_cast< std::size_t >( array.size() ) );
-  for ( const QJsonValue &value : array )
-  {
-    if ( value.isString() )
-      items.push_back( value.toString().toStdString() );
-  }
-  return items;
-}
 } // namespace
 
 void UccdClient::setDisplayBrightnessAsync(int brightness, std::function<void(bool)> ready, QObject *context)
@@ -1183,11 +1164,6 @@ std::optional< std::string > UccdClient::getFanProfilesJSON()
 bool UccdClient::setDisplayBrightness( int brightness )
 { return callMethod<bool>("SetDisplayBrightness", brightness).value_or(false); }
 
-std::optional< int > UccdClient::getDisplayBrightness()
-{
-  return callMethod< int >( "GetDisplayBrightness" );
-}
-
 bool UccdClient::setWebcamEnabled( bool enabled )
 {
   return callMethod< bool >( "SetWebcam", enabled ).value_or( false );
@@ -1213,16 +1189,6 @@ std::optional< bool > UccdClient::getHwpDynamicBoostSupported()
 bool UccdClient::setFnLock( bool enabled )
 {
   return callVoidMethod( "SetFnLockStatus", enabled );
-}
-
-std::optional< std::vector< std::string > > UccdClient::getAvailableCpuGovernors()
-{
-  return parseJsonStringArray( callMethod< QString >( QStringLiteral( "GetAvailableGovernors" ) ) );
-}
-
-std::optional< std::vector< std::string > > UccdClient::getAvailableEPPs()
-{
-  return parseJsonStringArray( callMethod< QString >( QStringLiteral( "GetAvailableEPPs" ) ) );
 }
 
 std::optional< int > UccdClient::getCpuCoreCount()
@@ -1314,15 +1280,6 @@ std::optional< int > UccdClient::getNVIDIAPowerOffset()
 bool UccdClient::setKeyboardBacklight( const std::string &config )
 {
   return callMethod< bool, QString >( "SetKeyboardBacklightStatesJSON", QString::fromStdString( config ) ).value_or( false );
-}
-
-std::optional< std::string > UccdClient::getKeyboardBacklightInfo()
-{
-  if ( auto caps = callMethod< QString >( "GetKeyboardBacklightCapabilitiesJSON" ); caps )
-  {
-    return caps->toStdString();
-  }
-  return std::nullopt;
 }
 
 std::optional< std::string > UccdClient::getCustomKeyboardProfiles()
@@ -1496,56 +1453,9 @@ std::optional< int > UccdClient::getCpuTemperature()
   return readFanDataValue( ensureInterface(), "GetFanDataCPU", "temp" );
 }
 
-std::optional< int > UccdClient::getGpuTemperature()
-{
-  if ( auto temp = readJsonInt( ensureInterface(), "GetDGpuInfoValuesJSON", "temp", false, true ) )
-    return temp;
-
-  return readJsonInt( ensureInterface(), "GetIGpuInfoValuesJSON", "temp", false, true );
-}
-
-std::optional< int > UccdClient::getGpuFrequency()
-{
-  const auto readNonNegative = []( const QJsonObject &obj, QLatin1String key ) -> std::optional< int > {
-    const QJsonValue v = obj.value( key );
-    if ( !v.isDouble() )
-      return std::nullopt;
-    const double d = v.toDouble();
-    if ( !std::isfinite( d ) )
-      return std::nullopt;
-    const double rounded = std::round( d );
-    if ( rounded < 0.0 || rounded > static_cast< double >( std::numeric_limits< int >::max() ) )
-      return std::nullopt;
-    return static_cast< int >( rounded );
-  };
-
-  for ( const QString &method : { QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "GetIGpuInfoValuesJSON" ) } )
-  {
-    const auto obj = readJsonObject( ensureInterface(), method );
-    if ( !obj )
-      continue;
-
-    if ( auto freq = readNonNegative( *obj, QLatin1String( "coreFrequency" ) ) )
-      return freq;
-    if ( auto freq = readNonNegative( *obj, QLatin1String( "coreFreq" ) ) )
-      return freq;
-  }
-
-  return std::nullopt;
-}
-
 std::optional< double > UccdClient::getCpuPower()
 {
   return readJsonDouble( ensureInterface(), "GetCpuPowerValuesJSON", "powerDraw" );
-}
-
-std::optional< double > UccdClient::getGpuPower()
-{
-  if ( auto power = readJsonDouble( ensureInterface(), "GetDGpuInfoValuesJSON", "powerDraw" ) )
-  {
-    return power;
-  }
-  return readJsonDouble( ensureInterface(), "GetIGpuInfoValuesJSON", "powerDraw" );
 }
 
 // Extended discrete GPU metrics

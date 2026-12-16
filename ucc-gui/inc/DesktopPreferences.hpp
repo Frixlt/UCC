@@ -42,7 +42,8 @@ inline bool importDesktopPreferences(const QString &path, QString &error) {
     return false;
   }
 #else
-  if (!QFileInfo(path).isFile()) {
+  const QFileInfo info(path);
+  if (info.isSymLink() || !info.isFile()) {
     error = "Cannot read desktop preferences";
     return false;
   }

@@ -377,52 +377,47 @@ async fn dispatch_signal_event(connection: &zbus::Connection, event: &DbusSignal
             .await
         {
             let emitter = iface.signal_emitter();
-            match event {
+            let res: zbus::Result<()> = match event {
                 DbusSignalEvent::ProfileChanged {
                     profile_id,
                     keyboard_profile_id,
                     fan_profile_id,
                 } => {
-                    let _ = UccdInterface::<LiveUccdBackend>::profile_changed(
+                    UccdInterface::<LiveUccdBackend>::profile_changed(
                         emitter,
                         profile_id,
                         keyboard_profile_id,
                         fan_profile_id,
                     )
-                    .await;
+                    .await
                 }
                 DbusSignalEvent::ModeReapplyPendingChanged { pending } => {
-                    let _ = UccdInterface::<LiveUccdBackend>::mode_reapply_pending_changed(
+                    UccdInterface::<LiveUccdBackend>::mode_reapply_pending_changed(
                         emitter, *pending,
                     )
-                    .await;
+                    .await
                 }
                 DbusSignalEvent::PowerStateChanged { state } => {
-                    let _ =
-                        UccdInterface::<LiveUccdBackend>::power_state_changed(emitter, state).await;
+                    UccdInterface::<LiveUccdBackend>::power_state_changed(emitter, state).await
                 }
                 DbusSignalEvent::PowerPolicyChanged { json } => {
-                    let _ =
-                        UccdInterface::<LiveUccdBackend>::power_policy_changed(emitter, json).await;
+                    UccdInterface::<LiveUccdBackend>::power_policy_changed(emitter, json).await
                 }
                 DbusSignalEvent::PowerDeviceStatusChanged { json } => {
-                    let _ = UccdInterface::<LiveUccdBackend>::power_device_status_changed(
-                        emitter, json,
-                    )
-                    .await;
+                    UccdInterface::<LiveUccdBackend>::power_device_status_changed(emitter, json)
+                        .await
                 }
                 DbusSignalEvent::LightbarSettingsChanged { json } => {
-                    let _ =
-                        UccdInterface::<LiveUccdBackend>::lightbar_settings_changed(emitter, json)
-                            .await;
+                    UccdInterface::<LiveUccdBackend>::lightbar_settings_changed(emitter, json).await
                 }
                 DbusSignalEvent::WaterCoolerStatusChanged { status } => {
-                    let _ = UccdInterface::<LiveUccdBackend>::water_cooler_status_changed(
-                        emitter, status,
-                    )
-                    .await;
+                    UccdInterface::<LiveUccdBackend>::water_cooler_status_changed(emitter, status)
+                        .await
                 }
-                DbusSignalEvent::LockSessionsRequested => {}
+                DbusSignalEvent::LockSessionsRequested => Ok(()),
+            };
+            if let Err(err) = res {
+                tracing::debug!(error = %err, "Failed emitting primary D-Bus signal");
             }
         }
 
@@ -431,55 +426,54 @@ async fn dispatch_signal_event(connection: &zbus::Connection, event: &DbusSignal
             .await
         {
             let emitter = iface.signal_emitter();
-            match event {
+            let res: zbus::Result<()> = match event {
                 DbusSignalEvent::ProfileChanged {
                     profile_id,
                     keyboard_profile_id,
                     fan_profile_id,
                 } => {
-                    let _ = UccdLegacyInterface::<LiveUccdBackend>::profile_changed(
+                    UccdLegacyInterface::<LiveUccdBackend>::profile_changed(
                         emitter,
                         profile_id,
                         keyboard_profile_id,
                         fan_profile_id,
                     )
-                    .await;
+                    .await
                 }
                 DbusSignalEvent::ModeReapplyPendingChanged { pending } => {
-                    let _ = UccdLegacyInterface::<LiveUccdBackend>::mode_reapply_pending_changed(
+                    UccdLegacyInterface::<LiveUccdBackend>::mode_reapply_pending_changed(
                         emitter, *pending,
                     )
-                    .await;
+                    .await
                 }
                 DbusSignalEvent::PowerStateChanged { state } => {
-                    let _ =
-                        UccdLegacyInterface::<LiveUccdBackend>::power_state_changed(emitter, state)
-                            .await;
+                    UccdLegacyInterface::<LiveUccdBackend>::power_state_changed(emitter, state)
+                        .await
                 }
                 DbusSignalEvent::PowerPolicyChanged { json } => {
-                    let _ =
-                        UccdLegacyInterface::<LiveUccdBackend>::power_policy_changed(emitter, json)
-                            .await;
+                    UccdLegacyInterface::<LiveUccdBackend>::power_policy_changed(emitter, json)
+                        .await
                 }
                 DbusSignalEvent::PowerDeviceStatusChanged { json } => {
-                    let _ = UccdLegacyInterface::<LiveUccdBackend>::power_device_status_changed(
+                    UccdLegacyInterface::<LiveUccdBackend>::power_device_status_changed(
                         emitter, json,
                     )
-                    .await;
+                    .await
                 }
                 DbusSignalEvent::LightbarSettingsChanged { json } => {
-                    let _ = UccdLegacyInterface::<LiveUccdBackend>::lightbar_settings_changed(
-                        emitter, json,
-                    )
-                    .await;
+                    UccdLegacyInterface::<LiveUccdBackend>::lightbar_settings_changed(emitter, json)
+                        .await
                 }
                 DbusSignalEvent::WaterCoolerStatusChanged { status } => {
-                    let _ = UccdLegacyInterface::<LiveUccdBackend>::water_cooler_status_changed(
+                    UccdLegacyInterface::<LiveUccdBackend>::water_cooler_status_changed(
                         emitter, status,
                     )
-                    .await;
+                    .await
                 }
-                DbusSignalEvent::LockSessionsRequested => {}
+                DbusSignalEvent::LockSessionsRequested => Ok(()),
+            };
+            if let Err(err) = res {
+                tracing::debug!(error = %err, "Failed emitting legacy D-Bus signal");
             }
         }
     }
@@ -2612,6 +2606,10 @@ async fn run_logind_monitor_loop(
             _ = stop_rx.changed() => break,
             _ = tokio::time::sleep(backoff) => {}
         }
+        tracing::debug!(
+            backoff_secs = backoff.as_secs(),
+            "logind/UPower monitor session ended; retrying"
+        );
         backoff = (backoff * 2).min(Duration::from_secs(30));
     }
 }
@@ -2628,12 +2626,22 @@ async fn run_logind_monitor_session(
         .and_then(|b| b.interface("org.freedesktop.login1.Manager"))
     {
         Ok(b) => b.cache_properties(zbus::proxy::CacheProperties::No),
-        Err(_) => return false,
+        Err(err) => {
+            tracing::debug!(error = %err, "Failed configuring org.freedesktop.login1 proxy builder");
+            return false;
+        }
     };
     let login_proxy = match await_dbus_or_stop(stop_rx, login_proxy_builder.build()).await {
         DbusCallOutcome::Stopped => return true,
         DbusCallOutcome::Done(Ok(p)) => p,
-        DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => return false,
+        DbusCallOutcome::TimedOut => {
+            tracing::debug!("Timed out building org.freedesktop.login1 proxy");
+            return false;
+        }
+        DbusCallOutcome::Done(Err(err)) => {
+            tracing::debug!(error = %err, "Failed building org.freedesktop.login1 proxy");
+            return false;
+        }
     };
 
     match await_dbus_or_stop(stop_rx, login_proxy.get_property::<bool>("LidClosed")).await {
@@ -2643,7 +2651,12 @@ async fn run_logind_monitor_session(
                 return true;
             }
         }
-        DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => {}
+        DbusCallOutcome::TimedOut => {
+            tracing::debug!("Timed out reading initial login1 LidClosed property");
+        }
+        DbusCallOutcome::Done(Err(err)) => {
+            tracing::debug!(error = %err, "Failed reading initial login1 LidClosed property");
+        }
     }
 
     let mut sig_rx = Some(backend.subscribe_signals());
@@ -2653,7 +2666,14 @@ async fn run_logind_monitor_session(
         match await_dbus_or_stop(stop_rx, login_proxy.receive_signal("PrepareForSleep")).await {
             DbusCallOutcome::Stopped => return true,
             DbusCallOutcome::Done(Ok(s)) => s,
-            DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => return false,
+            DbusCallOutcome::TimedOut => {
+                tracing::debug!("Timed out subscribing to login1 PrepareForSleep");
+                return false;
+            }
+            DbusCallOutcome::Done(Err(err)) => {
+                tracing::debug!(error = %err, "Failed subscribing to login1 PrepareForSleep");
+                return false;
+            }
         };
     let Some(mut sleep_inhibitor_fd) = acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await
     else {
@@ -2677,10 +2697,24 @@ async fn run_logind_monitor_session(
             match await_dbus_or_stop(stop_rx, p.receive_signal("PropertiesChanged")).await {
                 DbusCallOutcome::Stopped => return true,
                 DbusCallOutcome::Done(Ok(s)) => Some(Box::pin(s)),
-                DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
+                DbusCallOutcome::TimedOut => {
+                    tracing::debug!("Timed out subscribing to login1 PropertiesChanged");
+                    None
+                }
+                DbusCallOutcome::Done(Err(err)) => {
+                    tracing::debug!(error = %err, "Failed subscribing to login1 PropertiesChanged");
+                    None
+                }
             }
         }
-        DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
+        DbusCallOutcome::TimedOut => {
+            tracing::debug!("Timed out creating login1 Properties proxy");
+            None
+        }
+        DbusCallOutcome::Done(Err(err)) => {
+            tracing::debug!(error = %err, "Failed creating login1 Properties proxy");
+            None
+        }
     };
 
     let mut upower_props_stream = match await_dbus_or_stop(
@@ -2699,27 +2733,59 @@ async fn run_logind_monitor_session(
             match await_dbus_or_stop(stop_rx, p.receive_signal("PropertiesChanged")).await {
                 DbusCallOutcome::Stopped => return true,
                 DbusCallOutcome::Done(Ok(s)) => Some(Box::pin(s)),
-                DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
+                DbusCallOutcome::TimedOut => {
+                    tracing::debug!("Timed out subscribing to UPower PropertiesChanged");
+                    None
+                }
+                DbusCallOutcome::Done(Err(err)) => {
+                    tracing::debug!(error = %err, "Failed subscribing to UPower PropertiesChanged");
+                    None
+                }
             }
         }
-        DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
+        DbusCallOutcome::TimedOut => {
+            tracing::debug!("Timed out creating UPower Properties proxy");
+            None
+        }
+        DbusCallOutcome::Done(Err(err)) => {
+            tracing::debug!(error = %err, "Failed creating UPower Properties proxy");
+            None
+        }
     };
 
-    let mut login_noc_stream =
-        match await_dbus_or_stop(stop_rx, zbus::fdo::DBusProxy::new(connection)).await {
+    let mut login_noc_stream = match await_dbus_or_stop(
+        stop_rx,
+        zbus::fdo::DBusProxy::new(connection),
+    )
+    .await
+    {
+        DbusCallOutcome::Stopped => return true,
+        DbusCallOutcome::Done(Ok(p)) => match await_dbus_or_stop(
+            stop_rx,
+            p.receive_name_owner_changed_with_args(&[(0, "org.freedesktop.login1")]),
+        )
+        .await
+        {
             DbusCallOutcome::Stopped => return true,
-            DbusCallOutcome::Done(Ok(p)) => match await_dbus_or_stop(
-                stop_rx,
-                p.receive_name_owner_changed_with_args(&[(0, "org.freedesktop.login1")]),
-            )
-            .await
-            {
-                DbusCallOutcome::Stopped => return true,
-                DbusCallOutcome::Done(Ok(s)) => Some(Box::pin(s)),
-                DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
-            },
-            DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
-        };
+            DbusCallOutcome::Done(Ok(s)) => Some(Box::pin(s)),
+            DbusCallOutcome::TimedOut => {
+                tracing::debug!("Timed out subscribing to login1 NameOwnerChanged");
+                None
+            }
+            DbusCallOutcome::Done(Err(err)) => {
+                tracing::debug!(error = %err, "Failed subscribing to login1 NameOwnerChanged");
+                None
+            }
+        },
+        DbusCallOutcome::TimedOut => {
+            tracing::debug!("Timed out creating DBusProxy for login1 NameOwnerChanged");
+            None
+        }
+        DbusCallOutcome::Done(Err(err)) => {
+            tracing::debug!(error = %err, "Failed creating DBusProxy for login1 NameOwnerChanged");
+            None
+        }
+    };
 
     if (login_props_stream.is_some() || upower_props_stream.is_some())
         && sync_lid_inhibitor(&login_proxy, backend, &mut inhibitor_fd, stop_rx).await
@@ -2863,7 +2929,12 @@ async fn run_logind_monitor_session(
                                     break;
                                 }
                             }
-                            DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => {}
+                            DbusCallOutcome::TimedOut => {
+                                tracing::debug!("Timed out reading login1 LidClosed after NameOwnerChanged");
+                            }
+                            DbusCallOutcome::Done(Err(err)) => {
+                                tracing::debug!(error = %err, "Failed reading login1 LidClosed after NameOwnerChanged");
+                            }
                         }
                         match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {
                             Some(fd) => sleep_inhibitor_fd = fd,

@@ -57,6 +57,8 @@ pub const ENV_PLATFORM_BACKEND: &str = "UCC_PLATFORM_BACKEND";
 pub const LINUX_KEY_F14: u16 = 184;
 
 /// Drains a bounded stdout reader thread up to `timeout`, logging panics or timeouts.
+pub(crate) const READER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
 pub(crate) fn drain_reader_thread(
     label: &str,
     reader: Option<(

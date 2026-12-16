@@ -27,7 +27,6 @@
 #include <QPointer>
 #include <QMainWindow>
 #include <QStatusBar>
-#include <QDebug>
 #include "AsyncRead.hpp"
 #include <QSignalBlocker>
 #include <QJsonDocument>
@@ -386,13 +385,6 @@ void FanControlTab::connectSignals()
            this, &FanControlTab::onFanProfileComboRenamed );
 
   // Curve editors -> signals
-  connect( m_cpuFanCurveEditor, &FanCurveEditorWidget::pointsChanged,
-           this, &FanControlTab::cpuPointsChanged );
-  connect( m_gpuFanCurveEditor, &FanCurveEditorWidget::pointsChanged,
-           this, &FanControlTab::gpuPointsChanged );
-
-  connect( m_waterCoolerFanCurveEditor, &FanCurveEditorWidget::pointsChanged,
-           this, &FanControlTab::wcFanPointsChanged );
   connect( m_pumpCurveEditor, &PumpCurveEditorWidget::pointsChanged,
            this, &FanControlTab::pumpPointsChanged );
 

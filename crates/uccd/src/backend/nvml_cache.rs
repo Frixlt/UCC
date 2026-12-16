@@ -828,7 +828,10 @@ impl LiveUccdBackend {
                                         Err(ucc_hardware::NvmlError::GpuSuspended) => {
                                             return NvmlApplyOutcome::DeferredGpuSuspended;
                                         }
-                                        Err(_) => false,
+                                        Err(err) => {
+                                            tracing::debug!(bdf, error = %err, "NVML power-limit readback failed after apply");
+                                            false
+                                        }
                                     }
                                 };
                                 if verified {
@@ -852,7 +855,9 @@ impl LiveUccdBackend {
                                         )
                                     {
                                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                                        let _ = nvml.set_power_limit_by_bdf(bdf, pmw);
+                                        if let Err(rb_err) = nvml.set_power_limit_by_bdf(bdf, pmw) {
+                                            tracing::debug!(bdf, prev_mw = pmw, error = %rb_err, "NVML power-limit rollback failed");
+                                        }
                                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
                                     }
                                 }
@@ -860,7 +865,9 @@ impl LiveUccdBackend {
                             Err(ucc_hardware::NvmlError::GpuSuspended) => {
                                 return NvmlApplyOutcome::DeferredGpuSuspended;
                             }
-                            Err(_) => {}
+                            Err(err) => {
+                                tracing::debug!(bdf, target_mw, error = %err, "NVML set_power_limit_by_bdf failed");
+                            }
                         }
                     }
                 }

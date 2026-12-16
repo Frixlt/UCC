@@ -102,8 +102,11 @@ mod unix_impl {
         }
         match handle.join() {
             Ok(bytes) => bytes,
-            Err(_) => {
-                super::write_stderr_line("Warning: systemctl pipe reader thread panicked");
+            Err(err) => {
+                let panic_msg = ucc_dbus::format_panic_payload(err);
+                super::write_stderr_line(&format!(
+                    "Warning: systemctl pipe reader thread panicked: {panic_msg}"
+                ));
                 Vec::new()
             }
         }
@@ -331,7 +334,10 @@ mod unix_impl {
                         "D-Bus state capture thread disconnected without sending result"
                             .to_string(),
                     ),
-                    Err(_) => Err("D-Bus state capture thread panicked".to_string()),
+                    Err(err) => Err(format!(
+                        "D-Bus state capture thread panicked: {}",
+                        ucc_dbus::format_panic_payload(err)
+                    )),
                 },
             }
         }

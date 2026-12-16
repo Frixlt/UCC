@@ -13,10 +13,9 @@ use ucc_config::{
 };
 
 fn run_import_check(settings_path: &Path, caps_path: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_ucc-import-check"))
-        .arg(settings_path)
-        .arg(caps_path)
-        .output()
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ucc-import-check"));
+    cmd.arg(settings_path).arg(caps_path);
+    run_output_with_timeout(&mut cmd, std::time::Duration::from_secs(15))
         .expect("failed to execute ucc-import-check")
 }
 
@@ -318,4 +317,54 @@ fn m8_6_corpus_rejects_corrupt_brightness_curves_leds_and_unsafe_devices() {
     let p_unk_pt = dir.path().join("unknown_pt_key.json");
     std::fs::write(&p_unk_pt, serde_json::to_string(&unknown_pt_key).unwrap()).unwrap();
     assert!(!run_import_check(&p_unk_pt, &caps_path).status.success());
+}
+
+fn run_output_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "subprocess timed out",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }

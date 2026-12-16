@@ -426,10 +426,9 @@ mod tests {
             report.errors
         );
 
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::task::spawn_blocking(move || child.0.wait()),
-        )
-        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while matches!(child.0.try_wait(), Ok(None)) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

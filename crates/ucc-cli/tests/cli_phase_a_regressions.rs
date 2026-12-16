@@ -725,8 +725,8 @@ fn offline_toggle_and_charging_threshold_args_exit_1_before_dbus() {
         &["charging", "set-thresholds", "80", "40"][..],
         &["charging", "set-thresholds", "50", "50"][..],
     ] {
-        let out = std::process::Command::new(exe)
-            .args(args)
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(args)
             .env(
                 "DBUS_SYSTEM_BUS_ADDRESS",
                 "unix:path=/nonexistent/ucc-test-bus",
@@ -734,8 +734,8 @@ fn offline_toggle_and_charging_threshold_args_exit_1_before_dbus() {
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",
                 "unix:path=/nonexistent/ucc-test-bus",
-            )
-            .output()
+            );
+        let out = run_output_with_timeout(&mut cmd, std::time::Duration::from_secs(15))
             .expect("spawn ucc-cli");
         assert_eq!(
             out.status.code(),
@@ -876,4 +876,54 @@ async fn end_only_charging_set_thresholds_skips_start_threshold_and_status_repor
     let parsed: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(parsed["available"], serde_json::json!(true));
     assert_eq!(parsed["endThreshold"], serde_json::json!(90));
+}
+
+fn run_output_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "subprocess timed out",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }

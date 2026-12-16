@@ -237,16 +237,6 @@ impl PlatformP0SafetyPort {
         self.panicked.load(Ordering::Acquire)
     }
 
-    fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
-        if let Some(s) = payload.downcast_ref::<&str>() {
-            s
-        } else if let Some(s) = payload.downcast_ref::<String>() {
-            s.as_str()
-        } else {
-            "non-string panic payload"
-        }
-    }
-
     fn run_guarded<F>(&self, op: &'static str, allow_unsupported: bool, f: F) -> Result<(), String>
     where
         F: FnOnce() -> Result<(), PlatformError>,
@@ -256,7 +246,7 @@ impl PlatformP0SafetyPort {
             Ok(Err(PlatformError::Unsupported(_))) if allow_unsupported => Ok(()),
             Ok(Err(err)) => Err(err.to_string()),
             Err(payload) => {
-                let msg = Self::panic_payload_message(payload.as_ref());
+                let msg = ucc_dbus::panic_payload_str(payload.as_ref());
                 tracing::error!(operation = op, panic = %msg, "platform P0 callback panicked");
                 self.panicked.store(true, Ordering::Release);
                 Err("platform P0 callback panicked".to_string())
@@ -310,7 +300,7 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             Ok(Err(PlatformError::Unsupported(_))) if !self.has_fan_control => Ok(()),
             Ok(Err(err)) => Err(err.to_string()),
             Err(payload) => {
-                let msg = Self::panic_payload_message(payload.as_ref());
+                let msg = ucc_dbus::panic_payload_str(payload.as_ref());
                 tracing::error!(
                     operation = "set_fans_auto",
                     panic = %msg,

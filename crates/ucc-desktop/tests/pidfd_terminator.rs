@@ -226,17 +226,33 @@ async fn escalates_sigterm_to_sigkill_for_child_ignoring_sigterm() {
         report.errors
     );
 
-    let status = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::task::spawn_blocking(move || guard.child.wait()),
-    )
-    .await
-    .expect("wait for killed child timed out")
-    .expect("join wait")
-    .expect("wait for killed child");
+    let status = wait_child_status_async(&mut guard.child, Duration::from_secs(10))
+        .await
+        .expect("wait for killed child");
     assert_eq!(
         status.signal(),
         Some(nix::libc::SIGKILL),
         "child ignoring SIGTERM must be terminated via SIGKILL escalation"
     );
+}
+
+async fn wait_child_status_async(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child wait timed out",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }

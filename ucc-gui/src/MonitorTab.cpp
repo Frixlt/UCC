@@ -25,7 +25,6 @@
 #include <QScrollArea>
 #include <QGridLayout>
 #include <QStackedWidget>
-#include <QToolTip>
 #include <QDir>
 #include <QSettings>
 #include <QRegularExpression>

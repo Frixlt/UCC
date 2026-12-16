@@ -17,7 +17,6 @@
 #include "DetectLayout.hpp"
 #include <QProcess>
 #include <QDebug>
-#include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>

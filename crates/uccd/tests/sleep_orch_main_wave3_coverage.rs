@@ -369,10 +369,9 @@ fn ucc_sleep_cli_preview_and_non_root_arg_validation() {
 
     for preview_val in ["1", "true"] {
         for args in [&["prepare"][..], &["resume"][..], &[][..]] {
-            let out = Command::new(bin)
-                .env("UCC_READ_ONLY_PREVIEW", preview_val)
-                .args(args)
-                .output()
+            let mut cmd = Command::new(bin);
+            cmd.env("UCC_READ_ONLY_PREVIEW", preview_val).args(args);
+            let out = common::run_output_with_timeout(cmd, Duration::from_secs(15))
                 .expect("spawn ucc-sleep in preview mode");
             assert!(!out.status.success());
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -393,12 +392,12 @@ fn ucc_sleep_cli_preview_and_non_root_arg_validation() {
         &["prepare", "extra"][..],
         &["resume", "extra"][..],
     ] {
-        let out = Command::new(bin)
-            .env_remove("UCC_READ_ONLY_PREVIEW")
+        let mut cmd = Command::new(bin);
+        cmd.env_remove("UCC_READ_ONLY_PREVIEW")
             .env("UCCD_DBUS_SESSION", "1")
             .env("UCCD_DBUS_SERVICE", "com.uniwill.uccd.Wave3Unused")
-            .args(args)
-            .output()
+            .args(args);
+        let out = common::run_output_with_timeout(cmd, Duration::from_secs(15))
             .expect("spawn ucc-sleep non-root");
         assert!(!out.status.success(), "expected failure for args {args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);

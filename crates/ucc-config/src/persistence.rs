@@ -269,6 +269,136 @@ pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
     is_reparse_point_or_symlink(meta)
 }
 
+/// Verifies that no existing ancestor component of `dir` is a symlink, Windows reparse point,
+/// non-directory, or `..` traversal component.
+pub fn verify_ancestors_no_reparse(dir: &Path) -> Result<(), ConfigError> {
+    use std::path::Component;
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ConfigError::PermissionDenied(format!(
+            "Refusing to traverse parent-directory component in {}",
+            dir.display()
+        )));
+    }
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => cur.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to traverse parent-directory component in {}",
+                    dir.display()
+                )));
+            }
+            Component::Normal(_) => {
+                cur.push(comp);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                            return Err(ConfigError::PermissionDenied(format!(
+                                "Refusing to traverse symlink/reparse-point or non-directory ancestor {}",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return Err(ConfigError::PermissionDenied(format!(
+                            "Permission denied inspecting ancestor {}: {e}",
+                            cur.display()
+                        )));
+                    }
+                    Err(e) => return Err(ConfigError::Io(e)),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn create_dir_all_no_reparse(dir: &Path, unix_mode: u32) -> Result<(), ConfigError> {
+    use std::path::Component;
+    verify_ancestors_no_reparse(dir)?;
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => cur.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to traverse parent-directory component in {}",
+                    dir.display()
+                )));
+            }
+            Component::Normal(_) => {
+                cur.push(comp);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                            return Err(ConfigError::PermissionDenied(format!(
+                                "Refusing to traverse symlink/reparse-point or non-directory ancestor {}",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let res = {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::DirBuilderExt;
+                                let mut builder = fs::DirBuilder::new();
+                                builder.mode(unix_mode);
+                                builder.create(&cur)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = unix_mode;
+                                fs::create_dir(&cur)
+                            }
+                        };
+                        match res {
+                            Ok(()) => {}
+                            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let meta = fs::symlink_metadata(&cur).map_err(|me| {
+                                    if me.kind() == std::io::ErrorKind::PermissionDenied {
+                                        ConfigError::PermissionDenied(format!(
+                                            "Permission denied inspecting directory {}: {me}",
+                                            cur.display()
+                                        ))
+                                    } else {
+                                        ConfigError::Io(me)
+                                    }
+                                })?;
+                                if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                                    return Err(ConfigError::PermissionDenied(format!(
+                                        "Refusing to traverse symlink/reparse-point or non-directory {}",
+                                        cur.display()
+                                    )));
+                                }
+                            }
+                            Err(ce) if ce.kind() == std::io::ErrorKind::PermissionDenied => {
+                                return Err(ConfigError::PermissionDenied(format!(
+                                    "Cannot create configuration directory {}: {ce}",
+                                    cur.display()
+                                )));
+                            }
+                            Err(ce) => return Err(ConfigError::Io(ce)),
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return Err(ConfigError::PermissionDenied(format!(
+                            "Permission denied inspecting ancestor {}: {e}",
+                            cur.display()
+                        )));
+                    }
+                    Err(e) => return Err(ConfigError::Io(e)),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Opens a regular file for reading without following symlinks or Windows reparse points.
 ///
 /// On Unix, pins the parent directory with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, opens the
@@ -293,6 +423,7 @@ pub(crate) fn open_nofollow_read(path: &Path) -> Result<fs::File, ConfigError> {
             }
         };
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            verify_ancestors_no_reparse(parent)?;
             let pmeta = fs::symlink_metadata(parent).map_err(|e| {
                 map_io_err(
                     e,
@@ -1190,31 +1321,7 @@ fn write_atomic_with_gate_inner(
         }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let create_res = {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    let mut builder = fs::DirBuilder::new();
-                    builder.recursive(true);
-                    builder.mode(if is_root_euid() { 0o755 } else { 0o700 });
-                    builder.create(parent)
-                }
-                #[cfg(not(unix))]
-                {
-                    fs::create_dir_all(parent)
-                }
-            };
-            create_res.map_err(|e| {
-                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    ConfigError::PermissionDenied(format!(
-                        "Cannot create configuration directory {}: {}",
-                        parent.display(),
-                        e
-                    ))
-                } else {
-                    ConfigError::Io(e)
-                }
-            })?;
+            create_dir_all_no_reparse(parent, if is_root_euid() { 0o755 } else { 0o700 })?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             return Err(ConfigError::PermissionDenied(format!(
@@ -1425,6 +1532,7 @@ fn write_atomic_with_gate_inner(
 
         let check_parent_and_target =
             |parent: &Path, target_path: &Path| -> Result<(), ConfigError> {
+                verify_ancestors_no_reparse(parent)?;
                 if let Ok(pmeta) = fs::symlink_metadata(parent) {
                     if is_reparse_point_or_symlink(&pmeta) {
                         return Err(ConfigError::PermissionDenied(format!(
@@ -1766,6 +1874,7 @@ pub(crate) fn write_atomic_restore(
         let check_parent_and_target = |parent: &Path,
                                        target_path: &Path|
          -> Result<(), ConfigError> {
+            verify_ancestors_no_reparse(parent)?;
             if let Ok(pmeta) = fs::symlink_metadata(parent) {
                 if is_reparse_point_or_symlink(&pmeta) {
                     return Err(ConfigError::PermissionDenied(format!(

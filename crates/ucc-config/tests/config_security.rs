@@ -213,16 +213,15 @@ fn t_sec_02_resolve_read_path_checks_euid_before_user_config() {
         fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
         fs::write(&user_settings, "{}\n").unwrap();
 
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "t_sec_02_resolve_read_path_checks_euid_before_user_config",
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1")
-            .env("XDG_CONFIG_HOME", dir)
-            .output()
-            .unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "t_sec_02_resolve_read_path_checks_euid_before_user_config",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .env("XDG_CONFIG_HOME", dir);
+        let out = run_output_with_timeout(&mut cmd, std::time::Duration::from_secs(15)).unwrap();
 
         assert!(
             out.status.success(),
@@ -605,4 +604,54 @@ fn r2_2_legacy_settings_manager_write_settings_rejects_in_dir_symlink() {
         "{}\n",
         "symlink target file must remain unmodified"
     );
+}
+
+fn run_output_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "subprocess timed out",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }

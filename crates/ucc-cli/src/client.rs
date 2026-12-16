@@ -17,13 +17,13 @@ use zbus::zvariant::{OwnedValue, Value as ZValue};
 #[cfg(not(windows))]
 use zbus::Connection;
 
-pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(12);
-pub const WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+pub const DEFAULT_RPC_TIMEOUT: Duration = ucc_dbus::DEFAULT_READ_RPC_TIMEOUT;
+pub const WRITE_RPC_TIMEOUT: Duration = ucc_dbus::DEFAULT_WRITE_RPC_TIMEOUT;
 
 /// Maximum number of concurrent read RPCs issued by a single `CliClient`.
 /// Kept strictly below the daemon's `MAX_PER_SENDER_READ_AUTH = 8` limit so
 /// multi-call commands such as `ucc-cli status` do not trip read auth throttling.
-pub const MAX_CONCURRENT_READ_RPCS: usize = 6;
+pub const MAX_CONCURRENT_READ_RPCS: usize = ucc_dbus::MAX_CONCURRENT_READ_RPCS;
 
 #[cfg(test)]
 use ucc_dbus::DBUS_SERVICE;

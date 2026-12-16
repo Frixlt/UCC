@@ -979,14 +979,9 @@ async fn profile_command_error_paths_and_signal_interrupts() {
                 .await
                 .expect("kill signal");
             assert!(ks.success());
-            let status = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                tokio::task::spawn_blocking(move || child.0.wait()),
-            )
-            .await
-            .expect("wait profile set timed out")
-            .expect("join wait profile set")
-            .expect("wait profile set");
+            let status = wait_child_status_async(&mut child.0, std::time::Duration::from_secs(10))
+                .await
+                .expect("wait profile set");
             assert_eq!(status.code(), Some(expected_code));
         }
 
@@ -1010,7 +1005,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
                     .as_nanos()
             ));
             let _ready_guard = ReadyFileGuard(ready_file.clone());
-            let child = ChildGuard(
+            let mut child = ChildGuard(
                 cli_command_on_bus(&daemon.address, &svc)
                     .args([
                         "run",
@@ -1050,14 +1045,9 @@ async fn profile_command_error_paths_and_signal_interrupts() {
                 .expect("kill signal");
             assert!(ks.success(), "kill -s {sig} failed");
 
-            let output = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                tokio::task::spawn_blocking(move || child.wait_with_output()),
-            )
-            .await
-            .expect("wait run output timed out")
-            .expect("spawn_blocking wait_with_output panicked")
-            .expect("wait run output");
+            let output = wait_child_output_async(&mut child.0, std::time::Duration::from_secs(10))
+                .await
+                .expect("wait run output");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(
                 output.status.code(),
@@ -1090,4 +1080,72 @@ async fn profile_command_error_paths_and_signal_interrupts() {
             }
         }
     }
+}
+
+async fn wait_child_status_async(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child wait timed out",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_child_output_async(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = tokio::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child output wait timed out",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }

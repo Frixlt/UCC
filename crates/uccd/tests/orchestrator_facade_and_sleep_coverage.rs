@@ -1781,10 +1781,9 @@ fn ucc_sleep_cli_preview_and_usage_error_paths() {
     let bin = env!("CARGO_BIN_EXE_ucc-sleep");
 
     // 1. Read-only preview mode exits non-zero with preview message.
-    let out_ro = std::process::Command::new(bin)
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .arg("prepare")
-        .output()
+    let mut cmd_ro = std::process::Command::new(bin);
+    cmd_ro.env("UCC_READ_ONLY_PREVIEW", "1").arg("prepare");
+    let out_ro = run_output_with_timeout(&mut cmd_ro, std::time::Duration::from_secs(15))
         .expect("run ucc-sleep in read-only preview");
     assert!(!out_ro.status.success());
     let stderr_ro = String::from_utf8_lossy(&out_ro.stderr);
@@ -1807,10 +1806,9 @@ fn ucc_sleep_cli_preview_and_usage_error_paths() {
         usage_cases.push(&["resume"][..]);
     }
     for args in usage_cases {
-        let out = std::process::Command::new(bin)
-            .env_remove("UCC_READ_ONLY_PREVIEW")
-            .args(args)
-            .output()
+        let mut cmd = std::process::Command::new(bin);
+        cmd.env_remove("UCC_READ_ONLY_PREVIEW").args(args);
+        let out = run_output_with_timeout(&mut cmd, std::time::Duration::from_secs(15))
             .expect("run ucc-sleep");
         assert!(!out.status.success(), "expected failure for args {args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2396,4 +2394,54 @@ fn ucc13_lightbar_pending_recovery_hidden_when_runtime_mutation_disallowed() {
         !h.lighting.ops().is_empty(),
         "UCC-13: recovery tick after reclaiming ownership must restore lightbar hardware"
     );
+}
+
+fn run_output_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "subprocess timed out",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }

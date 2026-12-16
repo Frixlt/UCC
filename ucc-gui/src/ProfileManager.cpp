@@ -22,7 +22,6 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <cmath>
-#include <limits>
 
 namespace ucc
 {

@@ -3,7 +3,6 @@
 #include "AppLogging.hpp"
 #include "PreviewMode.hpp"
 #include <QCheckBox>
-#include <QDir>
 #include <QSignalBlocker>
 #include "FluentTheme.hpp"
 #include "version.h"

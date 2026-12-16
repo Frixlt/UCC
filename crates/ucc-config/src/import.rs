@@ -1061,13 +1061,7 @@ fn validate_merge_tcc_custom_fan_entry(entry: &Value) -> Result<(), ConfigError>
     validate_merge_tcc_pump_safety(fan_obj)
 }
 
-fn parse_curve_coord(v: &Value) -> Option<i64> {
-    v.as_i64().or_else(|| {
-        v.as_f64()
-            .filter(|f| f.is_finite() && (0.0..=120.0).contains(f))
-            .map(|f| f.round() as i64)
-    })
-}
+use crate::manager::parse_curve_coord;
 
 fn validate_merge_tcc_pump_safety(fan: &Map<String, Value>) -> Result<(), ConfigError> {
     if let Some(v) = fan.get("manualPumpVoltage").filter(|v| !v.is_null()) {
@@ -2224,6 +2218,7 @@ pub fn write_offline_import_bundle(
 
     #[cfg(not(unix))]
     {
+        crate::persistence::verify_ancestors_no_reparse(parent)?;
         let pmeta = fs::symlink_metadata(parent).map_err(|err| {
             if err.kind() == std::io::ErrorKind::PermissionDenied {
                 ConfigError::PermissionDenied(format!(

@@ -225,6 +225,13 @@ impl Win32IpcProxy {
             };
             match pipe.call_with_timeout(&req, remaining_ms) {
                 Ok(resp) if resp.id == id => Ok(resp),
+                Ok(resp) if resp.id == 0 && !resp.ok => {
+                    *guard = None;
+                    let reason = resp
+                        .error
+                        .unwrap_or_else(|| "server rejected IPC request before decode".to_string());
+                    Err(map_named_pipe_error(NamedPipeError::InvalidFrame(reason)))
+                }
                 Ok(resp) => {
                     *guard = None;
                     Err(map_named_pipe_error(NamedPipeError::InvalidFrame(format!(

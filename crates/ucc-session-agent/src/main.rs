@@ -1153,7 +1153,7 @@ async fn hydrate_uccd_state(
                 }
             }
         }
-        Some(Err(_)) => {}
+        Some(Err(err)) => debug!(error = ?err, "Failed to hydrate power policy from uccd"),
     }
     match dev_settings_res {
         None => return None,
@@ -1164,7 +1164,7 @@ async fn hydrate_uccd_state(
                 lid_handler.device_settings_changed(&dev_settings_raw);
             }
         }
-        Some(Err(_)) => {}
+        Some(Err(err)) => debug!(error = ?err, "Failed to hydrate power device settings from uccd"),
     }
     match prof_res {
         None => return None,
@@ -1172,6 +1172,7 @@ async fn hydrate_uccd_state(
             result.any_ok = true;
             if parse_non_empty_json_object(&prof_raw).is_some() {
                 result.profile_ok = true;
+                lid_handler.active_profile_changed(&prof_raw);
                 let new_hz = parse_requested_hz(&prof_raw);
                 if new_hz != state.requested_hz {
                     state.requested_hz = new_hz;
@@ -1179,7 +1180,7 @@ async fn hydrate_uccd_state(
                 }
             }
         }
-        Some(Err(_)) => {}
+        Some(Err(err)) => debug!(error = ?err, "Failed to hydrate active profile from uccd"),
     }
     match lightbar_res {
         None => return None,
@@ -1190,7 +1191,7 @@ async fn hydrate_uccd_state(
                 state.lightbar_notify = Some(LightbarNotifyConfig::from_value(&val));
             }
         }
-        Some(Err(_)) => {}
+        Some(Err(err)) => debug!(error = ?err, "Failed to hydrate lightbar settings from uccd"),
     }
     Some(result)
 }
@@ -1273,7 +1274,10 @@ async fn main() {
             return;
         }
         Some(Ok(c)) => Some(c),
-        Some(Err(_)) => None,
+        Some(Err(err)) => {
+            debug!(error = ?err, "Initial session D-Bus connection failed");
+            None
+        }
     };
     let own_bus_name = session_conn
         .as_ref()
@@ -1290,7 +1294,10 @@ async fn main() {
                 return;
             }
             Some(Ok(c)) => Some(c),
-            Some(Err(_)) => None,
+            Some(Err(err)) => {
+                debug!(error = ?err, "Initial system D-Bus connection failed");
+                None
+            }
         }
     };
 
@@ -1548,17 +1555,26 @@ async fn main() {
                         let l_stream = match lid_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to login1 LidClosed signal");
+                                None
+                            }
                         };
                         let s_stream = match slp_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to login1 PrepareForSleep signal");
+                                None
+                            }
                         };
                         let o_stream = match own_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to login1 owner changes");
+                                None
+                            }
                         };
                         if l_stream.is_some() && s_stream.is_some() && o_stream.is_some() {
                             match resolve_bus_name_owner(
@@ -1684,12 +1700,18 @@ async fn main() {
                         let l_stream = match lid_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to UPower LidIsClosed signal");
+                                None
+                            }
                         };
                         let o_stream = match own_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to UPower owner changes");
+                                None
+                            }
                         };
                         if l_stream.is_some() && o_stream.is_some() {
                             match resolve_bus_name_owner(
@@ -2233,7 +2255,8 @@ async fn main() {
                             }
                         }
                     }
-                    Some(Err(_)) => {
+                    Some(Err(err)) => {
+                        debug!(error = ?err, "Failed reconnecting to uccd D-Bus service");
                         drop_shared_uccd_conn!();
                         let delay = uccd_backoff.next_delay();
                         uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
@@ -2632,6 +2655,7 @@ async fn main() {
                             any_ok = true;
                             if parse_non_empty_json_object(&prof_raw).is_some() {
                                 profile_dirty = false;
+                                lid_handler.active_profile_changed(&prof_raw);
                                 let new_hz = parse_requested_hz(&prof_raw);
                                 if new_hz != state.requested_hz {
                                     state.requested_hz = new_hz;
@@ -2723,6 +2747,7 @@ async fn main() {
                     None => break,
                     Some(Ok(prof_raw)) if parse_non_empty_json_object(&prof_raw).is_some() => {
                         profile_dirty = false;
+                        lid_handler.active_profile_changed(&prof_raw);
                         state.requested_hz = parse_requested_hz(&prof_raw);
                         state.schedule_refresh_check(&comp_tx);
                     }
@@ -2969,20 +2994,19 @@ async fn main() {
                                                 && (!inhibited
                                                     || !cfg.front_enabled_for_mode(&mode)) =>
                                         {
-                                            if matches!(
+                                            if let Some(Err(legacy_err)) =
                                                 run_rpc_with_timeout_or_shutdown(
                                                     &lightbar_shutdown,
                                                     write_rpc_timeout_duration(),
                                                     lightbar_proxy.trigger_lightbar_animation(false),
                                                 )
-                                                .await,
-                                                Some(Err(_))
-                                            ) {
-                                                warn!("Failed or timed out triggering legacy lightbar notification animation");
+                                                .await
+                                            {
+                                                warn!(error = ?legacy_err, "Failed or timed out triggering legacy lightbar notification animation");
                                             }
                                         }
-                                        Some(Err(_)) => {
-                                            warn!("Failed or timed out triggering lightbar notification animation");
+                                        Some(Err(err)) => {
+                                            warn!(error = ?err, "Failed or timed out triggering lightbar notification animation");
                                         }
                                         _ => {}
                                     }
@@ -3005,9 +3029,11 @@ async fn main() {
                                     );
                                     let settings = match settings_res {
                                         None => return,
-                                        Some(Ok(s)) => {
-                                            serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
-                                        }
+                                        Some(Ok(s)) => serde_json::from_str::<Value>(&s)
+                                            .unwrap_or_else(|err| {
+                                                debug!(error = ?err, "Invalid lightbar settings JSON from uccd; using defaults");
+                                                Value::Null
+                                            }),
                                         Some(Err(err)) => {
                                             debug!(error = ?err, "Failed to fetch lightbar settings; using defaults");
                                             Value::Null
@@ -3015,9 +3041,11 @@ async fn main() {
                                     };
                                     let policy = match policy_res {
                                         None => return,
-                                        Some(Ok(s)) => {
-                                            serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
-                                        }
+                                        Some(Ok(s)) => serde_json::from_str::<Value>(&s)
+                                            .unwrap_or_else(|err| {
+                                                debug!(error = ?err, "Invalid power policy JSON from uccd; using defaults");
+                                                Value::Null
+                                            }),
                                         Some(Err(err)) => {
                                             debug!(error = ?err, "Failed to fetch power policy; using defaults");
                                             Value::Null
@@ -3045,20 +3073,19 @@ async fn main() {
                                                 && (!inhibited
                                                     || !cfg.front_enabled_for_mode(&mode)) =>
                                         {
-                                            if matches!(
+                                            if let Some(Err(legacy_err)) =
                                                 run_rpc_with_timeout_or_shutdown(
                                                     &lightbar_shutdown,
                                                     write_rpc_timeout_duration(),
                                                     lightbar_proxy.trigger_lightbar_animation(false),
                                                 )
-                                                .await,
-                                                Some(Err(_))
-                                            ) {
-                                                warn!("Failed or timed out triggering legacy lightbar notification animation");
+                                                .await
+                                            {
+                                                warn!(error = ?legacy_err, "Failed or timed out triggering legacy lightbar notification animation");
                                             }
                                         }
-                                        Some(Err(_)) => {
-                                            warn!("Failed or timed out triggering lightbar notification animation");
+                                        Some(Err(err)) => {
+                                            warn!(error = ?err, "Failed or timed out triggering lightbar notification animation");
                                         }
                                         _ => {}
                                     }

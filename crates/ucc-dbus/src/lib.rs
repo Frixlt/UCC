@@ -205,13 +205,18 @@ pub fn resolve_dbus_target(service_env: Option<&str>, session_env: Option<&str>)
     }
 }
 
-/// Format a `std::thread::JoinHandle` panic payload into a concise diagnostic string.
-pub fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+/// Extract a concise diagnostic slice from a panic payload.
+pub fn panic_payload_str(payload: &(dyn std::any::Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "panic payload".to_string())
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
+/// Format a `std::thread::JoinHandle` panic payload into a concise diagnostic string.
+pub fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    panic_payload_str(&*payload).to_string()
 }
 
 /// Validate that a profile ID or name is at most 128 bytes and contains no control characters.

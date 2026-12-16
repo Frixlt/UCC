@@ -20,6 +20,8 @@ fn read_json(path: &str) -> Result<Value, String> {
     #[cfg(windows)]
     {
         if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ucc_config::verify_ancestors_no_reparse(parent)
+                .map_err(|_| format!("Input is not a regular file: {path}"))?;
             let pmeta = std::fs::symlink_metadata(parent)
                 .map_err(|_| format!("Cannot open input: {path}"))?;
             if ucc_config::is_reparse_point_or_symlink(&pmeta) || !pmeta.is_dir() {
@@ -239,14 +241,29 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
             "waterCoolerFan",
             "tablePump",
             "pump",
+            "manualPumpVoltage",
+            "manualFanSpeed",
         ];
         for (id, fan_entry) in custom_fans {
             if id.trim().is_empty() {
                 return Err("Invalid customFanProfiles entry: id must not be empty".to_string());
             }
-            let obj = fan_entry.json.as_object().ok_or_else(|| {
-                format!("Invalid customFanProfiles.{id}.json (expected JSON object)")
-            })?;
+            let owned_parsed;
+            let obj = match &fan_entry.json {
+                Value::Object(map) => map,
+                Value::String(raw_str) => {
+                    owned_parsed = serde_json::from_str::<Value>(raw_str)
+                        .map_err(|e| format!("Invalid customFanProfiles.{id}.json string: {e}"))?;
+                    owned_parsed.as_object().ok_or_else(|| {
+                        format!("Invalid customFanProfiles.{id}.json (expected JSON object)")
+                    })?
+                }
+                _ => {
+                    return Err(format!(
+                        "Invalid customFanProfiles.{id}.json (expected JSON object)"
+                    ));
+                }
+            };
             for key in obj.keys() {
                 if !ALLOWED_FAN_KEYS.contains(&key.as_str()) {
                     return Err(format!(

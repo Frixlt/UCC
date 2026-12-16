@@ -351,18 +351,43 @@ fn tray_startup_times_out_connecting_to_stalled_session_bus() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn ucc-desktop-tray");
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
     let wait_deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while child.try_wait().expect("poll ucc-desktop-tray").is_none() {
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("poll ucc-desktop-tray") {
+            break st;
+        }
         if std::time::Instant::now() >= wait_deadline {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
             panic!("ucc-desktop-tray timed out on stalled session bus");
         }
         std::thread::sleep(Duration::from_millis(10));
-    }
-    let output = child
-        .wait_with_output()
-        .expect("collect ucc-desktop-tray output");
+    };
+    let output = std::process::Output {
+        status,
+        stdout: out_reader.join().unwrap_or_default(),
+        stderr: err_reader.join().unwrap_or_default(),
+    };
 
     stop.store(true, Ordering::SeqCst);
     let _ = accept_thread.join();

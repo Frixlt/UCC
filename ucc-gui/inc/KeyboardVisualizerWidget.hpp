@@ -92,11 +92,6 @@ public:
   QString getKeyLabel( int zoneId ) const;
 signals:
   /**
-   * @brief Emitted when a key is selected
-   */
-  void keySelected( int zoneId );
-
-  /**
    * @brief Emitted when key colors change
    */
   void colorsChanged();
