@@ -4231,8 +4231,11 @@ impl LiveUccdBackend {
             if fan_device_state_clean {
                 self.set_mode_reapply_pending(false);
             } else {
+                let was_pending = self.mode_reapply_pending.load(Ordering::SeqCst);
                 self.set_mode_reapply_pending(true);
-                self.notify_power_event();
+                if !was_pending {
+                    self.notify_power_event();
+                }
             }
             // W12-01/W12-03: Advance `ProfileTxEngine::latest_profile_gen` ONLY on commit
             // (before releasing `hw_reconcile_lock`) so any stale predecessor preempted before
@@ -5237,12 +5240,11 @@ impl LiveUccdBackend {
             }
         }
 
-        if policy_json_may_need_commit {
+        if policy_json_may_need_commit && self.detect_physical_power_source() == phys_src {
             let policy_guard = self.read_rw(&self.power_policy);
             let mut last = self.lock_mutex(&self.last_policy_json);
             if policy_guard.revision() == policy_state_dec.revision
                 && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
-                && self.detect_physical_power_source() == phys_src
             {
                 let policy_json = policy_guard
                     .evaluate(phys_src, wc_connected)
