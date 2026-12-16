@@ -518,7 +518,7 @@ void MainWindow::setupUI()
 
   // Now create DashboardTab (daemon-backed water cooler; no controller pointer)
   m_dashboardTab = new DashboardTab( m_systemMonitor.get(), m_profileManager.get(), m_waterCoolerSupported,
-                                     laptopModel, cpuModel, dGpuModel, iGpuModel, this );
+                                     cpuModel, dGpuModel, iGpuModel, this );
   m_tabs->addTab( m_dashboardTab, "Dashboard" );
   setupProfilesPage();
 
@@ -2440,7 +2440,7 @@ void MainWindow::refreshKeyboardLightingState()
             labelsNeedUpdate = true;
           }
           if ( labelsNeedUpdate || m_keyboardVisualizer )
-            updateKeyboardAppearanceLabels( true, m_keyboardVisualizer ? &statesArray : nullptr );
+            updateKeyboardAppearanceLabels( true );
         }
       } );
   }

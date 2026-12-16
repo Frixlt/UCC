@@ -1972,7 +1972,6 @@ impl LiveUccdBackend {
         let pre_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
         let post_phase2_charging_seq = match self.apply_charging_settings_checked(
             committed_profile,
-            Some(start_epoch),
             Some(tx_id),
             super::charging::ChargingSkipMask::default(),
         ) {
@@ -2481,7 +2480,6 @@ impl LiveUccdBackend {
                 }
                 match self.apply_charging_settings_checked(
                     committed_profile,
-                    None,
                     Some(tx_id),
                     super::charging::ChargingSkipMask::default(),
                 ) {

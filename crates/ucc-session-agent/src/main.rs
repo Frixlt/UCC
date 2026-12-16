@@ -1601,7 +1601,7 @@ async fn main() {
                                         }
                                         Some(Err(err)) => {
                                             tracing::debug!(
-                                                ?err,
+                                                error = ?err,
                                                 "login1 initial LidClosed query failed"
                                             );
                                         }
@@ -1619,7 +1619,7 @@ async fn main() {
                                 }
                                 Some(Err(err)) => {
                                     tracing::warn!(
-                                        ?err,
+                                        error = ?err,
                                         "login1 get_name_owner failed during connect"
                                     );
                                 }
@@ -1741,7 +1741,7 @@ async fn main() {
                                             }
                                             Some(Err(err)) => {
                                                 tracing::debug!(
-                                                    ?err,
+                                                    error = ?err,
                                                     "UPower initial LidIsClosed query failed"
                                                 );
                                             }
@@ -1756,7 +1756,7 @@ async fn main() {
                                 }
                                 Some(Err(err)) => {
                                     tracing::warn!(
-                                        ?err,
+                                        error = ?err,
                                         "UPower get_name_owner failed during connect"
                                     );
                                 }
@@ -2650,7 +2650,12 @@ async fn main() {
                                 state.schedule_refresh_check(&comp_tx);
                             }
                         }
-                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
+                        Err(err) => {
+                            debug!(error = ?err, "Failed to poll refresh policy from uccd");
+                            if !err.is_access_denied() {
+                                any_err = true;
+                            }
+                        }
                     }
                 }
                 if let Some(Some(res)) = profile_res {
@@ -2674,7 +2679,12 @@ async fn main() {
                                 state.schedule_refresh_check(&comp_tx);
                             }
                         }
-                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
+                        Err(err) => {
+                            debug!(error = ?err, "Failed to poll active profile from uccd");
+                            if !err.is_access_denied() {
+                                any_err = true;
+                            }
+                        }
                     }
                 }
                 if let Some(Some(res)) = dev_res {
@@ -2686,7 +2696,12 @@ async fn main() {
                                 lid_handler.device_settings_changed(&settings_raw);
                             }
                         }
-                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
+                        Err(err) => {
+                            debug!(error = ?err, "Failed to poll power device settings from uccd");
+                            if !err.is_access_denied() {
+                                any_err = true;
+                            }
+                        }
                     }
                 }
                 if let Some(Some(res)) = lb_res {
@@ -2698,7 +2713,12 @@ async fn main() {
                                 state.lightbar_notify = Some(LightbarNotifyConfig::from_value(&val));
                             }
                         }
-                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
+                        Err(err) => {
+                            debug!(error = ?err, "Failed to poll lightbar settings from uccd");
+                            if !err.is_access_denied() {
+                                any_err = true;
+                            }
+                        }
                     }
                 }
 
@@ -2755,7 +2775,11 @@ async fn main() {
                         state.requested_hz = parse_requested_hz(&prof_raw);
                         state.schedule_refresh_check(&comp_tx);
                     }
-                    Some(Ok(_)) | Some(Err(_)) => {
+                    Some(Ok(_)) => {
+                        mark_state_dirty!(profile_dirty);
+                    }
+                    Some(Err(err)) => {
+                        debug!(error = ?err, "Failed to fetch active profile after ProfileChanged");
                         mark_state_dirty!(profile_dirty);
                     }
                 }
@@ -2774,7 +2798,11 @@ async fn main() {
                         dev_settings_dirty = false;
                         lid_handler.device_settings_changed(&settings_raw);
                     }
-                    Some(Ok(_)) | Some(Err(_)) => {
+                    Some(Ok(_)) => {
+                        mark_state_dirty!(dev_settings_dirty);
+                    }
+                    Some(Err(err)) => {
+                        debug!(error = ?err, "Failed to fetch power device settings after PowerDeviceStatusChanged");
                         mark_state_dirty!(dev_settings_dirty);
                     }
                 }
@@ -2862,7 +2890,7 @@ async fn main() {
                         }
                     }
                     Some(Err(err)) => {
-                        tracing::debug!(?err, "login1 LidClosed property stream read failed");
+                        tracing::debug!(error = ?err, "login1 LidClosed property stream read failed");
                     }
                 }
             }
@@ -2883,7 +2911,7 @@ async fn main() {
                             }
                         }
                         Some(Err(err)) => {
-                            tracing::debug!(?err, "UPower LidIsClosed property stream read failed");
+                            tracing::debug!(error = ?err, "UPower LidIsClosed property stream read failed");
                         }
                     }
                 }
@@ -2912,6 +2940,7 @@ async fn main() {
             } => {
                 match read_res {
                     Ok(0) | Err(_) => {
+                        let read_err = read_res.err();
                         if monitor_started_at
                             .take()
                             .is_some_and(|started| started.elapsed() >= Duration::from_secs(10))
@@ -2927,7 +2956,11 @@ async fn main() {
                             .await;
                         }
                         let delay = monitor_backoff.next_delay();
-                        warn!("dbus-monitor exited; restarting in {:?}", delay);
+                        if let Some(err) = read_err {
+                            warn!(error = %err, "dbus-monitor read failed; restarting in {:?}", delay);
+                        } else {
+                            warn!("dbus-monitor exited; restarting in {:?}", delay);
+                        }
                         restart_at = Some(tokio::time::Instant::now() + delay);
                     }
                     Ok(n) => {

@@ -263,10 +263,9 @@ static QDateTimeAxis *createXAxis()
   return axis;
 }
 
-static QValueAxis *createYAxis( const QString &title, double min, double max )
+static QValueAxis *createYAxis( double min, double max )
 {
   auto *axis = new QValueAxis();
-  Q_UNUSED(title);
   axis->setTitleText(QString());
   axis->setTickCount(3);
   axis->setRange( min, max );
@@ -802,7 +801,7 @@ void MonitorTab::setupUnifiedChart()
 {
   m_unifiedChart = createChart();
   m_unifiedXAxis = createXAxis();
-  m_unifiedYAxis = createYAxis( "%", 0, 100 );
+  m_unifiedYAxis = createYAxis( 0, 100 );
   m_unifiedChart->addAxis( m_unifiedXAxis, Qt::AlignBottom );
   m_unifiedChart->addAxis( m_unifiedYAxis, Qt::AlignLeft );
   m_unifiedChart->legend()->setVisible( false );
@@ -1976,7 +1975,7 @@ void MonitorTab::setupTemperatureChart()
 {
   m_tempChart = createChart();
   m_tempXAxis = createXAxis();
-  m_tempYAxis = createYAxis( "Temperature (°C)", 0, 105 );
+  m_tempYAxis = createYAxis( 0, 105 );
   m_tempChart->addAxis( m_tempXAxis, Qt::AlignBottom );
   m_tempChart->addAxis( m_tempYAxis, Qt::AlignLeft );
 
@@ -1995,7 +1994,7 @@ void MonitorTab::setupDutyChart()
 {
   m_dutyChart = createChart();
   m_dutyXAxis = createXAxis();
-  m_dutyYAxis = createYAxis( "Fan Duty (%)", 0, 100 );
+  m_dutyYAxis = createYAxis( 0, 100 );
   m_dutyChart->addAxis( m_dutyXAxis, Qt::AlignBottom );
   m_dutyChart->addAxis( m_dutyYAxis, Qt::AlignLeft );
 
@@ -2014,7 +2013,7 @@ void MonitorTab::setupPowerChart()
 {
   m_powerChart = createChart();
   m_powerXAxis = createXAxis();
-  m_powerYAxis = createYAxis( QStringLiteral( "Power (W)" ), 0, 250 );
+  m_powerYAxis = createYAxis( 0, 250 );
   m_powerChart->addAxis( m_powerXAxis, Qt::AlignBottom );
   m_powerChart->addAxis( m_powerYAxis, Qt::AlignLeft );
 
@@ -2033,7 +2032,7 @@ void MonitorTab::setupFrequencyChart()
 {
   m_freqChart = createChart();
   m_freqXAxis = createXAxis();
-  m_freqYAxis = createYAxis( "Frequency (MHz)", 0, 6000 );
+  m_freqYAxis = createYAxis( 0, 6000 );
   m_freqChart->addAxis( m_freqXAxis, Qt::AlignBottom );
   m_freqChart->addAxis( m_freqYAxis, Qt::AlignLeft );
 
@@ -2052,7 +2051,7 @@ void MonitorTab::setupVoltageChart()
 {
   m_voltChart = createChart();
   m_voltXAxis = createXAxis();
-  m_voltYAxis = createYAxis( "Core Voltage (mV)", 0, 1500 );
+  m_voltYAxis = createYAxis( 0, 1500 );
   m_voltChart->addAxis( m_voltXAxis, Qt::AlignBottom );
   m_voltChart->addAxis( m_voltYAxis, Qt::AlignLeft );
 

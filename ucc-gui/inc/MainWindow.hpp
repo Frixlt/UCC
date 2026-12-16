@@ -104,7 +104,7 @@ namespace ucc
 
     // Dashboard page slots
     void onTabChanged( int index );
-    void updateKeyboardAppearanceLabels( bool updateColor = true, const QJsonArray *states = nullptr );
+    void updateKeyboardAppearanceLabels( bool updateColor = true );
     void onKeyboardBrightnessChanged( int value );
     void onKeyboardColorClicked();
     void onKeyboardVisualizerColorsChanged();

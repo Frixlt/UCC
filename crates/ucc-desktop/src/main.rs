@@ -1865,6 +1865,8 @@ async fn main() {
                                 warn!("Stale SelectProfile({id}) failed: {err}");
                                 if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
+                                } else if is_service_absent_error(&err) {
+                                    mark_service_absent!(err);
                                 }
                             }
                         },
@@ -1890,6 +1892,8 @@ async fn main() {
                                 warn!("Stale ToggleFanAuto failed: {err}");
                                 if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
+                                } else if is_service_absent_error(&err) {
+                                    mark_service_absent!(err);
                                 }
                             }
                         },
@@ -1910,6 +1914,8 @@ async fn main() {
                                 warn!("Stale EnableWaterCooler({target}) failed: {err}");
                                 if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
+                                } else if is_service_absent_error(&err) {
+                                    mark_service_absent!(err);
                                 }
                             }
                         },
@@ -1972,6 +1978,8 @@ async fn main() {
                                     warn!("Failed to switch profile to {id}: {err}");
                                     if is_transport_disconnect_error(&err) {
                                         mark_disconnected!(err);
+                                    } else if is_service_absent_error(&err) {
+                                        mark_service_absent!(err);
                                     } else {
                                         let current_idx = state.active_idx;
                                         let current_name = state.active_name.clone();
@@ -2006,6 +2014,8 @@ async fn main() {
                                 warn!("Failed to toggle fan Auto/Max: {err}");
                                 if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
+                                } else if is_service_absent_error(&err) {
+                                    mark_service_absent!(err);
                                 } else {
                                     update_fan_auto(&handle, fan_auto).await;
                                 }
@@ -2037,6 +2047,8 @@ async fn main() {
                                 warn!("Failed to toggle EnableWaterCooler({target}): {err}");
                                 if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
+                                } else if is_service_absent_error(&err) {
+                                    mark_service_absent!(err);
                                 } else {
                                     update_water_cooler_state(
                                         &handle,

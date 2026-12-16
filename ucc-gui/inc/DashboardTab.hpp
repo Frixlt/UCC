@@ -49,7 +49,6 @@ namespace ucc
 
   public:
     explicit DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profileManager, bool waterCoolerSupported,
-                          const QString &laptopModel = {},
                           const QString &cpuModel = {},
                           const QString &dGpuModel = {},
                           const QString &iGpuModel = {},

@@ -442,32 +442,21 @@ impl LiveUccdBackend {
     pub(super) fn apply_charging_settings_checked(
         &self,
         profile: &UccProfile,
-        start_epoch: Option<u64>,
         tx_id: Option<u64>,
         skip: ChargingSkipMask,
     ) -> Result<ChargingRollback, Box<ChargingRollback>> {
-        self.apply_charging_settings_for_reconcile_inner(
-            profile,
-            start_epoch,
-            tx_id,
-            skip,
-            false,
-            true,
-            true,
-        )
+        self.apply_charging_settings_for_reconcile_inner(profile, tx_id, skip, false, true, true)
     }
 
     pub(super) fn apply_charging_settings_for_reconcile(
         &self,
         profile: &UccProfile,
-        start_epoch: Option<u64>,
         tx_id: Option<u64>,
         skip: ChargingSkipMask,
         allow_during_shutdown_rollback: bool,
     ) -> Result<ChargingRollback, Box<ChargingRollback>> {
         self.apply_charging_settings_for_reconcile_inner(
             profile,
-            start_epoch,
             tx_id,
             skip,
             allow_during_shutdown_rollback,
@@ -480,7 +469,6 @@ impl LiveUccdBackend {
     fn apply_charging_settings_for_reconcile_inner(
         &self,
         profile: &UccProfile,
-        _start_epoch: Option<u64>,
         tx_id: Option<u64>,
         skip: ChargingSkipMask,
         allow_during_shutdown_rollback: bool,
@@ -2249,7 +2237,6 @@ impl LiveUccdBackend {
         let rollback_ok = match self.apply_charging_settings_for_reconcile_inner(
             profile,
             None,
-            None,
             ChargingSkipMask::default(),
             false,
             allow_sysfs,
@@ -3940,7 +3927,6 @@ mod r3_r4_01_charging_seq_tests {
         let prof = backend.read_rw(&backend.active_profile).clone();
         let res = backend.apply_charging_settings_for_reconcile(
             &prof,
-            None,
             None,
             ChargingSkipMask::default(),
             false,

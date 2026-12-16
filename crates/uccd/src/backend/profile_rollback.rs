@@ -1250,7 +1250,6 @@ impl LiveUccdBackend {
             .apply_charging_settings_for_reconcile(
                 &latest.profile,
                 None,
-                None,
                 skip,
                 allow_during_shutdown_rollback,
             )

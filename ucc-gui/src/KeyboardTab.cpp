@@ -341,7 +341,7 @@ void MainWindow::updateKeyboardProfileButtonStates()
   m_removeKeyboardProfileButton->setEnabled( canRemove && canMutate && !m_keyboardMutationOp.busy );
 }
 
-void MainWindow::updateKeyboardAppearanceLabels( bool updateColor, const QJsonArray *states )
+void MainWindow::updateKeyboardAppearanceLabels( bool updateColor )
 {
   if (m_keyboardBrightnessSlider && m_keyboardBrightnessValueLabel) {
     const int value = m_keyboardBrightnessSlider->value();
@@ -355,7 +355,6 @@ void MainWindow::updateKeyboardAppearanceLabels( bool updateColor, const QJsonAr
   }
   if (!updateColor)
     return;
-  Q_UNUSED(states);
   if (m_keyboardVisualizer && m_keyboardColorLabel) {
     const auto uniform = m_keyboardVisualizer->uniformColor();
     const QString labelText = uniform
@@ -560,7 +559,7 @@ void MainWindow::onKeyboardVisualizerColorsChanged()
 
   // Get the color data from the visualizer once and reuse for labels + hardware write
   const QJsonArray statesArray = m_keyboardVisualizer->getJSONState();
-  updateKeyboardAppearanceLabels( true, &statesArray );
+  updateKeyboardAppearanceLabels( true );
   if ( m_initializing || readOnlyPreview )
     return;
 

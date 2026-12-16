@@ -86,7 +86,7 @@ namespace ucc
 {
 
 DashboardTab::DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profileManager, bool waterCoolerSupported,
-                            const QString &laptopModel, const QString &cpuModel,
+                            const QString &cpuModel,
                             const QString &dGpuModel, const QString &iGpuModel,
                             QWidget *parent )
   : QWidget( parent )
@@ -98,7 +98,6 @@ DashboardTab::DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profil
   , m_dGpuModel( dGpuModel )
   , m_iGpuModel( iGpuModel )
 {
-  Q_UNUSED( laptopModel );
   setupUI();
   connectSignals();
   m_driverHealthTimer = new QTimer( this );
