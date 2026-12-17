@@ -466,9 +466,24 @@ fn check_bug_06_all_zero_ramfan(inject_bug: bool) -> Result<(), String> {
     let guard_res = validate_ramfan_curve(&curve);
 
     if inject_bug {
-        if prod_res.is_err() && guard_res.is_err() {
+        // Also verify domain_guards rejects non-all-zero monotonic SAFE-HW-003 violations
+        // (0% at 80 C and < 30% at 90 C).
+        let monotonic_unsafe = [
+            (40, 0),
+            (50, 0),
+            (60, 0),
+            (70, 0),
+            (80, 0),
+            (85, 5),
+            (90, 10),
+            (95, 10),
+        ];
+        if prod_res.is_err()
+            && guard_res.is_err()
+            && validate_ramfan_curve(&monotonic_unsafe).is_err()
+        {
             return Err(
-                "BUG-06 caught by production ucc_hardware::RamFanCurve::from_points and guard"
+                "BUG-06 caught by production ucc_hardware::RamFanCurve::from_points and SAFE-HW-003 guard"
                     .to_string(),
             );
         }
@@ -751,6 +766,25 @@ fn check_bug_12_nvml_stale_cache_after_resume(inject_bug: bool) -> Result<(), St
             "BUG-12 caught: TelemetryCollector served stale cached dGPU sample after reset_energy_baselines"
                 .to_string(),
         );
+    }
+    // Wake dGPU (power/control=on) and verify live post-resume poll reflects fresh 72.0 C reading.
+    sysfs.set_file(
+        pci_dir.join("power/control"),
+        "on
+",
+    );
+    let after_wake = collector.poll(t0 + Duration::from_secs(2), 3_000);
+    let Some(ref dgpu_live) = after_wake.dgpu else {
+        return Err(
+            "BUG-12 caught: TelemetryCollector returned None for live post-resume dGPU sample"
+                .to_string(),
+        );
+    };
+    if dgpu_live.from_cache || dgpu_live.temp_c != Some(72.0) {
+        return Err(format!(
+            "BUG-12 caught: post-resume live dGPU poll returned stale reading (from_cache={}, temp_c={:?})",
+            dgpu_live.from_cache, dgpu_live.temp_c
+        ));
     }
     if nvml_stale {
         return Err(format!(

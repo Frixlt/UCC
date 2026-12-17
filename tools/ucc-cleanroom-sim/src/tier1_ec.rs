@@ -408,6 +408,8 @@ impl Tier1EcModel {
             && (1..=7).contains(&effective_next)
             && (self.pending_ramfan_magic_0
                 || self.pending_ramfan_magic_1
+                // When step 15 is >= 90 C (or unused 0xFF sentinel), a 1..=7 write to 0x0F5F
+                // while latched cannot be a valid SAFE-HW-003 duty and stages factory reload.
                 || self.ramfan_table.gpu.up_temp_c[15] >= 90);
         if ramfan_latched
             && !completes_factory_reload
@@ -1856,11 +1858,149 @@ mod tests {
         ec.write_ramfan_table_internal(&table).unwrap();
         ec.write_host_reg(ec_reg::AP_OEM_6, ec_bits::RAMFAN_LATCH_BIT, 2_000)
             .unwrap();
-        // Writing duty = 5 to 0x0F5F with no magic pending and up_temp_c[15] < 90 must persist.
-        let events = ec
+        // Writing duty = 5 to 0x0F5F with no magic pending and active up_temp_c[15] = 85 (< 90)
+        // must NOT be silently swallowed as a factory trigger: SAFE-HW-003 rejects effective
+        // duty 5 (< 60 raw / 30%) at 90 C.
+        let err = ec
             .write_host_reg(ec_reg::RAMFAN_FACTORY_TRIGGER, 5, 3_000)
+            .expect_err("SAFE-HW-003 must reject effective duty < 60 at 90 C");
+        assert!(matches!(
+            err,
+            EcModelError::UnsafeHighTempFanDuty {
+                step: 15,
+                temp_c: 90,
+                raw_duty: 5,
+                min_duty: 60
+            }
+        ));
+        // A SAFE-HW-003-compliant duty write to 0x0F5F persists and emits an event.
+        let events = ec
+            .write_host_reg(ec_reg::RAMFAN_FACTORY_TRIGGER, 64, 4_000)
             .unwrap();
-        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_TRIGGER), 5);
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_TRIGGER), 64);
         assert!(!events.is_empty());
+    }
+
+    #[test]
+    fn tier1_charge_start_07d0_validation_and_tier0_hysteresis_parity() {
+        let mut t0 = Tier0EcModel::new();
+        let mut t1 = Tier1EcModel::new();
+
+        // Orphaned start > 0 with end == 0 must fail closed on Tier 1 just like Tier 0.
+        assert!(t1
+            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 50, 1_000)
+            .is_err());
+        assert!(t1
+            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 19, 1_000)
+            .is_err());
+        assert!(t1
+            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 96, 1_000)
+            .is_err());
+
+        // Set 0x07B9 = 80%, then verify SAFE-HW-008 >= 5% hysteresis on 0x07D0.
+        t0.set_charge_end_threshold(80).unwrap();
+        t1.write_host_reg(ec_reg::CHARGE_CTRL, 80, 2_000).unwrap();
+        assert!(t1
+            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 80, 2_100)
+            .is_err());
+        assert!(t1
+            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 76, 2_200)
+            .is_err());
+        t0.set_charge_start_threshold(75).unwrap();
+        t1.write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 75, 2_300)
+            .unwrap();
+        assert_eq!(t0.observe(), t1.observe());
+
+        // Lower 0x07D0 to 60%; lowering 0x07B9 below start + 5% (64, 60, 0) must fail closed.
+        t0.set_charge_start_threshold(60).unwrap();
+        t1.write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 60, 2_400)
+            .unwrap();
+        assert!(t1.write_host_reg(ec_reg::CHARGE_CTRL, 64, 2_500).is_err());
+        assert!(t1.write_host_reg(ec_reg::CHARGE_CTRL, 60, 2_600).is_err());
+        assert!(t1.write_host_reg(ec_reg::CHARGE_CTRL, 0, 2_700).is_err());
+        assert_eq!(t0.observe(), t1.observe());
+
+        // Verify Tier 0 vs Tier 1 observe() parity across the 60%..80% hysteresis band.
+        for soc in [55u8, 70, 80, 70, 61, 60, 75, 80] {
+            t0.set_battery_soc(soc);
+            t1.set_ec_battery_soc(soc);
+            assert_eq!(t0.observe(), t1.observe(), "parity mismatch at SoC={soc}%");
+        }
+
+        // Disabling 0x07D0 = 0 restores direct 0x07B9 threshold check.
+        t0.set_charge_start_threshold(0).unwrap();
+        t1.write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 0, 3_000)
+            .unwrap();
+        t0.set_battery_soc(79);
+        t1.set_ec_battery_soc(79);
+        assert_eq!(t0.observe(), t1.observe());
+        assert!(!t1.observe().charging.limit_reached);
+    }
+
+    #[test]
+    fn tier1_rc_a3_09_write_fan_table_skipping_down0_latches_and_steps_cleanly() {
+        let mut ec = Tier1EcModel::new();
+        // Default EC XRAM seeds DownT[0] (0x0F10 / 0x0F40) = 36 C.
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_CPU_DOWN_BASE), 36);
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_GPU_DOWN_BASE), 36);
+
+        // Simulate production `write_fan_table` writing an `encode_fan_table` shifted curve
+        // (including a 0 C floor point) while intentionally skipping DownT[0] (index 0).
+        let up: [u8; 16] = [
+            0, 50, 70, 80, 90, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        let down: [u8; 16] = [
+            0xFF, 0, 46, 66, 76, 86, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        let duty: [u8; 16] = [
+            20, 40, 80, 120, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170,
+        ];
+
+        for (up_base, down_base, duty_base) in [
+            (
+                ec_reg::RAMFAN_CPU_UP_BASE,
+                ec_reg::RAMFAN_CPU_DOWN_BASE,
+                ec_reg::RAMFAN_CPU_DUTY_BASE,
+            ),
+            (
+                ec_reg::RAMFAN_GPU_UP_BASE,
+                ec_reg::RAMFAN_GPU_DOWN_BASE,
+                ec_reg::RAMFAN_GPU_DUTY_BASE,
+            ),
+        ] {
+            for i in 0u16..16 {
+                ec.write_host_reg(up_base + i, up[usize::from(i)], 1_000)
+                    .unwrap();
+                if i > 0 {
+                    ec.write_host_reg(down_base + i, down[usize::from(i)], 1_000)
+                        .unwrap();
+                }
+                ec.write_host_reg(duty_base + i, duty[usize::from(i)], 1_000)
+                    .unwrap();
+            }
+        }
+
+        // DownT[0] remains untouched at 36 C.
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_CPU_DOWN_BASE), 36);
+        assert_eq!(ec.read_reg_unchecked(ec_reg::RAMFAN_GPU_DOWN_BASE), 36);
+
+        // Enable split CPU/GPU tables (`0x07C5 BIT(7)`) as `apply_curve_with_ec_lock` does.
+        ec.write_host_reg(ec_reg::OEM_BYTE5, ec_bits::SPLIT_TABLES_BIT, 1_500)
+            .unwrap();
+
+        // Latching 0x07C6 BIT(2) must succeed and evaluate the shifted curve cleanly.
+        ec.write_host_reg(ec_reg::AP_OEM_6, ec_bits::RAMFAN_LATCH_BIT, 2_000)
+            .expect("shifted RamFan 1.5 curve with untouched DownT[0] must latch");
+        assert_eq!(ec.observe().fan_mode, EcFanControlMode::RamFan15);
+
+        ec.step_thermal(3_000, 80, 90).unwrap();
+        assert_eq!(ec.observe().cpu_fan_duty_raw, 120);
+        assert_eq!(ec.observe().gpu_fan_duty_raw, 170);
+
+        // Hysteresis drop check: GPU stays at step 4 (170) at 87 C, drops to step 3 (120) at 86 C.
+        ec.step_thermal(4_000, 80, 87).unwrap();
+        assert_eq!(ec.observe().gpu_fan_duty_raw, 170);
+        ec.step_thermal(5_000, 80, 86).unwrap();
+        assert_eq!(ec.observe().gpu_fan_duty_raw, 120);
     }
 }

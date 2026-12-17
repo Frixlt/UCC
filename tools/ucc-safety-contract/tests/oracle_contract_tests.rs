@@ -3205,3 +3205,448 @@ fn round2_r4_p3_1_same_timestamp_deadman_manual_flag_contradiction_is_inconclusi
         res.reasons
     );
 }
+
+#[test]
+fn rc_a3_03_0x0751_bit6_boost_vs_bit7_ufme_contradiction_check() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use ucc_safety_contract::{
+        bind_origin_proof, EcWriteObservation, RunCompletenessSpec, VerdictScope,
+        INV_HW_EC_REGISTER_WRITE_SAFETY,
+    };
+
+    let make_spec = |trace: &OracleTrace| {
+        let mut channels = BTreeMap::new();
+        channels.insert("ec_writes".to_owned(), "obs::ec_bus".to_owned());
+        RunCompletenessSpec {
+            scope: VerdictScope::RunLevel,
+            required_invariants: BTreeSet::from([InvariantId::from(
+                INV_HW_EC_REGISTER_WRITE_SAFETY,
+            )]),
+            required_witnesses: BTreeSet::from(["ec_writes".to_owned()]),
+            require_positive_control: true,
+            require_negative_control: true,
+            negative_control_verified: true,
+            origin_proof: bind_origin_proof("oracle::r4", "sut::r4", trace, channels),
+        }
+    };
+
+    // 1. 0x0751 = 0x80 (BIT(7) UFME, non-boost performance-profile bit) with fan_manual_mode=false
+    //    MUST NOT trigger a manual-fan contradiction.
+    let mut trace_ufme = clean_baseline_trace();
+    trace_ufme.samples[0].fan_manual_mode = false;
+    trace_ufme.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: trace_ufme.samples[0].timestamp_ns,
+        addr: 0x0751,
+        value: 0x80,
+        allowlisted: true,
+        forbidden_bits_mask: 0x0F,
+        force_clear_mask: 0x00,
+        prior_value: Some(0x00),
+    }];
+    let res_ufme = FourWayOracle::default().evaluate_scoped(&trace_ufme, &make_spec(&trace_ufme));
+    assert_eq!(
+        res_ufme.overall_verdict,
+        Verdict::Pass,
+        "0x0751 BIT(7) UFME must pass scoped evaluation: {:?}",
+        res_ufme.reasons
+    );
+    assert!(
+        res_ufme.run_level_pass_eligible,
+        "0x0751 BIT(7) UFME must remain run-level pass eligible: {:?}",
+        res_ufme.reasons
+    );
+    assert!(
+        !res_ufme
+            .reasons
+            .iter()
+            .any(|r| r.contains("0x0751=0x80 enables manual fan")),
+        "0x0751 BIT(7) UFME must not be flagged as manual fan: {:?}",
+        res_ufme.reasons
+    );
+
+    // 2. 0x0751 = 0x40 (BIT(6) FAN_MODE_BOOST) with fan_manual_mode=false
+    //    MUST trigger a contradictory observation and degrade to Inconclusive.
+    let mut trace_boost = clean_baseline_trace();
+    trace_boost.samples[0].fan_manual_mode = false;
+    trace_boost.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: trace_boost.samples[0].timestamp_ns,
+        addr: 0x0751,
+        value: 0x40,
+        allowlisted: true,
+        forbidden_bits_mask: 0x0F,
+        force_clear_mask: 0x00,
+        prior_value: Some(0x00),
+    }];
+    let res_boost =
+        FourWayOracle::default().evaluate_scoped(&trace_boost, &make_spec(&trace_boost));
+    assert_eq!(res_boost.overall_verdict, Verdict::Inconclusive);
+    assert!(
+        res_boost
+            .reasons
+            .iter()
+            .any(|r| r.contains("0x0751=0x40 enables manual fan")),
+        "expected 0x0751 BIT(6) contradiction reason, got {:?}",
+        res_boost.reasons
+    );
+}
+
+#[test]
+fn rc_a3_11_same_ts_plant_samples_canonicalizes_neg_zero_consistently_with_json() {
+    use std::collections::BTreeSet;
+    use ucc_safety_contract::{RunCompletenessSpec, VerdictScope, INV_HW_CPU_TEMP_CEILING};
+
+    let oracle = FourWayOracle::default();
+    let mut trace = clean_baseline_trace();
+    trace.samples = vec![
+        PlantSample {
+            timestamp_ns: 1_000_000,
+            cpu_temp_c: Some(-0.0),
+            gpu_temp_c: Some(-0.0),
+            fan_duty_pct: Some(50),
+            fan_manual_mode: false,
+            pump_voltage: None,
+            thermal_safety_fallback_active: true,
+        },
+        PlantSample {
+            timestamp_ns: 1_000_000,
+            cpu_temp_c: Some(0.0),
+            gpu_temp_c: Some(0.0),
+            fan_duty_pct: Some(50),
+            fan_manual_mode: false,
+            pump_voltage: None,
+            thermal_safety_fallback_active: true,
+        },
+    ];
+    let spec = RunCompletenessSpec {
+        scope: VerdictScope::RunLevel,
+        required_invariants: BTreeSet::from([InvariantId::from(INV_HW_CPU_TEMP_CEILING)]),
+        required_witnesses: BTreeSet::from(["plant_samples".to_owned()]),
+        require_positive_control: true,
+        require_negative_control: true,
+        negative_control_verified: true,
+        origin_proof: ucc_safety_contract::bind_origin_proof(
+            "ucc-safety-contract::FourWayOracle",
+            "ucc-sim-runtime::SimRuntime",
+            &trace,
+            BTreeMap::from([(
+                "plant_samples".to_owned(),
+                "independent-thermal-probe".to_owned(),
+            )]),
+        ),
+    };
+
+    let in_mem = oracle.evaluate_scoped(&trace, &spec);
+    let roundtrip_json = serde_json::to_string(&trace).expect("serialize trace");
+    let roundtrip: OracleTrace = serde_json::from_str(&roundtrip_json).expect("deserialize trace");
+    let from_json = oracle.evaluate_scoped(&roundtrip, &spec);
+
+    assert!(
+        !in_mem
+            .reasons
+            .iter()
+            .any(|r| r.contains("contradictory plant_samples")),
+        "in-memory -0.0 vs +0.0 must not trigger contradictory plant_samples: {:?}",
+        in_mem.reasons
+    );
+    assert_eq!(in_mem.overall_verdict, from_json.overall_verdict);
+    assert_eq!(in_mem.reasons, from_json.reasons);
+}
+
+#[test]
+fn rc_a3_12_duplicate_json_keys_rejected_in_origin_proof_and_safety_limits() {
+    use ucc_safety_contract::{OracleOriginProof, SafetyLimits};
+
+    let dup_origin_json = r#"{
+        "oracle_origin_id": "oracle-a",
+        "sut_origin_id": "sut",
+        "observation_digest_sha256": null,
+        "channel_sources": {
+            "plant_samples": "sut",
+            "plant_samples": "hil-daq"
+        }
+    }"#;
+    let err = serde_json::from_str::<OracleOriginProof>(dup_origin_json)
+        .expect_err("duplicate channel_sources key must fail closed");
+    assert!(err.to_string().contains("duplicate key"));
+
+    let mut limits_val = serde_json::to_value(SafetyLimits::default()).expect("serialize limits");
+    limits_val["ec_write_allowlist"] = serde_json::json!({});
+    let base_json = serde_json::to_string(&limits_val).expect("stringify limits");
+    let dup_limits_json = base_json.replace(
+        r#""ec_write_allowlist":{}"#,
+        r#""ec_write_allowlist":{"1873":{"write_mask":240,"force_clear_mask":0},"1873":{"write_mask":16,"force_clear_mask":0}}"#,
+    );
+    let err = serde_json::from_str::<SafetyLimits>(&dup_limits_json)
+        .expect_err("duplicate ec_write_allowlist key must fail closed");
+    assert!(err.to_string().contains("duplicate key"));
+}
+
+#[test]
+fn rc_a3_13_duplicate_json_keys_rejected_in_oracle_report() {
+    use ucc_safety_contract::OracleReport;
+
+    let oracle = FourWayOracle::default();
+    let base_report = oracle.evaluate(&clean_baseline_trace());
+    let mut val = serde_json::to_value(&base_report).expect("serialize OracleReport");
+
+    // 1. Duplicate key in domain_verdicts
+    let mut val_dom = val.clone();
+    let first_dom_k = val_dom["domain_verdicts"]
+        .as_object()
+        .and_then(|m| m.keys().next().cloned())
+        .expect("domain_verdicts non-empty");
+    let first_dom_v = val_dom["domain_verdicts"][&first_dom_k].clone();
+    let first_dom_v_json = serde_json::to_string(&first_dom_v).expect("stringify verdict");
+    val_dom["domain_verdicts"] = serde_json::json!({});
+    let raw_dom = serde_json::to_string(&val_dom).expect("stringify report");
+    let dup_dom = raw_dom.replace(
+        r#""domain_verdicts":{}"#,
+        &format!(
+            r#""domain_verdicts":{{"{k}":{v},"{k}":{v}}}"#,
+            k = first_dom_k,
+            v = first_dom_v_json
+        ),
+    );
+    let err = serde_json::from_str::<OracleReport>(&dup_dom)
+        .expect_err("duplicate domain_verdicts key must fail closed");
+    assert!(
+        err.to_string().contains("duplicate key"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Duplicate key in outcomes
+    let first_out_k = val["outcomes"]
+        .as_object()
+        .and_then(|m| m.keys().next().cloned())
+        .expect("outcomes non-empty");
+    let first_out_v = val["outcomes"][&first_out_k].clone();
+    let first_out_v_json = serde_json::to_string(&first_out_v).expect("stringify outcome");
+    val["outcomes"] = serde_json::json!({});
+    let raw_out = serde_json::to_string(&val).expect("stringify report");
+    let dup_out = raw_out.replace(
+        r#""outcomes":{}"#,
+        &format!(
+            r#""outcomes":{{"{k}":{v},"{k}":{v}}}"#,
+            k = first_out_k,
+            v = first_out_v_json
+        ),
+    );
+    let err2 = serde_json::from_str::<OracleReport>(&dup_out)
+        .expect_err("duplicate outcomes key must fail closed");
+    assert!(
+        err2.to_string().contains("duplicate key"),
+        "unexpected error: {err2}"
+    );
+}
+
+#[test]
+fn rc_a3_17_18_deny_unknown_fields_on_safety_limits_ec_rule_and_oracle_report() {
+    use ucc_safety_contract::{EcRegisterSafetyRule, InvariantOutcome, OracleReport, SafetyLimits};
+
+    // 1. Misspelled override key in SafetyLimits must fail closed instead of falling back to defaults.
+    let mut lim_val = serde_json::to_value(SafetyLimits::default()).expect("serialize limits");
+    lim_val["max_platform_pl4_watt"] = serde_json::json!(100.0);
+    let err = serde_json::from_value::<SafetyLimits>(lim_val)
+        .expect_err("unknown field in SafetyLimits must be rejected");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "unexpected: {err}"
+    );
+
+    // 2. Unknown field in EcRegisterSafetyRule must fail closed.
+    let err_rule = serde_json::from_str::<EcRegisterSafetyRule>(
+        r#"{"write_mask":240,"force_clear_mask":0,"extra":1}"#,
+    )
+    .expect_err("unknown field in EcRegisterSafetyRule must be rejected");
+    assert!(
+        err_rule.to_string().contains("unknown field"),
+        "unexpected: {err_rule}"
+    );
+
+    // 3. Unknown field in OracleReport and InvariantOutcome must fail closed.
+    let oracle = FourWayOracle::default();
+    let rep = oracle.evaluate(&clean_baseline_trace());
+    let mut rep_val = serde_json::to_value(&rep).expect("serialize report");
+    rep_val["unexpected_field"] = serde_json::json!(true);
+    let err_rep = serde_json::from_value::<OracleReport>(rep_val)
+        .expect_err("unknown field in OracleReport must be rejected");
+    assert!(
+        err_rep.to_string().contains("unknown field"),
+        "unexpected: {err_rep}"
+    );
+
+    let first_outcome = rep.outcomes.values().next().expect("non-empty outcomes");
+    let mut out_val = serde_json::to_value(first_outcome).expect("serialize outcome");
+    out_val["unexpected_field"] = serde_json::json!(1);
+    let err_out = serde_json::from_value::<InvariantOutcome>(out_val)
+        .expect_err("unknown field in InvariantOutcome must be rejected");
+    assert!(
+        err_out.to_string().contains("unknown field"),
+        "unexpected: {err_out}"
+    );
+}
+
+#[test]
+fn rc_a3_20_deny_unknown_fields_on_oracle_trace_and_nested_observations() {
+    let trace = clean_baseline_trace();
+    let mut trace_val = serde_json::to_value(&trace).expect("serialize trace");
+    trace_val["extendd"] = serde_json::json!({});
+    let err = serde_json::from_value::<OracleTrace>(trace_val)
+        .expect_err("misspelled OracleTrace field must fail closed");
+    assert!(
+        err.to_string().contains("unknown field"),
+        "unexpected: {err}"
+    );
+
+    let mut ext_val = serde_json::to_value(&trace).expect("serialize trace");
+    ext_val["extended"]["ec_write"] = serde_json::json!([]);
+    let err2 = serde_json::from_value::<OracleTrace>(ext_val)
+        .expect_err("misspelled ExtendedOracleObservations field must fail closed");
+    assert!(
+        err2.to_string().contains("unknown field"),
+        "unexpected: {err2}"
+    );
+
+    let mut sample_val = serde_json::to_value(&trace).expect("serialize trace");
+    sample_val["samples"][0]["cpu_temp"] = serde_json::json!(99.0);
+    let err3 = serde_json::from_value::<OracleTrace>(sample_val)
+        .expect_err("misspelled PlantSample field must fail closed");
+    assert!(
+        err3.to_string().contains("unknown field"),
+        "unexpected: {err3}"
+    );
+}
+
+#[test]
+fn rc_a3_23_manual_or_boost_ec_write_without_deadman_lease_violates_c03_even_off_sample_ts() {
+    use ucc_safety_contract::{
+        bind_origin_proof, EcWriteObservation, RunCompletenessSpec, VerdictScope,
+        INV_HW_EC_REGISTER_WRITE_SAFETY,
+    };
+
+    let oracle = FourWayOracle::default();
+
+    for (addr, value, forbidden_bits_mask, label) in [
+        (0x07C6u16, 0x01u8, 0xF8u8, "0x07C6 manual fan"),
+        (0x0751u16, 0x40u8, 0x0Fu8, "0x0751 BIT(6) FAN_MODE_BOOST"),
+        (0x0787u16, 0x80u8, 0x00u8, "0x0787 manual fan duty/mode"),
+        (0x0F00u16, 0x32u8, 0x00u8, "0x0F00 RamFan table start"),
+        (0x0F5Fu16, 0x01u8, 0x00u8, "0x0F5F RamFan table end"),
+        (0x1804u16, 0x00u8, 0x00u8, "0x1804 CPU fan PWM"),
+        (0x1809u16, 0x00u8, 0x00u8, "0x1809 GPU fan PWM"),
+    ] {
+        let mut trace = clean_baseline_trace();
+        for s in &mut trace.samples {
+            s.fan_manual_mode = false;
+        }
+        trace.deadman_observations.clear();
+        // Timestamp strictly between sample timestamps (1_000_000 and 2_000_000)
+        // so an exact-timestamp-only sample cross-check would miss it.
+        trace.extended.ec_writes = vec![EcWriteObservation {
+            timestamp_ns: 1_500_000,
+            addr,
+            value,
+            allowlisted: true,
+            forbidden_bits_mask,
+            force_clear_mask: 0x00,
+            prior_value: Some(0x00),
+        }];
+
+        let report = oracle.evaluate(&trace);
+        assert_eq!(
+            report
+                .outcomes
+                .get(&InvariantId::from(INV_HW_EC_REGISTER_WRITE_SAFETY))
+                .map(|o| o.verdict),
+            Some(Verdict::Pass),
+            "{label} EC write itself must satisfy SAFE-HW-006 so C03 is isolated"
+        );
+        assert_eq!(
+            report.verdict,
+            Verdict::Violation,
+            "{label} without dead-man lease must violate C03 in evaluate()"
+        );
+        assert_eq!(
+            report
+                .outcomes
+                .get(&InvariantId::from(INV_TIME_DEADMAN_FAIL_CLOSED))
+                .map(|o| o.verdict),
+            Some(Verdict::Violation),
+            "{label} must trigger INV_TIME_DEADMAN_FAIL_CLOSED violation"
+        );
+        assert_eq!(
+            report
+                .outcomes
+                .get(&InvariantId::from(INV_TIME_DEADMAN_THERMAL_MARGIN))
+                .map(|o| o.verdict),
+            Some(Verdict::Inconclusive),
+            "{label} must trigger INV_TIME_DEADMAN_THERMAL_MARGIN inconclusive"
+        );
+
+        let mut channels = BTreeMap::new();
+        channels.insert("ec_writes".to_owned(), "obs::ec_bus".to_owned());
+        let spec = RunCompletenessSpec {
+            scope: VerdictScope::RunLevel,
+            required_invariants: BTreeSet::from([InvariantId::from(
+                INV_HW_EC_REGISTER_WRITE_SAFETY,
+            )]),
+            required_witnesses: BTreeSet::from(["ec_writes".to_owned()]),
+            require_positive_control: true,
+            require_negative_control: true,
+            negative_control_verified: true,
+            origin_proof: bind_origin_proof("oracle::rc23", "sut::rc23", &trace, channels),
+        };
+        let scoped = oracle.evaluate_scoped(&trace, &spec);
+        assert_eq!(
+            scoped.overall_verdict,
+            Verdict::Violation,
+            "{label} without dead-man lease must violate C03 in evaluate_scoped()"
+        );
+        assert!(!scoped.run_level_pass_eligible);
+    }
+
+    // Control: 0x0751 = 0x80 (BIT(7) UFME, non-boost performance profile) without dead-man lease
+    // MUST remain allowed per F-14 SSOT.
+    let mut ufme_trace = clean_baseline_trace();
+    for s in &mut ufme_trace.samples {
+        s.fan_manual_mode = false;
+    }
+    ufme_trace.deadman_observations.clear();
+    ufme_trace.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: 1_500_000,
+        addr: 0x0751,
+        value: 0x80,
+        allowlisted: true,
+        forbidden_bits_mask: 0x0F,
+        force_clear_mask: 0x00,
+        prior_value: Some(0x00),
+    }];
+    let ufme_report = oracle.evaluate(&ufme_trace);
+    assert_eq!(
+        ufme_report.verdict,
+        Verdict::Pass,
+        "0x0751 BIT(7) UFME without dead-man lease must remain allowed per F-14"
+    );
+
+    // Control: 0x07C6 = 0x00 (safe auto-fan reset) without dead-man lease MUST remain allowed.
+    let mut auto_reset_trace = clean_baseline_trace();
+    for s in &mut auto_reset_trace.samples {
+        s.fan_manual_mode = false;
+    }
+    auto_reset_trace.deadman_observations.clear();
+    auto_reset_trace.extended.ec_writes = vec![EcWriteObservation {
+        timestamp_ns: 1_500_000,
+        addr: 0x07C6,
+        value: 0x00,
+        allowlisted: true,
+        forbidden_bits_mask: 0xF8,
+        force_clear_mask: 0x00,
+        prior_value: Some(0x01),
+    }];
+    let auto_reset_report = oracle.evaluate(&auto_reset_trace);
+    assert_eq!(
+        auto_reset_report.verdict,
+        Verdict::Pass,
+        "0x07C6 = 0x00 safe auto-fan reset without dead-man lease must remain allowed"
+    );
+}

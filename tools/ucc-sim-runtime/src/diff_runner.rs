@@ -45,6 +45,7 @@ impl NormalizedOutcome {
 
 /// Single scenario observation from one version under test.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScenarioRunSummary {
     pub scenario_id: String,
     pub outcome: NormalizedOutcome,
@@ -55,6 +56,7 @@ pub struct ScenarioRunSummary {
 /// Scoped allowlist entry documenting an intentional improvement where `candidate` fixes a known
 /// `baseline` defect (`STAND.DIFF-AC01`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScopedDiffAllowlistEntry {
     pub bug_id: String,
     pub scenario_id: String,
@@ -78,6 +80,7 @@ pub enum DiffCohort {
 
 /// Per-scenario comparison result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScenarioDiffResult {
     pub scenario_id: String,
     pub baseline: NormalizedOutcome,
@@ -88,8 +91,10 @@ pub struct ScenarioDiffResult {
 
 /// Aggregated differential report across all scenarios.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DifferentialReport {
     pub results: Vec<ScenarioDiffResult>,
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub cohort_counts: BTreeMap<DiffCohort, usize>,
     pub passed: bool,
 }

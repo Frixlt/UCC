@@ -584,19 +584,25 @@ fn prop_charge_threshold_pair_enforces_start_less_than_end() {
         |&PairU8(start, end)| {
             let start_ok = start == 0 || (20..=95).contains(&start);
             let end_ok = end == 0 || (20..=100).contains(&end);
-            let pair_ok = start_ok && end_ok && (end == 0 || start < end);
+            // Hardware EC register pair contract (SAFE-HW-008):
+            // orphaned (start > 0, end == 0) is rejected, and active pairs require end >= start + 5.
+            let ec_pair_ok = start_ok
+                && end_ok
+                && (start == 0 || (end > 0 && end >= start.saturating_add(5)));
             let res = validate_charge_thresholds_pair(start, end);
-            if res.is_ok() != pair_ok {
+            if res.is_ok() != ec_pair_ok {
                 return Err(format!(
-                    "charge pair mismatch for ({start}, {end}): expected={pair_ok}, got={res:?}"
+                    "charge pair mismatch for ({start}, {end}): expected={ec_pair_ok}, got={res:?}"
                 ));
             }
+            // Production ucc-core API accepts partial Option<u8> updates and currently checks start < end.
+            let core_ok = start_ok && end_ok && (start == 0 || end == 0 || start < end);
             let prod_start = if start == 0 { None } else { Some(start) };
             let prod_end = if end == 0 { None } else { Some(end) };
             let prod_res = ucc_core::validate_charging_thresholds(prod_start, prod_end);
-            if prod_res.is_ok() != pair_ok {
+            if prod_res.is_ok() != core_ok {
                 return Err(format!(
-                    "production validate_charging_thresholds mismatch for ({start}, {end}): expected={pair_ok}, got={prod_res:?}"
+                    "production validate_charging_thresholds mismatch for ({start}, {end}): expected={core_ok}, got={prod_res:?}"
                 ));
             }
             Ok(())

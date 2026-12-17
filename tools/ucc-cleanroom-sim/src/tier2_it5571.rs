@@ -217,7 +217,7 @@ impl Tier2It5571Vm {
             xdata: vec![0u8; XDATA_SIZE]
                 .into_boxed_slice()
                 .try_into()
-                .expect("XDATA_SIZE matches"),
+                .map_err(|_| Tier2Error::InvalidConfig("XDATA_SIZE mismatch".to_string()))?,
             pc: 0x0000,
             boot_ns: 0,
             total_instructions: 0,
@@ -230,26 +230,23 @@ impl Tier2It5571Vm {
             xram_write_counts: vec![0u64; XRAM_WINDOW_SIZE]
                 .into_boxed_slice()
                 .try_into()
-                .expect("XRAM_WINDOW_SIZE matches"),
+                .map_err(|_| Tier2Error::InvalidConfig("XRAM_WINDOW_SIZE mismatch".to_string()))?,
             mmio_read_counts: vec![0u64; MMIO_WINDOW_SIZE]
                 .into_boxed_slice()
                 .try_into()
-                .expect("MMIO_WINDOW_SIZE matches"),
+                .map_err(|_| Tier2Error::InvalidConfig("MMIO_WINDOW_SIZE mismatch".to_string()))?,
             pc_sample_counts: vec![0u64; rom_len],
             smfi_spi_cmd: 0,
             smfi_spi_byte_idx: 0,
             smfi_spi_addr: 0,
         };
-        vm.reset();
+        vm.apply_reset_defaults();
         Ok(vm)
     }
 
-    /// Resets CPU registers, SFRs, and virtual chip identity registers while keeping ROM intact.
-    pub fn reset(&mut self) {
-        self.iram.fill(0);
-        self.sfr.fill(0);
-        self.xdata.fill(0);
-
+    /// Applies non-zero 8051 reset SFR defaults, board MMIO identity, and initial bank state
+    /// without redundantly zero-filling freshly allocated buffers.
+    fn apply_reset_defaults(&mut self) {
         // Canonical 8051 reset SFR values (`P1[2:0] = 0` starts in Bank 0; `P2 = 0` for pdata).
         self.set_sfr_raw(SFR_SP, 0x07);
         self.set_sfr_raw(SFR_P0, 0xFF);
@@ -266,6 +263,15 @@ impl Tier2It5571Vm {
         self.xdata[usize::from(MMIO_CHIPVER)] = self.config.chip_ver;
         self.xdata[usize::from(MMIO_RSTS)] = self.config.reset_status;
 
+        self.visited_banks.insert(0);
+        self.visited_banks_mask = 1u8;
+    }
+
+    /// Resets CPU registers, SFRs, and virtual chip identity registers while keeping ROM intact.
+    pub fn reset(&mut self) {
+        self.iram.fill(0);
+        self.sfr.fill(0);
+        self.xdata.fill(0);
         self.pc = 0x0000;
         self.boot_ns = 0;
         self.total_instructions = 0;
@@ -274,14 +280,13 @@ impl Tier2It5571Vm {
         self.irq_inhibit_next = false;
         self.irq_count = 0;
         self.visited_banks.clear();
-        self.visited_banks.insert(0);
-        self.visited_banks_mask = 1u8;
         self.xram_write_counts.fill(0);
         self.mmio_read_counts.fill(0);
         self.pc_sample_counts.fill(0);
         self.smfi_spi_cmd = 0;
         self.smfi_spi_byte_idx = 0;
         self.smfi_spi_addr = 0;
+        self.apply_reset_defaults();
     }
 
     /// Current code bank selected by `P1[2:0]`.
@@ -447,17 +452,22 @@ impl Tier2It5571Vm {
         while executed_instructions < max_instructions {
             if self.irq_inhibit_next {
                 self.irq_inhibit_next = false;
-            } else if (self.sfr_raw(SFR_IE) & 0x80) != 0
-                && ((self.sfr_raw(SFR_TCON) & 0xA0) | (self.sfr_raw(SFR_T2CON) & 0x80)) != 0
-            {
-                let irq_cycles = self.maybe_service_interrupts();
-                if irq_cycles > 0 {
-                    executed_cycles = executed_cycles.saturating_add(irq_cycles);
-                    if (self.sfr_raw(SFR_TCON) & 0x50) != 0
-                        || (self.sfr_raw(SFR_T2CON) & 0x04) != 0
-                        || (self.sfr_raw(SFR_TMOD) & 0x03) == 3
-                    {
-                        self.tick_timers(irq_cycles);
+            } else {
+                let ie = self.sfr_raw(SFR_IE);
+                if (ie & 0x80) != 0 {
+                    let pending = ((self.sfr_raw(SFR_TCON) >> 4) & 0x0A)
+                        | ((self.sfr_raw(SFR_T2CON) >> 2) & 0x20);
+                    if (ie & pending) != 0 {
+                        let irq_cycles = self.maybe_service_interrupts();
+                        if irq_cycles > 0 {
+                            executed_cycles = executed_cycles.saturating_add(irq_cycles);
+                            if (self.sfr_raw(SFR_TCON) & 0x50) != 0
+                                || (self.sfr_raw(SFR_T2CON) & 0x04) != 0
+                                || (self.sfr_raw(SFR_TMOD) & 0x03) == 3
+                            {
+                                self.tick_timers(irq_cycles);
+                            }
+                        }
                     }
                 }
             }

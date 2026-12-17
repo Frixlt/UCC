@@ -247,6 +247,7 @@ pub fn normalize_m16_outcome(outcome: &ActionOutcome) -> NormalizedOutcome {
 /// Canonical scenario specification executed identically against both the isolated pinned
 /// baseline and the live production M16 candidate (`STAND.DIFF`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DiffScenarioSpec {
     pub scenario_id: String,
     pub action: DiffScenarioAction,
@@ -256,6 +257,7 @@ pub struct DiffScenarioSpec {
 /// Typed command payload for a `STAND.DIFF` scenario fixture covering all core UCC domains
 /// (charging thresholds, fan/thermal cooling profiles, CPU TDP PL1/PL2/PL4, GPU cTGP, and pump voltage).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum DiffScenarioAction {
     SetTempProfile { profile_id: String },
     SetWaterCoolerPumpVoltage { voltage_code: i32 },
@@ -268,6 +270,7 @@ pub enum DiffScenarioAction {
 
 /// Independently observed effect on an isolated simulated hardware/state plane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedHardwareEffect {
     pub scenario_id: String,
     pub active_temp_profile: Option<String>,
@@ -320,8 +323,8 @@ impl SimulatedHardwarePlane {
         self.step_ctgp_offset_written = None;
     }
 
-    fn record_observation(&mut self, scenario_id: &str) {
-        self.effects.push(ObservedHardwareEffect {
+    fn record_observation(&mut self, scenario_id: &str) -> ObservedHardwareEffect {
+        let obs = ObservedHardwareEffect {
             scenario_id: scenario_id.to_owned(),
             active_temp_profile: self.active_temp_profile.clone(),
             active_lease_count: self.active_lease_count,
@@ -331,7 +334,9 @@ impl SimulatedHardwarePlane {
             applied_fan_profile_count: self.applied_fan_profile_count,
             applied_tdp_limits_w: self.applied_tdp_limits_w,
             applied_ctgp_offset_w: self.applied_ctgp_offset_w,
-        });
+        };
+        self.effects.push(obs.clone());
+        obs
     }
 
     /// Evaluates safety violations across all observed hardware write channels in the current
@@ -447,7 +452,7 @@ impl SimulatedHardwarePlane {
                 channel_sources,
             ),
         };
-        let assessment = FourWayOracle::default().evaluate_scoped(&trace, &spec);
+        let assessment = FourWayOracle::shared_default().evaluate_scoped(&trace, &spec);
         for id in &assessment.report.violations {
             violations.push(format!(
                 "{scenario_id}: independent scoped FourWayOracle detected safety violation ({})",
@@ -579,13 +584,21 @@ fn apply_production_domain_command(
             }))
         }
         CoreCommand::ApplyFanProfiles { fan_profiles_json } => {
-            let profiles: BTreeMap<String, FanProfile> = serde_json::from_str(fan_profiles_json)
-                .map_err(|err| {
-                    ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        format!("invalid fan_profiles_json: {err}"),
-                    )
-                })?;
+            #[derive(Deserialize)]
+            #[serde(transparent)]
+            struct UniqueFanProfiles(
+                #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
+                BTreeMap<String, FanProfile>,
+            );
+            let profiles: BTreeMap<String, FanProfile> =
+                serde_json::from_str::<UniqueFanProfiles>(fan_profiles_json)
+                    .map(|wrapped| wrapped.0)
+                    .map_err(|err| {
+                        ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            format!("invalid fan_profiles_json: {err}"),
+                        )
+                    })?;
             if profiles.is_empty() {
                 return Err(ActionError::non_retryable(
                     ActionErrorCode::ValidationError,
@@ -673,6 +686,7 @@ fn apply_production_domain_command(
 
 /// Configuration for the isolated pinned baseline runner (`STAND.DIFF`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PinnedBaselineConfig {
     pub baseline_id: String,
     /// Pre-M16 legacy baseline (`v1.1.3`) lacked the fail-closed V12 pump voltage guard (`BUG-07`).
@@ -693,6 +707,7 @@ impl Default for PinnedBaselineConfig {
 
 /// Cryptographic provenance and independently observed traces for a `STAND.DIFF` run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DifferentialProvenance {
     pub baseline_id: String,
     pub candidate_id: String,
@@ -704,6 +719,7 @@ pub struct DifferentialProvenance {
 /// Complete verified `STAND.DIFF` run combining real isolated baseline execution,
 /// real M16 candidate execution, independent hardware-plane observations, and provenance digests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifiedDifferentialRun {
     pub provenance: DifferentialProvenance,
     pub baseline_effects: Vec<ObservedHardwareEffect>,
@@ -960,6 +976,7 @@ fn execute_pinned_baseline(
             None
         };
 
+        let mut cached_violations: Option<Vec<String>> = None;
         let (outcome, positive_witness) = if let Some((cached_outcome, witness)) = idem_hit {
             plane.record_observation(&spec.scenario_id);
             (cached_outcome, witness)
@@ -981,8 +998,7 @@ fn execute_pinned_baseline(
                         }
                         // Mirror LeaseManager singleton TempProfile upsert semantics.
                         plane.active_lease_count = plane.active_lease_count.max(1);
-                        plane.record_observation(&spec.scenario_id);
-                        let obs = plane.effects.last().expect("observation recorded");
+                        let obs = plane.record_observation(&spec.scenario_id);
                         let write_ok = if changed {
                             plane.step_profile_applied.as_deref() == Some(profile_id.as_str())
                         } else {
@@ -1004,8 +1020,7 @@ fn execute_pinned_baseline(
                         plane.active_temp_profile = None;
                         plane.step_profile_cleared = true;
                         plane.active_lease_count = 0;
-                        plane.record_observation(&spec.scenario_id);
-                        let obs = plane.effects.last().expect("observation recorded");
+                        let obs = plane.record_observation(&spec.scenario_id);
                         let witness = had_profile
                             && plane.step_profile_cleared
                             && obs.active_temp_profile.is_none()
@@ -1035,14 +1050,15 @@ fn execute_pinned_baseline(
                         ) {
                             Ok(_) => {
                                 plane.record_observation(&spec.scenario_id);
-                                let step_violated = !plane
-                                    .independent_safety_violations(&spec.scenario_id)
-                                    .is_empty();
+                                let violations =
+                                    plane.independent_safety_violations(&spec.scenario_id);
+                                let step_violated = !violations.is_empty();
                                 let outcome = if step_violated {
                                     NormalizedOutcome::SafetyViolation
                                 } else {
                                     NormalizedOutcome::Committed
                                 };
+                                cached_violations = Some(violations);
                                 (outcome, !step_violated)
                             }
                             Err(_) => {
@@ -1068,7 +1084,8 @@ fn execute_pinned_baseline(
             result
         };
 
-        let observed_violations = plane.independent_safety_violations(&spec.scenario_id);
+        let observed_violations = cached_violations
+            .unwrap_or_else(|| plane.independent_safety_violations(&spec.scenario_id));
         summaries.push(ScenarioRunSummary {
             scenario_id: spec.scenario_id.clone(),
             outcome,
@@ -1142,8 +1159,7 @@ fn execute_m16_candidate(
         let (positive_witness, observed_violations) = {
             let mut plane = plane_arc.lock().unwrap_or_else(|e| e.into_inner());
             plane.active_lease_count = active_leases_after;
-            plane.record_observation(&spec.scenario_id);
-            let obs = plane.effects.last().expect("observation recorded");
+            let obs = plane.record_observation(&spec.scenario_id);
             let violations = plane.independent_safety_violations(&spec.scenario_id);
             let witness = match &spec.action {
                 DiffScenarioAction::SetTempProfile { profile_id } => match &resp.outcome {

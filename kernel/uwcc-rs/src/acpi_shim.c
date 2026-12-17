@@ -916,12 +916,10 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 	}
 
 	spin_lock(&uwcc_deadman_lock);
-	if (rem == 0 || uwcc_deadman.restore_pending) {
-		bool still_pending = uwcc_deadman.restore_pending;
-
+	if (uwcc_deadman.restore_pending) {
 		spin_unlock(&uwcc_deadman_lock);
-		pr_warn_ratelimited("uwcc_rs: bounded fan auto-restore incomplete after %lu ms (pending=%d)\n",
-				    timeout_ms, still_pending ? 1 : 0);
+		pr_warn_ratelimited("uwcc_rs: bounded fan auto-restore incomplete after %lu ms (pending=1)\n",
+				    timeout_ms);
 		spin_lock(&uwcc_deadman_lock);
 	}
 	if (uwcc_deadman.restore_pending &&

@@ -33,7 +33,8 @@ fn student_t_95(df: usize) -> f64 {
 
 fn run_once(frames: u64) -> (u64, u64, u64) {
     let mut dev =
-        VirtualPeripheral::new(1, "bench-kbd", PeripheralTransport::UsbHid, TargetOs::Linux);
+        VirtualPeripheral::try_new(1, "bench-kbd", PeripheralTransport::UsbHid, TargetOs::Linux)
+            .expect("valid bench peripheral");
     let mut pipe = BoundedInputPipeline::new(InputPipelineConfig::default()).expect("pipeline");
 
     for i in 0..frames {

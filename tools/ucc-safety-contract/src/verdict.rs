@@ -102,6 +102,7 @@ where
 
 /// Per-invariant evaluation outcome preserved in `BTreeMap<InvariantId, InvariantOutcome>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InvariantOutcome {
     pub invariant_id: InvariantId,
     pub domain: SafetyDomain,
@@ -211,12 +212,15 @@ impl InvariantOutcome {
 
 /// Complete deterministic audit report returned by [`crate::FourWayOracle::evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OracleReport {
     /// Aggregated 5-outcome verdict across all 4 domains.
     pub verdict: Verdict,
     /// Per-domain aggregated verdict across all 4 orthogonal oracle channels.
+    #[serde(deserialize_with = "crate::trace::deserialize_unique_btreemap")]
     pub domain_verdicts: BTreeMap<SafetyDomain, Verdict>,
     /// Per-invariant outcome map (strictly `BTreeMap` for deterministic canonical ordering).
+    #[serde(deserialize_with = "crate::trace::deserialize_unique_btreemap")]
     pub outcomes: BTreeMap<InvariantId, InvariantOutcome>,
     /// Ordered list of all violated invariant IDs.
     pub violations: Vec<InvariantId>,
@@ -257,7 +261,10 @@ pub struct OracleOriginProof {
     #[serde(default)]
     pub observation_digest_sha256: Option<String>,
     /// Independent observer provenance per witness channel (`channel_name -> observer_origin_id`).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::trace::deserialize_unique_btreemap"
+    )]
     pub channel_sources: BTreeMap<String, String>,
 }
 

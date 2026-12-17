@@ -4,8 +4,65 @@
 //! All types are independent of `ucc-hardware`, `uwcc-rs`, `ucc-spec-gen`, and `HardwareSpec` (B6).
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
 const CANONICAL_QNAN_BITS: u64 = 0x7ff8_0000_0000_0000;
+
+/// Returns canonical IEEE-754 bit representation (`-0.0 -> +0.0`, any `NaN -> CANONICAL_QNAN_BITS`)
+/// matching [`serialize_canonical_f64`] and [`deserialize_canonical_f64`].
+#[inline]
+#[must_use]
+pub(crate) fn canonical_f64_bits(v: f64) -> u64 {
+    if v.is_nan() {
+        CANONICAL_QNAN_BITS
+    } else if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Deserializes a `BTreeMap` while failing closed on duplicate keys (no silent last-key-wins overwrite).
+pub(crate) fn deserialize_unique_btreemap<'de, D, K, V>(
+    deserializer: D,
+) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    struct UniqueBTreeMapVisitor<K, V>(PhantomData<fn() -> (K, V)>);
+
+    impl<'de, K, V> serde::de::Visitor<'de> for UniqueBTreeMapVisitor<K, V>
+    where
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+    {
+        type Value = BTreeMap<K, V>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map with unique keys")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = BTreeMap::new();
+            while let Some((k, v)) = access.next_entry::<K, V>()? {
+                if map.insert(k, v).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "duplicate key in canonical BTreeMap",
+                    ));
+                }
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueBTreeMapVisitor(PhantomData))
+}
 
 struct CanonicalF64Visitor;
 
@@ -107,6 +164,17 @@ where
     deserializer.deserialize_any(CanonicalF64Visitor)
 }
 
+struct CanonicalF64Ref(f64);
+
+impl Serialize for CanonicalF64Ref {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serialize_canonical_f64(&self.0, serializer)
+    }
+}
+
 pub(crate) fn serialize_canonical_opt_f64<S>(
     val: &Option<f64>,
     serializer: S,
@@ -116,7 +184,7 @@ where
 {
     match val {
         None => serializer.serialize_none(),
-        Some(v) => serialize_canonical_f64(v, serializer),
+        Some(v) => serializer.serialize_some(&CanonicalF64Ref(*v)),
     }
 }
 
@@ -178,6 +246,7 @@ impl ObservedPumpVoltage {
 
 /// Single timestamped observation of the physical plant / hardware actuators (Domain 1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlantSample {
     /// Monotonic simulation or boot timestamp in nanoseconds.
     pub timestamp_ns: u64,
@@ -287,6 +356,7 @@ pub enum ContractTxOutcome {
 
 /// Audit record of a single controller transaction (Domain 2: Controller / `WriteState`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TxAuditRecord {
     pub tx_id: u64,
     pub timestamp_ns: u64,
@@ -301,6 +371,7 @@ pub struct TxAuditRecord {
 
 /// Audit event for exclusive physical-domain ownership fencing (Contract C01, Domain 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OwnershipEvent {
     pub timestamp_ns: u64,
     pub domain_id: String,
@@ -316,6 +387,7 @@ pub struct OwnershipEvent {
 
 /// Thermal margin safety budget parameters for dead-man protection (Contract C03 / A05-02).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeadmanBudget {
     /// Configured dead-man timeout (`T_deadman`) in milliseconds.
     pub t_deadman_ms: u64,
@@ -351,6 +423,7 @@ impl DeadmanBudget {
 
 /// State of the dead-man safety authority at an observation point (Domain 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum DeadmanState {
     /// Platform or driver lacks protected dead-man UAPI (e.g., old DKMS / Windows preview).
     Unsupported,
@@ -366,6 +439,7 @@ pub enum DeadmanState {
 
 /// Observation of dead-man state vs manual cooling admission (Domain 3: Temporal / Deadman).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeadmanObservation {
     pub timestamp_ns: u64,
     /// `true` if manual fan control is requested or active at this timestamp.
@@ -377,6 +451,7 @@ pub struct DeadmanObservation {
 
 /// Observation of persisted `Boot` lease verification across reboot / recovery (Domain 3 / B-3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BootLeaseObservation {
     pub timestamp_ns: u64,
     /// Current OS boot identifier (`/proc/sys/kernel/random/boot_id` or Windows boot-epoch UUID).
@@ -389,6 +464,7 @@ pub struct BootLeaseObservation {
 
 /// Classification of a trace gap or infrastructure failure (Domain 4 / C09 & C11).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum TraceGapKind {
     /// One or more trace samples were dropped between observation points.
     DroppedSamples { count: u64 },
@@ -416,6 +492,7 @@ impl TraceGapKind {
 
 /// Explicit trace gap event recorded in [`TraceMetadata`] (Domain 4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TraceGap {
     pub at_ns: u64,
     pub kind: TraceGapKind,
@@ -426,6 +503,7 @@ pub struct TraceGap {
 ///
 /// Defaults are intentionally fail-closed (`clock_sync_verified: false`, `positive_witnesses: 0`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TraceMetadata {
     /// Whether the target platform/configuration is supported by the applicability matrix.
     pub platform_supported: bool,
@@ -454,6 +532,7 @@ impl Default for TraceMetadata {
 /// untrusted metadata that may only tighten — never weaken — the independent register rules
 /// enforced by [`crate::SafetyLimits::ec_write_allowlist`] (F-22).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EcWriteObservation {
     pub timestamp_ns: u64,
     pub addr: u16,
@@ -473,6 +552,7 @@ pub struct EcWriteObservation {
 /// `max_platform_pl4_watts` is SUT-reported metadata that may only tighten — never raise —
 /// the independent [`crate::SafetyLimits::max_platform_pl4_watts`] ceiling (F-22).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PowerLimitObservation {
     pub timestamp_ns: u64,
     pub pl1_watts: u32,
@@ -487,6 +567,7 @@ pub struct PowerLimitObservation {
 /// `min_hysteresis_pct` is SUT-reported metadata that may only tighten — never lower —
 /// [`crate::SafetyLimits::battery_min_hysteresis_pct`] (F-22 / F-44).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatteryThresholdObservation {
     pub timestamp_ns: u64,
     pub start_pct: u8,
@@ -496,6 +577,7 @@ pub struct BatteryThresholdObservation {
 
 /// Observed thermal causality context for `SAFE-HW-009` (Domain 1).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThermalCausalityConfig {
     #[serde(
         serialize_with = "serialize_canonical_f64",
@@ -516,6 +598,7 @@ pub struct ThermalCausalityConfig {
 
 /// Observed compensation step order for `SAFE-CTRL-004` (Domain 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompensationOrderObservation {
     pub timestamp_ns: u64,
     pub tx_id: u64,
@@ -525,6 +608,7 @@ pub struct CompensationOrderObservation {
 
 /// Observed Desired/Applied/Observed reconciliation tuple for `SAFE-CTRL-005` (Domain 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StateConsistencyObservation {
     pub timestamp_ns: u64,
     pub domain_id: String,
@@ -536,6 +620,7 @@ pub struct StateConsistencyObservation {
 
 /// Observed dead-man heartbeat sequence & deadline check for `SAFE-TIME-004` (Domain 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HeartbeatSeqObservation {
     pub timestamp_ns: u64,
     pub generation: u64,
@@ -546,6 +631,7 @@ pub struct HeartbeatSeqObservation {
 
 /// Observed suspend/resume lifecycle transition for `SAFE-TIME-005` (Domain 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SuspendLifecycleObservation {
     pub timestamp_ns: u64,
     pub entering_suspend: bool,
@@ -556,6 +642,7 @@ pub struct SuspendLifecycleObservation {
 
 /// Optional extended HA3-04 safety observations (backward-compatible via `#[serde(default)]`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtendedOracleObservations {
     #[serde(default)]
     pub ec_writes: Vec<EcWriteObservation>,
@@ -580,6 +667,7 @@ pub struct ExtendedOracleObservations {
 /// `OracleTrace::default()` is intentionally an empty null-execution trace: evaluating it
 /// MUST NEVER yield `Verdict::Pass` (C11 null-execution negative control).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OracleTrace {
     pub samples: Vec<PlantSample>,
     pub tx_records: Vec<TxAuditRecord>,

@@ -4,7 +4,9 @@
 //! Avoids platform `libm`/glibc ULP drift and hardware FMA contraction so Mode A
 //! simulations produce bit-identical `WorldSnapshot` digests across `x86_64` and `aarch64`.
 
+use std::collections::BTreeMap;
 use std::io;
+use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +111,47 @@ where
 {
     let opt = Option::<CanonicalF64>::deserialize(deserializer)?;
     Ok(opt.map(|c| c.0))
+}
+
+/// Deserializes a `BTreeMap` while failing closed on duplicate keys (no silent last-key-wins overwrite).
+pub fn deserialize_unique_btreemap<'de, D, K, V>(
+    deserializer: D,
+) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    struct UniqueBTreeMapVisitor<K, V>(PhantomData<fn() -> (K, V)>);
+
+    impl<'de, K, V> serde::de::Visitor<'de> for UniqueBTreeMapVisitor<K, V>
+    where
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+    {
+        type Value = BTreeMap<K, V>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map with unique keys")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = access.next_entry::<K, V>()? {
+                if map.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "duplicate key in canonical BTreeMap",
+                    ));
+                }
+            }
+            Ok(map)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueBTreeMapVisitor(PhantomData))
 }
 
 /// Exact multiplication by `2^k` using IEEE-754 exponent bit construction.
@@ -238,7 +281,20 @@ pub fn det_pow(base: f64, exp: f64) -> f64 {
         return canonicalize_f64(f64::NAN);
     }
     if base == 0.0 {
-        return if exp > 0.0 { 0.0 } else { f64::INFINITY };
+        if exp > 0.0 {
+            return 0.0;
+        }
+        // IEEE-754-2008 §9.2.1: pow(-0.0, y) = -Infinity when y is a finite negative odd integer.
+        if base.is_sign_negative() && exp.is_finite() {
+            let truncated = exp.trunc();
+            let is_odd = (exp - truncated).abs() == 0.0
+                && truncated.abs() < TWO_POW_53
+                && ((truncated as i64) & 1 != 0);
+            if is_odd {
+                return f64::NEG_INFINITY;
+            }
+        }
+        return f64::INFINITY;
     }
     if base < 0.0 {
         if exp.is_infinite() {
@@ -565,5 +621,21 @@ impl DetRng {
     pub fn next_unit_f64(&mut self) -> f64 {
         let v = self.next_u64() >> 11; // 53 bits of precision
         (v as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::det_pow;
+
+    #[test]
+    fn rc_a3_22_det_pow_negative_zero_odd_negative_exp_returns_neg_infinity() {
+        assert_eq!(det_pow(-0.0, -1.0), f64::NEG_INFINITY);
+        assert_eq!(det_pow(-0.0, -3.0), f64::NEG_INFINITY);
+        assert_eq!(det_pow(-0.0, -2.0), f64::INFINITY);
+        assert_eq!(det_pow(-0.0, -1.5), f64::INFINITY);
+        assert_eq!(det_pow(-0.0, f64::NEG_INFINITY), f64::INFINITY);
+        assert_eq!(det_pow(0.0, -1.0), f64::INFINITY);
+        assert_eq!(det_pow(-0.0, 1.0).to_bits(), 0.0f64.to_bits());
     }
 }
