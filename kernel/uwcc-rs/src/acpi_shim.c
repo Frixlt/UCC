@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Minimal C ACPI/WMI/hwmon/miscdevice FFI shim for the uwcc-rs Rust-for-Linux driver.
+ * Minimal C ACPI/WMI/hwmon/miscdevice FFI shim for the uwcc-rs freestanding Rust driver.
  *
- * Wraps Linux 7.3+ kernel C APIs not yet exposed through stable Rust bindings:
+ * Wraps Linux kernel APIs behind a C ABI:
  *   - ACPI INOU0000 method evaluation (ECRR, ECRW, SMRW, PWUP)
  *   - Modern struct wmi_driver event notification registration
  *   - Native hwmon_device_register_with_info() telemetry
@@ -2932,5 +2932,35 @@ void uwcc_wmi_wake_all(void)
 {
 	wake_up_interruptible_all(&uwcc_wmi_wq);
 }
+
+/* Only Linux-facing entry points need the kernel's module ABI. */
+static int __init uwcc_module_init(void)
+{
+	struct uwcc_info info;
+	int ret = uwcc_rs_init();
+
+	if (ret)
+		return ret;
+	if (!uwcc_rs_ioctl_get_info(&info)) {
+		if (!(info.flags & UWCC_FLAG_HAS_HWMON))
+			pr_warn("uwcc_rs: hwmon registration failed; continuing with /dev/uwcc only\n");
+		pr_info("uwcc_rs: initialized /dev/uwcc (project_id=0x%02x, ec_ver=0x%04x, flags=0x%x)\n",
+			info.project_id, info.ec_version, info.flags);
+	}
+	return 0;
+}
+
+static void __exit uwcc_module_exit(void)
+{
+	uwcc_rs_exit();
+	pr_info("uwcc_rs: unloaded\n");
+}
+
+module_init(uwcc_module_init);
+module_exit(uwcc_module_exit);
+MODULE_LICENSE("GPL v2");
+MODULE_AUTHOR("ucc-rusted contributors");
+MODULE_DESCRIPTION("Uniwill INOU0000 EC/WMI/hwmon driver (no_std Rust)");
+MODULE_INFO(uwcc_core, "rust-no-std");
 
 #endif /* __KERNEL__ */

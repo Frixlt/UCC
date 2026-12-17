@@ -244,6 +244,14 @@ jobs:
           test -s kernel/uwcc-rs/modprobe/uwcc-blacklist-tuxedo.conf
           test -s kernel/uwcc-rs/modules-load/uwcc_rs.conf
           grep -qx 'uwcc_rs' kernel/uwcc-rs/modules-load/uwcc_rs.conf
+          shellcheck -S warning kernel/uwcc-rs/src/compile-core.sh kernel/uwcc-rs/tests/check-dkms.sh
+      - name: Build staged DKMS sources against Arch Linux and LTS headers
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        run: |
+          docker run --rm -v "$PWD/kernel/uwcc-rs:/uwcc:ro" \
+            archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3 \
+            bash -ec 'pacman -Syu --noconfirm --needed rust rust-src kmod linux-headers linux-lts-headers &&
+              bash /uwcc/tests/check-dkms.sh /usr/lib/modules/*/build'
 
   rust-primary:
     name: rust fmt, clippy & tests (1.99.1)

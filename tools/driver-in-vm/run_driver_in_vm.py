@@ -983,7 +983,7 @@ def run_driver_in_vm(args: argparse.Namespace) -> dict[str, Any]:
         obs_log.write_text("", encoding="utf-8")
         qmp_sock = workdir / "qmp.sock"
 
-        kvm_ok = os.access("/dev/kvm", os.R_OK | os.W_OK)
+        kvm_ok = not getattr(args, "tcg_only", False) and os.access("/dev/kvm", os.R_OK | os.W_OK)
         if ":" in str(aml_path):
             raise ValueError(
                 f"QEMU -acpitable file= splits on ':' and cannot accept path: {aml_path}"
@@ -1649,6 +1649,7 @@ def decompress_kernel_module(mod_path: pathlib.Path) -> bytes:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kver", default=os.uname().release, help="Guest kernel release matching /usr/lib/modules/<kver>")
+    parser.add_argument("--tcg-only", action="store_true", help="Use QEMU software emulation without probing KVM")
     parser.add_argument("--qemu", default=None, help="Explicit path to qemu-system-x86_64")
     parser.add_argument("--timeout", type=int, default=90, help="QEMU timeout in seconds")
     parser.add_argument("--report-out", type=pathlib.Path, default=None, help="Path to write deterministic JSON report")

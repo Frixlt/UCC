@@ -2,8 +2,8 @@
 /*
  * Minimal C FFI shim header for uwcc-rs (ACPI INOU0000, WMI driver, hwmon, /dev/uwcc).
  *
- * Isolates kernel C APIs that do not yet have stable Rust-for-Linux wrappers
- * in Linux 7.3 (acpi_evaluate_*, wmi_driver_register, hwmon, miscdevice fops).
+ * Isolates Linux kernel C APIs from the freestanding Rust core
+ * (acpi_evaluate_*, wmi_driver_register, hwmon, miscdevice fops).
  */
 
 #ifndef _UWCC_ACPI_SHIM_H
@@ -32,6 +32,8 @@ struct uwcc_acpi_caps {
  * Entry points implemented in Rust (uwcc_rs.rs) and invoked by acpi_shim.c
  * for WMI event queuing, ioctl validation/dispatch, and /dev/uwcc read/poll.
  */
+extern int uwcc_rs_init(void);
+extern void uwcc_rs_exit(void);
 extern bool uwcc_rs_is_ready(void);
 extern void uwcc_rs_on_wmi_event(u32 code, u32 payload);
 extern u64 uwcc_rs_wmi_open_cursor(void);

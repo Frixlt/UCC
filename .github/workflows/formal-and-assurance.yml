@@ -256,6 +256,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install compiler and core sources for freestanding driver
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.1"
+          components: rust-src
+
       - name: Run QEMU/KVM driver-in-vm harness (fail-closed if KVM unavailable)
         env:
           UCC_DRIVER_VM_KVER: ${{ vars.UCC_DRIVER_VM_KVER }}
@@ -267,16 +273,9 @@ jobs:
             exit 1
           fi
           KVER="${UCC_DRIVER_VM_KVER:-$(uname -r)}"
-          kcfg=""
-          for c in "/usr/lib/modules/${KVER}/build/.config" "/lib/modules/${KVER}/build/.config" "/boot/config-${KVER}"; do
-            if [ -r "$c" ]; then
-              kcfg="$c"
-              break
-            fi
-          done
-          if [ -z "$kcfg" ] || ! grep -qx 'CONFIG_RUST=y' "$kcfg"; then
-            echo "::error::Target kernel ${KVER} lacks CONFIG_RUST=y required to build kernel/uwcc-rs; refusing false-green pass."
-            printf '{"check":"driver-in-vm","status":"BLOCKED","mode":"qemu_kvm_guest","reason":"kernel_config_rust_unavailable"}\n' > driver-in-vm-status.json
+          if [ ! -r "$(rustc --print sysroot)/lib/rustlib/src/rust/library/core/src/lib.rs" ]; then
+            echo "::error::Missing rust-src for the active compiler."
+            printf '{"check":"driver-in-vm","status":"BLOCKED","mode":"qemu_kvm_guest","reason":"rust_src_unavailable"}\n' > driver-in-vm-status.json
             exit 1
           fi
           if [ ! -r "/usr/lib/modules/${KVER}/vmlinuz" ] && [ ! -r "/boot/vmlinuz-${KVER}" ]; then

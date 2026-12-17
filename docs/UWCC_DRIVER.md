@@ -1,20 +1,20 @@
 # Драйвер ядра `uwcc-rs` (`/dev/uwcc`, `ADR-05` / `M14`, `v1.2.0`)
 
-Техническая спецификация модуля ядра `uwcc-rs` (Rust-for-Linux 7.3+, `GPL-2.0-only`), поставляемого в `kernel/uwcc-rs/` в рамках этапа `M14` (`ADR-05`). Актуализировано по состоянию релиза `v1.2.0`.
+Техническая спецификация модуля ядра `uwcc-rs` (Linux x86_64, Rust no_std, `GPL-2.0-only`), поставляемого в `kernel/uwcc-rs/` в рамках этапа `M14` (`ADR-05`). Актуализировано по состоянию релиза `v1.2.0`.
 
 ## 1. Архитектура и лицензионные границы
 
 Модуль `uwcc_rs.ko` разделён на две изолированные части:
 
 1. **Ядро драйвера на Rust (`kernel/uwcc-rs/src/uwcc_rs.rs`, `validation.rs`, `validation_gen.rs`, `ring_buffer.rs`)**:
-   - жизненный цикл модуля (`kernel::Module`, `module!`) и состояние драйвера `DRIVER_STATE`, защищённое `!Send StateGuard` поверх IRQ-безопасного `spinlock_t` (с write-once публикацией `DRIVER_INFO` до `UWCC_READY`);
+   - инициализация и остановка (`uwcc_rs_init`, `uwcc_rs_exit`) и состояние драйвера `DRIVER_STATE`, защищённое `!Send StateGuard` поверх IRQ-безопасного `spinlock_t` (с write-once публикацией `DRIVER_INFO` до `UWCC_READY`);
    - экспортируемые `extern "C"` обработчики валидации и диспетчеризации `ioctl`, а также операций кольцевого буфера WMI (`push`/`pop`/`has_data`);
    - строгая fail-closed проверка адресов EC, диапазонов, длины буферов (`SMRW`), параметров `PWUP`/`GPU_POWER`/`MUX_SET`, нулевого `_pad`, режима дескриптора (`FMODE_WRITE`) и привилегий `CAP_SYS_ADMIN`;
    - неблокирующий кольцевой буфер WMI-событий фиксированной ёмкости (`64` записи) с монотонными метками времени (`CLOCK_MONOTONIC`).
    - Модули `ring_buffer.rs` и `validation.rs` не зависят от `std` (`no_std`) и тестируются на хосте отдельно от дерева ядра (`rustc --edition 2021 --test`).
 2. **Минимальный C FFI-шим (`kernel/uwcc-rs/src/acpi_shim.c`, `acpi_shim.h`)**:
    - регистрирует символьное устройство `/dev/uwcc` (`struct miscdevice`) с полным набором `struct file_operations` (`.open`, `.unlocked_ioctl`, `.compat_ioctl`, `.read`, `.poll`), делегируя валидацию, диспетчеризацию и работу с очередью событий в Rust;
-   - оборачивает вызовы Linux 7.3+, не имеющие стабильных безопасных Rust-обёрток в ядре: `acpi_evaluate_integer` / `acpi_evaluate_object` для устройства ACPI `INOU0000` (`ECRR`, `ECRW`, `SMRW`, `PWUP`, `PWBT`, `PWDB`), Display MUX (`MXDS`/`MXDM` с верифицированным DSDT `TPNV` fallback `DPMF`/`SDMF`/`SSMP` `0xB8` при загрузке в `dGPU-only`), современный `struct wmi_driver` (`wmi_driver_register` / `wmi_driver_unregister`) и `hwmon_device_register_with_info`;
+   - регистрирует модуль через `module_init` и `module_exit`, оборачивает вызовы Linux `acpi_evaluate_integer` / `acpi_evaluate_object` для устройства ACPI `INOU0000` (`ECRR`, `ECRW`, `SMRW`, `PWUP`, `PWBT`, `PWDB`), Display MUX (`MXDS`/`MXDM` с верифицированным DSDT `TPNV` fallback `DPMF`/`SDMF`/`SSMP` `0xB8` при загрузке в `dGPU-only`), современный `struct wmi_driver` (`wmi_driver_register` / `wmi_driver_unregister`) и `hwmon_device_register_with_info`;
    - при отложенной смене загрузочного режима MUX через `UWCC_IOC_MUX_SET` выставляет `reboot_mode = REBOOT_COLD` и (на x86 при `FADT.reset_register == SystemIO 0xCF9`, `reset_value == 0x06`) повышает `acpi_gbl_FADT.reset_value` до `0x0E` (`FULL_RST`) в `uwcc_reboot_notify` (`SYS_RESTART`); полный приоритет путей `OemMagicVariable` / `MXDM` / `TPNV` и особенности AMI `N.1.33MRO62` описаны в разделе 2.5;
    - сериализует обращения к EC через `mutex` (`uwcc_ec_lock`), защищает состояние драйвера через `spinlock_t` (`uwcc_state_lock`) и ускоряет чтение `hwmon` за счёт кэша (`uwcc_cache_lock`, иерархия `uwcc_ec_lock -> uwcc_cache_lock`) с оппортунистическим tear-free обновлением `FAN0`/`FAN1` (`uwcc_fan_rpm_seq`, окно `50 мс`) и сбросом на записях вентиляторов, восстановлении авто-режима и PM resume.
 
@@ -130,14 +130,16 @@
 
 **Инвариант `D3cold` (`ADR-04` / `ADR-05`):** чтение `temp2_input` выполняется исключительно из регистра EC `0x044F` через ACPI `ECRR`. Драйвер не обращается к PCI-конфигурации NVIDIA RTX, NVML или `drm`, поэтому опрос `sensors`, `btop`, `MangoHud` или `Waybar` не выводит дискретную GPU из состояния `D3cold` (`suspended`). При параллельном опросе `/dev/uwcc` и `hwmon` оппортунистический tear-free кэш (`uwcc_fan_rpm_seq`, окно `50 мс`) переиспользует свежие байты EC без лишних транзакций `ECRR`.
 
-## 4. Сборка и установка DKMS (Linux 7.3+, `CONFIG_RUST=y`)
+## 4. Сборка и установка DKMS на Linux x86_64
 
 ### 4.1. Требования к целевому ядру и конфигурация DKMS
 
-- Ядро Linux `7.3+` с заголовками (`linux-cachyos-headers` или аналогичный пакет `headers`).
-- Включённая опция `CONFIG_RUST=y` (проверка: `zgrep '^CONFIG_RUST=y' /proc/config.gz` или `grep '^CONFIG_RUST=y' /lib/modules/$(uname -r)/build/.config`); в `kernel/uwcc-rs/dkms.conf` задано `BUILD_EXCLUSIVE_CONFIG="CONFIG_RUST"`.
-- Присутствие ACPI-устройства `/sys/bus/acpi/devices/INOU0000:00`.
-- Инструментарий сборки ядра: `dkms`, `make`, компилятор C (поддерживается `LLVM=1`) и `rustc`/`bindgen`, соответствующие сборке ядра.
+- Для каждого ядра нужен соответствующий пакет заголовков, например `linux-cachyos-headers` и `linux-cachyos-lts-headers`. Для работы на ноутбуке требуется ACPI-устройство `INOU0000`.
+- Пакет `uwcc-dkms` требует системные `rust` и `rust-src` одной версии, `binutils` и `dkms`. Для заголовков Clang нужны также LLVM, Clang и LLD. Компилятор из домашнего каталога пользователя при обновлении пакетов не используется.
+- После первоначальной установки обновление ядра и заголовков через `yay -Syu` или `sudo pacman -Syu` запускает штатный хук DKMS. Для активации нового ядра и модуля нужна перезагрузка.
+- `Kbuild` вызывает `src/compile-core.sh` для сборки одного объекта Rust с C ABI. Скрипт создаёт метаданные `core` из исходников текущего компилятора во временном каталоге. Версия Rust, использованная при сборке Linux, `CONFIG_RUST` и файлы `rust/*.rmeta` из заголовков для этой операции не требуются. Главные точки входа Linux и регистрация модуля остаются в C.
+- За основу берётся цель `x86_64-unknown-none` с soft-float ABI. Параметры IBT, retpoline, RETHUNK, SLS, frame pointer и отступа функций зависят от конфигурации ядра. Сборка использует нестабильные флаги `rustc` в отдельном процессе. Изменения флагов в будущих версиях Rust требуют проверки в CI. Ссылки на обработчик паники или другие посторонние функции блокируют сборку.
+- `modinfo -F uwcc_core uwcc_rs` показывает `rust-no-std` для нового файла модуля. Проверка не определяет, какой модуль уже находится в памяти.
 - Параметры `kernel/uwcc-rs/dkms.conf`: `PACKAGE_NAME="uwcc-rs"`, `PACKAGE_VERSION="1.2.0"`, `AUTOINSTALL="yes"`, `BUILT_MODULE_NAME[0]="uwcc_rs"`, `DEST_MODULE_LOCATION[0]="/updates/dkms"`.
 
 ### 4.2. Локальная сборка модуля
@@ -148,9 +150,11 @@ make KDIR=/lib/modules/$(uname -r)/build
 sudo make KDIR=/lib/modules/$(uname -r)/build install
 ```
 
+Для проверки состава пакета, ABI и машинного кода без установки из корня репозитория выполняется `bash kernel/uwcc-rs/tests/check-dkms.sh /usr/lib/modules/*/build`. Для проверки загрузки, событий WMI, восстановления управления вентиляторами и выгрузки в изолированной гостевой ОС выполняется `python3 tools/driver-in-vm/run_driver_in_vm.py --tcg-only --kver <release>`.
+
 ### 4.3. Установка через Arch Linux `PKGBUILD` (`uwcc-dkms`)
 
-Пакет `uwcc-dkms` (`pkgver=1.2.0`, `_dkms_ver=1.2.0`, `pkgrel=1`, `provides=('uwcc-driver')`, `depends=('dkms' 'rust' 'rust-bindgen')`) конфликтует с `tuxedo-drivers`, `tuxedo-drivers-dkms`, `tuxedo-drivers-mechrevo-dkms` и `tuxedo-drivers-mechrevo-cachyos`, устанавливает исходники DKMS в `/usr/src/uwcc-rs-1.2.0/`, UAPI-заголовок в `/usr/include/uwcc/uwcc.h`, правила udev в `/usr/lib/udev/rules.d/99-uwcc.rules`, blacklist модулей `tuxedo-drivers` в `/usr/lib/modprobe.d/uwcc-blacklist-tuxedo.conf` и автозагрузку в `/usr/lib/modules-load.d/uwcc_rs.conf`. Скрипт `uwcc-dkms.install` автоматически выполняет `udevadm control --reload-rules` и `udevadm trigger` для `misc/uwcc` и `hidraw` на этапах `post_install`, `post_upgrade` и `post_remove` (при активном systemd):
+Пакет `uwcc-dkms` (`pkgver=1.2.0`, `_dkms_ver=1.2.0`, `pkgrel=2`, `provides=('uwcc-driver')`, `depends=('dkms' 'rust>=1:1.99.1' 'rust-src>=1:1.99.1' 'binutils')`) конфликтует с `tuxedo-drivers`, `tuxedo-drivers-dkms`, `tuxedo-drivers-mechrevo-dkms` и `tuxedo-drivers-mechrevo-cachyos`, устанавливает исходники DKMS в `/usr/src/uwcc-rs-1.2.0/`, UAPI-заголовок в `/usr/include/uwcc/uwcc.h`, правила udev в `/usr/lib/udev/rules.d/99-uwcc.rules`, blacklist модулей `tuxedo-drivers` в `/usr/lib/modprobe.d/uwcc-blacklist-tuxedo.conf` и автозагрузку в `/usr/lib/modules-load.d/uwcc_rs.conf`. Скрипт `uwcc-dkms.install` автоматически выполняет `udevadm control --reload-rules` и `udevadm trigger` для `misc/uwcc` и `hidraw` на этапах `post_install`, `post_upgrade` и `post_remove` (при активном systemd):
 
 ```bash
 cd kernel/uwcc-rs/packaging/arch

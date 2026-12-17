@@ -831,7 +831,11 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
             self.assertIn(pkg, qemu_text, f'driver-in-vm-qemu must ensure package {pkg!r} is installed')
         self.assertIn('missing_pkgs', qemu_text, 'driver-in-vm-qemu must check each dependency independently')
         self.assertIn('Acquire::Retries=5', qemu_text, 'driver-in-vm-qemu apt-get must set Acquire::Retries=5')
-        self.assertIn('CONFIG_RUST=y', qemu_text, 'driver-in-vm-qemu must preflight CONFIG_RUST=y fail-closed')
+        # The freestanding driver builds core with the active compiler, even on C-only kernels.
+        self.assertIn('components: rust-src', qemu_text)
+        self.assertIn('$(rustc --print sysroot)/lib/rustlib/src/rust/library/core/src/lib.rs', qemu_text)
+        self.assertIn('rust_src_unavailable', qemu_text)
+        self.assertNotIn('CONFIG_RUST=y', qemu_text)
         # R8-02: generated driver-in-vm-report.json must be uploaded as a CI artifact
         upload_paths = [
             str((step.get('with') or {}).get('path', ''))

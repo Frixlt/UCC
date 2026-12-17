@@ -76,7 +76,7 @@ impl WmiRingBuffer {
             }
             no_drop = false;
         } else {
-            self.len += 1;
+            self.len = self.len.saturating_add(1);
         }
 
         let slot = (self.write_seq as usize) & WMI_RING_MASK;
