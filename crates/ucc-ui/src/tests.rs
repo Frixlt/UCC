@@ -20,13 +20,17 @@ fn vm(hub: usize, tab: usize) -> Vm {
 }
 
 fn job(v: &Vm, write: Option<Call>) -> Work {
+    let version = write
+        .as_ref()
+        .map(|c| v.draft.hub_revision(c.target_hub()))
+        .unwrap_or_else(|| v.draft.hub_revision(v.route.0));
     Work {
         light_mode: 0,
         route: v.route,
         full: true,
         write,
         since: 0,
-        version: v.draft.revision,
+        version,
     }
 }
 
@@ -120,7 +124,7 @@ fn failed_write_retains_dirty_and_does_not_retry() {
     assert!(reply.is_some());
     assert_eq!(c.0, 1);
     v.apply(Update {
-        version: v.draft.revision,
+        version: v.draft.hub_revision(1),
         result: Some(Err("Denied".into())),
         ..Default::default()
     });
@@ -492,7 +496,7 @@ fn every_requested_wire_name_exists_on_both_dbus_interfaces() {
                     "Update", "Save", "Delete", "ODM",
                 ]
                 .iter()
-                .any(|p| token.starts_with(p))
+                .any(|p| token.len() > p.len() && token.starts_with(p))
             {
                 methods.insert(token);
                 assert_eq!(
@@ -1557,7 +1561,7 @@ fn renderer_change_and_dgpu_battery_trigger_restart_prompt() {
     v.apply(Update {
         connected: true,
         data: bat,
-        version: v.draft.revision,
+        version: v.draft.hub_revision(v.route.0),
         ..Default::default()
     });
     assert_eq!(v.power, PowerSource::Battery);
@@ -1568,7 +1572,7 @@ fn renderer_change_and_dgpu_battery_trigger_restart_prompt() {
     v.apply(Update {
         connected: true,
         data: ac,
-        version: v.draft.revision,
+        version: v.draft.hub_revision(v.route.0),
         ..Default::default()
     });
     assert_eq!(v.power, PowerSource::Ac);
@@ -1693,5 +1697,105 @@ fn mock_profile_pump_curve_has_no_v12_code() -> Result<()> {
         profile.fan.table_pump.iter().all(|pt| pt.speed <= 3),
         "mock pump curve must stay within safe UccProfile levels 0..=3"
     );
+    Ok(())
+}
+
+#[test]
+fn profile_reply_only_commits_the_submitted_hub() -> Result<()> {
+    let mut v = vm(1, 0);
+    v.edit("name", "Saved".into());
+    let cmd = v.command("save-profile").ok_or("save")?;
+    let reply = ipc::collect(&mut Mock::default(), job(&v, Some(cmd)));
+    v.route = Route(3, 0);
+    v.draft.mark(3);
+    v.apply(reply);
+    assert!(!v.draft.dirty.contains(&1));
+    assert!(v.draft.dirty.contains(&3));
+    Ok(())
+}
+
+#[test]
+fn temporary_fan_changes_and_catalog_removal_preserve_curve_edits() -> Result<()> {
+    let mut v = vm(2, 0);
+    let original = v.draft.original_fans.clone().ok_or("original")?;
+    v.draft
+        .fans
+        .as_mut()
+        .ok_or("fans")?
+        .name
+        .push_str(" edited");
+    v.draft.mark(2);
+    for method in ["ApplyFanProfiles", "DeleteCustomFanProfile"] {
+        v.apply(Update {
+            origin_hub: Some(2),
+            version: v.draft.hub_revision(2),
+            result: Some(Ok(method.into())),
+            ..Default::default()
+        });
+        assert!(v.online);
+        assert!(v.draft.dirty.contains(&2));
+        assert_eq!(v.draft.original_fans.as_ref(), Some(&original));
+        assert_ne!(v.draft.fans, v.draft.original_fans);
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_creation_keeps_name_and_form_until_confirmed() -> Result<()> {
+    let mut v = vm(1, 0);
+    v.command("new-profile-toggle");
+    v.edit("new-profile-name", "New custom".into());
+    let cmd = v.command("create-profile").ok_or("create")?;
+    let reply = ipc::collect(&mut Mock::default(), job(&v, Some(cmd)));
+    v.apply(Update {
+        connected: true,
+        result: Some(Err("denied".into())),
+        ..Default::default()
+    });
+    assert!(v.new_profile_open);
+    assert_eq!(v.draft.value("new-profile-name"), "New custom");
+    v.apply(reply);
+    assert!(!v.new_profile_open);
+    assert_eq!(v.draft.value("new-profile-name"), "");
+    Ok(())
+}
+
+#[test]
+fn missing_session_does_not_clear_battery_history() {
+    let mut v = vm(0, 0);
+    v.battery_history.push_back(56.);
+    v.apply(Update {
+        connected: true,
+        ..Default::default()
+    });
+    assert_eq!(v.battery_history.back(), Some(&56.));
+}
+
+#[test]
+fn preview_blocks_mutations_even_for_parameterless_ipc() -> Result<()> {
+    const CASE: &str = "UCC_TEST_PREVIEW_IPC";
+    if std::env::var_os(CASE).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "tests::preview_blocks_mutations_even_for_parameterless_ipc",
+            ])
+            .env(CASE, "1")
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let mut m = Mock::default();
+    for req in [
+        Call::Read("ScanPowerDevices"),
+        Call::Read("RevertFanProfiles"),
+        Call::Int("SetWaterCoolerPumpVoltage", "voltage", 3),
+        Call::Terminate(42, 0),
+    ] {
+        assert!(req.checked(&mut m).is_err());
+    }
+    assert!(m.calls.is_empty());
+    assert!(Call::Read("GetPowerPolicyJSON").checked(&mut m).is_ok());
     Ok(())
 }

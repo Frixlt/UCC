@@ -40,7 +40,23 @@ pub enum Call {
         restore: bool,
     },
 }
+pub fn method_hub(method: &str) -> usize {
+    match method {
+        "SaveCustomProfile" | "UpdateCustomProfile" => 1,
+        "SaveCustomFanProfile"
+        | "ApplyFanProfiles"
+        | "GetFanProfile"
+        | "DeleteCustomFanProfile" => 2,
+        "SetPowerDeviceSettingsJSON" => 3,
+        "SetKeyboardBacklightStatesJSON" | "SetLightbarSettingsJSON" => 4,
+        _ => 0,
+    }
+}
+
 impl Call {
+    pub fn target_hub(&self) -> usize {
+        method_hub(self.name())
+    }
     fn name(&self) -> &'static str {
         match self {
             Self::Read(n)
@@ -75,7 +91,22 @@ impl Call {
             Self::Session(_) | Self::Terminate(..) | Self::Catalog { .. } => Value::Null,
         }
     }
+    fn read_only(&self) -> bool {
+        match self {
+            Self::Fan(_) | Self::History(_) | Self::Session(_) => true,
+            Self::Read(name) => {
+                name.starts_with("Get")
+                    || name.starts_with("Is")
+                    || matches!(*name, "HasTemporaryFanCurves" | "ODMPowerLimitsJSON")
+            }
+            _ => false,
+        }
+    }
+
     pub fn checked(&self, c: &mut impl Client) -> Reply {
+        if !self.read_only() && crate::is_read_only_preview() {
+            return Err("Read-only preview".into());
+        }
         if let Self::Catalog { item, restore } = self {
             return item.execute(c, *restore);
         }
@@ -204,6 +235,7 @@ pub struct Update {
     pub removed: Option<Removal>,
     pub restored: bool,
     pub saved_profile: Option<ucc_core::UccProfile>,
+    pub saved_fan_name: Option<String>,
     pub failed: Vec<&'static str>,
     pub connected: bool,
     pub result: Option<Result<String, String>>,
@@ -237,6 +269,9 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
             }
             if let Call::Profile { ref json, .. } = req {
                 out.saved_profile = serde_json::from_str(json).ok();
+            }
+            if let Call::SaveFan(_, ref name, _) = req {
+                out.saved_fan_name = Some(name.clone());
             }
             if let Call::Fan(_) = req {
                 out.data.insert("GetFanProfile", v);
@@ -506,14 +541,17 @@ impl Live {
     pub fn new() -> Self {
         Self::default()
     }
-    fn query(&self, q: &Call) -> Reply {
+    fn query(&self, q: &Call) -> zbus::Result<Value> {
         use ucc_dbus::*;
         let (service, path, interface) = if self.alt {
             (DBUS_SERVICE_ALT, DBUS_PATH_ALT, DBUS_INTERFACE_ALT)
         } else {
             (DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE)
         };
-        let bus = self.bus.as_ref().ok_or("bus")?;
+        let bus = self
+            .bus
+            .as_ref()
+            .ok_or_else(|| zbus::Error::Failure("bus".into()))?;
         let run = || -> zbus::Result<Value> {
             let n = q.name();
             macro_rules! invoke {
@@ -590,7 +628,7 @@ impl Live {
                 _ => Value::Null,
             })
         };
-        run().map_err(|e| e.to_string())
+        run()
     }
     pub fn fallback(&self) -> Option<bool> {
         let conn = zbus::blocking::connection::Builder::system()
@@ -660,27 +698,77 @@ impl Client for Live {
             )
         }
         let mut v = self.query(q);
-        if v.is_err() && matches!(q, Call::Read("GetPowerPolicyJSON")) {
-            self.alt = !self.alt;
-            v = self.query(q);
-            if v.is_err() {
-                self.bus = None;
+        // Match the D-Bus error name, never the untrusted message text. A lost
+        // reply does not establish that the daemon skipped a mutation.
+        if let Err(zbus::Error::MethodError(name, ..)) = &v {
+            let missing = match name.as_str() {
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner" => true,
+                "org.freedesktop.DBus.Error.UnknownMethod"
+                | "org.freedesktop.DBus.Error.UnknownObject" => q.read_only(),
+                _ => false,
+            };
+            if missing {
+                self.alt = !self.alt;
+                v = self.query(q);
+                if v.is_err() {
+                    self.alt = !self.alt;
+                }
             }
         }
-        v
+        if matches!(&v, Err(e) if !matches!(e, zbus::Error::MethodError(..) | zbus::Error::Failure(_)))
+        {
+            self.bus = None;
+        }
+        v.map_err(|e| e.to_string())
     }
 }
 #[cfg(windows)]
 #[derive(Default)]
-pub struct Live;
+pub struct Live {
+    pipe: Option<ucc_dbus::Win32NamedPipeClient>,
+    next_id: u64,
+}
 #[cfg(windows)]
 impl Live {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
     pub fn fallback(&self) -> Option<bool> {
-        use windows::System::Power::{PowerManager, PowerSupplyStatus};
-        Some(PowerManager::PowerSupplyStatus().ok()? != PowerSupplyStatus::Adequate)
+        use windows::System::Power::{BatteryStatus, PowerManager, PowerSupplyStatus};
+        match PowerManager::PowerSupplyStatus().ok()? {
+            PowerSupplyStatus::Adequate => Some(false),
+            PowerSupplyStatus::Inadequate => Some(true),
+            PowerSupplyStatus::NotPresent => match PowerManager::BatteryStatus().ok()? {
+                BatteryStatus::NotPresent => Some(false),
+                BatteryStatus::Discharging => Some(true),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn call_once(
+        &mut self,
+        id: u64,
+        q: &Call,
+    ) -> Result<ucc_dbus::IpcResponse, ucc_dbus::NamedPipeError> {
+        use ucc_dbus::*;
+        let pipe = match self.pipe.as_mut() {
+            Some(pipe) => pipe,
+            None => self
+                .pipe
+                .insert(Win32NamedPipeClient::connect(WINDOWS_NAMED_PIPE_PATH)?),
+        };
+        let req = IpcRequest {
+            id,
+            method: q.name().into(),
+            params: q.params(),
+        };
+        let res = pipe.call_with_timeout(&req, 35000);
+        if res.is_err() {
+            self.pipe = None;
+        }
+        res
     }
 }
 #[cfg(windows)]
@@ -691,25 +779,38 @@ impl Client for Live {
     fn call(&mut self, q: &Call) -> Reply {
         use ucc_dbus::*;
         if matches!(q, Call::Session(_) | Call::Terminate(..)) {
-            return Err("Linux".into());
+            return Err(
+                "Session management and terminate IPC calls are only supported on Linux D-Bus"
+                    .into(),
+            );
         }
-        let mut pipe =
-            Win32NamedPipeClient::connect(WINDOWS_NAMED_PIPE_PATH).map_err(|e| e.to_string())?;
-        let reply = pipe
-            .call_with_timeout(
-                &IpcRequest {
-                    id: 1,
-                    method: q.name().into(),
-                    params: q.params(),
-                },
-                35000,
-            )
-            .map_err(|e| e.to_string())?;
-        if !reply.ok || reply.id != 1 {
-            return Err(reply.error.unwrap_or_default());
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        let reply = match self.call_once(id, q) {
+            Ok(reply) => reply,
+            Err(
+                NamedPipeError::Disconnected | NamedPipeError::Io(_) | NamedPipeError::Shutdown,
+            ) if q.read_only() => self.call_once(id, q).map_err(|e| e.to_string())?,
+            Err(err) => return Err(err.to_string()),
+        };
+        if reply.id != id {
+            self.pipe = None;
+            let err = reply.error.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                format!("IPC reply id mismatch: expected {id}, got {}", reply.id)
+            });
+            return Err(err);
+        }
+        if !reply.ok {
+            return Err(reply
+                .error
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "IPC call failed".into()));
         }
         let v = reply.result.unwrap_or_default();
         if matches!(q, Call::History(_)) {
+            if v.as_array().is_some_and(|a| a.len() > MAX) {
+                return Err("IPC payload".into());
+            }
             return decode(&serde_json::from_value::<Vec<u8>>(v).map_err(|e| e.to_string())?);
         }
         Ok(v)
@@ -762,40 +863,95 @@ pub fn decode(mut bytes: &[u8]) -> Reply {
 }
 
 #[cfg(target_os = "linux")]
-pub fn watch_power(wake: slint::Weak<ucc_ui::Shell>) {
+pub fn watch_power(
+    wake: slint::Weak<ucc_ui::Shell>,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     use ucc_dbus::*;
-    for (service, path, interface) in [
-        (DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE),
-        (DBUS_SERVICE_ALT, DBUS_PATH_ALT, DBUS_INTERFACE_ALT),
-    ] {
-        let handle = wake.clone();
-        let _ = std::thread::Builder::new()
-            .name("ucc-power".into())
-            .spawn(move || {
-                let Ok(bus) = zbus::blocking::Connection::system() else {
+    let handle = wake;
+    let _ = std::thread::Builder::new()
+        .name("ucc-power".into())
+        .spawn(move || {
+            let endpoints = [
+                (DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE),
+                (DBUS_SERVICE_ALT, DBUS_PATH_ALT, DBUS_INTERFACE_ALT),
+            ];
+            let mut idx = 0usize;
+            let mut bus_conn: Option<zbus::blocking::Connection> = None;
+            loop {
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
                     return;
-                };
-                let Ok(proxy) =
-                    zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'static>>::new(&bus)
+                }
+                let (service, path, interface) = endpoints[idx % endpoints.len()];
+                if bus_conn.is_none() {
+                    bus_conn = zbus::blocking::Connection::system().ok();
+                }
+
+                let mut drop_conn = false;
+                let subscribed = if let Some(bus) = bus_conn.as_ref() {
+                    let owned = match zbus::blocking::fdo::DBusProxy::new(bus) {
+                        Ok(dbus) => match zbus::names::BusName::try_from(service) {
+                            Ok(name) => match dbus.name_has_owner(name) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    drop_conn = true;
+                                    false
+                                }
+                            },
+                            Err(_) => false,
+                        },
+                        Err(_) => {
+                            drop_conn = true;
+                            false
+                        }
+                    };
+                    if owned {
+                        match zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'static>>::new(
+                            bus,
+                        )
                         .destination(service)
                         .and_then(|b| b.path(path))
                         .and_then(|b| b.interface(interface))
                         .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
                         .and_then(|b| b.build())
-                else {
-                    return;
-                };
-                let Ok(signals) = proxy.receive_signal("PowerPolicyChanged") else {
-                    return;
-                };
-                for _ in signals {
-                    if handle
-                        .upgrade_in_event_loop(|ui| ui.invoke_action("source-changed".into()))
-                        .is_err()
-                    {
-                        break;
+                        .and_then(|proxy| proxy.receive_signal("PowerPolicyChanged"))
+                        {
+                            Ok(signals) => Some(signals),
+                            Err(_) => {
+                                drop_conn = true;
+                                None
+                            }
+                        }
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+
+                if let Some(signals) = subscribed {
+                    for _ in signals {
+                        if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                            return;
+                        }
+                        if handle
+                            .upgrade_in_event_loop(|ui| ui.invoke_action("source-changed".into()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    drop_conn = true;
                 }
-            });
-    }
+                if drop_conn {
+                    bus_conn = None;
+                }
+                idx = idx.wrapping_add(1);
+
+                if shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
 }

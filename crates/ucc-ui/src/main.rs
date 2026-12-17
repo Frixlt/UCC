@@ -22,6 +22,16 @@ const FRAME_MS: u64 = 33;
 fn advance_icons(ui: &ucc_ui::Shell) {
     ui.set_anim_tick((ui.get_anim_tick() + 1) % 3600);
 }
+pub(crate) fn is_read_only_preview() -> bool {
+    std::env::var("UCC_READ_ONLY_PREVIEW").is_ok_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("0")
+            && !trimmed.eq_ignore_ascii_case("false")
+            && !trimmed.eq_ignore_ascii_case("no")
+    })
+}
+
 fn main() -> Result<()> {
     match std::env::args_os().nth(1) {
         #[cfg(feature = "render-png")]
@@ -44,7 +54,8 @@ fn main() -> Result<()> {
             true,
         ),
         None => desktop::run(ipc::Live::new(), false),
-        _ => Err("ucc-ui [--render DIR | --bench] (requires render-png)".into()),
+        Some(k) if k == "--show" => desktop::run(ipc::Live::new(), false),
+        _ => Err("ucc-ui [--show | --render DIR | --bench]".into()),
     }
 }
 #[cfg(test)]

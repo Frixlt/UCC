@@ -148,14 +148,26 @@ impl Preferences {
     }
 
     fn file() -> Option<PathBuf> {
-        let root = std::env::var_os(if cfg!(windows) {
-            "APPDATA"
-        } else {
-            "XDG_CONFIG_HOME"
-        })
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))?;
+        #[cfg(windows)]
+        let root = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .map(|p| p.join("AppData").join("Roaming"))
+            })?;
+        #[cfg(not(windows))]
+        let root = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .map(|p| p.join(".config"))
+            })?;
         Some(root.join("ucc-ui").join("appearance.json"))
     }
 
@@ -189,7 +201,7 @@ impl Preferences {
                 if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                     return None;
                 }
-                let file = fs::OpenOptions::new().read(true).open(&p).ok()?;
+                let file = open_user_file(&p)?;
                 let fd_meta = file.metadata().ok()?;
                 if !fd_meta.file_type().is_file() {
                     return None;
@@ -221,28 +233,35 @@ impl Preferences {
 
     pub fn save(&self) -> std::io::Result<()> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        if let Some(p) = Self::file() {
-            if let Some(dir) = p.parent() {
-                fs::create_dir_all(dir)?
-            }
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp = p.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
-            let bytes = serde_json::to_vec_pretty(self)?;
-            let mut file = fs::File::create_new(&tmp)?;
-            let write_res = (|| -> std::io::Result<()> {
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-                Ok(())
-            })();
-            drop(file);
-            if let Err(err) = write_res {
-                let _ = fs::remove_file(&tmp);
-                return Err(err);
-            }
-            if let Err(err) = fs::rename(&tmp, &p) {
-                let _ = fs::remove_file(&tmp);
-                return Err(err);
-            }
+        if crate::is_read_only_preview() {
+            return Ok(());
+        }
+        let p = Self::file().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Missing configuration directory",
+            )
+        })?;
+        if let Some(dir) = p.parent() {
+            fs::create_dir_all(dir)?
+        }
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = p.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+        let bytes = serde_json::to_vec_pretty(self)?;
+        let mut file = fs::File::create_new(&tmp)?;
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp, &p) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
         Ok(())
     }
@@ -303,4 +322,15 @@ pub fn resolve_renderer(
     } else {
         ("femtovg", "dGPU")
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use ucc_desktop::open_user_file;
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn open_user_file(path: &std::path::Path) -> Option<fs::File> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
 }

@@ -11,18 +11,9 @@ use std::io::{Read, Write};
 use ucc_i18n::Message::*;
 
 fn read_file(path: &str) -> Option<String> {
-    let path = std::fs::canonicalize(path).ok()?;
-    if ["/sys", "/proc", "/dev"]
-        .iter()
-        .any(|d| path.starts_with(d))
-        || !path.is_file()
-    {
-        return None;
-    }
+    let file = crate::settings::open_user_file(path.as_ref())?;
     let mut s = String::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(ucc_dbus::MAX_JSON_PAYLOAD_BYTES as u64 + 1)
+    file.take(ucc_dbus::MAX_JSON_PAYLOAD_BYTES as u64 + 1)
         .read_to_string(&mut s)
         .ok()?;
     (s.len() <= ucc_dbus::MAX_JSON_PAYLOAD_BYTES).then_some(s)
@@ -58,11 +49,11 @@ impl Vm {
         }
         self.message = None;
         let mut call = None;
-        let revision = self.draft.revision;
+        let revisions = self.draft.hub_revisions;
         if self.try_command(cmd, &mut call).is_none() && self.message.is_none() {
             self.message = Some(Invalid)
         }
-        if self.draft.revision != revision {
+        if self.draft.hub_revisions != revisions {
             crate::changes::reconcile(self);
         }
         if self.draft.dirty.is_empty() {
@@ -223,6 +214,9 @@ impl Vm {
             "monitor-none" => self.hidden_series = (0..=10).collect(),
             "thread-pick" => {
                 let id = num()?;
+                if id > (i32::MAX as usize).saturating_sub(11) {
+                    return None;
+                }
                 self.monitor_mode = 2;
                 if !self.selected_threads.insert(id) {
                     self.selected_threads.remove(&id);
@@ -238,7 +232,12 @@ impl Vm {
                         2 => c["type"].as_str() == Some("E"),
                         _ => false,
                     })
-                    .filter_map(|c| c["id"].as_u64().and_then(|v| usize::try_from(v).ok()))
+                    .filter_map(|c| {
+                        c["id"]
+                            .as_u64()
+                            .and_then(|v| usize::try_from(v).ok())
+                            .filter(|&id| id <= (i32::MAX as usize).saturating_sub(11))
+                    })
                     .collect();
                 self.selected_threads.clear();
                 self.selected_threads.extend(ids);
@@ -278,6 +277,9 @@ impl Vm {
                 self.pref.home_order = crate::settings::default_home_order();
             }
             "home-boost" => {
+                if crate::is_read_only_preview() {
+                    return None;
+                }
                 if self.pending {
                     self.message = Some(Busy);
                     return Some(());
@@ -454,6 +456,9 @@ impl Vm {
                     .insert("new-profile-name".into(), format!("{base_name} +"));
             }
             "create-profile" => {
+                if crate::is_read_only_preview() {
+                    return None;
+                }
                 if self.pending {
                     self.message = Some(Busy);
                     return Some(());
@@ -485,8 +490,6 @@ impl Vm {
                 }
                 let s = serde_json::to_string(&p).ok()?;
                 ucc_dbus::validate_profile_json(&s).ok()?;
-                self.new_profile_open = false;
-                self.draft.fields.remove("new-profile-name");
                 *call = Some(Call::Profile {
                     method: "SaveCustomProfile",
                     json: s,
@@ -562,16 +565,25 @@ impl Vm {
             }
             "toggle-pl" => {
                 let hw = self.hw_power_limits();
+                let count = self.hw_power_limits_count();
                 self.draft.profile.as_ref()?;
                 if self.draft.value("pl0").is_empty() {
-                    let v0 = 45u32.min(hw[0]);
-                    let v1 = 75u32.max(v0).min(hw[1]);
-                    let v2 = 115u32.max(v1).min(hw[2]);
-                    self.draft.fields.insert("pl0".into(), v0.to_string());
-                    self.draft.fields.insert("pl1".into(), v1.to_string());
-                    self.draft.fields.insert("pl2".into(), v2.to_string());
+                    let mut eff_max = [hw[0], hw[1], hw[2]];
+                    for j in (0..count.saturating_sub(1)).rev() {
+                        eff_max[j] = eff_max[j].min(eff_max[j + 1]);
+                    }
+                    let v0 = 45u32.min(eff_max[0]);
+                    let v1 = 75u32.max(v0).min(eff_max[1]);
+                    let v2 = 115u32.max(v1).min(eff_max[2]);
+                    let vals = [v0, v1, v2];
+                    for (j, val) in vals[..count].iter().enumerate() {
+                        self.draft.fields.insert(format!("pl{j}"), val.to_string());
+                    }
+                    for j in count..3 {
+                        self.draft.fields.insert(format!("pl{j}"), String::new());
+                    }
                     if let Some(pm) = self.draft.profile.as_mut() {
-                        pm.odm_power_limits = vec![v0, v1, v2];
+                        pm.odm_power_limits = vals[..count].to_vec();
                     }
                 } else {
                     self.draft.fields.insert("pl0".into(), String::new());
@@ -587,39 +599,48 @@ impl Vm {
                 let (i_str, val_s) = idx()?;
                 let i = i_str.parse::<usize>().ok()?;
                 let hw = self.hw_power_limits();
-                if i >= 3 {
+                let count = self.hw_power_limits_count();
+                self.draft.profile.as_ref()?;
+                if i >= count {
                     return None;
                 }
-                let v = val_s.parse::<u32>().ok()?.clamp(5, hw[i]);
+                let mut eff_max = [hw[0], hw[1], hw[2]];
+                for j in (0..count.saturating_sub(1)).rev() {
+                    eff_max[j] = eff_max[j].min(eff_max[j + 1]);
+                }
+                let v = val_s.parse::<u32>().ok()?.clamp(1, eff_max[i]);
                 let mut vals = [
                     self.draft
                         .value("pl0")
                         .parse::<u32>()
                         .unwrap_or(45)
-                        .min(hw[0]),
+                        .min(eff_max[0]),
                     self.draft
                         .value("pl1")
                         .parse::<u32>()
                         .unwrap_or(75)
-                        .min(hw[1]),
+                        .min(eff_max[1]),
                     self.draft
                         .value("pl2")
                         .parse::<u32>()
                         .unwrap_or(115)
-                        .min(hw[2]),
+                        .min(eff_max[2]),
                 ];
                 vals[i] = v;
                 for j in (0..i).rev() {
-                    vals[j] = vals[j].min(vals[j + 1]).min(hw[j]);
+                    vals[j] = vals[j].min(vals[j + 1]).min(eff_max[j]);
                 }
-                for j in (i + 1)..3 {
-                    vals[j] = vals[j].max(vals[j - 1]).min(hw[j]);
+                for j in (i + 1)..count {
+                    vals[j] = vals[j].max(vals[j - 1]).min(eff_max[j]);
                 }
-                for (j, val) in vals.iter().enumerate() {
+                for (j, val) in vals[..count].iter().enumerate() {
                     self.draft.fields.insert(format!("pl{j}"), val.to_string());
                 }
+                for j in count..3 {
+                    self.draft.fields.insert(format!("pl{j}"), String::new());
+                }
                 if let Some(p) = self.draft.profile.as_mut() {
-                    p.odm_power_limits = vals.to_vec();
+                    p.odm_power_limits = vals[..count].to_vec();
                 }
                 self.draft.mark(1);
             }
@@ -684,6 +705,14 @@ impl Vm {
                     self.get("GetKeyboardBacklightCapabilitiesJSON")["maxBrightness"].as_u64()
                 {
                     if profile_brightness(&p).is_some_and(|n| u64::from(n) > max) {
+                        self.message = Some(Invalid);
+                        return None;
+                    }
+                    let keys = self.draft.value("keys");
+                    if !keys.is_empty()
+                        && !matches!(keys.parse::<u8>(), Ok(n) if u64::from(n) <= max)
+                    {
+                        self.message = Some(Invalid);
                         return None;
                     }
                 }
@@ -722,6 +751,9 @@ impl Vm {
                 let s = serde_json::to_string(&p).ok()?;
                 ucc_dbus::validate_profile_json(&s).ok()?;
                 if k == "export" {
+                    if crate::is_read_only_preview() {
+                        return None;
+                    }
                     let mut file = std::fs::File::create_new(self.draft.value("path")).ok()?;
                     file.write_all(s.as_bytes()).ok()?;
                     self.message = Some(Done)
@@ -907,7 +939,9 @@ impl Vm {
                         let protected = if self.channel == 3 {
                             points.len() <= 1
                         } else {
-                            points.len() <= 2 || point_idx == 0 || point_idx + 1 >= points.len()
+                            points.len() <= 2
+                                || point_idx == 0
+                                || point_idx.saturating_add(1) >= points.len()
                         };
                         if protected && point_idx < points.len() {
                             self.message = Some(CurveEndpointProtected);
@@ -926,6 +960,9 @@ impl Vm {
             }
             "set-fan-base" => self.new_fan_base = arg.to_string(),
             "create-fan" => {
+                if crate::is_read_only_preview() {
+                    return None;
+                }
                 if self.pending {
                     self.message = Some(Busy);
                     return Some(());
@@ -979,7 +1016,6 @@ impl Vm {
                     ucc_dbus::ipc::validate_fan_profile_pump_table(&payload).ok()?;
                     payload
                 };
-                self.draft.fields.remove("fan-name");
                 *call = Some(Call::SaveFan(fresh_id(), name, json));
             }
             "delete-fan" => self.ask_removal(true, arg)?,
@@ -998,8 +1034,8 @@ impl Vm {
                     self.selected = mode;
                     return Some(());
                 }
-                self.draft.fields.remove(&format!("rgb{arg}"));
-                self.draft.fields.remove(&format!("level{arg}"));
+                self.draft.fields.remove(&format!("rgb{tab}-{mode}"));
+                self.draft.fields.remove(&format!("level{tab}-{mode}"));
                 if tab == 0 {
                     self.draft.zones.clear();
                 }
@@ -1156,11 +1192,11 @@ impl Vm {
                             "aspm" => device_policy::VALID_ASPM,
                             _ => return None,
                         };
-                        let advertised = array(self.get(if key == "governor" {
-                            "GetAvailableGovernors"
-                        } else {
-                            "GetAvailableEPPs"
-                        }));
+                        let advertised = match key {
+                            "governor" => array(self.get("GetAvailableGovernors")),
+                            "epp" => array(self.get("GetAvailableEPPs")),
+                            _ => &[],
+                        };
                         let opts: Vec<_> = allowed
                             .iter()
                             .copied()
@@ -1423,7 +1459,9 @@ impl Vm {
             "remove-swatch" => {
                 let hex = arg.to_ascii_uppercase();
                 let before = self.pref.custom_colors.len();
-                self.pref.custom_colors.retain(|c| c != &hex);
+                self.pref
+                    .custom_colors
+                    .retain(|c| !c.eq_ignore_ascii_case(&hex));
                 if self.pref.custom_colors.len() == before {
                     return None;
                 }

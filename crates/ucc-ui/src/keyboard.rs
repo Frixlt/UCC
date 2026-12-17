@@ -194,14 +194,20 @@ pub fn write(v: &Vm) -> Option<Call> {
         if v.draft.zones.is_empty() || rows.len() != count(v) {
             return None;
         }
-        for (key, n) in [
-            ("maxBrightness", level),
-            ("maxRed", r),
-            ("maxGreen", g),
-            ("maxBlue", blue),
-        ] {
-            if caps[key].as_u64().is_some_and(|max| u64::from(n) > max) {
-                return None;
+        let has_level = v.draft.fields.contains_key("level0-0");
+        let has_rgb = v.draft.fields.contains_key("rgb0-0");
+        if has_level
+            && caps["maxBrightness"]
+                .as_u64()
+                .is_some_and(|max| u64::from(level) > max)
+        {
+            return None;
+        }
+        if has_rgb {
+            for (key, n) in [("maxRed", r), ("maxGreen", g), ("maxBlue", blue)] {
+                if caps[key].as_u64().is_some_and(|max| u64::from(n) > max) {
+                    return None;
+                }
             }
         }
         for idx in &v.draft.zones {
@@ -558,7 +564,7 @@ fn geometry(v: &Vm) -> Vec<(String, usize, f32, f32, f32, f32)> {
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(1.0);
             if label != "_" {
-                let zone = if zones >= 104 {
+                let zone = if zones >= if iso { 105 } else { 104 } {
                     out.len()
                 } else {
                     ((x + w / 2.0) * zones as f32 / W) as usize

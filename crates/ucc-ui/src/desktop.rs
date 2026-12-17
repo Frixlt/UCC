@@ -128,10 +128,14 @@ impl Desktop {
             let vm = self.vm.borrow();
             let mut view = self.view.borrow_mut();
             if let Err(e) = view.update(ui, &vm) {
-                eprintln!("{e}");
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr().lock(), "{e}");
                 return;
             }
         }
+        self.apply_blur(ui);
+    }
+    fn apply_blur(&self, ui: &Shell) {
         let glass = !ui.get_opaque();
         if self.blur.get() != Some(glass) {
             let applied = ui.window().with_winit_window(|win| {
@@ -184,6 +188,10 @@ impl Desktop {
             &write,
             Some(ipc::Call::Read("RevertFanProfiles") | ipc::Call::Text("ApplyFanProfiles", ..))
         );
+        let version = write
+            .as_ref()
+            .map(|c| vm.draft.hub_revision(c.target_hub()))
+            .unwrap_or_else(|| vm.draft.hub_revision(vm.route.0));
         let work = Work {
             light_mode: if vm.route == ipc::Route(4, 1) {
                 vm.selected.min(2)
@@ -194,7 +202,7 @@ impl Desktop {
             full: full || !vm.online,
             write,
             since,
-            version: vm.draft.revision,
+            version,
         };
         if self.sender.try_send(work).is_ok() {
             vm.pending = true;
@@ -208,19 +216,22 @@ impl Desktop {
     }
     fn schedule(&self, ui: &Shell) {
         let vm = self.vm.borrow();
-        if vm.poll(self.visible()).is_none() {
-            self.poll.stop()
-        } else if let Some(ms) = vm.poll(self.visible()).filter(|_| !self.poll.running()) {
-            let weak = ui.as_weak();
-            self.poll.start(
-                TimerMode::SingleShot,
-                Duration::from_millis(ms),
-                move || {
-                    if let Some(ui) = weak.upgrade() {
-                        ui.invoke_action("poll".into())
-                    }
-                },
-            );
+        let visible = self.visible();
+        match vm.poll(visible) {
+            None => self.poll.stop(),
+            Some(ms) if !self.poll.running() => {
+                let weak = ui.as_weak();
+                self.poll.start(
+                    TimerMode::SingleShot,
+                    Duration::from_millis(ms),
+                    move || {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.invoke_action("poll".into())
+                        }
+                    },
+                );
+            }
+            Some(_) => {}
         }
         if self.power_stale.get()
             || !(vm.pref.animate(vm.power, self.visible())
@@ -284,7 +295,7 @@ impl Desktop {
             }
             WindowEvent::RedrawRequested => {
                 if self.blur.get().is_none() {
-                    self.paint(ui)
+                    self.apply_blur(ui)
                 }
                 self.schedule(ui);
             }
@@ -332,7 +343,9 @@ impl Desktop {
                     if vm.recorder {
                         vm.pref.shortcut = s;
                         vm.recorder = false;
-                        let _ = vm.pref.save();
+                        if !crate::is_read_only_preview() {
+                            let _ = vm.pref.save();
+                        }
                         drop(vm);
                         self.paint(ui);
                         return EventResult::PreventDefault;
@@ -368,12 +381,14 @@ impl Desktop {
         }
         let mut vm = self.vm.borrow_mut();
         if cmd == "restart-ui" {
-            if let Err(err) = vm.pref.save() {
-                vm.failure = err.to_string().chars().take(100).collect();
-                vm.message = Some(Message::Failed);
-                drop(vm);
-                self.paint(ui);
-                return;
+            if !crate::is_read_only_preview() {
+                if let Err(err) = vm.pref.save() {
+                    vm.failure = err.to_string().chars().take(100).collect();
+                    vm.message = Some(Message::Failed);
+                    drop(vm);
+                    self.paint(ui);
+                    return;
+                }
             }
             let spawn_res = std::env::current_exe().and_then(|exe| {
                 let mut child = std::process::Command::new(exe);
@@ -407,13 +422,17 @@ impl Desktop {
         let local_removal = (cmd == "confirm"
             && vm.confirm_removal.as_ref().is_some_and(|r| r.builtin))
             || (cmd == "undo-removal" && vm.undo_removal.as_ref().is_some_and(|r| r.builtin));
+        let read_only = crate::is_read_only_preview();
+        if read_only && matches!(cmd, "home-boost" | "create-profile" | "create-fan") {
+            return;
+        }
         let write = vm.command(cmd);
         let navigate = old != vm.route
             || search != vm.search.is_some()
             || cmd == "language"
             || cmd == "about"
             || cmd == "back";
-        if (local_removal
+        let pref_changed = local_removal
             || matches!(
                 cmd.split(':').next(),
                 Some(
@@ -441,13 +460,20 @@ impl Desktop {
                         | "home-reset"
                         | "renderer"
                         | "renderer-battery"
+                )
+            );
+        if !read_only
+            && (pref_changed
+                || matches!(
+                    cmd.split(':').next().unwrap_or(""),
+                    "delete-profile"
+                        | "delete-fan"
                         | "restore-builtin-profiles"
                         | "restore-builtin-fans"
                         | "pin"
                         | "save-swatch"
                         | "remove-swatch"
-                )
-            ))
+                ))
             && vm.pref.save().is_err()
         {
             vm.message = Some(Message::Failed)
@@ -456,6 +482,7 @@ impl Desktop {
         drop(vm);
         let reload_history =
             (cmd.starts_with("history:") || cmd == "pause") && !self.vm.borrow().paused;
+        let write = if read_only { None } else { write };
         if write.is_some() || cmd == "refresh" || navigate && !open || reload_history {
             self.request(true, write)
         }
@@ -483,7 +510,9 @@ fn detect_system_dark() -> bool {
             let kde = std::path::PathBuf::from(home).join(".config/kdeglobals");
             if let Ok(text) = std::fs::read_to_string(kde) {
                 let lower = text.to_ascii_lowercase();
-                if lower.contains("breezelight") || lower.contains("colorscheme=breeze\n") {
+                if lower.contains("breezelight")
+                    || lower.lines().any(|l| l.trim() == "colorscheme=breeze")
+                {
                     return false;
                 }
             }
@@ -666,21 +695,25 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     let c = controller.clone();
     ui.on_received(move || {
         let Some(ui) = c.weak.upgrade() else { return };
-        if let Ok(result) = c.receiver.try_recv() {
+        let mut received = false;
+        let mut redraw = false;
+        while let Ok(result) = c.receiver.try_recv() {
+            received = true;
             let mut vm = c.vm.borrow_mut();
-            let redraw = vm.online != result.connected
+            redraw |= vm.online != result.connected
                 || result.result.is_some()
                 || result.failed.iter().any(|k| vm.data.contains_key(k))
                 || result.data.iter().any(|(key, value)| {
                     *key != "GetMonitorDataSince" && vm.data.get(key) != Some(value)
                 });
             let prev = vm.power;
-            let chart_changed = vm.apply(result);
+            let changed = vm.apply(result);
+            redraw |= changed || prev != vm.power;
+        }
+        if received {
             if !c.refresh.get() {
                 c.power_stale.set(false);
             }
-            let redraw = redraw || chart_changed || prev != vm.power;
-            drop(vm);
             if c.visible() {
                 if redraw {
                     if c.vm.borrow().search.is_none() {
@@ -711,7 +744,8 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
             ui.invoke_top()
         } else if matches!(
             k.as_str(),
-            "profile-search"
+            "name"
+                | "profile-search"
                 | "lang-filter"
                 | "rgb-hex"
                 | "about-pkg-query"
@@ -737,7 +771,7 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     controller.paint(&ui);
     ui.show()?;
     controller.blur.set(None);
-    controller.paint(&ui);
+    controller.apply_blur(&ui);
     let c = controller.clone();
     ui.window().on_winit_window_event(move |_, e| {
         c.weak
@@ -746,11 +780,16 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
             .unwrap_or(EventResult::Propagate)
     });
     #[cfg(target_os = "linux")]
+    let power_shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
     if !mock {
-        ipc::watch_power(ui.as_weak());
+        ipc::watch_power(ui.as_weak(), std::sync::Arc::clone(&power_shutdown));
     }
     controller.request(true, None);
-    slint::run_event_loop()?;
+    let loop_res = slint::run_event_loop();
+    #[cfg(target_os = "linux")]
+    power_shutdown.store(true, std::sync::atomic::Ordering::Release);
+    loop_res?;
     Ok(())
 }
 #[test]

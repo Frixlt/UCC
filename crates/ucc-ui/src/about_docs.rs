@@ -103,7 +103,10 @@ fn known_license(name: &str) -> &'static str {
         return "Unicode-3.0";
     }
     if name == "ksni" {
-        return "Unlicense / Apache-2.0";
+        return "Unlicense";
+    }
+    if name == "bytemuck" || name.starts_with("bytemuck_") {
+        return "Zlib OR Apache-2.0 OR MIT";
     }
     if name == "windows" || name == "windows-sys" || name.starts_with("windows-") {
         return "MIT OR Apache-2.0";
@@ -114,7 +117,69 @@ fn known_license(name: &str) -> &'static str {
     if name == "r-efi" {
         return "MIT OR Apache-2.0 OR LGPL-2.1-or-later";
     }
-    "MIT / Apache-2.0"
+    if name == "memchr" {
+        return "Unlicense OR MIT";
+    }
+    if name == "zbus"
+        || name.starts_with("zbus_")
+        || name.starts_with("zbus-")
+        || name == "zvariant"
+        || name.starts_with("zvariant_")
+        || name.starts_with("zvariant-")
+        || name == "tokio"
+        || name.starts_with("tokio-")
+        || name == "tracing"
+        || name.starts_with("tracing-")
+    {
+        return "MIT";
+    }
+    if name == "serde"
+        || name.starts_with("serde_")
+        || name.starts_with("serde-")
+        || name == "libc"
+        || name == "accesskit"
+        || name.starts_with("accesskit_")
+        || name.starts_with("accesskit-")
+        || name == "futures"
+        || name.starts_with("futures-")
+        || name == "clap"
+        || name.starts_with("clap_")
+        || name.starts_with("clap-")
+        || name == "regex"
+        || name.starts_with("regex-")
+        || name == "syn"
+        || name == "quote"
+        || name == "proc-macro2"
+        || name == "unicode-ident"
+        || name == "bitflags"
+        || name == "cfg-if"
+        || name == "once_cell"
+        || name == "log"
+        || name == "anyhow"
+        || name == "thiserror"
+        || name.starts_with("thiserror-")
+        || name == "bytes"
+        || name == "parking_lot"
+        || name.starts_with("parking_lot_")
+        || name == "smallvec"
+        || name == "hashbrown"
+        || name == "indexmap"
+        || name == "equivalent"
+        || name == "either"
+        || name == "cc"
+        || name == "autocfg"
+        || name == "find-msvc-tools"
+        || name == "errno"
+        || name == "fastrand"
+        || name == "ahash"
+        || name.starts_with("crossbeam-")
+        || name.starts_with("async-")
+        || name.starts_with("atspi")
+        || name.starts_with("event-listener")
+    {
+        return "MIT OR Apache-2.0";
+    }
+    "See crate LICENSE"
 }
 
 fn cached_packages() -> &'static [PkgEntry] {

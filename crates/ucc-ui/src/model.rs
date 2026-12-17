@@ -109,17 +109,23 @@ pub struct Draft {
     pub policy: Option<Value>,
     pub zones: BTreeSet<usize>,
     pub dirty: BTreeSet<usize>,
-    pub revision: u64,
+    pub hub_revisions: [u64; 5],
 }
 
 impl Draft {
+    pub fn hub_revision(&self, hub: usize) -> u64 {
+        self.hub_revisions.get(hub).copied().unwrap_or(0)
+    }
+
     pub fn mark(&mut self, hub: usize) {
         if hub == 2 && self.fans == self.original_fans {
             self.dirty.remove(&hub);
         } else {
             self.dirty.insert(hub);
         }
-        self.revision += 1;
+        if let Some(rev) = self.hub_revisions.get_mut(hub) {
+            *rev += 1;
+        }
     }
 
     pub fn value(&self, k: &str) -> &str {
@@ -174,16 +180,14 @@ impl Draft {
         }
         if !self.value("keys").is_empty() {
             let level = self.value("keys").parse::<u8>().ok()?;
-            if self
-                .initial_keys_brightness
-                .or_else(|| profile_brightness(&p))
-                != Some(level)
+            if !p.keyboard.keyboard_profile_data.is_empty()
+                && self
+                    .initial_keys_brightness
+                    .or_else(|| profile_brightness(&p))
+                    != Some(level)
             {
-                let mut data = if p.keyboard.keyboard_profile_data.is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&p.keyboard.keyboard_profile_data).ok()?
-                };
+                let mut data: Value =
+                    serde_json::from_str(&p.keyboard.keyboard_profile_data).ok()?;
                 if data.is_array() {
                     data = json!({"states":data})
                 }
@@ -443,12 +447,21 @@ impl Vm {
                 .get(i)
                 .and_then(|v| v["max"].as_u64().or_else(|| v.as_u64()))
                 .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| (15..=500).contains(&n))
+                .filter(|&n| (1..=500).contains(&n))
             {
                 *slot = val;
             }
         }
         out
+    }
+
+    pub fn hw_power_limits_count(&self) -> usize {
+        let len = array(self.get("ODMPowerLimitsJSON")).len();
+        if len == 0 {
+            3
+        } else {
+            len.min(3)
+        }
     }
 
     pub fn fans_min_speed(&self) -> u8 {
@@ -476,8 +489,12 @@ impl Vm {
         if def_w <= 0 || max_hw < def_w {
             return None;
         }
-        let min_w = (def_w + ucc_core::profile::NVIDIA_CTGP_OFFSET_MIN).max(0);
-        let max_w = (def_w + ucc_core::profile::NVIDIA_CTGP_OFFSET_MAX).min(max_hw);
+        let min_w = def_w
+            .saturating_add(ucc_core::profile::NVIDIA_CTGP_OFFSET_MIN)
+            .max(0);
+        let max_w = def_w
+            .saturating_add(ucc_core::profile::NVIDIA_CTGP_OFFSET_MAX)
+            .min(max_hw);
         (min_w < max_w).then_some((def_w, min_w, max_w))
     }
 
@@ -584,7 +601,7 @@ impl Vm {
     }
 
     pub fn edit(&mut self, key: &str, v: String) {
-        let revision = self.draft.revision;
+        let revisions = self.draft.hub_revisions;
         match key {
             "search" => self.search = Some(v),
             "profile-search" => self.profile_search = v,
@@ -602,7 +619,7 @@ impl Vm {
                 }
             }
         }
-        if self.draft.revision != revision {
+        if self.draft.hub_revisions != revisions {
             crate::changes::reconcile(self);
         }
         if self.draft.dirty.is_empty() {
@@ -708,9 +725,12 @@ impl Vm {
     /// Returns true if the chart history changed, including a late or corrected sample.
     pub fn apply(&mut self, mut u: Update) -> bool {
         let mut chart_changed = false;
+        let write_succeeded = matches!(u.result, Some(Ok(_)));
         self.pending = false;
-        self.online = u.connected;
-        if !self.online {
+        if u.connected {
+            self.online = true;
+        } else if !write_succeeded {
+            self.online = false;
             self.curve_prompt = None;
         }
         let prev_power = self.power;
@@ -721,6 +741,7 @@ impl Vm {
         {
             Some("ac" | "type_c") => PowerSource::Ac,
             Some("bat") => PowerSource::Battery,
+            _ if !u.connected && write_succeeded => prev_power,
             _ if !u.connected => match u.data.get("fallback").and_then(Value::as_bool) {
                 Some(true) => PowerSource::Battery,
                 Some(false) => PowerSource::Ac,
@@ -735,7 +756,7 @@ impl Vm {
         {
             self.renderer_restart_dismissed = false;
         }
-        if !u.connected {
+        if !u.connected && !write_succeeded {
             self.data.clear();
             self.fan_history = Default::default();
             self.cpu_loads.clear();
@@ -778,7 +799,7 @@ impl Vm {
                 }
             }
         }
-        if self.route == Route(0, 0) {
+        if self.route == Route(0, 0) && u.data.contains_key("session") {
             if let Some(cap) = u
                 .data
                 .get("session")
@@ -800,14 +821,10 @@ impl Vm {
                     if u.restored {
                         self.undo_removal = None;
                     }
-                    if !u.restored && self.draft.revision == u.version {
-                        let hub = match n.as_str() {
-                            "SaveCustomProfile" | "UpdateCustomProfile" => 1,
-                            "SaveCustomFanProfile" | "ApplyFanProfiles" => 2,
-                            "SetPowerDeviceSettingsJSON" => 3,
-                            "SetKeyboardBacklightStatesJSON" | "SetLightbarSettingsJSON" => 4,
-                            _ => 0,
-                        };
+                    let hub = crate::ipc::method_hub(&n);
+                    if !u.restored && self.draft.hub_revision(hub) == u.version {
+                        let is_temp_fan_apply =
+                            matches!(n.as_str(), "ApplyFanProfiles" | "DeleteCustomFanProfile");
                         let origin = u.origin_hub.unwrap_or(self.route.0);
                         let preserve_profile_draft =
                             hub == 1 && origin != 1 && self.draft.dirty.contains(&1);
@@ -815,9 +832,10 @@ impl Vm {
                             hub == 2 && origin != 2 && self.draft.dirty.contains(&2);
                         let preserve_light_draft =
                             hub == 4 && origin != 4 && self.draft.dirty.contains(&4);
-                        if hub == 2 && !preserve_fan_draft {
+                        if hub == 2 && !is_temp_fan_apply && !preserve_fan_draft {
                             self.draft.original_fans = self.draft.fans.clone();
                         }
+                        let saved_profile_name = u.saved_profile.as_ref().map(|p| p.name.clone());
                         if !preserve_profile_draft {
                             if let Some(profile) = u.saved_profile.take() {
                                 let kb = u
@@ -835,6 +853,7 @@ impl Vm {
                             }
                         }
                         if hub != 0
+                            && !is_temp_fan_apply
                             && !preserve_profile_draft
                             && !preserve_fan_draft
                             && !preserve_light_draft
@@ -896,6 +915,25 @@ impl Vm {
                             self.curve_undo.clear();
                             self.curve_redo.clear();
                         }
+                        if n == "SaveCustomProfile" && !preserve_profile_draft {
+                            let current = self.draft.value("new-profile-name").trim();
+                            let unchanged = saved_profile_name
+                                .as_deref()
+                                .is_some_and(|submitted| current == submitted.trim());
+                            if current.is_empty() || unchanged {
+                                self.new_profile_open = false;
+                                self.draft.fields.remove("new-profile-name");
+                            }
+                        } else if n == "SaveCustomFanProfile" && !preserve_fan_draft {
+                            let current = self.draft.value("fan-name").trim();
+                            let unchanged = u
+                                .saved_fan_name
+                                .as_deref()
+                                .is_some_and(|submitted| current == submitted.trim());
+                            if current.is_empty() || unchanged {
+                                self.draft.fields.remove("fan-name");
+                            }
+                        }
                     }
                     if n == "ApplyFanProfiles" {
                         self.fan_boost_pending = None;
@@ -918,7 +956,7 @@ impl Vm {
             }
             self.events.truncate(50);
         }
-        let policy_updated = !u.connected
+        let policy_updated = (!u.connected && !write_succeeded)
             || u.data.contains_key("GetPowerDeviceSettingsJSON")
             || u.failed.contains(&"GetPowerDeviceSettingsJSON");
         let cooling_sample = u.connected
@@ -1033,12 +1071,14 @@ impl Vm {
                     .cloned();
             }
             4 => {
-                let key = crate::keyboard::suffix(self);
-                if self.route.1 == 0 {
-                    self.draft.zones.clear();
+                if self.route.0 == 4 {
+                    let key = crate::keyboard::suffix(self);
+                    if self.route.1 == 0 {
+                        self.draft.zones.clear();
+                    }
+                    self.draft.fields.remove(&format!("rgb{key}"));
+                    self.draft.fields.remove(&format!("level{key}"));
                 }
-                self.draft.fields.remove(&format!("rgb{key}"));
-                self.draft.fields.remove(&format!("level{key}"));
                 if self
                     .draft
                     .fields
@@ -1420,7 +1460,7 @@ impl Vm {
         let forbidden = if self.channel == 3 {
             points.len() <= 1
         } else {
-            points.len() <= 2 || index == 0 || index + 1 >= points.len()
+            points.len() <= 2 || index == 0 || index.saturating_add(1) >= points.len()
         };
         if forbidden {
             return false;
@@ -1523,7 +1563,7 @@ impl Vm {
                     };
                     if table.len() <= 2
                         || index == 0
-                        || index + 1 >= table.len()
+                        || index.saturating_add(1) >= table.len()
                         || table.get(index).is_none_or(|p| p.temp != temp)
                     {
                         return false;
@@ -1640,6 +1680,9 @@ impl Vm {
         let raw = self.get("GetCpuTopologyJSON");
         let map = groups(raw);
         let ids: Vec<_> = map.iter().flat_map(|(_, v)| v.iter().copied()).collect();
+        let mut all_ids = ids.clone();
+        all_ids.sort_unstable();
+        all_ids.dedup();
         let locked: Vec<_> = array(raw)
             .iter()
             .filter(|v| v["hotpluggable"] == false)
@@ -1678,7 +1721,7 @@ impl Vm {
             return None;
         }
         let mut cpu = p.cpu.clone();
-        cpu.enabled_cores = Some(set);
+        cpu.enabled_cores = (set != all_ids).then_some(set);
         cpu.online_cores = None;
         cpu.validate(&p.odm_power_limits).ok()?;
         p.cpu = cpu;
@@ -1688,13 +1731,14 @@ impl Vm {
 }
 
 pub fn fresh_id() -> String {
-    format!(
-        "ucc-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    )
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("ucc-{nanos}-{seq}")
 }
 
 pub fn thermal_floor(t: i32, v: u8, water: bool) -> u8 {

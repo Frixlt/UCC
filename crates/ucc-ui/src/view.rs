@@ -192,12 +192,18 @@ pub(crate) fn sample_at(samples: ModelRc<ChartSample>, cursor: i32) -> ChartSamp
     if left.value < 0. || cursor == left.offset_ms {
         return left;
     }
+    let cursor_i64 = i64::from(cursor);
+    let left_ms = i64::from(left.offset_ms);
+    let max_gap = i64::from(MAX_SAMPLE_GAP_MS);
     match samples.row_data(lo) {
-        Some(right) if right.offset_ms - left.offset_ms > MAX_SAMPLE_GAP_MS => absent,
-        Some(right) if right.value >= 0. && right.offset_ms - cursor < cursor - left.offset_ms => {
+        Some(right) if i64::from(right.offset_ms) - left_ms > max_gap => absent,
+        Some(right)
+            if right.value >= 0.
+                && i64::from(right.offset_ms) - cursor_i64 < cursor_i64 - left_ms =>
+        {
             right
         }
-        _ if cursor - left.offset_ms > MAX_SAMPLE_GAP_MS => absent,
+        _ if cursor_i64 - left_ms > max_gap => absent,
         _ => left,
     }
 }
@@ -522,7 +528,7 @@ fn fmt_hms(ms: i64) -> String {
 fn metric_unit(id: usize) -> &'static str {
     match id {
         0 | 4 => " °C",
-        1 | 5 | 10 | 11..=256 => "%",
+        1 | 5 | 10 | 11.. => "%",
         2 | 6 => " W",
         3 | 7 | 8 => " MHz",
         _ => "",
@@ -1556,7 +1562,11 @@ fn update_overview(ui: &Shell, v: &Vm) {
         let mut p_ids = std::collections::BTreeSet::new();
         let mut e_ids = std::collections::BTreeSet::new();
         for core in topo {
-            let Some(i) = core["id"].as_u64().and_then(|i| usize::try_from(i).ok()) else {
+            let Some(i) = core["id"]
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|&id| id <= (i32::MAX as usize).saturating_sub(11))
+            else {
                 continue;
             };
             all_ids.insert(i);
@@ -1605,7 +1615,7 @@ fn update_overview(ui: &Shell, v: &Vm) {
             for &id in &v.selected_threads {
                 if total_cores == 0 || all_ids.contains(&id) {
                     thread_series.push((
-                        11 + id,
+                        11usize.saturating_add(id),
                         format!("t{id}"),
                         format!("C{id:02}"),
                         1 + (id % 8) as i32,
@@ -1677,7 +1687,11 @@ fn update_overview(ui: &Shell, v: &Vm) {
         let mut p_threads = Vec::new();
         let mut e_threads = Vec::new();
         for core in topo {
-            let Some(i) = core["id"].as_u64().and_then(|i| usize::try_from(i).ok()) else {
+            let Some(i) = core["id"]
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|&id| id <= (i32::MAX as usize).saturating_sub(11))
+            else {
                 continue;
             };
             let is_p = core["type"].as_str() != Some("E");
@@ -1880,13 +1894,16 @@ fn update_profiles(ui: &Shell, v: &Vm) {
         let kb_str = v.draft.value("keys");
         let kb_max = v.get("GetKeyboardBacklightCapabilitiesJSON")["maxBrightness"]
             .as_i64()
-            .unwrap_or(0) as i32;
-        ui.set_profile_kb_max(kb_max.max(0));
+            .unwrap_or(0)
+            .clamp(0, i32::MAX as i64) as i32;
+        ui.set_profile_kb_max(kb_max);
         ui.set_profile_kb_on(!kb_str.is_empty());
         let kb_val = kb_str.parse::<i32>().unwrap_or(120).clamp(0, kb_max.max(1));
         ui.set_profile_kb_val(kb_val);
         let kb_pct = if kb_max > 0 {
-            ((kb_val * 100 + kb_max / 2) / kb_max).clamp(0, 100)
+            let val = i64::from(kb_val);
+            let max = i64::from(kb_max);
+            ((val * 100 + max / 2) / max).clamp(0, 100) as i32
         } else {
             0
         };
@@ -1898,26 +1915,29 @@ fn update_profiles(ui: &Shell, v: &Vm) {
         ui.set_profile_pl4_max(pl_max[2] as i32);
         let has_pl = !v.draft.value("pl0").is_empty();
         ui.set_profile_has_pl(has_pl);
+        let pl1_max = pl_max[0] as i32;
+        let pl2_max = pl_max[1] as i32;
+        let pl4_max = pl_max[2] as i32;
         ui.set_profile_pl1(
             v.draft
                 .value("pl0")
                 .parse::<i32>()
                 .unwrap_or(45)
-                .clamp(5, pl_max[0] as i32),
+                .clamp(5.min(pl1_max), pl1_max),
         );
         ui.set_profile_pl2(
             v.draft
                 .value("pl1")
                 .parse::<i32>()
                 .unwrap_or(75)
-                .clamp(5, pl_max[1] as i32),
+                .clamp(5.min(pl2_max), pl2_max),
         );
         ui.set_profile_pl4(
             v.draft
                 .value("pl2")
                 .parse::<i32>()
                 .unwrap_or(115)
-                .clamp(5, pl_max[2] as i32),
+                .clamp(5.min(pl4_max), pl4_max),
         );
         if let Some((def_w, min_w, max_w)) = v.gpu_ctgp_range() {
             let ctgp_text = v.draft.value("ctgp");
@@ -1928,7 +1948,7 @@ fn update_profiles(ui: &Shell, v: &Vm) {
             ui.set_profile_ctgp_min(min_w);
             ui.set_profile_ctgp_max(max_w);
             ui.set_profile_ctgp_active(ctgp_active);
-            ui.set_profile_ctgp_val((def_w + offset).clamp(min_w, max_w));
+            ui.set_profile_ctgp_val(def_w.saturating_add(offset).clamp(min_w, max_w));
         } else {
             ui.set_profile_ctgp_supported(false);
         }
