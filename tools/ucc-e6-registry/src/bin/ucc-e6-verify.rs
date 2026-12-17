@@ -10,6 +10,8 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
+#[cfg(any(windows, test))]
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde::Serialize;
@@ -115,6 +117,30 @@ fn read_seed_secret(
     env_var: &str,
 ) -> Result<Zeroizing<[u8; SEED_LEN]>, String> {
     if let Some(path) = flags.get(file_flag) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            for ancestor in Path::new(path).ancestors().skip(1) {
+                if ancestor.as_os_str().is_empty() {
+                    continue;
+                }
+                let anc_meta = fs::symlink_metadata(ancestor).map_err(|e| {
+                    format!(
+                        "failed to inspect parent `{}` for {file_flag} `{path}`: {e}",
+                        ancestor.display()
+                    )
+                })?;
+                if anc_meta.file_type().is_symlink()
+                    || anc_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                {
+                    return Err(format!(
+                        "refusing to traverse reparse point parent `{}` for {file_flag} `{path}`",
+                        ancestor.display()
+                    ));
+                }
+            }
+        }
         let symlink_meta = fs::symlink_metadata(path)
             .map_err(|e| format!("failed to read {file_flag} `{path}`: {e}"))?;
         if symlink_meta.file_type().is_symlink() {
@@ -122,12 +148,29 @@ fn read_seed_secret(
                 "refusing to follow symlink for {file_flag} `{path}`"
             ));
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if symlink_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(format!(
+                    "refusing to follow reparse point for {file_flag} `{path}`"
+                ));
+            }
+        }
         let mut opts = fs::OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(ucc_e6_registry::unix_nofollow_nonblock_flags());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT prevents opening through a swapped reparse point/junction.
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let mut file = opts
             .open(path)
@@ -137,6 +180,28 @@ fn read_seed_secret(
             .map_err(|e| format!("failed to stat {file_flag} `{path}`: {e}"))?;
         if !meta.is_file() {
             return Err(format!("{file_flag} `{path}` must be a regular file"));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(format!(
+                    "refusing to read reparse point for {file_flag} `{path}`"
+                ));
+            }
+            if symlink_meta.file_size() != meta.file_size()
+                || symlink_meta.creation_time() != meta.creation_time()
+                || symlink_meta.last_write_time() != meta.last_write_time()
+            {
+                return Err(format!(
+                    "refusing to read {file_flag} `{path}`: file changed during open"
+                ));
+            }
+            // Note: full NTFS DACL and GetFileInformationByHandle volume/file-index checks
+            // require Win32 APIs outside std (windows-sys is not a direct dep of ucc-e6-registry),
+            // and a residual parent-directory reparse TOCTOU window remains between
+            // `symlink_metadata(ancestor)` and `opts.open(path)`.
         }
         #[cfg(unix)]
         {
@@ -295,7 +360,7 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use std::io::Cursor;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 

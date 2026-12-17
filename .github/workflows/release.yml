@@ -77,7 +77,9 @@ jobs:
       - name: Verify version parity, architecture gates & Leak-Guard
         env:
           GH_TOKEN: ${{ github.token }}
+          UCC_MIN_TRUST_FLOOR_EPOCH: ${{ vars.UCC_TRUST_FLOOR_EPOCH }}
         run: |
+          set -euo pipefail
           cargo build -p xtask --locked
           target/debug/xtask check-versions
           target/debug/xtask arch-check
@@ -92,10 +94,16 @@ jobs:
           OOB_EVIDENCE_DIR="$RUNNER_TEMP/verify-oob-evidence"
           rm -rf "$OOB_EVIDENCE_DIR"
           mkdir -p "$OOB_EVIDENCE_DIR"
-          gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json' 2>/dev/null || true
+          if ! gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json'; then
+            echo "::warning::Failed to download out-of-band evidence release evidence-v${VERSION}; downstream gate will enforce required evidence."
+          fi
           # Prerelease tags (e.g. 1.2.0-rc.1) run rc-gate/design verification for RC staging;
           # final GA tags (>= 1.2.0) enforce the hybrid ML-DSA-87 + Ed25519 release-gate check.
-          UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --evidence-dir "$OOB_EVIDENCE_DIR"
+          EXTRA_GATE_FLAGS=(--evidence-dir "$OOB_EVIDENCE_DIR")
+          if [[ "$VERSION" != *-* ]]; then
+            EXTRA_GATE_FLAGS+=(--require-external-trust-floor)
+          fi
+          UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" "${EXTRA_GATE_FLAGS[@]}"
       - name: Run Phase 2/3 simulation workspace (sim-mode-a clippy & tests)
         run: |
           set -euo pipefail
@@ -335,6 +343,7 @@ jobs:
       - name: Generate and verify immutable candidate manifest
         env:
           GH_TOKEN: ${{ github.token }}
+          UCC_MIN_TRUST_FLOOR_EPOCH: ${{ vars.UCC_TRUST_FLOOR_EPOCH }}
         run: |
           set -euo pipefail
           chmod +x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
@@ -346,7 +355,9 @@ jobs:
           OOB_EVIDENCE_DIR="$RUNNER_TEMP/oob-evidence"
           rm -rf "$OOB_EVIDENCE_DIR"
           mkdir -p "$OOB_EVIDENCE_DIR"
-          gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json' 2>/dev/null || true
+          if ! gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json'; then
+            echo "::warning::Failed to download out-of-band evidence release evidence-v${VERSION}; downstream gate will enforce required evidence."
+          fi
           VERSION="$VERSION" TARGET_TRIPLE="$TARGET_TRIPLE" RUST_VERSION="$RUST_VERSION" GITHUB_SHA="$GITHUB_SHA" RUNNER_TEMP="$RUNNER_TEMP" OOB_EVIDENCE_DIR="$OOB_EVIDENCE_DIR" python3 - <<'PY'
           import hashlib
           import json
@@ -574,7 +585,11 @@ jobs:
           out_path = dist_dir / "candidate-manifest.json"
           out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
-          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist --evidence-dir "$OOB_EVIDENCE_DIR" --enforce-suite-policy
+          EXTRA_GATE_FLAGS=(--enforce-suite-policy)
+          if [[ "$VERSION" != *-* ]]; then
+            EXTRA_GATE_FLAGS+=(--require-external-trust-floor)
+          fi
+          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist --evidence-dir "$OOB_EVIDENCE_DIR" "${EXTRA_GATE_FLAGS[@]}"
 
       - name: Upload release source tarball, binaries, suite counts, manifest, and SBOM artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -823,7 +838,9 @@ jobs:
           OOB_EVIDENCE_DIR="$RUNNER_TEMP/oob-evidence"
           rm -rf "$OOB_EVIDENCE_DIR"
           mkdir -p "$OOB_EVIDENCE_DIR"
-          gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json' 2>/dev/null || true
+          if ! gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json'; then
+            echo "::warning::Failed to download out-of-band evidence release evidence-v${VERSION}; downstream gate will enforce required evidence."
+          fi
           EXTRA_GATE_FLAGS=(--enforce-suite-policy --require-payload-coverage --evidence-dir "$OOB_EVIDENCE_DIR")
           if [[ "$VERSION" != *-* ]]; then
             EXTRA_GATE_FLAGS+=(--require-external-trust-floor)
@@ -1167,7 +1184,9 @@ jobs:
           OOB_EVIDENCE_DIR="$RUNNER_TEMP/arch-oob-evidence"
           rm -rf "$OOB_EVIDENCE_DIR"
           mkdir -p "$OOB_EVIDENCE_DIR"
-          gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json' 2>/dev/null || true
+          if ! gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json'; then
+            echo "::warning::Failed to download out-of-band evidence release evidence-v${VERSION}; downstream gate will enforce required evidence."
+          fi
           EXTRA_GATE_FLAGS=(--enforce-suite-policy --require-payload-coverage --evidence-dir "$OOB_EVIDENCE_DIR")
           if [[ "$VERSION" != *-* ]]; then
             EXTRA_GATE_FLAGS+=(--require-external-trust-floor)

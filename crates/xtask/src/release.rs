@@ -244,13 +244,29 @@ fn rewrite_manifest(rel: &str, text: &str, ver: &str) -> Result<String, String> 
             } else {
                 "_dkms_ver="
             };
-            set_pfx(&mut ls, "pkgrel=", "1");
-            set_pfx(&mut ls, "pkgver=", &arch_ver(ver)) && set_pfx(&mut ls, k, ver)
+            let pv = arch_ver(ver);
+            let old_pv = get_pfx(text, "pkgver=");
+            let old_dv = get_pfx(text, k).map(|o| o.trim_matches(['\'', '"']));
+            let ver_changed = old_pv.is_some_and(|o| o != pv) || old_dv.is_some_and(|o| o != ver);
+            let ok_ver = set_pfx(&mut ls, "pkgver=", &pv) && set_pfx(&mut ls, k, ver);
+            if ok_ver && ver_changed {
+                set_pfx(&mut ls, "pkgrel=", "1");
+            }
+            ok_ver
         }
         "ucc.spec" => {
-            set_pfx(&mut ls, "Release:", "        1%{?dist}");
-            let rv = format!("        {}", ver.replace('-', "~"));
-            set_pfx(&mut ls, "%global dist_version ", ver) && set_pfx(&mut ls, "Version:", &rv)
+            let rv_val = ver.replace('-', "~");
+            let old_dv = get_pfx(text, "%global dist_version ");
+            let old_rv = get_pfx(text, "Version:");
+            let ver_changed =
+                old_dv.is_some_and(|o| o != ver) || old_rv.is_some_and(|o| o != rv_val);
+            let rv = format!("        {rv_val}");
+            let ok_ver =
+                set_pfx(&mut ls, "%global dist_version ", ver) && set_pfx(&mut ls, "Version:", &rv);
+            if ok_ver && ver_changed {
+                set_pfx(&mut ls, "Release:", "        1%{?dist}");
+            }
+            ok_ver
         }
         "package.nix" => set_q(&mut ls, |l| l.contains("version ? \""), ver),
         "debian/changelog" => ls
@@ -411,15 +427,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(check_versions_in_root(r).unwrap().len(), 12);
+        // Same-version SHA-256 stamp must preserve pkgrel=2 and report zero version changes.
+        let (changed_same, sha_updated_same) =
+            execute_release(r, "1.2.0", false, Some(SHA_A)).unwrap();
+        for pb in [
+            "PKGBUILD",
+            "kernel/uwcc-rs/packaging/arch/PKGBUILD",
+            "ucc.spec",
+        ] {
+            assert!(
+                !changed_same.contains(&r.join(pb)),
+                "{pb} unexpectedly in changed_same"
+            );
+        }
+        assert!(sha_updated_same);
+        for pb in ["PKGBUILD", "kernel/uwcc-rs/packaging/arch/PKGBUILD"] {
+            let body = fs::read_to_string(r.join(pb)).unwrap();
+            assert!(body.contains("pkgrel=2"), "{pb} lost pkgrel=2:\n{body}");
+            assert!(body.contains(SHA_A), "{pb} missing SHA_A:\n{body}");
+        }
+        let spec_same = fs::read_to_string(r.join("ucc.spec")).unwrap();
+        assert!(
+            spec_same.contains("Release:        2%{?dist}"),
+            "ucc.spec lost Release: 2%{{?dist}}:\n{spec_same}"
+        );
+        // Version bump must reset pkgrel=1 across both PKGBUILDs.
         let (changed, sha_updated) = execute_release(r, "1.3.0", false, Some(SHA_A)).unwrap();
         assert_eq!(changed.len(), 12);
-        assert!(sha_updated);
+        assert!(!sha_updated);
         assert!(check_versions_in_root(r)
             .unwrap()
             .iter()
             .all(|(_, v)| v == "1.3.0"));
-        assert!(fs::read_to_string(r.join("PKGBUILD"))
-            .unwrap()
-            .contains(SHA_A));
+        for pb in ["PKGBUILD", "kernel/uwcc-rs/packaging/arch/PKGBUILD"] {
+            let body = fs::read_to_string(r.join(pb)).unwrap();
+            assert!(body.contains("pkgrel=1"), "{pb} missing pkgrel=1:\n{body}");
+            assert!(body.contains(SHA_A), "{pb} missing SHA_A:\n{body}");
+        }
+        let spec_bumped = fs::read_to_string(r.join("ucc.spec")).unwrap();
+        assert!(
+            spec_bumped.contains("Release:        1%{?dist}"),
+            "ucc.spec missing Release: 1%{{?dist}}:\n{spec_bumped}"
+        );
     }
 }

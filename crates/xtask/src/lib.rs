@@ -87,6 +87,18 @@ pub fn walk_files_sorted(dir: &Path, ext: &str, skip_hidden: bool) -> Result<Vec
                 return Err(format!("symlink forbidden: {}", e.path().display()));
             }
             if ft.is_dir() {
+                // Keep generated packages and local builds out of the repository
+                // JSON scan. A crate's own src/ must still be walked.
+                if skip_hidden && ext == "json" {
+                    let output = d == dir
+                        && (matches!(n.as_ref(), "pkg" | "src" | "artifacts" | "dist")
+                            || n.starts_with("build-"));
+                    let dkms_output = matches!(n.as_ref(), "pkg" | "src")
+                        && d == dir.join("kernel/uwcc-rs/packaging/arch");
+                    if output || dkms_output {
+                        continue;
+                    }
+                }
                 stack.push(e.path());
             } else if ft.is_file() && Path::new(&nm).extension().is_some_and(|x| x == ext) {
                 out.push(e.path());
@@ -131,15 +143,20 @@ pub fn atomic_write_bytes(dest: &Path, data: &[u8], mode: Option<u32>) -> io::Re
         .inspect_err(|_| drop(fs::remove_file(&tmp)))
 }
 pub fn atomic_symlink(target: &Path, link_path: &Path) -> io::Result<()> {
-    if let Some(p) = link_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(p)?;
-    }
-    let tmp = tmp_path(link_path);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(target, &tmp)?;
+    {
+        if let Some(p) = link_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(p)?;
+        }
+        let tmp = tmp_path(link_path);
+        std::os::unix::fs::symlink(target, &tmp)?;
+        fs::rename(&tmp, link_path).inspect_err(|_| drop(fs::remove_file(&tmp)))
+    }
     #[cfg(not(unix))]
-    return Err(Error::new(ErrorKind::Unsupported, "symlinks unsupported"));
-    fs::rename(&tmp, link_path).inspect_err(|_| drop(fs::remove_file(&tmp)))
+    {
+        let _ = (target, link_path);
+        Err(Error::new(ErrorKind::Unsupported, "symlinks unsupported"))
+    }
 }
 fn tget<'a>(doc: &'a toml_edit::DocumentMut, path: &[&str]) -> Option<&'a toml_edit::Item> {
     let mut it = doc.as_item();
@@ -225,6 +242,32 @@ pub fn parse_kv<'a>(a: &'a [String], fl: &str, bl: &str) -> Result<KvArgs<'a>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn json_scan_skips_makepkg_output_but_rejects_source_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for base in [root.to_owned(), root.join("kernel/uwcc-rs/packaging/arch")] {
+            for stage in ["pkg", "src"] {
+                let output = base.join(stage);
+                fs::create_dir_all(&output).unwrap();
+                std::os::unix::fs::symlink("service", output.join("alias")).unwrap();
+            }
+        }
+        for stage in ["artifacts", "build-local", "dist"] {
+            let output = root.join(stage);
+            fs::create_dir(&output).unwrap();
+            fs::write(output.join("generated.json"), "{}").unwrap();
+        }
+        let source = root.join("crates/foo/src");
+        fs::create_dir_all(&source).unwrap();
+        let json = source.join("config.json");
+        fs::write(&json, "{}").unwrap();
+        assert_eq!(walk_files_sorted(root, "json", true).unwrap(), [json]);
+        std::os::unix::fs::symlink("config.json", source.join("alias")).unwrap();
+        assert!(walk_files_sorted(root, "json", true).is_err());
+    }
 
     #[test]
     fn sha256_and_atomic_write_work() {

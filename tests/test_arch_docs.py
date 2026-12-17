@@ -8378,6 +8378,20 @@ UNBLOCKED only here
 
 @unittest.skipIf(os.name == "nt", "POSIX O_NOFOLLOW/ELOOP/EINVAL semantics")
 class TestBoundedAndNofollowIo(unittest.TestCase):
+    def test_external_trust_floor_rejects_symlink_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real = root / "real"
+            real.mkdir()
+            (real / "epoch").write_text("12", encoding="utf-8")
+            alias = root / "alias"
+            alias.symlink_to(real, target_is_directory=True)
+            epoch, errors = check_arch_docs._resolve_external_trust_floor(
+                trust_floor_file=alias / "epoch", require_external_trust_floor=True
+            )
+            self.assertIsNone(epoch)
+            self.assertTrue(any("invalid external trust floor" in e for e in errors), errors)
+
     def test_read_text_bounded_rejects_symlink_dir_and_oversized(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

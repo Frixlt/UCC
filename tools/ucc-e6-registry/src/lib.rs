@@ -934,7 +934,23 @@ impl DurableTrustFloor {
                     ),
                 });
             }
-            Ok(_) => {}
+            Ok(meta) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return Err(RegistryError::IoError {
+                            reason: format!(
+                                "refusing to follow reparse point trust floor file {}",
+                                path.display()
+                            ),
+                        });
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = meta;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(RegistryError::IoError {
@@ -949,6 +965,12 @@ impl DurableTrustFloor {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(unix_nofollow_nonblock_flags());
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let file = match opts.open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -961,6 +983,19 @@ impl DurableTrustFloor {
         let meta = file.metadata().map_err(|e| RegistryError::IoError {
             reason: e.to_string(),
         })?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(RegistryError::IoError {
+                    reason: format!(
+                        "refusing to follow reparse point trust floor file {}",
+                        path.display()
+                    ),
+                });
+            }
+        }
         if !meta.is_file() {
             return Err(RegistryError::IoError {
                 reason: format!("trust floor path {} is not a regular file", path.display()),
@@ -1093,6 +1128,19 @@ impl DurableTrustFloor {
                     ),
                 });
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(RegistryError::IoError {
+                        reason: format!(
+                            "refusing to follow reparse point lock file {}",
+                            lock_path.display()
+                        ),
+                    });
+                }
+            }
         }
         let mut lock_opts = OpenOptions::new();
         lock_opts
@@ -1105,18 +1153,34 @@ impl DurableTrustFloor {
             use std::os::unix::fs::OpenOptionsExt;
             lock_opts.custom_flags(unix_nofollow_nonblock_flags());
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            lock_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let lock_file = lock_opts
             .open(&lock_path)
             .map_err(|e| RegistryError::IoError {
                 reason: format!("failed to open lock file {}: {e}", lock_path.display()),
             })?;
-        if !lock_file
-            .metadata()
-            .map_err(|e| RegistryError::IoError {
-                reason: format!("failed to stat lock file {}: {e}", lock_path.display()),
-            })?
-            .is_file()
+        let lock_meta = lock_file.metadata().map_err(|e| RegistryError::IoError {
+            reason: format!("failed to stat lock file {}: {e}", lock_path.display()),
+        })?;
+        #[cfg(windows)]
         {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if lock_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(RegistryError::IoError {
+                    reason: format!(
+                        "refusing to follow reparse point lock file {}",
+                        lock_path.display()
+                    ),
+                });
+            }
+        }
+        if !lock_meta.is_file() {
             return Err(RegistryError::IoError {
                 reason: format!("lock path {} is not a regular file", lock_path.display()),
             });

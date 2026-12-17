@@ -844,6 +844,31 @@ def _open_file_nofollow(
                 cur = cur / part
                 if cur.is_symlink():
                     raise OSError(errno.ELOOP, "refusing symlink", str(cur))
+    elif disallow_symlink and path.parts:
+        base = Path(path.anchor) if path.is_absolute() else Path(".")
+        walk_parts = path.parts[1:] if path.is_absolute() else path.parts
+        if ".." in walk_parts:
+            raise OSError(
+                errno.EXDEV,
+                f"path {path} contains parent traversal without root",
+                str(path),
+            )
+        if walk_parts:
+            if can_dir_fd:
+                cur_fd = os.open(str(base), os.O_RDONLY | o_dir)
+                try:
+                    for part in walk_parts[:-1]:
+                        next_fd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+                        os.close(cur_fd)
+                        cur_fd = next_fd
+                    return os.open(walk_parts[-1], flags, dir_fd=cur_fd)
+                finally:
+                    os.close(cur_fd)
+            cur = base
+            for part in walk_parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise OSError(errno.ELOOP, "refusing symlink", str(cur))
     return os.open(str(path), flags)
 
 
@@ -1095,25 +1120,24 @@ def _resolve_external_trust_floor(
             floor_files.append(env_path)
 
     for eff_file in floor_files:
-        if not eff_file.is_file():
-            errs.append(f"external trust floor file not found: `{eff_file}`.")
-        else:
-            try:
-                raw_text = _read_text_bounded(eff_file).strip()
-                if raw_text.startswith("{"):
-                    obj = _loads_strict_json(raw_text)
-                    val = obj.get("trust_floor_epoch") if isinstance(obj, dict) else None
-                else:
-                    val = int(raw_text, 10)
-            except Exception as exc:
-                errs.append(f"invalid external trust floor file `{eff_file}`: {exc}.")
+        try:
+            raw_text = _read_text_bounded(eff_file, disallow_symlink=True).strip()
+            if raw_text.startswith("{"):
+                obj = _loads_strict_json(raw_text)
+                val = obj.get("trust_floor_epoch") if isinstance(obj, dict) else None
             else:
-                if type(val) is not int or val < 1:
-                    errs.append(
-                        f"external trust floor file `{eff_file}` missing valid integer `trust_floor_epoch` >= 1 (got `{val}`)."
-                    )
-                else:
-                    resolved_epochs.append(val)
+                val = int(raw_text, 10)
+        except FileNotFoundError:
+            errs.append(f"external trust floor file not found: `{eff_file}`.")
+        except Exception as exc:
+            errs.append(f"invalid external trust floor file `{eff_file}`: {exc}.")
+        else:
+            if type(val) is not int or val < 1:
+                errs.append(
+                    f"external trust floor file `{eff_file}` missing valid integer `trust_floor_epoch` >= 1 (got `{val}`)."
+                )
+            else:
+                resolved_epochs.append(val)
 
     if errs:
         return None, errs

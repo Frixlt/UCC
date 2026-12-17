@@ -195,23 +195,109 @@ pub fn verify_junit_report(path: &Path, label: &str, allow_failure: bool) -> Res
         return Err(format!("{label}: no <testsuite>"));
     }
     let attr = |tag: &str, k: &str| -> usize {
-        let r = tag
-            .split_once(&format!("{k}="))
-            .map_or("", |(_, x)| x.trim_start());
-        let q = r.bytes().next().filter(|&b| b == b'"' || b == b'\'');
-        q.and_then(|q| r[1..].split(q as char).next()?.parse().ok())
-            .unwrap_or(0)
+        let bytes = tag.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+            i += 1;
+        }
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] == b'/' {
+                break;
+            }
+            let name_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'/'
+            {
+                i += 1;
+            }
+            let name = &tag[name_start..i];
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'=' {
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let (val_start, val_end) = match bytes.get(i).copied() {
+                Some(q @ (b'"' | b'\'')) => {
+                    i += 1;
+                    let s = i;
+                    while i < bytes.len() && bytes[i] != q {
+                        i += 1;
+                    }
+                    let e = i;
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    (s, e)
+                }
+                Some(_) => {
+                    let s = i;
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                        i += 1;
+                    }
+                    (s, i)
+                }
+                None => break,
+            };
+            if name == k {
+                return tag[val_start..val_end].parse().unwrap_or(0);
+            }
+        }
+        0
     };
     let (mut total, mut decl, mut failed) = (0usize, 0usize, 0usize);
-    for part in text.split('<').skip(1) {
-        let tag = part.split('>').next().unwrap_or("").trim_start();
-        if tag.starts_with("testsuite") && !tag.starts_with("testsuites") {
-            total += attr(tag, "tests");
-            decl += attr(tag, "failures") + attr(tag, "errors");
-        } else if matches!(
-            tag.split(|c: char| c.is_whitespace() || c == '/').next(),
-            Some("failure" | "error")
-        ) {
+    let mut rest = text.as_str();
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt + 1..];
+        if let Some(after_comment) = rest.strip_prefix("!--") {
+            let Some(end) = after_comment.find("-->") else {
+                return Err(format!("{label}: truncated XML"));
+            };
+            rest = &after_comment[end + 3..];
+            continue;
+        }
+        if let Some(after_cdata) = rest.strip_prefix("![CDATA[") {
+            let Some(end) = after_cdata.find("]]>") else {
+                return Err(format!("{label}: truncated XML"));
+            };
+            rest = &after_cdata[end + 3..];
+            continue;
+        }
+        let mut quote: Option<u8> = None;
+        let mut gt = None;
+        for (idx, b) in rest.bytes().enumerate() {
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    gt = Some(idx);
+                    break;
+                }
+                None => {}
+            }
+        }
+        let Some(gt_idx) = gt else {
+            return Err(format!("{label}: truncated XML"));
+        };
+        let tag = rest[..gt_idx].trim_start();
+        rest = &rest[gt_idx + 1..];
+        let tag_name = tag.split(|c: char| c.is_whitespace() || c == '/').next();
+        if tag_name == Some("testsuite") {
+            total = total.saturating_add(attr(tag, "tests"));
+            decl = decl
+                .saturating_add(attr(tag, "failures"))
+                .saturating_add(attr(tag, "errors"));
+        } else if matches!(tag_name, Some("failure" | "error")) {
             failed += 1;
         }
     }
@@ -359,11 +445,22 @@ impl<'a> DeploymentManager<'a> {
     }
     pub fn install(&mut self) -> Res<PathBuf> {
         let (manifest, pkg) = self.verify_bundle()?;
-        let ts = SystemTime::now()
+        // A failed single-package query is ambiguous. Require a successful local inventory.
+        let package_preexisting = run_ok(self.runner, "pacman", &["-Qq"], &[])?
+            .lines()
+            .any(|name| name == PACKAGE_NAME);
+        let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let backup = self.root.join(format!("var/lib/ucc/backups/deploy-{ts}"));
-        fs::create_dir_all(&backup).map_err(err)?;
+            .unwrap_or_default();
+        let backups_dir = self.root.join("var/lib/ucc/backups");
+        fs::create_dir_all(&backups_dir).map_err(err)?;
+        let backup = backups_dir.join(format!(
+            "deploy-{}-{:09}-{}",
+            now.as_secs(),
+            now.subsec_nanos(),
+            std::process::id()
+        ));
+        fs::create_dir(&backup).map_err(err)?;
         let mut units = Map::new();
         for &u in OLD_UNITS.iter().chain(NEW_UNITS.iter()) {
             let a = run_raw(self.runner, "systemctl", &["is-active", u], &[])?.stdout;
@@ -374,6 +471,7 @@ impl<'a> DeploymentManager<'a> {
         self.state = json!({
             "phase": "initialized", "package": PACKAGE_NAME, "manifest": manifest,
             "package_installed": false, "package_install_started": true,
+            "package_preexisting": package_preexisting,
             "services_touched": false, "units": units
         });
         self.save()?;
@@ -414,14 +512,15 @@ impl<'a> DeploymentManager<'a> {
         if touched {
             sc_u(self.runner, "disable --now", &NEW_UNITS, false)?;
         }
-        if self.state["package_installed"] == true || self.state["package_install_started"] == true
-        {
-            let pkg = self.state["package"].as_str().unwrap_or(PACKAGE_NAME);
-            let _ = run_ok(self.runner, "pacman", &["-Rns", "--noconfirm", pkg], &[]);
+        let pkg_installed = self.state["package_installed"] == true;
+        let pkg_started = self.state["package_install_started"] == true;
+        // A legacy backup lacks this field. Only a confirmed fresh install is removable.
+        if self.state["package_preexisting"] == false && (pkg_installed || pkg_started) {
+            let _ = run_ok(self.runner, "pacman", &["-Rns", "--noconfirm", PACKAGE_NAME], &[]);
         }
         if touched {
             let _ = sc(self.runner, &["daemon-reload"]);
-            for u in OLD_UNITS {
+            for &u in OLD_UNITS.iter().chain(NEW_UNITS.iter()) {
                 let st = &self.state["units"][u];
                 if st["enabled"] == "enabled" { let _ = sc(self.runner, &["enable", u]); }
                 if st["active"] == "active" { let _ = sc(self.runner, &["start", u]); }
