@@ -81,6 +81,7 @@ fn r6_1_transition_to_unapplied_clears_selection_and_never_falls_back_to_first_p
     assert!(tray.tool_tip().description.contains("Profile: Gaming"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
     use std::io::{BufRead, BufReader};

@@ -58,10 +58,22 @@ pub fn check_json_depth(raw: &str, max_depth: usize) -> Result<(), ActionError> 
                 depth += 1;
             }
             b'}' | b']' => {
-                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "Unmatched closing bracket in JSON",
+                    ));
+                }
+                depth -= 1;
             }
             _ => {}
         }
+    }
+    if in_string || depth != 0 {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            "Unterminated string or bracket in JSON",
+        ));
     }
     Ok(())
 }
@@ -1105,6 +1117,41 @@ impl ActionRequest {
         }
     }
 
+    /// Best-effort privilege classification when `validate_pre_auth_and_privilege()` fails.
+    ///
+    /// Preserves fail-closed `ManageHardware` escalation for nested JSON payloads
+    /// (`profile_json`, `fan_profiles_json`, and `AcquireLease(TempFanCurves)` `payload`)
+    /// without panicking or bypassing size/depth limits.
+    #[must_use]
+    pub fn best_effort_required_privilege(&self) -> PrivilegeLevel {
+        let base = self.payload.required_privilege();
+        if base == PrivilegeLevel::ManageHardware {
+            return base;
+        }
+        let nested_privileged = match &self.payload {
+            ActionPayload::Core(
+                CoreCommand::ApplyProfile { profile_json }
+                | CoreCommand::AddCustomProfile { profile_json }
+                | CoreCommand::SaveCustomProfile { profile_json }
+                | CoreCommand::UpdateCustomProfile { profile_json },
+            ) => profile_requires_manage_hardware(profile_json),
+            ActionPayload::Core(CoreCommand::ApplyFanProfiles { fan_profiles_json }) => {
+                fan_profile_requires_manage_hardware(fan_profiles_json)
+            }
+            ActionPayload::Core(CoreCommand::AcquireLease {
+                resource: LeaseResource::TempFanCurves,
+                payload,
+                ..
+            }) => temp_fan_curves_payload_requires_manage_hardware(payload),
+            _ => false,
+        };
+        if nested_privileged {
+            PrivilegeLevel::ManageHardware
+        } else {
+            base
+        }
+    }
+
     fn validate_payload_and_safety_only(&self) -> Result<(), ActionError> {
         match &self.payload {
             ActionPayload::Core(
@@ -1145,7 +1192,8 @@ impl ActionRequest {
         }
     }
 
-    fn parse_raw_pre_auth(raw: &str) -> Result<Self, ActionError> {
+    /// Bounded pre-auth JSON deserializer without running payload validation or safety checks.
+    pub fn parse_raw_pre_auth(raw: &str) -> Result<Self, ActionError> {
         if raw.len() > MAX_ACTION_REQUEST_BYTES {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::ValidationError,

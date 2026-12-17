@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! Behavioral tests for `ProcessTerminator`:
 //! - Blocks termination when `UCC_READ_ONLY_PREVIEW=1`.

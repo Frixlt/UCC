@@ -14,7 +14,7 @@
 
 use crate::settings::UccSettings;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use thiserror::Error;
 
 /// JSON key used in `settings.json` to record the configuration schema version.
@@ -301,12 +301,17 @@ pub fn upgrade_settings_v1_0_to_v1_2(
     let changed = current != ConfigSchemaVersion::V1_2 || needs_v1_2_normalization;
 
     if current != ConfigSchemaVersion::V1_2 {
-        let mut meta = Map::new();
+        let mut meta = settings
+            .extra
+            .get(CONFIG_V1_2_META_KEY)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
         meta.insert(
             "migratedFrom".to_string(),
             Value::String(current.as_str().to_string()),
         );
-        if let Some(orig) = raw_schema {
+        if let Some(orig) = raw_schema.filter(|v| !v.is_null()) {
             meta.insert("originalSchemaVersion".to_string(), orig);
         }
         if let Some(floor) = existing_meta_floor {

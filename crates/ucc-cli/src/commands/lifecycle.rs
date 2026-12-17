@@ -258,6 +258,9 @@ fn write_state_reachable(
         WriteState::Superseded,
     ];
     let mut visited = [false; 11];
+    if let Some(start_idx) = ALL.iter().position(|&s| s == from) {
+        visited[start_idx] = true;
+    }
     let mut stack = [WriteState::NotStarted; 11];
     let mut top = 1usize;
     stack[0] = from;
@@ -282,7 +285,7 @@ fn write_state_reachable(
 
 #[cfg(unix)]
 const fn unix_read_nofollow_flags() -> i32 {
-    libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY
+    libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC
 }
 
 fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
@@ -1096,77 +1099,161 @@ where
         }
     };
 
+    // `#![forbid(unsafe_code)]` prevents calling `libc::kill` directly, so we spawn
+    // the system `kill` binary for graceful signal forwarding and log a warning before
+    // falling back to `child.start_kill()` (SIGKILL) if spawning `kill` fails or exits non-zero.
     #[cfg(unix)]
-    async fn forward_signal_and_wait(
-        child: &mut tokio::process::Child,
-        sig_name: &str,
-    ) -> std::io::Result<std::process::ExitStatus> {
-        let forwarded = if let Some(pid) = child.id() {
+    enum ForwardOutcome {
+        Sent,
+        Exited(std::process::ExitStatus),
+        Failed,
+    }
+
+    #[cfg(unix)]
+    async fn forward_signal(child: &mut tokio::process::Child, sig_name: &str) -> ForwardOutcome {
+        if let Some(pid) = child.id() {
             let kill_bin = if std::path::Path::new("/bin/kill").exists() {
                 "/bin/kill"
             } else if std::path::Path::new("/usr/bin/kill").exists() {
                 "/usr/bin/kill"
             } else {
-                "kill"
+                crate::format::write_stderr_line(&format!(
+                    "Warning: neither /bin/kill nor /usr/bin/kill found to forward SIG{sig_name} to child PID {pid}; falling back to SIGKILL via start_kill()"
+                ));
+                return ForwardOutcome::Failed;
             };
-            matches!(
-                tokio::process::Command::new(kill_bin)
-                    .args(["-s", sig_name, &pid.to_string()])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .await,
-                Ok(status) if status.success()
-            )
-        } else {
-            false
-        };
-        if !forwarded {
-            let _ = child.start_kill();
-            return child.wait().await;
-        }
-        match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
-            Ok(res) => res,
-            Err(_) => {
-                let _ = child.start_kill();
-                child.wait().await
+            match tokio::process::Command::new(kill_bin)
+                .args(["-s", sig_name, &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+            {
+                Ok(status) => {
+                    if status.success() {
+                        ForwardOutcome::Sent
+                    } else if let Ok(Some(exit)) = child.try_wait() {
+                        ForwardOutcome::Exited(exit)
+                    } else {
+                        crate::format::write_stderr_line(&format!(
+                            "Warning: '{kill_bin}' exited with status {status} while forwarding SIG{sig_name} to child PID {pid}; falling back to SIGKILL via start_kill()"
+                        ));
+                        ForwardOutcome::Failed
+                    }
+                }
+                Err(err) => {
+                    crate::format::write_stderr_line(&format!(
+                        "Warning: failed to spawn '{kill_bin}' to forward SIG{sig_name} to child PID {pid} ({err}); falling back to SIGKILL via start_kill()"
+                    ));
+                    ForwardOutcome::Failed
+                }
             }
+        } else if let Ok(Some(exit)) = child.try_wait() {
+            ForwardOutcome::Exited(exit)
+        } else {
+            ForwardOutcome::Failed
         }
     }
 
     #[cfg(unix)]
     let (status, interrupted_code) = {
-        tokio::select! {
-            res = child.wait() => (res, None),
-            _ = async {
-                if let Some(ref mut s) = sigint {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
+        let mut interrupted_code: Option<i32> = None;
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        let res = loop {
+            tokio::select! {
+                res = child.wait() => break res,
+                _ = async {
+                    if let Some(dl) = grace_deadline {
+                        tokio::time::sleep_until(dl).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let _ = child.start_kill();
+                    break child.wait().await;
                 }
-            } => {
-                (forward_signal_and_wait(&mut child, "INT").await, Some(130))
-            }
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
+                _ = async {
+                    if let Some(ref mut s) = sigint {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if interrupted_code.is_some() {
+                        let _ = child.start_kill();
+                        break child.wait().await;
+                    }
+                    match forward_signal(&mut child, "INT").await {
+                        ForwardOutcome::Sent => {
+                            interrupted_code = Some(130);
+                            grace_deadline = Some(
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                            );
+                        }
+                        ForwardOutcome::Exited(exit) => break Ok(exit),
+                        ForwardOutcome::Failed => {
+                            interrupted_code = Some(130);
+                            let _ = child.start_kill();
+                            break child.wait().await;
+                        }
+                    }
                 }
-            } => {
-                (forward_signal_and_wait(&mut child, "TERM").await, Some(143))
-            }
-            _ = async {
-                if let Some(ref mut s) = sighup {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if interrupted_code.is_some() {
+                        let _ = child.start_kill();
+                        break child.wait().await;
+                    }
+                    match forward_signal(&mut child, "TERM").await {
+                        ForwardOutcome::Sent => {
+                            interrupted_code = Some(143);
+                            grace_deadline = Some(
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                            );
+                        }
+                        ForwardOutcome::Exited(exit) => break Ok(exit),
+                        ForwardOutcome::Failed => {
+                            interrupted_code = Some(143);
+                            let _ = child.start_kill();
+                            break child.wait().await;
+                        }
+                    }
                 }
-            } => {
-                (forward_signal_and_wait(&mut child, "HUP").await, Some(129))
+                _ = async {
+                    if let Some(ref mut s) = sighup {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if interrupted_code.is_some() {
+                        let _ = child.start_kill();
+                        break child.wait().await;
+                    }
+                    match forward_signal(&mut child, "HUP").await {
+                        ForwardOutcome::Sent => {
+                            interrupted_code = Some(129);
+                            grace_deadline = Some(
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                            );
+                        }
+                        ForwardOutcome::Exited(exit) => break Ok(exit),
+                        ForwardOutcome::Failed => {
+                            interrupted_code = Some(129);
+                            let _ = child.start_kill();
+                            break child.wait().await;
+                        }
+                    }
+                }
             }
-        }
+        };
+        (res, interrupted_code)
     };
     #[cfg(not(unix))]
     let (status, interrupted_code) = {
@@ -1183,22 +1270,37 @@ where
         // Consume the immediate first tick so the first keepalive fires after 120s.
         keepalive.tick().await;
         let mut keepalive_active = active_client.is_some();
+        let mut keepalive_fut: Option<super::KeepaliveFuture<'_>> = None;
+        let mut ctrl_c_dropped = false;
         let result = loop {
             tokio::select! {
                 biased;
-                _ = &mut ctrl_c_rx => {
-                    let _ = child.start_kill();
-                    break (child.wait().await, Some(130));
+                res = &mut ctrl_c_rx, if !ctrl_c_dropped => {
+                    match res {
+                        Ok(()) => {
+                            let _ = child.start_kill();
+                            break (child.wait().await, Some(130));
+                        }
+                        Err(_) => {
+                            ctrl_c_dropped = true;
+                        }
+                    }
                 }
                 res = child.wait() => break (res, None),
-                _ = keepalive.tick(), if keepalive_active => {
-                    if let Some((client, _, profile_id)) = active_client.as_ref() {
-                        if let Err(err) = client.keepalive_session_lease().await {
-                            keepalive_active = false;
+                res = async { if let Some(fut) = keepalive_fut.as_mut() { fut.await } else { std::future::pending().await } }, if keepalive_fut.is_some() => {
+                    keepalive_fut = None;
+                    if let Err(err) = res {
+                        keepalive_active = false;
+                        if let Some((_, _, profile_id)) = active_client.as_ref() {
                             crate::format::write_stderr_line(&format!(
                                 "Warning: temporary profile lease for '{profile_id}' may have been revoked early (daemon connection lost during keepalive: {err})"
                             ));
                         }
+                    }
+                }
+                _ = keepalive.tick(), if keepalive_active && keepalive_fut.is_none() => {
+                    if let Some((client, _, _)) = active_client.as_ref() {
+                        keepalive_fut = Some(Box::pin(client.keepalive_session_lease()));
                     } else {
                         keepalive_active = false;
                     }

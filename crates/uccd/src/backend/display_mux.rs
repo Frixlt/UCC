@@ -18,6 +18,30 @@ const PRIME_SELECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IGPU_EDID_MAX_REFRESH_HZ: i32 = 240;
 const EMPTY_DISPLAY_MODES_JSON: &str = r#"{"activeMode":{"refreshRates":[],"xResolution":0,"yResolution":0},"displayModes":[],"displayName":""}"#;
 
+struct BrightnessWriteSeqGuard<'a> {
+    seq: &'a std::sync::atomic::AtomicU64,
+    armed: bool,
+}
+
+impl<'a> BrightnessWriteSeqGuard<'a> {
+    fn new(seq: &'a std::sync::atomic::AtomicU64) -> Self {
+        Self { seq, armed: true }
+    }
+
+    fn finish(mut self) -> u64 {
+        self.armed = false;
+        self.seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+}
+
+impl Drop for BrightnessWriteSeqGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.seq.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 impl LiveUccdBackend {
     fn is_backlight_internal_connector(name: &str) -> bool {
         name.contains("-eDP-") || name.contains("-LVDS-") || name.contains("-DSI-")
@@ -43,6 +67,11 @@ impl LiveUccdBackend {
         let canonical = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
         let mut cursor = canonical.as_path();
         loop {
+            if self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            {
+                return -1;
+            }
             if let Some(name) = cursor.file_name().and_then(|n| n.to_str()) {
                 if Self::is_backlight_internal_connector(name) {
                     return self.backlight_connector_score(cursor);
@@ -59,11 +88,26 @@ impl LiveUccdBackend {
                         }
                         if let Ok(conns) = std::fs::read_dir(card.path()) {
                             for conn in conns.flatten() {
+                                if self.cooler_suspending.load(Ordering::SeqCst)
+                                    || self.is_domain_poisoned(
+                                        ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                    )
+                                {
+                                    return -1;
+                                }
                                 if let Some(cname) = conn.file_name().to_str() {
                                     if Self::is_backlight_internal_connector(cname) {
                                         found = true;
-                                        best =
-                                            best.max(self.backlight_connector_score(&conn.path()));
+                                        let conn_score =
+                                            self.backlight_connector_score(&conn.path());
+                                        if self.cooler_suspending.load(Ordering::SeqCst)
+                                            || self.is_domain_poisoned(
+                                                ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                            )
+                                        {
+                                            return -1;
+                                        }
+                                        best = best.max(conn_score);
                                     }
                                 }
                             }
@@ -97,6 +141,11 @@ impl LiveUccdBackend {
         entries.sort();
         let mut best: Option<(i32, PathBuf, i32)> = None;
         for entry in entries {
+            if self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            {
+                return None;
+            }
             let Ok(max_raw) = self.sysfs.read(&entry.join("max_brightness")) else {
                 continue;
             };
@@ -107,6 +156,11 @@ impl LiveUccdBackend {
                 continue;
             }
             let topo = self.backlight_topology_score(&entry);
+            if self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            {
+                return None;
+            }
             if topo < 0 {
                 continue;
             }
@@ -124,6 +178,11 @@ impl LiveUccdBackend {
                     best = Some((score, entry, max_val));
                 }
             }
+        }
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
+            return None;
         }
         best.map(|(_, path, max_val)| (path, max_val))
     }
@@ -228,9 +287,10 @@ impl LiveUccdBackend {
             }
         }
         self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
+        let _write_seq_guard = BrightnessWriteSeqGuard::new(&self.brightness_write_seq);
         own_writes = own_writes.wrapping_add(1);
         let write_ok = self.sysfs.write(&brightness_path, &raw.to_string()).is_ok();
-        self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
+        let expected_seq = _write_seq_guard.finish();
         own_writes = own_writes.wrapping_add(1);
         if !write_ok {
             return (false, own_writes);
@@ -286,11 +346,29 @@ impl LiveUccdBackend {
             && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
         {
             if let Some(prev) = prev_raw {
-                self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
-                own_writes = own_writes.wrapping_add(1);
-                let _ = self.sysfs.write(&brightness_path, prev.trim());
-                self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
-                own_writes = own_writes.wrapping_add(1);
+                if self
+                    .brightness_write_seq
+                    .compare_exchange(
+                        expected_seq,
+                        expected_seq.wrapping_add(1),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    own_writes = own_writes.wrapping_add(1);
+                    let _rb_write_seq_guard =
+                        BrightnessWriteSeqGuard::new(&self.brightness_write_seq);
+                    if let Err(err) = self.sysfs.write(&brightness_path, prev.trim()) {
+                        tracing::warn!(
+                            path = %brightness_path.display(),
+                            error = %err,
+                            "failed to restore previous display brightness during rollback"
+                        );
+                    }
+                    drop(_rb_write_seq_guard);
+                    own_writes = own_writes.wrapping_add(1);
+                }
             }
         }
         (false, own_writes)
@@ -1124,6 +1202,15 @@ impl LiveUccdBackend {
             return false;
         }
         let prev_boot_mode = self.platform.read_mux_state().ok().map(|m| m.boot_mode);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            || !self.allows_runtime_mutation()
+            || self.is_tx_journal_blocked()
+        {
+            return false;
+        }
         let prev_pending_change = *self.lock_mutex(&self.pending_mux_boot_mode);
         let platform_change_pending = prev_pending_change.is_some_and(|p| p.cold_reboot_required);
         let prev_efi_pending = prev_pending_change
@@ -1168,7 +1255,11 @@ impl LiveUccdBackend {
                             })
                         };
                     }
-                    *self.lock_mutex(&self.prime_state_cache) = None;
+                    {
+                        let mut cache = self.lock_mutex(&self.prime_state_cache);
+                        self.prime_state_cache_gen.fetch_add(1, Ordering::SeqCst);
+                        *cache = None;
+                    }
                     return true;
                 }
                 Ok(ucc_hardware::UniwillOemMuxWriteOutcome::NotApplicable) => {}
@@ -1206,6 +1297,14 @@ impl LiveUccdBackend {
                 }
                 let latest_prev_boot_mode =
                     self.platform.read_mux_state().ok().map(|m| m.boot_mode);
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || !self.allows_runtime_mutation()
+                    || self.is_tx_journal_blocked()
+                {
+                    return false;
+                }
                 match self.platform.set_mux_boot_mode(parsed) {
                     Ok(()) => {
                         {
@@ -1218,7 +1317,11 @@ impl LiveUccdBackend {
                                 }),
                             };
                         }
-                        *self.lock_mutex(&self.prime_state_cache) = None;
+                        {
+                            let mut cache = self.lock_mutex(&self.prime_state_cache);
+                            self.prime_state_cache_gen.fetch_add(1, Ordering::SeqCst);
+                            *cache = None;
+                        }
                         true
                     }
                     Err(err) => {
@@ -1233,14 +1336,15 @@ impl LiveUccdBackend {
 
     pub(super) fn get_prime_state_impl(&self) -> String {
         const PRIME_STATE_CACHE_TTL: Duration = Duration::from_secs(10);
-        {
+        let cache_gen = {
             let cache = self.lock_mutex(&self.prime_state_cache);
             if let Some((cached_at, ref val)) = *cache {
                 if self.clock.elapsed_since(cached_at) < PRIME_STATE_CACHE_TTL {
                     return val.clone();
                 }
             }
-        }
+            self.prime_state_cache_gen.load(Ordering::SeqCst)
+        };
         let sysfs_blocked = || {
             self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
@@ -1366,8 +1470,12 @@ impl LiveUccdBackend {
                             let stdout = String::from_utf8_lossy(&bytes);
                             if let Some(mapped) = Self::map_prime_token(&stdout) {
                                 if !sysfs_blocked() {
-                                    *self.lock_mutex(&self.prime_state_cache) =
-                                        Some((self.clock.now(), mapped.clone()));
+                                    let mut cache = self.lock_mutex(&self.prime_state_cache);
+                                    if self.prime_state_cache_gen.load(Ordering::SeqCst)
+                                        == cache_gen
+                                    {
+                                        *cache = Some((self.clock.now(), mapped.clone()));
+                                    }
                                 }
                                 return mapped;
                             }
@@ -1405,7 +1513,10 @@ impl LiveUccdBackend {
             ("-1".to_string(), true)
         };
         if should_cache && !sysfs_blocked() {
-            *self.lock_mutex(&self.prime_state_cache) = Some((self.clock.now(), result.clone()));
+            let mut cache = self.lock_mutex(&self.prime_state_cache);
+            if self.prime_state_cache_gen.load(Ordering::SeqCst) == cache_gen {
+                *cache = Some((self.clock.now(), result.clone()));
+            }
         }
         result
     }

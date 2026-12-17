@@ -361,6 +361,9 @@ where
             if let Err(err) = ucc_contracts::validate_profile_pump_safety(&val) {
                 return Err(format::err_json(&err.message, cli.json, 1));
             }
+            if let Err(err) = ucc_dbus::validate_profile_json(json) {
+                return Err(format::err_json(&err.to_string(), cli.json, 1));
+            }
         }
         Commands::Fan {
             action: Some(cli::FanAction::Apply { json }),

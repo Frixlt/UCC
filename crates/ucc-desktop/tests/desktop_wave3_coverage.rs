@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! Wave 3 deterministic integration tests for `ucc-desktop` (`ucc-desktop-tray`) covering:
 //! - Session D-Bus startup connect timeout (exit code 2).

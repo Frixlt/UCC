@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! Reproduction tests for confirmed `ucc-session-agent` findings on commit `1d07126`:
 //! - R11: `NotificationMonitorParser` must not filter prefix-colliding unique bus names (`:1.7` vs `:1.70`, `:1.77`)

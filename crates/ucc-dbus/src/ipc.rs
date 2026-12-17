@@ -263,7 +263,15 @@ pub fn decode_frame<T: for<'de> Deserialize<'de>>(frame: &str) -> Result<T, serd
             payload.len()
         )));
     }
-    serde_json::from_str(payload.trim())
+    let trimmed = payload.trim();
+    if let Err(err) = ucc_contracts::check_json_depth(trimmed, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+    {
+        return Err(serde_json::Error::custom(format!(
+            "IPC frame exceeds maximum JSON nesting depth {}: {err:?}",
+            ucc_contracts::MAX_ACTION_JSON_DEPTH
+        )));
+    }
+    serde_json::from_str(trimmed)
 }
 
 /// Decodes a single newline-delimited UTF-8 JSON frame with an explicit byte bound.
@@ -281,6 +289,13 @@ pub fn decode_frame_bounded<T: for<'de> Deserialize<'de>>(
     let trimmed = payload.trim();
     if trimmed.is_empty() {
         return Err(IpcFrameError::Empty);
+    }
+    if let Err(err) = ucc_contracts::check_json_depth(trimmed, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+    {
+        return Err(IpcFrameError::Json(serde_json::Error::custom(format!(
+            "IPC frame exceeds maximum JSON nesting depth {}: {err:?}",
+            ucc_contracts::MAX_ACTION_JSON_DEPTH
+        ))));
     }
     serde_json::from_str(trimmed).map_err(IpcFrameError::Json)
 }
@@ -382,10 +397,59 @@ fn wc_fan_table_has_zero_speed(val: &Value) -> bool {
     }
 }
 
+/// Validates a `SetFanProfileCPU` / `SetFanProfileDGPU` JSON array payload and classifies
+/// whether it requires `ManageHardware` privilege in a single JSON parse pass.
+pub fn validate_and_classify_fan_points_json(points_json: &str) -> Result<bool, String> {
+    if points_json.len() > MAX_IPC_FRAME_BYTES {
+        return Err(format!(
+            "pointsJson exceeds maximum length ({MAX_IPC_FRAME_BYTES} bytes)"
+        ));
+    }
+    ucc_contracts::check_json_depth(points_json, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+        .map_err(|e| e.message)?;
+    let val: Value =
+        serde_json::from_str(points_json).map_err(|e| format!("invalid pointsJson: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "pointsJson must be a JSON array".to_string())?;
+    if arr.is_empty() {
+        return Err("pointsJson must not be empty".to_string());
+    }
+    for (idx, pt) in arr.iter().enumerate() {
+        let obj = pt
+            .as_object()
+            .ok_or_else(|| format!("pointsJson[{idx}] must be an object"))?;
+        let temp = obj
+            .get("temp")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| format!("pointsJson[{idx}].temp must be a finite number"))?;
+        if !temp.is_finite() || !(0.0..=120.0).contains(&temp) {
+            return Err(format!(
+                "pointsJson[{idx}].temp ({temp}) out of range 0..=120"
+            ));
+        }
+        let speed = obj
+            .get("speed")
+            .and_then(|v| v.as_f64())
+            .ok_or_else(|| format!("pointsJson[{idx}].speed must be a finite number"))?;
+        if !speed.is_finite() || !(0.0..=100.0).contains(&speed) {
+            return Err(format!(
+                "pointsJson[{idx}].speed ({speed}) out of range 0..=100"
+            ));
+        }
+    }
+    Ok(wc_fan_table_has_zero_speed(&val))
+}
+
+/// Validates a `SetFanProfileCPU` / `SetFanProfileDGPU` JSON array payload at the D-Bus/IPC boundary.
+pub fn validate_fan_points_json(points_json: &str) -> Result<(), String> {
+    validate_and_classify_fan_points_json(points_json).map(|_| ())
+}
+
 /// Classifies whether a `SetFanProfileCPU` / `SetFanProfileDGPU` points JSON array
 /// requires `ManageHardware` privilege (any zero-speed `<= 0` point in `tableCPU` /
 /// `tableGPU` unconditionally requires `ManageHardware`, `F-07`).
-/// Fail-closed on oversized, overly nested, malformed, or non-array payloads.
+/// Fail-closed on oversized, overly nested, malformed, empty, or non-array payloads.
 pub fn fan_points_require_manage_hardware(points_json: &str) -> bool {
     if points_json.len() > MAX_IPC_FRAME_BYTES
         || ucc_contracts::check_json_depth(points_json, ucc_contracts::MAX_ACTION_JSON_DEPTH)
@@ -397,7 +461,7 @@ pub fn fan_points_require_manage_hardware(points_json: &str) -> bool {
         return true;
     };
     match val {
-        Value::Array(_) => wc_fan_table_has_zero_speed(&val),
+        Value::Array(ref arr) if !arr.is_empty() => wc_fan_table_has_zero_speed(&val),
         _ => true,
     }
 }
@@ -741,7 +805,7 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
             match i32_param(&req.params, "speed")
                 .or_else(|| i32_param(&req.params, "duty_cycle_percent"))
             {
-                Some(speed) if (1..=100).contains(&speed) => Some(IpcAccessLevel::Control),
+                Some(1..=100) => Some(IpcAccessLevel::Control),
                 _ => Some(IpcAccessLevel::ManageHardware),
             }
         }
@@ -755,12 +819,7 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
                 }
                 ucc_contracts::ActionRequest::parse_pre_auth_and_privilege(s).ok()
             }) {
-                Some((parsed, base_required)) => Some(IpcAccessLevel::from(
-                    crate::interface::effective_required_privilege_with_base(
-                        &parsed.payload,
-                        base_required,
-                    ),
-                )),
+                Some((_parsed, base_required)) => Some(IpcAccessLevel::from(base_required)),
                 None => Some(IpcAccessLevel::ManageHardware),
             }
         }
@@ -803,6 +862,17 @@ fn check_identifier_size(req_id: u64, param_name: &str, value: &str) -> Result<(
                 "param '{param_name}' ('{}') exceeds max length of {MAX_IPC_IDENTIFIER_BYTES} bytes ({actual})",
                 truncate_error_value(value)
             ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_json_depth_param(req_id: u64, param_name: &str, payload: &str) -> Result<(), IpcResponse> {
+    if let Err(err) = ucc_contracts::check_json_depth(payload, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+    {
+        return Err(IpcResponse::failure(
+            req_id,
+            format!("param '{param_name}': {}", err.message),
         ));
     }
     Ok(())
@@ -871,6 +941,32 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
             "authorization denied: remote callers are not permitted",
         );
     }
+    fn value_within_depth(v: &serde_json::Value, max_depth: usize) -> bool {
+        match v {
+            serde_json::Value::Array(arr) => {
+                max_depth > 0
+                    && arr
+                        .iter()
+                        .all(|item| value_within_depth(item, max_depth - 1))
+            }
+            serde_json::Value::Object(map) => {
+                max_depth > 0
+                    && map
+                        .values()
+                        .all(|val| value_within_depth(val, max_depth - 1))
+            }
+            _ => true,
+        }
+    }
+    if !value_within_depth(&req.params, ucc_contracts::MAX_ACTION_JSON_DEPTH) {
+        return IpcResponse::failure(
+            req.id,
+            format!(
+                "invalid params JSON depth: exceeds maximum nesting depth {}",
+                ucc_contracts::MAX_ACTION_JSON_DEPTH
+            ),
+        );
+    }
 
     // Single-pass parse/classify/validate for profile mutation RPCs to avoid double JSON parsing.
     let prevalidated_profile = matches!(
@@ -881,6 +977,12 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
         if let Some(profile_json) =
             str_param(&req.params, "profileJson").or_else(|| str_param(&req.params, "profile_json"))
         {
+            if !caller.allows(IpcAccessLevel::Control) {
+                return IpcResponse::failure(
+                    req.id,
+                    access_denied_message(&req.method, IpcAccessLevel::Control),
+                );
+            }
             match validate_and_classify_profile_json(profile_json) {
                 Ok((_, requires_manage_hw)) => {
                     let required = if requires_manage_hw {
@@ -906,13 +1008,15 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                     );
                 }
                 Err(err) => {
-                    if !caller.allows(IpcAccessLevel::ManageHardware) {
+                    let required = if profile_requires_manage_hardware(profile_json) {
+                        IpcAccessLevel::ManageHardware
+                    } else {
+                        IpcAccessLevel::Control
+                    };
+                    if !caller.allows(required) {
                         return IpcResponse::failure(
                             req.id,
-                            format!(
-                                "authorization denied: method '{}' requires privileged ManageHardware access",
-                                req.method
-                            ),
+                            access_denied_message(&req.method, required),
                         );
                     }
                     return IpcResponse::failure(req.id, err);
@@ -929,6 +1033,12 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
         _ => None,
     };
     if let Some(fan_json) = fan_json_param {
+        if !caller.allows(IpcAccessLevel::Control) {
+            return IpcResponse::failure(
+                req.id,
+                access_denied_message(&req.method, IpcAccessLevel::Control),
+            );
+        }
         let (pump_res, requires_manage_hw) = validate_and_classify_fan_profile_json(fan_json);
         let required = if requires_manage_hw {
             IpcAccessLevel::ManageHardware
@@ -952,39 +1062,53 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
 
     // Single-pass parse/classify for ExecuteActionJSON to avoid double ActionRequest parsing.
     if req.method == "ExecuteActionJSON" {
+        let reject_json = |err: ucc_contracts::ActionError| {
+            let dto = ucc_contracts::ExecuteActionResponseDto {
+                contract_version: ucc_contracts::CONTRACT_VERSION,
+                correlation_id: 0,
+                outcome: ucc_contracts::ActionOutcome::Rejected(err),
+            };
+            IpcResponse::success(
+                req.id,
+                Value::String(serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())),
+            )
+        };
+        if !caller.allows(IpcAccessLevel::Read) {
+            return reject_json(ucc_contracts::ActionError::non_retryable(
+                ucc_contracts::ActionErrorCode::AuthDenied,
+                access_denied_message(&req.method, IpcAccessLevel::Read),
+            ));
+        }
         let Some(request_json) = str_param(&req.params, "requestJson")
             .or_else(|| str_param(&req.params, "request_json"))
         else {
-            if !caller.allows(IpcAccessLevel::ManageHardware) {
-                return IpcResponse::failure(
-                    req.id,
-                    format!(
-                        "authorization denied: method '{}' requires privileged ManageHardware access",
-                        req.method
-                    ),
-                );
-            }
-            return IpcResponse::failure(req.id, "missing string param 'requestJson'");
+            return reject_json(ucc_contracts::ActionError::non_retryable(
+                ucc_contracts::ActionErrorCode::ValidationError,
+                "missing string param 'requestJson'",
+            ));
         };
-        if let Err(resp) = check_payload_size(req.id, "requestJson", request_json) {
-            if !caller.allows(IpcAccessLevel::ManageHardware) {
-                return IpcResponse::failure(
-                    req.id,
-                    format!(
-                        "authorization denied: method '{}' requires privileged ManageHardware access",
-                        req.method
-                    ),
-                );
-            }
-            return resp;
+        if check_payload_size(req.id, "requestJson", request_json).is_err() {
+            return reject_json(ucc_contracts::ActionError::non_retryable(
+                ucc_contracts::ActionErrorCode::ValidationError,
+                "requestJson exceeds payload limit",
+            ));
         }
-        match ucc_contracts::ActionRequest::parse_pre_auth_and_privilege(request_json) {
-            Ok((parsed, base_required)) => {
-                let required_priv = crate::interface::effective_required_privilege_with_base(
-                    &parsed.payload,
-                    base_required,
-                );
-                let required_level = match required_priv {
+        let parsed = match ucc_contracts::ActionRequest::parse_raw_pre_auth(request_json) {
+            Ok(parsed) => parsed,
+            Err(mut err) => {
+                if err.message.len() > 256 {
+                    let mut cut = 256;
+                    while cut > 0 && !err.message.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    err.message.truncate(cut);
+                }
+                return reject_json(err);
+            }
+        };
+        match parsed.validate_pre_auth_and_privilege() {
+            Ok(base_required) => {
+                let required_level = match base_required {
                     ucc_contracts::PrivilegeLevel::Read => IpcAccessLevel::Read,
                     ucc_contracts::PrivilegeLevel::Control => IpcAccessLevel::Control,
                     ucc_contracts::PrivilegeLevel::ManageHardware => IpcAccessLevel::ManageHardware,
@@ -995,7 +1119,7 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                             outcome: ucc_contracts::ActionOutcome::Rejected(
                                 ucc_contracts::ActionError::non_retryable(
                                     ucc_contracts::ActionErrorCode::UnsupportedInVersion,
-                                    "ManagePlugins is unsupported in v1.2",
+                                    "ManagePlugins actions are reserved and rejected in v1.1/v1.2",
                                 ),
                             ),
                         };
@@ -1008,10 +1132,10 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                     }
                 };
                 if !caller.allows(required_level) {
-                    return IpcResponse::failure(
-                        req.id,
+                    return reject_json(ucc_contracts::ActionError::non_retryable(
+                        ucc_contracts::ActionErrorCode::AuthDenied,
                         access_denied_message(&req.method, required_level),
-                    );
+                    ));
                 }
                 return dispatch_inner(
                     backend,
@@ -1019,21 +1143,30 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                     caller,
                     false,
                     None,
-                    Some((parsed, required_priv)),
+                    Some((parsed, base_required)),
                     clock,
                     ingress_now,
                 );
             }
             Err(mut err) => {
-                // Parity with D-Bus `interface.rs`: ManagePlugins is unsupported in v1.2 for all
-                // local callers and must never be misreported as a ManageHardware denial (`F-27`).
-                if err.code != ucc_contracts::ActionErrorCode::UnsupportedInVersion
-                    && !caller.allows(IpcAccessLevel::ManageHardware)
-                {
-                    return IpcResponse::failure(
-                        req.id,
-                        access_denied_message(&req.method, IpcAccessLevel::ManageHardware),
-                    );
+                if !caller.allows(IpcAccessLevel::ManageHardware) {
+                    let req_priv = parsed.best_effort_required_privilege();
+                    if req_priv != ucc_contracts::PrivilegeLevel::ManagePlugins {
+                        let required_level = match req_priv {
+                            ucc_contracts::PrivilegeLevel::Read => IpcAccessLevel::Read,
+                            ucc_contracts::PrivilegeLevel::Control => IpcAccessLevel::Control,
+                            ucc_contracts::PrivilegeLevel::ManageHardware => {
+                                IpcAccessLevel::ManageHardware
+                            }
+                            ucc_contracts::PrivilegeLevel::ManagePlugins => unreachable!(),
+                        };
+                        if !caller.allows(required_level) {
+                            return reject_json(ucc_contracts::ActionError::non_retryable(
+                                ucc_contracts::ActionErrorCode::AuthDenied,
+                                access_denied_message(&req.method, required_level),
+                            ));
+                        }
+                    }
                 }
                 if err.message.len() > 256 {
                     let mut cut = 256;
@@ -1042,15 +1175,7 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
                     }
                     err.message.truncate(cut);
                 }
-                let dto = ucc_contracts::ExecuteActionResponseDto {
-                    contract_version: ucc_contracts::CONTRACT_VERSION,
-                    correlation_id: 0,
-                    outcome: ucc_contracts::ActionOutcome::Rejected(err),
-                };
-                return IpcResponse::success(
-                    req.id,
-                    Value::String(serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())),
-                );
+                return reject_json(err);
             }
         }
     }
@@ -1176,8 +1301,14 @@ fn dispatch_inner(
             let Some(mode) = str_param(p, "mode") else {
                 return IpcResponse::failure(req.id, "missing string param 'mode'");
             };
-            if let Err(resp) = check_payload_size(req.id, "mode", mode) {
+            if let Err(resp) = check_identifier_size(req.id, "mode", mode) {
                 return resp;
+            }
+            if !crate::is_valid_mux_boot_mode(mode) {
+                return IpcResponse::failure(
+                    req.id,
+                    "invalid param 'mode' (expected dynamic, dgpu_only, igpu_only, or mshybrid)",
+                );
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_mux_boot_mode(mode)))
         }
@@ -1188,7 +1319,7 @@ fn dispatch_inner(
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            if let Err(resp) = check_payload_size(req.id, "name", name) {
+            if let Err(resp) = check_identifier_size(req.id, "name", name) {
                 return resp;
             }
             IpcResponse::success(req.id, Value::String(backend.get_fan_profile(name)))
@@ -1321,6 +1452,12 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing int param 'sinceTimestampMs'");
             };
+            if since_timestamp_ms < 0 {
+                return IpcResponse::failure(
+                    req.id,
+                    "param 'sinceTimestampMs' must be non-negative",
+                );
+            }
             IpcResponse::success(
                 req.id,
                 Value::from(backend.get_monitor_data_since(since_timestamp_ms)),
@@ -1367,12 +1504,28 @@ fn dispatch_inner(
             let Some(request_json) =
                 str_param(p, "requestJson").or_else(|| str_param(p, "request_json"))
             else {
-                return IpcResponse::failure(req.id, "missing string param 'requestJson'");
+                let dto = ucc_contracts::ExecuteActionResponseDto {
+                    contract_version: ucc_contracts::CONTRACT_VERSION,
+                    correlation_id: 0,
+                    outcome: ucc_contracts::ActionOutcome::Rejected(
+                        ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::ValidationError,
+                            "missing string param 'requestJson'",
+                        ),
+                    ),
+                };
+                return IpcResponse::success(
+                    req.id,
+                    Value::String(serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())),
+                );
             };
             let (parsed, required) = match preparsed_action {
                 Some(pair) => pair,
                 None => {
                     if let Err(resp) = check_payload_size(req.id, "requestJson", request_json) {
+                        return resp;
+                    }
+                    if let Err(resp) = check_json_depth_param(req.id, "requestJson", request_json) {
                         return resp;
                     }
                     let (parsed, base_required) =
@@ -1402,10 +1555,7 @@ fn dispatch_inner(
                                 );
                             }
                         };
-                    let required = crate::interface::effective_required_privilege_with_base(
-                        &parsed.payload,
-                        base_required,
-                    );
+                    let required = base_required;
                     (parsed, required)
                 }
             };
@@ -1416,7 +1566,7 @@ fn dispatch_inner(
                     outcome: ucc_contracts::ActionOutcome::Rejected(
                         ucc_contracts::ActionError::non_retryable(
                             ucc_contracts::ActionErrorCode::UnsupportedInVersion,
-                            "ManagePlugins is unsupported in v1.2",
+                            "ManagePlugins actions are reserved and rejected in v1.1/v1.2",
                         ),
                     ),
                 };
@@ -1467,7 +1617,7 @@ fn dispatch_inner(
             let Some(mode) = str_param(p, "mode").or_else(|| str_param(p, "mode_val")) else {
                 return IpcResponse::failure(req.id, "missing string param 'mode'");
             };
-            if let Err(resp) = check_payload_size(req.id, "mode", mode) {
+            if let Err(resp) = check_identifier_size(req.id, "mode", mode) {
                 return resp;
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_manual_power_mode(mode)))
@@ -1476,7 +1626,7 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id").or_else(|| str_param(p, "profile_id")) else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            if let Err(resp) = check_payload_size(req.id, "id", id) {
+            if let Err(resp) = check_identifier_size(req.id, "id", id) {
                 return resp;
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_active_profile(id)))
@@ -1487,7 +1637,7 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileName'");
             };
-            if let Err(resp) = check_payload_size(req.id, "profileName", profile_name) {
+            if let Err(resp) = check_identifier_size(req.id, "profileName", profile_name) {
                 return resp;
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_temp_profile(profile_name)))
@@ -1558,7 +1708,7 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileId'");
             };
-            if let Err(resp) = check_payload_size(req.id, "profileId", profile_id) {
+            if let Err(resp) = check_identifier_size(req.id, "profileId", profile_id) {
                 return resp;
             }
             IpcResponse::success(
@@ -1643,8 +1793,8 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            if let Err(resp) = check_payload_size(req.id, "id", id) {
-                return resp;
+            if !crate::is_valid_profile_label(id) {
+                return IpcResponse::failure(req.id, "invalid or oversized 'id'");
             }
             IpcResponse::success(req.id, Value::Bool(backend.delete_custom_fan_profile(id)))
         }
@@ -1667,6 +1817,9 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
             }
+            if let Err(resp) = check_json_depth_param(req.id, "json", json_str) {
+                return resp;
+            }
             IpcResponse::success(
                 req.id,
                 Value::Bool(backend.save_custom_keyboard_profile(id, name, json_str)),
@@ -1676,8 +1829,8 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            if let Err(resp) = check_payload_size(req.id, "id", id) {
-                return resp;
+            if !crate::is_valid_profile_label(id) {
+                return IpcResponse::failure(req.id, "invalid or oversized 'id'");
             }
             IpcResponse::success(
                 req.id,
@@ -1703,14 +1856,14 @@ fn dispatch_inner(
             let Some(state) = str_param(p, "state") else {
                 return IpcResponse::failure(req.id, "missing string param 'state'");
             };
-            if let Err(resp) = check_payload_size(req.id, "state", state) {
+            if let Err(resp) = check_identifier_size(req.id, "state", state) {
                 return resp;
             }
             let Some(profile_id) = str_param(p, "profileId").or_else(|| str_param(p, "profile_id"))
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileId'");
             };
-            if let Err(resp) = check_payload_size(req.id, "profileId", profile_id) {
+            if let Err(resp) = check_identifier_size(req.id, "profileId", profile_id) {
                 return resp;
             }
             IpcResponse::success(
@@ -1727,6 +1880,9 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "stateMapJson", state_map_json) {
                 return resp;
             }
+            if let Err(resp) = check_json_depth_param(req.id, "stateMapJson", state_map_json) {
+                return resp;
+            }
             IpcResponse::success(
                 req.id,
                 Value::Bool(backend.set_batch_state_map(state_map_json)),
@@ -1741,6 +1897,9 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "pointsJson", points_json) {
                 return resp;
             }
+            if let Err(msg) = validate_fan_points_json(points_json) {
+                return IpcResponse::failure(req.id, msg);
+            }
             IpcResponse::success(
                 req.id,
                 Value::Bool(backend.set_fan_profile_cpu(points_json)),
@@ -1754,6 +1913,9 @@ fn dispatch_inner(
             };
             if let Err(resp) = check_payload_size(req.id, "pointsJson", points_json) {
                 return resp;
+            }
+            if let Err(msg) = validate_fan_points_json(points_json) {
+                return IpcResponse::failure(req.id, msg);
             }
             IpcResponse::success(
                 req.id,
@@ -1789,7 +1951,7 @@ fn dispatch_inner(
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            if let Err(resp) = check_payload_size(req.id, "name", name) {
+            if let Err(resp) = check_identifier_size(req.id, "name", name) {
                 return resp;
             }
             let Some(json_str) = str_param(p, "json") else {
@@ -1814,6 +1976,9 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
             }
+            if let Err(resp) = check_json_depth_param(req.id, "json", json_str) {
+                return resp;
+            }
             IpcResponse::success(
                 req.id,
                 Value::Bool(backend.set_keyboard_backlight_states_json(json_str)),
@@ -1824,6 +1989,9 @@ fn dispatch_inner(
                 return IpcResponse::failure(req.id, "missing string param 'json'");
             };
             if let Err(resp) = check_payload_size(req.id, "json", json_str) {
+                return resp;
+            }
+            if let Err(resp) = check_json_depth_param(req.id, "json", json_str) {
                 return resp;
             }
             IpcResponse::success(
@@ -1858,6 +2026,9 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
             }
+            if let Err(resp) = check_json_depth_param(req.id, "json", json_str) {
+                return resp;
+            }
             IpcResponse::success(
                 req.id,
                 Value::Bool(backend.set_power_device_settings_json(json_str)),
@@ -1870,20 +2041,43 @@ fn dispatch_inner(
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            if let Err(resp) = check_payload_size(req.id, "name", name) {
+            if let Err(resp) = check_identifier_size(req.id, "name", name) {
                 return resp;
             }
             let Some(reason) = str_param(p, "reason") else {
                 return IpcResponse::failure(req.id, "missing string param 'reason'");
             };
-            if let Err(resp) = check_payload_size(req.id, "reason", reason) {
+            if reason.len() > crate::MAX_POWER_REQUEST_REASON_BYTES {
+                return IpcResponse::failure(
+                    req.id,
+                    format!(
+                        "param 'reason' exceeds {} bytes",
+                        crate::MAX_POWER_REQUEST_REASON_BYTES
+                    ),
+                );
+            }
+            let mode = match p.get("mode") {
+                Some(v) => match v.as_str() {
+                    Some(s) => s,
+                    None => {
+                        return IpcResponse::failure(req.id, "param 'mode' must be a string");
+                    }
+                },
+                None => match str_param(p, "mode_val") {
+                    Some(s) => s,
+                    None => {
+                        return IpcResponse::failure(req.id, "missing string param 'mode'");
+                    }
+                },
+            };
+            if let Err(resp) = check_identifier_size(req.id, "mode", mode) {
                 return resp;
             }
-            let Some(mode) = str_param(p, "mode").or_else(|| str_param(p, "mode_val")) else {
-                return IpcResponse::failure(req.id, "missing string param 'mode'");
-            };
-            if let Err(resp) = check_payload_size(req.id, "mode", mode) {
-                return resp;
+            if !crate::is_valid_power_request_mode(mode) {
+                return IpcResponse::failure(
+                    req.id,
+                    "invalid param 'mode' (expected '', 'ac', 'type_c', or 'bat')",
+                );
             }
             IpcResponse::success(
                 req.id,
@@ -1899,7 +2093,7 @@ fn dispatch_inner(
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            if let Err(resp) = check_payload_size(req.id, "name", name) {
+            if let Err(resp) = check_identifier_size(req.id, "name", name) {
                 return resp;
             }
             IpcResponse::success(
@@ -2018,7 +2212,7 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profile'");
             };
-            if let Err(resp) = check_payload_size(req.id, "profile", profile) {
+            if let Err(resp) = check_identifier_size(req.id, "profile", profile) {
                 return resp;
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_charging_profile(profile)))
@@ -2029,7 +2223,7 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'priority'");
             };
-            if let Err(resp) = check_payload_size(req.id, "priority", priority) {
+            if let Err(resp) = check_identifier_size(req.id, "priority", priority) {
                 return resp;
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_charging_priority(priority)))
@@ -2066,7 +2260,7 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'chargeType'");
             };
-            if let Err(resp) = check_payload_size(req.id, "chargeType", charge_type) {
+            if let Err(resp) = check_identifier_size(req.id, "chargeType", charge_type) {
                 return resp;
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_charge_type(charge_type)))
@@ -2185,5 +2379,104 @@ fn dispatch_inner(
             req.id,
             format!("unknown IPC method '{}'", truncate_error_value(other)),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::DefaultUccdBackend;
+    use serde_json::json;
+
+    #[test]
+    fn wc_fan_table_empty_array_matches_contracts_while_fan_points_fail_closed() {
+        assert!(!wc_fan_table_has_zero_speed(&json!([])));
+        assert!(fan_points_require_manage_hardware("[]"));
+        assert!(validate_and_classify_fan_points_json("[]").is_err());
+    }
+
+    #[test]
+    fn fan_profile_authz_precedence_runs_even_on_pump_error() {
+        let backend = DefaultUccdBackend::new();
+        // Forbidden pump voltage (speed 4 > 3) triggers pump_res.is_err(), AND requires ManageHardware.
+        // Control-only caller must receive access denied rather than the pump validation error.
+        let req = IpcRequest {
+            id: 77,
+            method: "ApplyFanProfiles".to_string(),
+            params: json!({
+                "fanProfilesJson": r#"{"name":"Bad","tablePump":[{"temp":40,"speed":4}]}"#
+            }),
+        };
+        let resp = dispatch_json_rpc_authorized(&backend, &req, false);
+        assert!(!resp.ok);
+        let err = resp.error.unwrap_or_default();
+        assert_eq!(
+            err,
+            access_denied_message("ApplyFanProfiles", IpcAccessLevel::ManageHardware),
+            "expected ManageHardware access denied before pump error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn custom_profile_id_save_and_delete_share_label_limit() {
+        let backend = DefaultUccdBackend::new();
+        let valid_96 = "p".repeat(96);
+        let valid_128 = "q".repeat(crate::MAX_PROFILE_LABEL_BYTES);
+        let invalid_129 = "x".repeat(crate::MAX_PROFILE_LABEL_BYTES + 1);
+
+        // Save/Delete accept 65..=128 byte IDs symmetrically (not rejected at validation layer).
+        for id in [&valid_96, &valid_128] {
+            for method in ["SaveCustomFanProfile", "SaveCustomKeyboardProfile"] {
+                let req = IpcRequest {
+                    id: 1,
+                    method: method.to_string(),
+                    params: json!({ "id": id, "name": "Test", "json": "{}" }),
+                };
+                let resp = dispatch_json_rpc_authorized(&backend, &req, true);
+                assert_ne!(
+                    resp.error.as_deref(),
+                    Some("invalid or oversized 'id'"),
+                    "{method} rejected valid {}-byte id",
+                    id.len()
+                );
+            }
+            for method in ["DeleteCustomFanProfile", "DeleteCustomKeyboardProfile"] {
+                let req = IpcRequest {
+                    id: 2,
+                    method: method.to_string(),
+                    params: json!({ "id": id }),
+                };
+                let resp = dispatch_json_rpc_authorized(&backend, &req, true);
+                assert!(
+                    resp.error.is_none(),
+                    "{method} unexpectedly rejected valid {}-byte id: {:?}",
+                    id.len(),
+                    resp.error
+                );
+            }
+        }
+
+        // Empty, control-char, and >128-byte IDs are rejected consistently.
+        for bad_id in ["", "   ", "bad\nid", invalid_129.as_str()] {
+            for method in [
+                "SaveCustomFanProfile",
+                "DeleteCustomFanProfile",
+                "SaveCustomKeyboardProfile",
+                "DeleteCustomKeyboardProfile",
+            ] {
+                let req = IpcRequest {
+                    id: 3,
+                    method: method.to_string(),
+                    params: json!({ "id": bad_id, "name": "Test", "json": "{}" }),
+                };
+                let resp = dispatch_json_rpc_authorized(&backend, &req, true);
+                assert!(!resp.ok, "{method} should reject invalid id {bad_id:?}");
+                assert_eq!(
+                    resp.error.as_deref(),
+                    Some("invalid or oversized 'id'"),
+                    "{method} returned unexpected error for {bad_id:?}"
+                );
+            }
+        }
     }
 }

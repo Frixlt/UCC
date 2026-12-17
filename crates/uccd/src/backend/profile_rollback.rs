@@ -181,10 +181,13 @@ impl LiveUccdBackend {
         if self.ctgp_commit_seq.load(Ordering::SeqCst) != expected_commit_seq {
             return false;
         }
-        if let Some((_, existing)) = guard.iter_mut().find(|(id, _)| *id == tx_id) {
-            *existing = prev_offset;
-        } else {
-            guard.push((tx_id, prev_offset));
+        if !guard.iter().any(|(id, _)| *id == tx_id) {
+            let effective = guard
+                .iter()
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, offset)| *offset)
+                .unwrap_or(prev_offset);
+            guard.push((tx_id, effective));
         }
         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
         true
@@ -223,10 +226,13 @@ impl LiveUccdBackend {
         prev_kb: &super::lighting_power::KeyboardRollbackSnapshot,
     ) {
         let mut guard = self.lock_mutex(&self.in_flight_kb_baselines);
-        if let Some((_, existing)) = guard.iter_mut().find(|(id, _)| *id == tx_id) {
-            *existing = prev_kb.clone();
-        } else {
-            guard.push((tx_id, prev_kb.clone()));
+        if !guard.iter().any(|(id, _)| *id == tx_id) {
+            let effective = guard
+                .iter()
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, snap)| snap.clone())
+                .unwrap_or_else(|| prev_kb.clone());
+            guard.push((tx_id, effective));
         }
         self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
     }
@@ -285,7 +291,11 @@ impl LiveUccdBackend {
     pub(super) fn record_in_flight_tcc_baseline(&self, tx_id: u64, baseline: u8) {
         let mut inflight = self.lock_mutex(&self.in_flight_tcc_baselines);
         if !inflight.iter().any(|(id, _)| *id == tx_id) {
-            let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
+            let effective = inflight
+                .iter()
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, v)| *v)
+                .unwrap_or(baseline);
             inflight.push((tx_id, effective));
         }
         self.tcc_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -294,7 +304,8 @@ impl LiveUccdBackend {
     pub(super) fn lookup_other_in_flight_tcc(&self, tx_id: u64) -> Option<u8> {
         self.lock_mutex(&self.in_flight_tcc_baselines)
             .iter()
-            .find(|(id, _)| *id != tx_id)
+            .filter(|(id, _)| *id != tx_id)
+            .min_by_key(|(id, _)| *id)
             .map(|(_, v)| *v)
     }
 
@@ -327,7 +338,11 @@ impl LiveUccdBackend {
             return false;
         }
         if !inflight.iter().any(|(id, _)| *id == tx_id) {
-            let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
+            let effective = inflight
+                .iter()
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, v)| *v)
+                .unwrap_or(baseline);
             inflight.push((tx_id, effective));
         }
         self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -337,7 +352,8 @@ impl LiveUccdBackend {
     pub(super) fn lookup_other_in_flight_brightness(&self, tx_id: u64) -> Option<i32> {
         self.lock_mutex(&self.in_flight_brightness_baselines)
             .iter()
-            .find(|(id, _)| *id != tx_id)
+            .filter(|(id, _)| *id != tx_id)
+            .min_by_key(|(id, _)| *id)
             .map(|(_, v)| *v)
     }
 
@@ -370,7 +386,11 @@ impl LiveUccdBackend {
             return false;
         }
         if !inflight.iter().any(|(id, _)| *id == tx_id) {
-            let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
+            let effective = inflight
+                .iter()
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, v)| *v)
+                .unwrap_or(baseline);
             inflight.push((tx_id, effective));
         }
         self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -380,7 +400,8 @@ impl LiveUccdBackend {
     pub(super) fn lookup_other_in_flight_webcam(&self, tx_id: u64) -> Option<bool> {
         self.lock_mutex(&self.in_flight_webcam_baselines)
             .iter()
-            .find(|(id, _)| *id != tx_id)
+            .filter(|(id, _)| *id != tx_id)
+            .min_by_key(|(id, _)| *id)
             .map(|(_, v)| *v)
     }
 
@@ -411,7 +432,11 @@ impl LiveUccdBackend {
     pub(super) fn record_in_flight_dynamic_boost_baseline(&self, tx_id: u64, baseline: u8) {
         let mut inflight = self.lock_mutex(&self.in_flight_dynamic_boost_baselines);
         if !inflight.iter().any(|(id, _)| *id == tx_id) {
-            let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
+            let effective = inflight
+                .iter()
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, v)| *v)
+                .unwrap_or(baseline);
             inflight.push((tx_id, effective));
         }
         self.dynamic_boost_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -420,7 +445,8 @@ impl LiveUccdBackend {
     pub(super) fn lookup_other_in_flight_dynamic_boost(&self, tx_id: u64) -> Option<u8> {
         self.lock_mutex(&self.in_flight_dynamic_boost_baselines)
             .iter()
-            .find(|(id, _)| *id != tx_id)
+            .filter(|(id, _)| *id != tx_id)
+            .min_by_key(|(id, _)| *id)
             .map(|(_, v)| *v)
     }
 
@@ -755,6 +781,16 @@ impl LiveUccdBackend {
             undo.wrote_webcam,
             start_epoch,
         ) {
+            if superseded() {
+                if matches!(
+                    self.reconcile_to_latest_committed_inner(undo, guard, true),
+                    ApplyOutcome::Failed
+                ) {
+                    warn!("Superseded rollback reconciliation to latest committed profile failed");
+                    return false;
+                }
+                return true;
+            }
             ok = false;
         }
 

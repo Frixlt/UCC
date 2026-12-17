@@ -30,7 +30,8 @@ fn t_sec_03_write_atomic_over_symlink_preserves_target_mode_and_never_sets_0777(
 
     fs::write(&real_target, "{}\n").unwrap();
     fs::set_permissions(&real_target, fs::Permissions::from_mode(0o600)).unwrap();
-    symlink(&real_target, &link_path).unwrap();
+    // Use an in-directory relative symlink; write_atomic intentionally rejects targets containing '/'.
+    symlink("real-settings.json", &link_path).unwrap();
 
     let payload = serde_json::to_string_pretty(&ucc_config::create_default_settings()).unwrap();
     write_atomic(&link_path, payload.as_bytes()).expect("write_atomic over symlink");

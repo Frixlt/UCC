@@ -1400,11 +1400,13 @@ esac
         r#"#!/bin/sh
 set -e
 
-# Start live uccd in read-only preview + unsupported backend mode on the private session bus.
+# The production sleep helper always uses the system bus, ignoring UCCD_DBUS_*.
+# Point both processes at the isolated bus, never the host system bus.
+export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+# Start live uccd in read-only preview + unsupported backend mode on the private bus.
 UCC_READ_ONLY_PREVIEW=1 \
 UCC_ALLOW_SESSION_BUS=1 \
 UCC_PLATFORM_BACKEND=unsupported \
-DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
 XDG_RUNTIME_DIR="$UCCD_RT_DIR" \
 XDG_CONFIG_HOME="$XDG_CFG_DIR" \
 HOME="$UCCD_RT_DIR" \
@@ -1428,7 +1430,7 @@ if [ ! -f /run/ucc/sleep-state.json ]; then
     exit 1
 fi
 
-# 2. prepare via DBUS_SERVICE_ALT (exercises dual-target alt branch + parse_env_bool "yes")
+# 2. Production must ignore session and service overrides.
 FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=yes UCCD_DBUS_SERVICE=de.uniwill.uccd \
     "$UCC_SLEEP_BIN" prepare
 
@@ -1459,16 +1461,12 @@ if FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=0 UCCD_DBUS_SERVICE=com.uniwill.
     echo "expected session=0 prepare to fail" >&2
     exit 1
 fi
-if FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=1 UCCD_DBUS_SERVICE="not a valid bus name!!!" \
-    "$UCC_SLEEP_BIN" prepare 2>/dev/null; then
-    echo "expected invalid destination prepare to fail" >&2
-    exit 1
-fi
-if FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=bogus UCCD_DBUS_SERVICE=com.uniwill.uccd.Wave4Missing \
-    "$UCC_SLEEP_BIN" prepare 2>/dev/null; then
-    echo "expected missing service prepare to fail" >&2
-    exit 1
-fi
+# Invalid service overrides cannot redirect this privileged helper. A dead
+# session endpoint must not interfere while the private system bus is live.
+FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=1 UCCD_DBUS_SERVICE="not a valid bus name!!!" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/session.sock" "$UCC_SLEEP_BIN" prepare
+FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=bogus UCCD_DBUS_SERVICE=com.uniwill.uccd.Wave4Missing \
+    "$UCC_SLEEP_BIN" prepare
 if FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=false UCCD_DBUS_SERVICE=com.uniwill.uccd.Wave4Missing \
     DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent/sys.sock" \
     "$UCC_SLEEP_BIN" prepare 2>/dev/null; then

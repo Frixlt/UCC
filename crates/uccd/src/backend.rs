@@ -44,9 +44,10 @@ use ucc_hardware::{
     MetricsHistoryStore, MockHardwareIo, MockPlatformBackend, NvidiaPowerGuard, NvmlWrapper,
     PlatformBackend, PlatformBackendKind, PlatformBackendSelection, PlatformCapabilities,
     PowerDeviceController, RealSysfs, Sysfs, TelemetryCollector, TelemetryConfig,
-    TelemetrySnapshot, TuxedoIoBackend, TuxedoIoDevice, UwccBackend, UwccDevice, UwccInfo,
-    UWCC_DEVICE_PATH,
+    TelemetrySnapshot, UwccInfo,
 };
+#[cfg(not(windows))]
+use ucc_hardware::{TuxedoIoBackend, TuxedoIoDevice, UwccBackend, UwccDevice, UWCC_DEVICE_PATH};
 use ucc_lighting::{KeyboardBacklightController, LightbarController, LightingTransport};
 use zbus::zvariant::{OwnedValue, Value as ZValue};
 
@@ -152,14 +153,14 @@ pub fn resolve_platform_backend_choice_checked(
     if let Some(raw_env) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
         return parse_platform_backend_choice(raw_env).ok_or_else(|| {
             format!(
-                "Invalid {ENV_PLATFORM_BACKEND} value '{raw_env}' (expected 'auto', 'uwcc', or 'tuxedo_io')"
+                "Invalid {ENV_PLATFORM_BACKEND} value '{raw_env}' (expected 'auto', 'uwcc', 'tuxedo_io', or 'windows_wmi')"
             )
         });
     }
     if let Some(raw_settings) = settings_choice.map(str::trim).filter(|s| !s.is_empty()) {
         return parse_platform_backend_choice(raw_settings).ok_or_else(|| {
             format!(
-                "Invalid settings.platform_backend value '{raw_settings}' (expected 'auto', 'uwcc', or 'tuxedo_io')"
+                "Invalid settings.platform_backend value '{raw_settings}' (expected 'auto', 'uwcc', 'tuxedo_io', or 'windows_wmi')"
             )
         });
     }
@@ -193,6 +194,33 @@ where
     FU: FnOnce() -> Option<Arc<dyn PlatformBackend>>,
     FT: FnOnce() -> Option<Arc<dyn PlatformBackend>>,
 {
+    select_platform_backend_with_all_openers(
+        env_override,
+        settings_choice,
+        dmi,
+        sysfs,
+        open_uwcc,
+        open_tuxedo,
+        || None,
+    )
+}
+
+/// Extended backend selection helper supporting injectable openers for `/dev/uwcc`,
+/// `/dev/tuxedo_io`, and Windows driverless `wmiacpi.sys` (`WindowsWmiEcBackend`).
+pub fn select_platform_backend_with_all_openers<FU, FT, FW>(
+    env_override: Option<&str>,
+    settings_choice: Option<&str>,
+    dmi: &DmiInfo,
+    sysfs: &Arc<dyn Sysfs>,
+    open_uwcc: FU,
+    open_tuxedo: FT,
+    open_windows_wmi: FW,
+) -> Arc<dyn PlatformBackend>
+where
+    FU: FnOnce() -> Option<Arc<dyn PlatformBackend>>,
+    FT: FnOnce() -> Option<Arc<dyn PlatformBackend>>,
+    FW: FnOnce() -> Option<Arc<dyn PlatformBackend>>,
+{
     match resolve_platform_backend_choice_checked(env_override, settings_choice) {
         Ok(PlatformBackendSelection::Auto) => {
             if let Some(uwcc) = open_uwcc() {
@@ -201,15 +229,22 @@ where
             if let Some(tuxedo) = open_tuxedo() {
                 return tuxedo;
             }
+            if let Some(wmi) = open_windows_wmi() {
+                return wmi;
+            }
             unavailable_platform_backend(dmi, sysfs)
         }
         Ok(PlatformBackendSelection::Uwcc) => {
-            // Explicit "uwcc": never silently fall back to tuxedo_io.
+            // Explicit "uwcc": never silently fall back to tuxedo_io or windows_wmi.
             open_uwcc().unwrap_or_else(|| unavailable_platform_backend(dmi, sysfs))
         }
         Ok(PlatformBackendSelection::TuxedoIo) => {
             // Explicit "tuxedo_io": guarantees clean rollback to /dev/tuxedo_io only.
             open_tuxedo().unwrap_or_else(|| unavailable_platform_backend(dmi, sysfs))
+        }
+        Ok(PlatformBackendSelection::WindowsWmi) => {
+            // Explicit "windows_wmi": opens driverless wmiacpi.sys backend only.
+            open_windows_wmi().unwrap_or_else(|| unavailable_platform_backend(dmi, sysfs))
         }
         Err(err) => {
             // A2-RC-007: Fail closed on unrecognized platform backend selection instead of
@@ -220,13 +255,66 @@ where
     }
 }
 
+/// Native Windows platform transports retained for the lifetime of [`LiveUccdBackend`].
+#[cfg(windows)]
+pub(super) struct WindowsPlatformTransports {
+    #[allow(dead_code)]
+    pub(super) power: ucc_hardware::WindowsPowerController,
+    #[allow(dead_code)]
+    pub(super) display: ucc_hardware::WindowsDisplayController,
+    #[allow(dead_code)]
+    pub(super) lid: ucc_hardware::WindowsLidMonitor,
+    #[allow(dead_code)]
+    pub(super) winrt_ble: Option<ucc_hardware::WinRtCoolerTransport>,
+}
+
+/// Initializes native Windows platform transports (`Win32PowerTransport`, `Win32DisplayTransport`,
+/// `Win32LidTransport`, and `LiveWinRtGattBridge`) for [`LiveUccdBackend::new_production`].
+#[cfg(windows)]
+fn init_windows_platform_transports() -> WindowsPlatformTransports {
+    use ucc_hardware::{
+        LiveWinRtGattBridge, Win32DisplayTransport, Win32LidTransport, Win32PowerTransport,
+        WinRtCoolerTransport, WindowsDisplayController, WindowsLidMonitor, WindowsPowerController,
+    };
+
+    let power = WindowsPowerController::new(Arc::new(Win32PowerTransport::new()));
+    let display = WindowsDisplayController::new(Arc::new(Win32DisplayTransport::new()));
+    let lid = WindowsLidMonitor::new(Arc::new(Win32LidTransport::new()));
+    let winrt_ble = match LiveWinRtGattBridge::new() {
+        Ok(bridge) => Some(WinRtCoolerTransport::new(Arc::new(bridge))),
+        Err(err) => {
+            tracing::debug!(error = %err, "WinRT BLE GATT bridge unavailable during startup");
+            None
+        }
+    };
+    let power_available = power.is_available();
+    let display_available = display.is_available();
+    let lid_registered = lid.is_registered();
+    let winrt_ble_available = winrt_ble.is_some();
+    tracing::info!(
+        power_available,
+        display_available,
+        lid_registered,
+        winrt_ble_available,
+        "Initialized Windows platform transports"
+    );
+    WindowsPlatformTransports {
+        power,
+        display,
+        lid,
+        winrt_ble,
+    }
+}
+
 /// Selects and opens the active [`PlatformBackend`] (`M14` / `ADR-05`):
 ///
 /// - Priority: `env_override` (`UCC_PLATFORM_BACKEND`) > `settings_choice` (`settings.platformBackend`) > `"auto"`.
 /// - `"auto"`: tries `UwccDevice::open("/dev/uwcc")` -> `UwccBackend`, then falls back to
-///   `TuxedoIoDevice::open("/dev/tuxedo_io")` -> `TuxedoIoBackend`, then unavailable `MockPlatformBackend`.
+///   `TuxedoIoDevice::open("/dev/tuxedo_io")` -> `TuxedoIoBackend`, then `WindowsWmiEcBackend`
+///   on Windows, then unavailable `MockPlatformBackend`.
 /// - `"uwcc"`: opens `/dev/uwcc` only (no silent fallback to `tuxedo_io`).
 /// - `"tuxedo_io"`: opens `/dev/tuxedo_io` only.
+/// - `"windows_wmi"` / `"wmi"`: opens driverless `wmiacpi.sys` backend on Windows only.
 fn select_platform_backend_with_info(
     env_override: Option<&str>,
     settings_choice: Option<&str>,
@@ -234,12 +322,18 @@ fn select_platform_backend_with_info(
     sysfs: &Arc<dyn Sysfs>,
 ) -> (Arc<dyn PlatformBackend>, Option<UwccInfo>) {
     let mut uwcc_info = None;
-    let platform = select_platform_backend_with_openers(
+    let platform = select_platform_backend_with_all_openers(
         env_override,
         settings_choice,
         dmi,
         sysfs,
         || {
+            #[cfg(windows)]
+            {
+                let _ = &mut uwcc_info;
+                None
+            }
+            #[cfg(not(windows))]
             UwccDevice::open(UWCC_DEVICE_PATH).ok().map(|dev| {
                 let uwcc = UwccBackend::new(Arc::new(dev), Some(dmi), Some(Arc::clone(sysfs)));
                 uwcc_info = Some(uwcc.info());
@@ -248,6 +342,11 @@ fn select_platform_backend_with_info(
             })
         },
         || {
+            #[cfg(windows)]
+            {
+                None
+            }
+            #[cfg(not(windows))]
             TuxedoIoDevice::open(TuxedoIoDevice::DEFAULT_PATH)
                 .ok()
                 .map(|dev| {
@@ -255,6 +354,31 @@ fn select_platform_backend_with_info(
                         Arc::new(TuxedoIoBackend::new(dev, Some(dmi), Some(sysfs.as_ref())));
                     backend
                 })
+        },
+        || {
+            #[cfg(windows)]
+            {
+                use ucc_hardware::{
+                    Win32WmiEcTransport, WindowsWmiEcBackend, WmiEcTransport, WmiPlatformLimits,
+                };
+                let transport = Arc::new(Win32WmiEcTransport::new());
+                if transport.is_available() {
+                    let backend: Arc<dyn PlatformBackend> = Arc::new(WindowsWmiEcBackend::new(
+                        transport,
+                        WmiPlatformLimits::default(),
+                    ));
+                    Some(backend)
+                } else {
+                    tracing::warn!(
+                        "Windows WMI EC transport unavailable; falling back to unavailable backend"
+                    );
+                    None
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
         },
     );
     (platform, uwcc_info)
@@ -636,6 +760,8 @@ pub struct LiveUccdBackend {
     pub(super) device_name: String,
     pub(super) platform: Arc<dyn PlatformBackend>,
     pub(super) uwcc_info: Option<UwccInfo>,
+    #[cfg(windows)]
+    pub(super) windows_transports: OnceLock<WindowsPlatformTransports>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(super) facade: Arc<crate::facade::UccdFacade>,
     pub(super) tx_journal: Arc<ucc_daemon_core::TxJournal>,
@@ -756,7 +882,9 @@ pub struct LiveUccdBackend {
     pub(super) cached_mock_core_types: Mutex<HashMap<u32, String>>,
     pub(super) cached_system_info: OnceLock<SystemInfoStaticCache>,
     pub(super) prime_state_cache: Mutex<Option<(Instant, String)>>,
+    pub(super) prime_state_cache_gen: AtomicU64,
     pub(super) profile_commit_epoch: AtomicU64,
+    pub(super) active_profile_replace_seq: AtomicU64,
     pub(super) base_profile_sync_seq: AtomicU64,
     pub(super) next_profile_tx_id: AtomicU64,
     pub(super) last_committed_profile_gen: AtomicU64,
@@ -1052,7 +1180,11 @@ impl LiveUccdBackend {
         }
         let (signal_tx, _) = broadcast::channel(256);
         let clock: Arc<dyn Clock> = Arc::new(RealClock);
-        let tx_journal_path = if cfg!(windows) && deps.sys_root == Path::new("/") {
+        let tx_journal_path = if cfg!(windows)
+            && (deps.sys_root == Path::new("/")
+                || deps.sys_root.as_os_str().is_empty()
+                || deps.sys_root == Path::new(r"\\?\UCC_NO_SYSFS_ROOT"))
+        {
             ucc_config::default_runtime_dir().join("tx_journal.json")
         } else {
             deps.sys_root.join("var/lib/ucc/tx_journal.json")
@@ -1088,7 +1220,7 @@ impl LiveUccdBackend {
                     } else if std::fs::symlink_metadata(tx_journal.path())
                         .map(|m| {
                             m.is_file()
-                                && m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2
+                                && m.len() >= (ucc_daemon_core::MAX_JOURNAL_BYTES / 2) as u64
                         })
                         .unwrap_or(false)
                     {
@@ -1118,6 +1250,8 @@ impl LiveUccdBackend {
             device_name: deps.device_name,
             platform: deps.platform,
             uwcc_info,
+            #[cfg(windows)]
+            windows_transports: OnceLock::new(),
             clock: Arc::clone(&clock),
             facade: Arc::new(crate::facade::UccdFacade::from_hardware_clock_with_journal(
                 clock,
@@ -1226,7 +1360,9 @@ impl LiveUccdBackend {
             cached_mock_core_types: Mutex::new(HashMap::new()),
             cached_system_info: OnceLock::new(),
             prime_state_cache: Mutex::new(None),
+            prime_state_cache_gen: AtomicU64::new(0),
             profile_commit_epoch: AtomicU64::new(0),
+            active_profile_replace_seq: AtomicU64::new(0),
             base_profile_sync_seq: AtomicU64::new(0),
             next_profile_tx_id: AtomicU64::new(0),
             last_committed_profile_gen: AtomicU64::new(0),
@@ -1290,10 +1426,15 @@ impl LiveUccdBackend {
         }
     }
 
-    /// Probes real Linux hardware and system paths, degrading gracefully when optional drivers are absent.
+    /// Probes real platform hardware and system paths, degrading gracefully when optional drivers are absent.
     pub fn new_production() -> Self {
         let sysfs: Arc<dyn Sysfs> = Arc::new(RealSysfs);
+        #[cfg(windows)]
+        let dmi = DmiInfo::read_from_windows();
+        #[cfg(not(windows))]
         let dmi = DmiInfo::read_from_sysfs(sysfs.as_ref());
+        #[cfg(windows)]
+        let windows_transports = init_windows_platform_transports();
         let config_manager = ConfigManager::new();
         let read_path = config_manager.resolve_read_path();
         let (settings, recovered, has_persisted_config) = match read_path {
@@ -1323,8 +1464,12 @@ impl LiveUccdBackend {
             &dmi,
             &sysfs,
         );
+        #[cfg(windows)]
+        let sys_root = PathBuf::from(r"\\?\UCC_NO_SYSFS_ROOT");
+        #[cfg(not(windows))]
+        let sys_root = PathBuf::from("/");
         let lighting_transport =
-            select_lighting_transport_with_platform(&platform, sysfs.as_ref(), Path::new("/"));
+            select_lighting_transport_with_platform(&platform, sysfs.as_ref(), &sys_root);
 
         let manufacturer = classify_manufacturer(&dmi.sys_vendor, &dmi.board_vendor);
         let model =
@@ -1333,7 +1478,7 @@ impl LiveUccdBackend {
         // Defer NVML initialization off the critical Type=dbus startup path so D3cold dGPU
         // wake never stalls daemon startup.
         let telemetry_config = TelemetryConfig {
-            sys_root: PathBuf::from("/"),
+            sys_root: sys_root.clone(),
             nvml: None,
             ..Default::default()
         };
@@ -1345,7 +1490,7 @@ impl LiveUccdBackend {
                 sysfs: Arc::clone(&sysfs),
                 lighting_transport,
                 config_manager,
-                sys_root: PathBuf::from("/"),
+                sys_root,
                 telemetry_config,
                 power_devices: PowerDeviceController::default(),
                 lid_policy: LidPolicyConfig::default(),
@@ -1355,6 +1500,8 @@ impl LiveUccdBackend {
             Some(dmi),
             true,
         );
+        #[cfg(windows)]
+        let _ = backend.windows_transports.set(windows_transports);
         backend.load_aquaris_saved_state_from(&cooling::default_aquaris_config_path());
 
         // Initialize NVML on a tracked background thread and attach it once ready, aborting
@@ -1371,14 +1518,19 @@ impl LiveUccdBackend {
         match std::thread::Builder::new()
             .name("uccd-nvml-init".to_string())
             .spawn(move || {
+                struct ProbeDoneGuard(Arc<AtomicBool>);
+                impl Drop for ProbeDoneGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _probe_done_guard = ProbeDoneGuard(Arc::clone(&nvml_initial_done_bg));
                 if shutting_down_bg.load(Ordering::SeqCst) {
-                    nvml_initial_done_bg.store(true, Ordering::Release);
                     return;
                 }
                 match NvmlWrapper::new(NvidiaPowerGuard::default()) {
                     Ok(wrapper) => {
                         if shutting_down_bg.load(Ordering::SeqCst) {
-                            nvml_initial_done_bg.store(true, Ordering::Release);
                             return;
                         }
                         let nvml = Arc::new(wrapper);
@@ -1410,7 +1562,6 @@ impl LiveUccdBackend {
                         tracing::debug!(%err, "NVML unavailable at startup; disabling lazy retry");
                     }
                 }
-                nvml_initial_done_bg.store(true, Ordering::Release);
             }) {
             Ok(handle) => {
                 *backend.lock_mutex(&backend.nvml_init_handle) = Some(handle);
@@ -1730,11 +1881,28 @@ impl LiveUccdBackend {
     }
 
     fn sync_mode_button_ec_enable_arbited(&self, force_write_disable: bool) -> bool {
+        self.sync_mode_button_ec_enable_arbited_impl(force_write_disable, false)
+    }
+
+    fn sync_mode_button_ec_enable_try_arbited(&self, force_write_disable: bool) -> bool {
+        self.sync_mode_button_ec_enable_arbited_impl(force_write_disable, true)
+    }
+
+    fn sync_mode_button_ec_enable_arbited_impl(
+        &self,
+        force_write_disable: bool,
+        non_blocking: bool,
+    ) -> bool {
         self.run_arbited_write(
             ucc_daemon_core::HardwareDomain::Ec,
             ucc_daemon_core::ArbiterPriority::P2Interactive,
             || {
-                let Some(_op_guard) = self.enter_hardware_op() else {
+                let op_guard = if non_blocking {
+                    self.try_enter_hardware_op()
+                } else {
+                    self.enter_hardware_op()
+                };
+                let Some(_op_guard) = op_guard else {
                     return false;
                 };
                 self.sync_mode_button_ec_enable_inner(force_write_disable, true);
@@ -2000,11 +2168,24 @@ impl LiveUccdBackend {
     }
 
     fn restore_usb_sleep_charging_from_settings_arbited(&self) -> bool {
+        self.restore_usb_sleep_charging_from_settings_arbited_impl(false)
+    }
+
+    fn restore_usb_sleep_charging_from_settings_try_arbited(&self) -> bool {
+        self.restore_usb_sleep_charging_from_settings_arbited_impl(true)
+    }
+
+    fn restore_usb_sleep_charging_from_settings_arbited_impl(&self, non_blocking: bool) -> bool {
         self.run_arbited_write(
             ucc_daemon_core::HardwareDomain::Ec,
             ucc_daemon_core::ArbiterPriority::P2Interactive,
             || {
-                let Some(_op_guard) = self.enter_hardware_op() else {
+                let op_guard = if non_blocking {
+                    self.try_enter_hardware_op()
+                } else {
+                    self.enter_hardware_op()
+                };
+                let Some(_op_guard) = op_guard else {
                     return false;
                 };
                 self.restore_usb_sleep_charging_from_settings_inner(false, true);
@@ -3039,6 +3220,26 @@ impl LiveUccdBackend {
         })
     }
 
+    /// Non-blocking variant of [`Self::enter_hardware_op`] for time-bounded resume paths so
+    /// early lightbar/keyboard restores never block up to 5s while holding `sleep_op_lock` and a
+    /// `HidLighting` arbiter permit (`R8-P2-1`).
+    pub(super) fn try_enter_hardware_op(&self) -> Option<HardwareOpGuard> {
+        if ucc_config::is_read_only_preview() {
+            return None;
+        }
+        let mut count = self.lock_mutex(&self.in_flight_ops_wait.0);
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.hardware_activation_pending.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        *count += 1;
+        Some(HardwareOpGuard {
+            pair: Arc::clone(&self.in_flight_ops_wait),
+            waiters: Arc::clone(&self.in_flight_ops_waiters),
+        })
+    }
+
     pub(crate) fn enter_worker_hw_op(&self) -> Option<HardwareOpGuard> {
         let mut count = self.lock_mutex(&self.in_flight_ops_wait.0);
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -3113,7 +3314,11 @@ impl LiveUccdBackend {
     }
 
     fn effective_sleep_state_store(&self) -> Option<SleepStateStore> {
-        if self.sys_root == Path::new("/") {
+        if self.sys_root == Path::new("/")
+            || (cfg!(windows)
+                && (self.sys_root.as_os_str().is_empty()
+                    || self.sys_root == Path::new(r"\\?\UCC_NO_SYSFS_ROOT")))
+        {
             return Some(SleepStateStore::default());
         }
         let test_path = self.sys_root.join("run/ucc/sleep-state.json");
@@ -3166,7 +3371,10 @@ impl LiveUccdBackend {
             return;
         }
         if let Some(store) = self.effective_sleep_state_store() {
-            let _ = store.clear();
+            if let Err(err) = store.clear() {
+                tracing::warn!(error = %err, "failed to clear consumed sleep state");
+                self.sleep_state_pending_clear.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -3707,8 +3915,8 @@ impl LiveUccdBackend {
                                 && std::fs::symlink_metadata(self.tx_journal.path())
                                     .map(|m| {
                                         m.is_file()
-                                            && m.len() as usize
-                                                >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2
+                                            && m.len()
+                                                >= (ucc_daemon_core::MAX_JOURNAL_BYTES / 2) as u64
                                     })
                                     .unwrap_or(false)
                             {
@@ -4227,12 +4435,71 @@ impl LiveUccdBackend {
         let ts = unix_ms();
         let cache_epoch = self.lock_mutex(&self.nvml_power_cache).cache_epoch;
         let mut collector = self.lock_mutex(&self.telemetry);
+        if self.is_telemetry_poll_blocked() || !self.sensor_data_collection.load(Ordering::SeqCst) {
+            drop(collector);
+            return fallback_snap();
+        }
         let mut snap = collector.poll(now, ts);
         drop(collector);
         if self.shutting_down.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.sensor_data_collection.load(Ordering::SeqCst)
         {
             return Arc::new(snap);
+        }
+        #[cfg(windows)]
+        {
+            let (fan_cpu_temp, fan_gpu_temp) = if let Some(_op_guard) = self.enter_worker_hw_op() {
+                if self.capabilities.device.number_of_fans > 0
+                    && !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.write_aborted_by_shutdown()
+                {
+                    let cpu_temp = self.platform.read_fan_temp(0).ok().map(f64::from);
+                    let gpu_temp = if self.capabilities.device.number_of_fans > 1
+                        && !self.is_ec_poisoned()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.write_aborted_by_shutdown()
+                    {
+                        self.platform.read_fan_temp(1).ok().map(f64::from)
+                    } else {
+                        None
+                    };
+                    (cpu_temp, gpu_temp)
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+            if snap.cpu.temp_c.is_none_or(|t| !t.is_finite()) {
+                snap.cpu.temp_c = fan_cpu_temp;
+            }
+            let cpu_temp = snap.cpu.temp_c.filter(|t| t.is_finite());
+            let igpu_temp = snap
+                .igpu
+                .as_ref()
+                .and_then(|g| g.temp_c)
+                .filter(|t| t.is_finite());
+            let dgpu_temp = snap
+                .dgpu
+                .as_ref()
+                .and_then(|g| g.temp_c)
+                .filter(|t| t.is_finite());
+            let gpu_temp = match (igpu_temp, dgpu_temp) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => fan_gpu_temp.filter(|t| t.is_finite()),
+            };
+            if (cpu_temp.is_some() || gpu_temp.is_some())
+                && self.sensor_data_collection.load(Ordering::SeqCst)
+                && !self.shutting_down.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_telemetry_poll_blocked()
+            {
+                self.facade.record_thermal_sample(cpu_temp, gpu_temp);
+            }
         }
         self.record_nvidia_baseline_if_needed(&snap, cache_epoch);
         let (snap_arc, cache_valid) = {
@@ -4246,7 +4513,12 @@ impl LiveUccdBackend {
                 }
             }
             let arc = Arc::new(snap);
-            *latest = Some(Arc::clone(&arc));
+            if self.sensor_data_collection.load(Ordering::SeqCst)
+                && !self.shutting_down.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                *latest = Some(Arc::clone(&arc));
+            }
             (arc, valid)
         };
         if cache_valid {
@@ -4534,7 +4806,7 @@ impl LiveUccdBackend {
                 ucc_daemon_core::HardwareDomain::HidLighting,
                 ucc_daemon_core::ArbiterPriority::P2Interactive,
                 || {
-                    let _op_guard = self.enter_hardware_op()?;
+                    let _op_guard = self.try_enter_hardware_op()?;
                     Some(run_early_lb_resume())
                 },
             ) {
@@ -4598,7 +4870,7 @@ impl LiveUccdBackend {
                         ucc_daemon_core::HardwareDomain::HidLighting,
                         ucc_daemon_core::ArbiterPriority::P2Interactive,
                         || {
-                            let Some(_op_guard) = self.enter_hardware_op() else {
+                            let Some(_op_guard) = self.try_enter_hardware_op() else {
                                 return false;
                             };
                             run_early_kb_resume();
@@ -4627,19 +4899,19 @@ impl LiveUccdBackend {
         let mut deferred_mode_button_ec = false;
         if !self.write_aborted_by_shutdown()
             && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-            && !self.restore_usb_sleep_charging_from_settings_arbited()
+            && !self.restore_usb_sleep_charging_from_settings_try_arbited()
         {
             deferred_usb_sleep_charging = true;
         }
         if !self.write_aborted_by_shutdown()
             && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-            && !self.restore_fn_lock_from_settings_arbited()
+            && !self.restore_fn_lock_from_settings_try_arbited()
         {
             deferred_fn_lock = true;
         }
         if !self.write_aborted_by_shutdown()
             && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-            && !self.sync_mode_button_ec_enable_arbited(false)
+            && !self.sync_mode_button_ec_enable_try_arbited(false)
         {
             deferred_mode_button_ec = true;
         }
@@ -4988,6 +5260,14 @@ impl LiveUccdBackend {
     }
 
     fn restore_fn_lock_from_settings_arbited(&self) -> bool {
+        self.restore_fn_lock_from_settings_arbited_impl(false)
+    }
+
+    fn restore_fn_lock_from_settings_try_arbited(&self) -> bool {
+        self.restore_fn_lock_from_settings_arbited_impl(true)
+    }
+
+    fn restore_fn_lock_from_settings_arbited_impl(&self, non_blocking: bool) -> bool {
         if self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
         {
@@ -5003,7 +5283,12 @@ impl LiveUccdBackend {
             domain,
             ucc_daemon_core::ArbiterPriority::P2Interactive,
             || {
-                let Some(_op_guard) = self.enter_hardware_op() else {
+                let op_guard = if non_blocking {
+                    self.try_enter_hardware_op()
+                } else {
+                    self.enter_hardware_op()
+                };
+                let Some(_op_guard) = op_guard else {
                     return false;
                 };
                 self.restore_fn_lock_from_settings_inner(false, true, Some(bound_path));

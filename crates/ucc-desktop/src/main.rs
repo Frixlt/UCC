@@ -23,9 +23,11 @@ use zbus::Connection;
 const TRAY_DBUS_SERVICE: &str = "com.uniwill.UccDesktopTray";
 const TRAY_PREVIEW_DBUS_SERVICE: &str = "com.uniwill.UccDesktopTrayPreview";
 const ACTION_CHANNEL_CAPACITY: usize = 32;
+#[cfg(unix)]
+use ucc_dbus::install_shutdown_watch as shared_install_shutdown_watch;
 use ucc_dbus::{
-    install_shutdown_watch as shared_install_shutdown_watch, parse_clamped_timeout_ms,
-    DEFAULT_READ_RPC_TIMEOUT, DEFAULT_WRITE_RPC_TIMEOUT, MAX_CONCURRENT_READ_RPCS,
+    parse_clamped_timeout_ms, DEFAULT_READ_RPC_TIMEOUT, DEFAULT_WRITE_RPC_TIMEOUT,
+    MAX_CONCURRENT_READ_RPCS,
 };
 #[cfg(test)]
 use ucc_dbus::{MAX_RPC_TIMEOUT_MS, MIN_RPC_TIMEOUT_MS};
@@ -69,7 +71,23 @@ fn install_shutdown_watch() -> (
     watch::Receiver<bool>,
     tokio::task::JoinHandle<()>,
 ) {
-    shared_install_shutdown_watch("ucc-desktop")
+    #[cfg(unix)]
+    {
+        shared_install_shutdown_watch("ucc-desktop")
+    }
+    #[cfg(not(unix))]
+    {
+        let (tx, rx) = watch::channel(false);
+        let tx_task = tx.clone();
+        let handle = tokio::spawn(async move {
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                warn!("ucc-desktop: failed to wait for Ctrl-C signal: {err}");
+                return;
+            }
+            let _ = tx_task.send(true);
+        });
+        (tx, rx, handle)
+    }
 }
 
 #[derive(Debug)]
@@ -287,7 +305,14 @@ fn next_wc_toggle_target(state: &DaemonSnapshot) -> bool {
 }
 
 fn is_running_as_root() -> bool {
-    nix::unistd::getuid().is_root() || nix::unistd::geteuid().is_root()
+    #[cfg(unix)]
+    {
+        nix::unistd::getuid().is_root() || nix::unistd::geteuid().is_root()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1355,6 +1380,14 @@ async fn main() {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    async fn stop_shutdown_task(shutdown_task: tokio::task::JoinHandle<()>) {
+        shutdown_task.abort();
+        if let Err(err) = shutdown_task.await {
+            if err.is_panic() {
+                warn!(error = %err, "Shutdown signal watch task panicked");
+            }
+        }
+    }
     let (shutdown_tx, shutdown_rx, shutdown_task) = install_shutdown_watch();
 
     let preview = ucc_config::is_read_only_preview()
@@ -1371,12 +1404,7 @@ async fn main() {
     let singleton_conn = tokio::select! {
         biased;
         _ = session_stop_rx.wait_for(|&stop| stop) => {
-            shutdown_task.abort();
-            if let Err(err) = shutdown_task.await {
-                if err.is_panic() {
-                    warn!(error = %err, "Shutdown signal watch task panicked");
-                }
-            }
+            stop_shutdown_task(shutdown_task).await;
             return;
         }
         res = tokio::time::timeout(startup_timeout, Connection::session()) => match res {
@@ -1394,45 +1422,59 @@ async fn main() {
     let mut proxy_stop_rx = shutdown_rx.clone();
     let dbus_proxy = tokio::select! {
         biased;
-        _ = proxy_stop_rx.wait_for(|&stop| stop) => return,
+        _ = proxy_stop_rx.wait_for(|&stop| stop) => {
+            stop_shutdown_task(shutdown_task).await;
+            return;
+        }
         res = tokio::time::timeout(startup_timeout, zbus::fdo::DBusProxy::new(&singleton_conn)) => match res {
-            Ok(Ok(p)) => Some(p),
+            Ok(Ok(p)) => p,
             Ok(Err(err)) => {
-                warn!("Could not build session D-Bus proxy for singleton {singleton_name}: {err}");
-                None
+                write_stderr_line(&format!(
+                    "Error: could not build session D-Bus proxy for singleton {singleton_name}: {err}"
+                ));
+                std::process::exit(2);
             }
             Err(_) => {
-                warn!("Timed out building session D-Bus proxy for singleton {singleton_name}");
-                None
+                write_stderr_line(&format!(
+                    "Error: timed out building session D-Bus proxy for singleton {singleton_name}"
+                ));
+                std::process::exit(2);
             }
         }
     };
-    if let Some(dbus_proxy) = dbus_proxy {
-        let bus_name = zbus::names::WellKnownName::from_static_str_unchecked(singleton_name);
-        let mut name_stop_rx = shutdown_rx.clone();
-        let name_res = tokio::select! {
-            biased;
-            _ = name_stop_rx.wait_for(|&stop| stop) => return,
-            res = tokio::time::timeout(
-                startup_timeout,
-                dbus_proxy.request_name(bus_name, zbus::fdo::RequestNameFlags::DoNotQueue.into()),
-            ) => res,
-        };
-        match name_res {
-            Ok(Ok(
-                zbus::fdo::RequestNameReply::PrimaryOwner
-                | zbus::fdo::RequestNameReply::AlreadyOwner,
-            )) => {}
-            Ok(Ok(zbus::fdo::RequestNameReply::Exists | zbus::fdo::RequestNameReply::InQueue)) => {
-                info!("{singleton_name} is already owned on session D-Bus; exiting");
-                return;
-            }
-            Ok(Err(err)) => {
-                warn!("Could not claim singleton name {singleton_name}: {err}");
-            }
-            Err(_) => {
-                warn!("Timed out claiming singleton name {singleton_name}");
-            }
+    let bus_name = zbus::names::WellKnownName::from_static_str_unchecked(singleton_name);
+    let mut name_stop_rx = shutdown_rx.clone();
+    let name_res = tokio::select! {
+        biased;
+        _ = name_stop_rx.wait_for(|&stop| stop) => {
+            stop_shutdown_task(shutdown_task).await;
+            return;
+        }
+        res = tokio::time::timeout(
+            startup_timeout,
+            dbus_proxy.request_name(bus_name, zbus::fdo::RequestNameFlags::DoNotQueue.into()),
+        ) => res,
+    };
+    match name_res {
+        Ok(Ok(
+            zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner,
+        )) => {}
+        Ok(Ok(zbus::fdo::RequestNameReply::Exists | zbus::fdo::RequestNameReply::InQueue)) => {
+            info!("{singleton_name} is already owned on session D-Bus; exiting");
+            stop_shutdown_task(shutdown_task).await;
+            return;
+        }
+        Ok(Err(err)) => {
+            write_stderr_line(&format!(
+                "Error: could not claim singleton name {singleton_name}: {err}"
+            ));
+            std::process::exit(2);
+        }
+        Err(_) => {
+            write_stderr_line(&format!(
+                "Error: timed out claiming singleton name {singleton_name}"
+            ));
+            std::process::exit(2);
         }
     }
 
@@ -1551,7 +1593,10 @@ async fn main() {
     let mut conn_rx = shutdown_rx.clone();
     let mut conn_pair = tokio::select! {
         biased;
-        _ = conn_rx.wait_for(|&stop| stop) => return,
+        _ = conn_rx.wait_for(|&stop| stop) => {
+            stop_shutdown_task(shutdown_task).await;
+            return;
+        }
         res = tokio::time::timeout(rpc_timeout_duration(), connect_uccd()) => {
             match res {
                 Ok(Ok(pair)) => Some(pair),
@@ -1567,7 +1612,10 @@ async fn main() {
         }
     };
     if let Some((ref conn, ref proxy)) = conn_pair {
-        subscribe_uccd_signals!(conn, proxy, return);
+        subscribe_uccd_signals!(conn, proxy, {
+            stop_shutdown_task(shutdown_task).await;
+            return;
+        });
     }
     let read_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READ_RPCS));
     let (mut connected, mut state) = match conn_pair.as_ref() {
@@ -1577,7 +1625,10 @@ async fn main() {
                     owner_lookup_pending = false;
                     (true, snap)
                 }
-                Err(SnapshotError::Shutdown) => return,
+                Err(SnapshotError::Shutdown) => {
+                    stop_shutdown_task(shutdown_task).await;
+                    return;
+                }
                 Err(SnapshotError::Unauthorized) => {
                     warn!("Initial uccd snapshot incomplete or unauthorized; waiting for authorization");
                     (false, DaemonSnapshot::default())
@@ -1609,6 +1660,7 @@ async fn main() {
         _ => (false, DaemonSnapshot::default()),
     };
     if *shutdown_rx.borrow() {
+        stop_shutdown_task(shutdown_task).await;
         return;
     }
 
@@ -1616,7 +1668,10 @@ async fn main() {
     let mut tray_stop_rx = shutdown_rx.clone();
     let handle = tokio::select! {
         biased;
-        _ = tray_stop_rx.wait_for(|&stop| stop) => return,
+        _ = tray_stop_rx.wait_for(|&stop| stop) => {
+            stop_shutdown_task(shutdown_task).await;
+            return;
+        }
         res = tokio::time::timeout(
             startup_timeout,
             spawn_tray_bounded_with_quit(
@@ -1870,19 +1925,12 @@ async fn main() {
                                 }
                             }
                         },
-                        WriteRpcOutcome::ToggleFanAuto {
-                            target_fan_auto,
-                            res,
-                        } => match res {
+                        WriteRpcOutcome::ToggleFanAuto { res, .. } => match res {
                             None => break,
                             Some(Ok(true)) => {
                                 info!(
                                     "ToggleFanAuto completed after newer snapshot; refreshing from daemon"
                                 );
-                                if snapshot_cache.has_temp_fan_curves_unsupported {
-                                    fan_auto = target_fan_auto;
-                                    update_fan_auto(&handle, fan_auto).await;
-                                }
                                 refresh_from_proxy!();
                             }
                             Some(Ok(false)) => {
@@ -2082,6 +2130,7 @@ async fn main() {
                             }
                         } else if uccd_owner.as_deref() != Some(new_name) {
                             info!("uccd D-Bus owner changed to {new_name}; refreshing snapshot");
+                            write_tasks.abort_all().await;
                             uccd_owner = Some(new_name.to_string());
                             snapshot_cache.clear();
                             refresh_from_proxy!();
@@ -2349,12 +2398,7 @@ async fn main() {
     {
         warn!("Timed out waiting for tray handle shutdown");
     }
-    shutdown_task.abort();
-    if let Err(err) = shutdown_task.await {
-        if err.is_panic() {
-            warn!(error = %err, "Shutdown signal watch task panicked");
-        }
-    }
+    stop_shutdown_task(shutdown_task).await;
 }
 
 #[cfg(test)]

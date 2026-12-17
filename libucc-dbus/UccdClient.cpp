@@ -1137,6 +1137,14 @@ QDBusPendingCallWatcher *UccdClient::setWaterCoolerPumpVoltageAsync(
   QObject *context,
   std::function< void( bool, const QString & ) > callback )
 {
+  if ( voltageCode == 1 )
+  {
+    if ( callback )
+    {
+      callback( false, QStringLiteral( "Pump voltage 12V (code 1) is not supported" ) );
+    }
+    return nullptr;
+  }
   return callBoolAsync(
     QStringLiteral( "SetWaterCoolerPumpVoltage" ),
     { voltageCode },
@@ -1546,6 +1554,10 @@ bool UccdClient::setWaterCoolerFanSpeed( int dutyCyclePercent )
 
 bool UccdClient::setWaterCoolerPumpVoltage( int voltageCode )
 {
+  if ( voltageCode == 1 )
+  {
+    return false;
+  }
   return callMethod< bool, int >( "SetWaterCoolerPumpVoltage", voltageCode ).value_or( false );
 }
 

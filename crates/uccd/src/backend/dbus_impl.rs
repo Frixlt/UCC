@@ -124,13 +124,13 @@ impl LiveUccdBackend {
     pub fn nvidia_power_offset_domain(&self) -> HardwareDomain {
         if self.is_domain_poisoned(HardwareDomain::SysfsDevice)
             || self.nvidia_ctgp_sysfs_path().is_some()
-            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
         {
             HardwareDomain::SysfsDevice
         } else if self.is_ec_poisoned()
             || (!self.write_aborted_by_shutdown()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
                 && self.platform.read_ctgp_limits().is_some())
+            // Re-check poison state after the probe to catch mid-probe poisoning.
             || self.is_ec_poisoned()
         {
             HardwareDomain::Ec
@@ -141,11 +141,20 @@ impl LiveUccdBackend {
 
     /// Maps platform performance profile to CONTRACT.md §2.3 `pmscMode` label.
     pub(super) fn read_pmsc_mode_label(&self) -> Option<&'static str> {
-        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+        if self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
+        {
             return None;
         }
         if let Ok(mode) = self.platform.read_pmsc_mode() {
             return Some(mode);
+        }
+        if self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
+        {
+            return None;
         }
         let code = self.platform.read_perf_profile().ok()?;
         match self.capabilities.device.vendor {
@@ -481,6 +490,74 @@ impl Drop for TempFanCurvesReconcileGuard<'_> {
     }
 }
 
+impl LiveUccdBackend {
+    fn get_fan_data_for_index(&self, idx: usize) -> HashMap<String, OwnedValue> {
+        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
+            let temp = tick.temps_c.get(idx).copied().flatten().unwrap_or(-1);
+            let speed = tick
+                .speeds_percent
+                .get(idx)
+                .copied()
+                .flatten()
+                .map(i32::from)
+                .unwrap_or(-1);
+            (tick.timestamp_ms, temp, speed)
+        });
+        let ec_blocked = || {
+            self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.write_aborted_by_shutdown()
+        };
+        if let Some((timestamp_ms, temp, speed)) = cached {
+            let rpm = {
+                let rpms = self.read_rw(&self.latest_fan_rpms);
+                if rpms.len() > idx {
+                    rpms[idx]
+                } else if ec_blocked()
+                    || (idx > 0 && self.capabilities.device.number_of_fans <= idx)
+                {
+                    None
+                } else {
+                    drop(rpms);
+                    if let Some(_op_guard) = self.enter_worker_hw_op() {
+                        if ec_blocked() {
+                            None
+                        } else {
+                            self.platform.read_fan_rpm(idx).ok()
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
+        }
+        if ec_blocked() {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
+        };
+        if ec_blocked() {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
+        }
+        let temp = self.platform.read_fan_temp(idx).unwrap_or(-1);
+        if ec_blocked() {
+            return Self::fan_map_with_rpm(unix_ms(), temp, -1, None);
+        }
+        let speed = self
+            .platform
+            .read_fan_speed_percent(idx)
+            .map(i32::from)
+            .unwrap_or(-1);
+        if ec_blocked() {
+            return Self::fan_map_with_rpm(unix_ms(), temp, speed, None);
+        }
+        let rpm = self.platform.read_fan_rpm(idx).ok();
+        Self::fan_map_with_rpm(unix_ms(), temp, speed, rpm)
+    }
+}
+
 impl UccdBackend for LiveUccdBackend {
     fn get_device_name(&self) -> String {
         self.get_device_name_impl()
@@ -549,177 +626,15 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_data_cpu(&self) -> HashMap<String, OwnedValue> {
-        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
-            let temp = tick.temps_c.first().copied().flatten().unwrap_or(-1);
-            let speed = tick
-                .speeds_percent
-                .first()
-                .copied()
-                .flatten()
-                .map(i32::from)
-                .unwrap_or(-1);
-            (tick.timestamp_ms, temp, speed)
-        });
-        let ec_blocked = || {
-            self.is_ec_poisoned()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.write_aborted_by_shutdown()
-        };
-        if let Some((timestamp_ms, temp, speed)) = cached {
-            let rpm = {
-                let rpms = self.read_rw(&self.latest_fan_rpms);
-                if !rpms.is_empty() {
-                    rpms[0]
-                } else if ec_blocked() {
-                    None
-                } else {
-                    drop(rpms);
-                    if let Some(_op_guard) = self.enter_worker_hw_op() {
-                        if ec_blocked() {
-                            None
-                        } else {
-                            self.platform.read_fan_rpm(0).ok()
-                        }
-                    } else {
-                        None
-                    }
-                }
-            };
-            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
-        }
-        if ec_blocked() {
-            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
-        }
-        let Some(_op_guard) = self.enter_worker_hw_op() else {
-            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
-        };
-        if ec_blocked() {
-            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
-        }
-        let temp = self.platform.read_fan_temp(0).unwrap_or(-1);
-        let speed = self
-            .platform
-            .read_fan_speed_percent(0)
-            .map(i32::from)
-            .unwrap_or(-1);
-        let rpm = self.platform.read_fan_rpm(0).ok();
-        Self::fan_map_with_rpm(unix_ms(), temp, speed, rpm)
+        self.get_fan_data_for_index(0)
     }
 
     fn get_fan_data_gpu1(&self) -> HashMap<String, OwnedValue> {
-        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
-            let temp = tick.temps_c.get(1).copied().flatten().unwrap_or(-1);
-            let speed = tick
-                .speeds_percent
-                .get(1)
-                .copied()
-                .flatten()
-                .map(i32::from)
-                .unwrap_or(-1);
-            (tick.timestamp_ms, temp, speed)
-        });
-        let ec_blocked = || {
-            self.is_ec_poisoned()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.write_aborted_by_shutdown()
-        };
-        if let Some((timestamp_ms, temp, speed)) = cached {
-            let rpm = {
-                let rpms = self.read_rw(&self.latest_fan_rpms);
-                if rpms.len() > 1 {
-                    rpms[1]
-                } else if ec_blocked() || self.capabilities.device.number_of_fans <= 1 {
-                    None
-                } else {
-                    drop(rpms);
-                    if let Some(_op_guard) = self.enter_worker_hw_op() {
-                        if ec_blocked() {
-                            None
-                        } else {
-                            self.platform.read_fan_rpm(1).ok()
-                        }
-                    } else {
-                        None
-                    }
-                }
-            };
-            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
-        }
-        if ec_blocked() {
-            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
-        }
-        let Some(_op_guard) = self.enter_worker_hw_op() else {
-            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
-        };
-        if ec_blocked() {
-            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
-        }
-        let temp = self.platform.read_fan_temp(1).unwrap_or(-1);
-        let speed = self
-            .platform
-            .read_fan_speed_percent(1)
-            .map(i32::from)
-            .unwrap_or(-1);
-        let rpm = self.platform.read_fan_rpm(1).ok();
-        Self::fan_map_with_rpm(unix_ms(), temp, speed, rpm)
+        self.get_fan_data_for_index(1)
     }
 
     fn get_fan_data_gpu2(&self) -> HashMap<String, OwnedValue> {
-        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
-            let temp = tick.temps_c.get(2).copied().flatten().unwrap_or(-1);
-            let speed = tick
-                .speeds_percent
-                .get(2)
-                .copied()
-                .flatten()
-                .map(i32::from)
-                .unwrap_or(-1);
-            (tick.timestamp_ms, temp, speed)
-        });
-        let ec_blocked = || {
-            self.is_ec_poisoned()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || self.write_aborted_by_shutdown()
-        };
-        if let Some((timestamp_ms, temp, speed)) = cached {
-            let rpm = {
-                let rpms = self.read_rw(&self.latest_fan_rpms);
-                if rpms.len() > 2 {
-                    rpms[2]
-                } else if ec_blocked() || self.capabilities.device.number_of_fans <= 2 {
-                    None
-                } else {
-                    drop(rpms);
-                    if let Some(_op_guard) = self.enter_worker_hw_op() {
-                        if ec_blocked() {
-                            None
-                        } else {
-                            self.platform.read_fan_rpm(2).ok()
-                        }
-                    } else {
-                        None
-                    }
-                }
-            };
-            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
-        }
-        if ec_blocked() {
-            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
-        }
-        let Some(_op_guard) = self.enter_worker_hw_op() else {
-            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
-        };
-        if ec_blocked() {
-            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
-        }
-        let temp = self.platform.read_fan_temp(2).unwrap_or(-1);
-        let speed = self
-            .platform
-            .read_fan_speed_percent(2)
-            .map(i32::from)
-            .unwrap_or(-1);
-        let rpm = self.platform.read_fan_rpm(2).ok();
-        Self::fan_map_with_rpm(unix_ms(), temp, speed, rpm)
+        self.get_fan_data_for_index(2)
     }
 
     fn webcam_sw_available(&self) -> bool {
@@ -983,7 +898,10 @@ impl UccdBackend for LiveUccdBackend {
         }
         let (power_draw, max_power_limit) =
             if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
-                (snap.cpu.power_w.unwrap_or(-1.0), snap.cpu.max_power_limit_w)
+                (
+                    snap.cpu.power_w.filter(|v| v.is_finite()).unwrap_or(-1.0),
+                    snap.cpu.max_power_limit_w.filter(|v| v.is_finite()),
+                )
             } else {
                 (-1.0, None)
             };
@@ -1002,24 +920,30 @@ impl UccdBackend for LiveUccdBackend {
             && !self.write_aborted_by_shutdown()
         {
             if let Some(_op_guard) = self.enter_worker_hw_op() {
-                if !self.is_ec_poisoned()
-                    && !self.cooler_suspending.load(Ordering::SeqCst)
-                    && !self.write_aborted_by_shutdown()
-                {
+                let hw_ok = || {
+                    !self.is_ec_poisoned()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.write_aborted_by_shutdown()
+                };
+                if hw_ok() {
                     let ch = self.capabilities.tdp_channels;
                     if ch > 0 {
                         payload.pl1_w = self.platform.read_tdp(0).ok();
                     }
-                    if ch > 1 {
+                    if ch > 1 && hw_ok() {
                         payload.pl2_w = self.platform.read_tdp(1).ok();
                     }
-                    if ch > 2 {
+                    if ch > 2 && hw_ok() {
                         payload.pl4_w = self.platform.read_tdp(2).ok();
                     }
-                    if let Ok(tcc_offset) = self.platform.read_tcc_offset() {
-                        payload.tcc_limit_c = Some(i32::from(105u8.saturating_sub(tcc_offset)));
+                    if hw_ok() {
+                        if let Ok(tcc_offset) = self.platform.read_tcc_offset() {
+                            payload.tcc_limit_c = Some(i32::from(105u8.saturating_sub(tcc_offset)));
+                        }
                     }
-                    payload.pmsc_mode = self.read_pmsc_mode_label();
+                    if hw_ok() {
+                        payload.pmsc_mode = self.read_pmsc_mode_label();
+                    }
                 }
             }
         }
@@ -1736,8 +1660,10 @@ impl UccdBackend for LiveUccdBackend {
                                 || self.read_rw(&self.temp_profile_name).is_some()
                                 || pre_snap.desired.active_profile_id
                                     != pre_snap.desired.base_profile_id;
-                        let sync_seq =
-                            self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let sync_seq = self
+                            .base_profile_sync_seq
+                            .fetch_add(1, Ordering::SeqCst)
+                            .wrapping_add(1);
                         if base_changed && has_active_override && !self.is_tx_journal_blocked() {
                             let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
                             pending_base_sync = Some((next_base, commit_epoch, sync_seq));
@@ -1852,8 +1778,10 @@ impl UccdBackend for LiveUccdBackend {
                                     || self.read_rw(&self.temp_profile_name).is_some()
                                     || pre_snap.desired.active_profile_id
                                         != pre_snap.desired.base_profile_id;
-                            let sync_seq =
-                                self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let sync_seq = self
+                                .base_profile_sync_seq
+                                .fetch_add(1, Ordering::SeqCst)
+                                .wrapping_add(1);
                             if base_changed && has_active_override && !self.is_tx_journal_blocked()
                             {
                                 let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
@@ -2045,8 +1973,10 @@ impl UccdBackend for LiveUccdBackend {
                                     || self.read_rw(&self.temp_profile_name).is_some()
                                     || pre_snap.desired.active_profile_id
                                         != pre_snap.desired.base_profile_id;
-                            let sync_seq =
-                                self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let sync_seq = self
+                                .base_profile_sync_seq
+                                .fetch_add(1, Ordering::SeqCst)
+                                .wrapping_add(1);
                             if base_changed && has_active_override && !self.is_tx_journal_blocked()
                             {
                                 let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
@@ -3215,7 +3145,12 @@ impl UccdBackend for LiveUccdBackend {
         }
         if let Some(base_w) = self.cached_nvidia_default_power_limit_w() {
             if base_w.is_finite() && base_w > 0.0 {
-                return base_w.round() as i32;
+                let rounded = base_w.round();
+                if rounded <= i32::MAX as f64 {
+                    if let Ok(v) = i32::try_from(rounded as i64) {
+                        return v;
+                    }
+                }
             }
         }
         self.read_rw(&self.latest_telemetry)
@@ -3230,7 +3165,12 @@ impl UccdBackend for LiveUccdBackend {
                             .filter(|w| w.is_finite() && *w > 0.0)
                     })
             })
-            .map(|w| w.round() as i32)
+            .and_then(|w| {
+                let rounded = w.round();
+                (rounded <= i32::MAX as f64)
+                    .then(|| i32::try_from(rounded as i64).ok())
+                    .flatten()
+            })
             .unwrap_or(0)
     }
 
@@ -3257,7 +3197,12 @@ impl UccdBackend for LiveUccdBackend {
             .as_ref()
             .and_then(|s| s.dgpu.as_ref())
             .and_then(|d| d.max_power_limit_w.filter(|w| w.is_finite() && *w > 0.0))
-            .map(|w| w.round() as i32)
+            .and_then(|w| {
+                let rounded = w.round();
+                (rounded <= i32::MAX as f64)
+                    .then(|| i32::try_from(rounded as i64).ok())
+                    .flatten()
+            })
             .unwrap_or(0)
     }
 
@@ -3674,7 +3619,7 @@ impl UccdBackend for LiveUccdBackend {
         self.read_rw(&self.latest_telemetry)
             .as_ref()
             .and_then(|s| s.cpu.freq_mhz)
-            .map(|f| f as i32)
+            .and_then(|f| i32::try_from(f).ok())
             .unwrap_or(-1)
     }
 
@@ -4550,7 +4495,6 @@ impl LiveUccdBackend {
                             return false;
                         }
                         let committed = self.resolve_profile_with_fan_preset(&target_profile);
-                        *self.write_rw(&self.active_profile) = committed.clone();
                         *self.write_rw(&self.temp_profile_name) = None;
                         *self.lock_mutex(&self.temporary_fan_curves) = None;
                         *self.lock_mutex(&self.temporary_saved_fan_profile_id) = None;
@@ -4558,10 +4502,15 @@ impl LiveUccdBackend {
                             .clear_temporary_curves();
                         self.facade.clear_applied_temp_fan_lease();
                         *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
-                        let commit_epoch = self
-                            .profile_commit_epoch
-                            .fetch_add(1, Ordering::SeqCst)
-                            .saturating_add(1);
+                        let commit_epoch = {
+                            let mut active_guard = self.write_rw(&self.active_profile);
+                            *active_guard = committed.clone();
+                            self.active_profile_replace_seq
+                                .fetch_add(1, Ordering::SeqCst);
+                            self.profile_commit_epoch
+                                .fetch_add(1, Ordering::SeqCst)
+                                .saturating_add(1)
+                        };
                         let base_sync_seq = self
                             .base_profile_sync_seq
                             .fetch_add(1, Ordering::SeqCst)
@@ -5063,6 +5012,7 @@ impl LiveUccdBackend {
                     }
                     if self.is_domain_poisoned(HardwareDomain::SysfsDevice)
                         || self.has_charge_threshold_sysfs_pair()
+                        // Re-check poison state after the probe to catch mid-probe poisoning.
                         || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
                     {
                         HardwareDomain::SysfsDevice

@@ -18,3 +18,7 @@ pub mod power_limits;
 pub mod profile;
 pub mod statemap;
 pub mod status;
+
+#[cfg(windows)]
+type KeepaliveFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + 'a>>;

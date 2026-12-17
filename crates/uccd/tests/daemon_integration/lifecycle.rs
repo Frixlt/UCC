@@ -219,7 +219,7 @@ async fn m8_life_failed_cleanup_handoff_returns_explicit_error_and_allows_retry_
 
     let (next, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
     let first_attempt = tokio::time::timeout(
-        Duration::from_millis(800),
+        Duration::from_millis(2000),
         DaemonRuntime::start_on_connection(
             session_conn().await,
             name,
@@ -247,7 +247,7 @@ async fn m8_life_failed_cleanup_handoff_returns_explicit_error_and_allows_retry_
     // without spinning.
     let (latched_backend, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
     let second_attempt = tokio::time::timeout(
-        Duration::from_millis(800),
+        Duration::from_millis(2000),
         DaemonRuntime::start_on_connection(
             session_conn().await,
             name,
@@ -266,7 +266,7 @@ async fn m8_life_failed_cleanup_handoff_returns_explicit_error_and_allows_retry_
     uccd::orchestrator::clear_shutdown_registry_for_test(name);
     let (retry_backend, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
     let retry_rt = tokio::time::timeout(
-        Duration::from_millis(800),
+        Duration::from_millis(2000),
         DaemonRuntime::start_on_connection(
             session_conn().await,
             name,

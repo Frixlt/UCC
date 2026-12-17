@@ -772,7 +772,15 @@ impl LiveUccdBackend {
                                     &committed_profile.id,
                                     true,
                                 ) {
-                                    Some(jg) => {
+                                    Some(mut jg) => {
+                                        if !jg.record_in_flight() {
+                                            // Drop `jg` without assigning to `*journal_tx_guard` so
+                                            // `guard.finish(WriteState::OutcomeUnknown)` does not call
+                                            // `mark_dispatched()` a second time; `record_in_flight()`
+                                            // already latched `durability_unknown` and dropping `jg`
+                                            // leaves the intent unresolved on disk.
+                                            return ApplyOutcome::OutcomeUnknown;
+                                        }
                                         *journal_tx_guard = Some(jg);
                                     }
                                     None => {
@@ -894,8 +902,10 @@ impl LiveUccdBackend {
                             }
                             let pending_base_sync = if updates_base {
                                 *self.lock_mutex(&self.last_applied_profile_state) = None;
-                                let sync_seq =
-                                    self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                                let sync_seq = self
+                                    .base_profile_sync_seq
+                                    .fetch_add(1, Ordering::SeqCst)
+                                    .wrapping_add(1);
                                 Some((
                                     self.base_profile_id_for_current_power_state(),
                                     self.profile_commit_epoch.load(Ordering::SeqCst),
@@ -1109,7 +1119,6 @@ impl LiveUccdBackend {
                         Some(_) => {}
                     }
                 }
-                *self.write_rw(&self.active_profile) = committed_profile.clone();
                 *self.lock_mutex(&self.temporary_fan_curves) = None;
                 *self.lock_mutex(&self.temporary_saved_fan_profile_id) = None;
                 self.lock_mutex(&self.fan_controller)
@@ -1130,12 +1139,20 @@ impl LiveUccdBackend {
                     delete_profile_id,
                     target_state_key,
                 );
-                let committed_base_sync_seq = updates_base
-                    .then(|| self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1);
-                let new_epoch = self
-                    .profile_commit_epoch
-                    .fetch_add(1, Ordering::SeqCst)
-                    .saturating_add(1);
+                let committed_base_sync_seq = updates_base.then(|| {
+                    self.base_profile_sync_seq
+                        .fetch_add(1, Ordering::SeqCst)
+                        .wrapping_add(1)
+                });
+                let new_epoch = {
+                    let mut active_guard = self.write_rw(&self.active_profile);
+                    *active_guard = committed_profile.clone();
+                    self.active_profile_replace_seq
+                        .fetch_add(1, Ordering::SeqCst);
+                    self.profile_commit_epoch
+                        .fetch_add(1, Ordering::SeqCst)
+                        .saturating_add(1)
+                };
                 drop(_guard);
                 self.publish_committed_profile_unlocked(
                     committed_profile,
@@ -3538,6 +3555,8 @@ impl LiveUccdBackend {
                     };
                     if ok {
                         gate_committed = true;
+                    } else {
+                        let _ = journal_tx_guard.take();
                     }
                     ok
                 });
@@ -3577,9 +3596,12 @@ impl LiveUccdBackend {
                             ucc_daemon_core::PersistOutcome::Durable
                         }
                     }
-                    Ok(None) => ucc_daemon_core::PersistOutcome::RecoveryRequired {
-                        reason: "TxJournal Dispatched commit fence failed".to_string(),
-                    },
+                    Ok(None) => {
+                        let _ = journal_tx_guard.take();
+                        ucc_daemon_core::PersistOutcome::RecoveryRequired {
+                            reason: "TxJournal Dispatched commit fence failed".to_string(),
+                        }
+                    }
                     Err(err) if err.is_durability_uncertain() => {
                         // UCC-23: Atomic replace succeeded, but parent-directory durability
                         // could not be proven. Never publish ConfirmedApplied or Durable,
@@ -3626,6 +3648,7 @@ impl LiveUccdBackend {
                 // UCC-05: Persist the durable `Dispatched` fence here without writing
                 // terminal `ConfirmedApplied` before `apply_fan_and_device_state_locked`.
                 if !jg.record_in_flight() {
+                    let _ = journal_tx_guard.take();
                     ucc_daemon_core::PersistOutcome::RecoveryRequired {
                         reason: "TxJournal Dispatched commit fence failed".to_string(),
                     }
@@ -3801,8 +3824,10 @@ impl LiveUccdBackend {
                         }
                     }
                     let deferred_base_sync = updates_base_profile.then(|| {
-                        let sync_seq =
-                            self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let sync_seq = self
+                            .base_profile_sync_seq
+                            .fetch_add(1, Ordering::SeqCst)
+                            .wrapping_add(1);
                         (
                             self.base_profile_id_for_current_power_state(),
                             self.profile_commit_epoch.load(Ordering::SeqCst),
@@ -3853,7 +3878,12 @@ impl LiveUccdBackend {
                 let cur = self.read_rw(&self.active_profile);
                 (cur.id == del_id && !cur.odm_power_limits.is_empty()).then(|| cur.clone())
             });
-            *self.write_rw(&self.active_profile) = committed_profile.clone();
+            {
+                let mut active_guard = self.write_rw(&self.active_profile);
+                *active_guard = committed_profile.clone();
+                self.active_profile_replace_seq
+                    .fetch_add(1, Ordering::SeqCst);
+            }
             let fan_device_ok = if txn_lifecycle_ok() {
                 self.apply_fan_and_device_state_locked(committed_profile, false)
             } else {
@@ -4241,8 +4271,11 @@ impl LiveUccdBackend {
             // (before releasing `hw_reconcile_lock`) so any stale predecessor preempted before
             // its post-unlock `execute_profile_tx` is deterministically rejected as superseded,
             // while failed/rolled-back transactions never raise `latest_profile_gen`.
-            let committed_base_sync_seq = updates_base_profile
-                .then(|| self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1);
+            let committed_base_sync_seq = updates_base_profile.then(|| {
+                self.base_profile_sync_seq
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_add(1)
+            });
             self.last_committed_profile_gen
                 .fetch_max(tx_generation, Ordering::SeqCst);
             self.facade.tx_engine().advance_profile_gen(tx_generation);
@@ -5315,7 +5348,10 @@ impl LiveUccdBackend {
         let prof = match serde_json::from_str::<UccProfile>(profile_json) {
             Ok(mut p) => {
                 if !require_existing && p.id.trim().is_empty() {
-                    let seq = self.next_custom_profile_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let seq = self
+                        .next_custom_profile_seq
+                        .fetch_add(1, Ordering::SeqCst)
+                        .wrapping_add(1);
                     p.id = format!("custom_{}_{}", unix_ms(), seq);
                 }
                 p
@@ -5335,7 +5371,10 @@ impl LiveUccdBackend {
                 if !id_is_empty {
                     return false;
                 }
-                let seq = self.next_custom_profile_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let seq = self
+                    .next_custom_profile_seq
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_add(1);
                 obj.insert(
                     "id".to_string(),
                     serde_json::Value::String(format!("custom_{}_{}", unix_ms(), seq)),
@@ -5348,6 +5387,8 @@ impl LiveUccdBackend {
             Err(_) => return false,
         };
         if prof.id.trim().is_empty()
+            || !ucc_dbus::is_valid_profile_label(&prof.id)
+            || !ucc_dbus::is_valid_profile_label(&prof.name)
             || super::profile_readback::is_builtin_profile_id(&prof.id)
             || super::profile_readback::is_builtin_profile_name(&prof.name)
             || prof.validate().is_err()
@@ -5599,7 +5640,10 @@ impl LiveUccdBackend {
                             || self.read_rw(&self.temp_profile_name).is_some()
                             || pre_snap.desired.active_profile_id
                                 != pre_snap.desired.base_profile_id;
-                    let sync_seq = self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let sync_seq = self
+                        .base_profile_sync_seq
+                        .fetch_add(1, Ordering::SeqCst)
+                        .wrapping_add(1);
                     if base_changed && has_active_override && !self.is_tx_journal_blocked() {
                         pending_base_sync = Some((next_base, sync_seq));
                     }
@@ -5911,13 +5955,15 @@ impl DurableProfileJournalGuard<'_> {
                 && !ucc_config::is_read_only_preview()
                 && std::fs::symlink_metadata(self.journal.path())
                     .map(|m| {
-                        m.is_file() && m.len() as usize >= ucc_daemon_core::MAX_JOURNAL_BYTES / 2
+                        m.is_file() && m.len() >= (ucc_daemon_core::MAX_JOURNAL_BYTES / 2) as u64
                     })
                     .unwrap_or(false)
             {
                 if let Ok(r) = self.journal.replay_and_recover() {
                     if r.unresolved_tx_ids.is_empty() {
-                        let _ = self.journal.compact(&[]);
+                        if let Err(err) = self.journal.compact(&[]) {
+                            tracing::warn!(error = %err, "failed to compact profile journal");
+                        }
                     }
                 }
             }

@@ -3,17 +3,22 @@
 //! Non-waking session battery, PCI GPU runtime state, and GPU process telemetry.
 
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 struct DirGuard(*mut nix::libc::DIR);
 
+#[cfg(unix)]
 impl Drop for DirGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -25,6 +30,7 @@ impl Drop for DirGuard {
     }
 }
 
+#[cfg(unix)]
 const MAX_SAMPLED_PROCESSES: usize = 512;
 const MAX_TELEMETRY_READ_BYTES: u64 = 64 * 1024;
 
@@ -38,11 +44,23 @@ pub struct SessionPaths {
 
 impl Default for SessionPaths {
     fn default() -> Self {
-        Self {
-            supplies: PathBuf::from("/sys/class/power_supply"),
-            pci: PathBuf::from("/sys/bus/pci/devices"),
-            proc: PathBuf::from("/proc"),
-            nvidia_prefix: "/dev/nvidia".to_string(),
+        #[cfg(unix)]
+        {
+            Self {
+                supplies: PathBuf::from("/sys/class/power_supply"),
+                pci: PathBuf::from("/sys/bus/pci/devices"),
+                proc: PathBuf::from("/proc"),
+                nvidia_prefix: "/dev/nvidia".to_string(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                supplies: PathBuf::new(),
+                pci: PathBuf::new(),
+                proc: PathBuf::new(),
+                nvidia_prefix: String::new(),
+            }
         }
     }
 }
@@ -94,14 +112,18 @@ impl SessionReader {
     }
 
     fn open_telemetry_file(path: &Path) -> std::io::Result<fs::File> {
-        use std::os::unix::fs::OpenOptionsExt as _;
         let mut opts = fs::OpenOptions::new();
-        opts.read(true).custom_flags(
-            nix::libc::O_NONBLOCK
-                | nix::libc::O_CLOEXEC
-                | nix::libc::O_NOFOLLOW
-                | nix::libc::O_NOCTTY,
-        );
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(
+                nix::libc::O_NONBLOCK
+                    | nix::libc::O_CLOEXEC
+                    | nix::libc::O_NOFOLLOW
+                    | nix::libc::O_NOCTTY,
+            );
+        }
         opts.open(path)
     }
 
@@ -125,14 +147,16 @@ impl SessionReader {
         if !file.metadata().is_ok_and(|m| m.is_file()) {
             return "";
         }
+        let mut raw = Vec::new();
         if file
             .take(MAX_TELEMETRY_READ_BYTES)
-            .read_to_string(buf)
+            .read_to_end(&mut raw)
             .is_err()
         {
             buf.clear();
             return "";
         }
+        buf.push_str(&String::from_utf8_lossy(&raw));
         buf.trim()
     }
 
@@ -142,6 +166,7 @@ impl SessionReader {
         value.is_finite().then_some(value)
     }
 
+    #[cfg(unix)]
     fn process_start_time_at(pid_dir: &mut PathBuf, buf: &mut String, euid: u32) -> Option<u64> {
         let meta = fs::metadata(&*pid_dir).ok()?;
         if meta.uid() != euid {
@@ -165,6 +190,7 @@ impl SessionReader {
         Some(start_time)
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn process_start_time(&self, pid: i64, euid: u32, self_pid: i64) -> Option<u64> {
         if euid == 0 || pid <= 1 || pid == self_pid {
             return None;
@@ -174,6 +200,7 @@ impl SessionReader {
         Self::process_start_time_at(&mut dir, &mut buf, euid)
     }
 
+    #[cfg(unix)]
     fn process_identity_at(
         pid_dir: &mut PathBuf,
         buf: &mut String,
@@ -202,6 +229,12 @@ impl SessionReader {
     }
 
     /// Inspects `/proc/<pid>` ownership, state, start_time (field 19 after `')'`), and comm.
+    #[cfg(not(unix))]
+    pub fn process_identity(&self, _pid: i64) -> Option<ProcessIdentity> {
+        None
+    }
+
+    #[cfg(unix)]
     pub fn process_identity(&self, pid: i64) -> Option<ProcessIdentity> {
         // SAFETY: `geteuid` takes no pointers and is always safe to call.
         let euid = unsafe { nix::libc::geteuid() };
@@ -214,6 +247,7 @@ impl SessionReader {
         Self::process_identity_at(&mut dir, &mut buf, pid, euid)
     }
 
+    #[cfg(unix)]
     fn holds_nvidia_device_at(&self, pid_dir: &mut PathBuf) -> bool {
         pid_dir.push("fd");
         let c_path = CString::new(pid_dir.as_os_str().as_bytes());
@@ -313,7 +347,13 @@ impl SessionReader {
         false
     }
 
+    #[cfg(not(unix))]
+    pub fn holds_nvidia_device(&self, _pid: i64) -> bool {
+        false
+    }
+
     /// Checks `/proc/<pid>/fd/*` symlink targets for NVIDIA device nodes.
+    #[cfg(unix)]
     pub fn holds_nvidia_device(&self, pid: i64) -> bool {
         let mut dir = self.paths.proc.join(pid.to_string());
         self.holds_nvidia_device_at(&mut dir)
@@ -456,62 +496,64 @@ impl SessionReader {
         }
         .to_string();
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut processes = Vec::new();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut truncated = false;
-        let mut processes_sampled = include_processes;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut processes_sampled = cfg!(unix) && include_processes;
+        #[cfg(unix)]
         if include_processes && (any_active || any_unknown) {
             // SAFETY: `geteuid` takes no pointers and is always safe to call.
             let euid = unsafe { nix::libc::geteuid() };
             if euid == 0 {
                 processes_sampled = false;
-            } else {
-                if let Ok(entries) = fs::read_dir(&self.paths.proc) {
-                    let mut pids: Vec<i64> = entries
-                        .flatten()
-                        .filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok())
-                        .collect();
-                    pids.sort_unstable();
+            } else if let Ok(entries) = fs::read_dir(&self.paths.proc) {
+                let mut pids: Vec<i64> = entries
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok())
+                    .collect();
+                pids.sort_unstable();
 
-                    let self_pid = i64::from(std::process::id());
-                    let mut pid_str = String::with_capacity(16);
-                    for pid in pids {
-                        if pid <= 1 || pid == self_pid {
-                            continue;
-                        }
-                        pid_str.clear();
-                        let _ = write!(pid_str, "{pid}");
-                        path_buf.clear();
-                        path_buf.push(&self.paths.proc);
-                        path_buf.push(&pid_str);
-
-                        if !self.holds_nvidia_device_at(&mut path_buf) {
-                            continue;
-                        }
-                        let Some(before_start_time) =
-                            Self::process_start_time_at(&mut path_buf, &mut text_buf, euid)
-                        else {
-                            continue;
-                        };
-                        if !self.holds_nvidia_device_at(&mut path_buf) {
-                            continue;
-                        }
-                        let Some(after) =
-                            Self::process_identity_at(&mut path_buf, &mut text_buf, pid, euid)
-                        else {
-                            continue;
-                        };
-                        if before_start_time != after.start_time {
-                            continue;
-                        }
-                        if processes.len() >= MAX_SAMPLED_PROCESSES {
-                            truncated = true;
-                            break;
-                        }
-                        processes.push(after);
+                let self_pid = i64::from(std::process::id());
+                let mut pid_str = String::with_capacity(16);
+                for pid in pids {
+                    if pid <= 1 || pid == self_pid {
+                        continue;
                     }
-                } else {
-                    processes_sampled = false;
+                    pid_str.clear();
+                    let _ = write!(pid_str, "{pid}");
+                    path_buf.clear();
+                    path_buf.push(&self.paths.proc);
+                    path_buf.push(&pid_str);
+
+                    if !self.holds_nvidia_device_at(&mut path_buf) {
+                        continue;
+                    }
+                    let Some(before_start_time) =
+                        Self::process_start_time_at(&mut path_buf, &mut text_buf, euid)
+                    else {
+                        continue;
+                    };
+                    if !self.holds_nvidia_device_at(&mut path_buf) {
+                        continue;
+                    }
+                    let Some(after) =
+                        Self::process_identity_at(&mut path_buf, &mut text_buf, pid, euid)
+                    else {
+                        continue;
+                    };
+                    if before_start_time != after.start_time {
+                        continue;
+                    }
+                    if processes.len() >= MAX_SAMPLED_PROCESSES {
+                        truncated = true;
+                        break;
+                    }
+                    processes.push(after);
                 }
+            } else {
+                processes_sampled = false;
             }
         }
 
@@ -559,7 +601,7 @@ pub fn battery_summary(snapshot: &TelemetrySnapshot) -> String {
         .join("\n")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

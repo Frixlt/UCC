@@ -5,9 +5,9 @@ use crate::auth::{AuthAction, Authorizer, PolkitAuthorizer};
 use crate::backend::{DefaultUccdBackend, UccdBackend};
 use crate::clock::{default_clock, MonotonicClock};
 use crate::ipc::{
-    fan_points_require_manage_hardware, is_valid_hotkey_action, is_valid_hotkey_id,
-    is_valid_mode_button_action, is_valid_pump_voltage_code, validate_and_classify_profile_json,
-    FORBIDDEN_PUMP_VOLTAGE_CODE,
+    is_valid_hotkey_action, is_valid_hotkey_id, is_valid_mode_button_action,
+    is_valid_pump_voltage_code, validate_and_classify_fan_points_json,
+    validate_and_classify_profile_json, FORBIDDEN_PUMP_VOLTAGE_CODE,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,29 +31,6 @@ pub enum OffloadLane {
     Cooler,
     Display,
     Misc,
-}
-
-/// Defense-in-depth privilege classification ensuring parity with legacy D-Bus/IPC gates.
-pub(crate) fn effective_required_privilege_with_base(
-    payload: &ucc_contracts::ActionPayload,
-    base: ucc_contracts::PrivilegeLevel,
-) -> ucc_contracts::PrivilegeLevel {
-    use ucc_contracts::{ActionPayload, CoreCommand, PrivilegeLevel};
-    if base >= PrivilegeLevel::ManageHardware {
-        return base;
-    }
-    match payload {
-        ActionPayload::Core(
-            CoreCommand::ApplyProfile { profile_json, .. }
-            | CoreCommand::AddCustomProfile { profile_json, .. }
-            | CoreCommand::SaveCustomProfile { profile_json, .. }
-            | CoreCommand::UpdateCustomProfile { profile_json, .. },
-        ) => match validate_and_classify_profile_json(profile_json) {
-            Ok((_, true)) | Err(_) => PrivilegeLevel::ManageHardware,
-            Ok((_, false)) => base,
-        },
-        _ => base,
-    }
 }
 
 /// Returns `true` if `req` acquires a `SessionBound` lease or registers a power request
@@ -138,13 +115,21 @@ async fn resolve_caller_unix_uid(
     crate::auth::resolve_and_cache_unix_user(conn, sender, deadline, clock).await
 }
 
+const MIN_OFFLOAD_QUEUE_TIMEOUT_MS: u64 = 100;
+const MAX_OFFLOAD_QUEUE_TIMEOUT_MS: u64 = 60_000;
+
 fn offload_queue_timeout() -> Duration {
-    if let Ok(raw) = std::env::var("UCC_OFFLOAD_QUEUE_TIMEOUT_MS") {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.max(10));
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        if let Ok(raw) = std::env::var("UCC_OFFLOAD_QUEUE_TIMEOUT_MS") {
+            if let Ok(ms) = raw.trim().parse::<u64>() {
+                return Duration::from_millis(
+                    ms.clamp(MIN_OFFLOAD_QUEUE_TIMEOUT_MS, MAX_OFFLOAD_QUEUE_TIMEOUT_MS),
+                );
+            }
         }
-    }
-    Duration::from_millis(500)
+        Duration::from_millis(500)
+    })
 }
 
 #[derive(Clone)]
@@ -177,16 +162,16 @@ impl OffloadLanes {
         }
     }
 
-    fn semaphore(&self, lane: OffloadLane) -> Arc<Semaphore> {
+    fn semaphore(&self, lane: OffloadLane) -> &Arc<Semaphore> {
         match lane {
-            OffloadLane::Read => Arc::clone(&self.read),
-            OffloadLane::Profile => Arc::clone(&self.profile),
-            OffloadLane::Charging => Arc::clone(&self.charging),
-            OffloadLane::Lighting => Arc::clone(&self.lighting),
-            OffloadLane::PowerGpu => Arc::clone(&self.power_gpu),
-            OffloadLane::Cooler => Arc::clone(&self.cooler),
-            OffloadLane::Display => Arc::clone(&self.display),
-            OffloadLane::Misc => Arc::clone(&self.misc),
+            OffloadLane::Read => &self.read,
+            OffloadLane::Profile => &self.profile,
+            OffloadLane::Charging => &self.charging,
+            OffloadLane::Lighting => &self.lighting,
+            OffloadLane::PowerGpu => &self.power_gpu,
+            OffloadLane::Cooler => &self.cooler,
+            OffloadLane::Display => &self.display,
+            OffloadLane::Misc => &self.misc,
         }
     }
 }
@@ -203,7 +188,7 @@ async fn acquire_lane_permit(
             return Err(format!("{label} offload lane {lane:?} busy after deadline"));
         }
     }
-    if let Ok(permit) = lanes.semaphore(lane).try_acquire_owned() {
+    if let Ok(permit) = lanes.semaphore(lane).clone().try_acquire_owned() {
         return Ok(permit);
     }
     let wait_start = lanes.clock.now();
@@ -215,17 +200,18 @@ async fn acquire_lane_permit(
     if timeout.is_zero() {
         return Err(format!("{label} offload lane {lane:?} busy after 0ms"));
     }
-    let permit = match tokio::time::timeout(timeout, lanes.semaphore(lane).acquire_owned()).await {
-        Ok(Ok(permit)) => permit,
-        Ok(Err(_)) => {
-            return Err(format!("{label} offload semaphore closed ({lane:?})"));
-        }
-        Err(_) => {
-            return Err(format!(
-                "{label} offload lane {lane:?} busy after {timeout:?}"
-            ));
-        }
-    };
+    let permit =
+        match tokio::time::timeout(timeout, lanes.semaphore(lane).clone().acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                return Err(format!("{label} offload semaphore closed ({lane:?})"));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "{label} offload lane {lane:?} busy after {timeout:?}"
+                ));
+            }
+        };
     if let Some(dl) = deadline {
         let now = lanes.clock.now();
         if now >= dl {
@@ -238,14 +224,16 @@ async fn acquire_lane_permit(
                 match sender_is_alive_with_timeout(conn, sender, alive_timeout).await {
                     SenderLiveness::Alive => {}
                     SenderLiveness::TimedOut => {
-                        return Err(format!("{label} offload lane {lane:?} busy after deadline"));
-                    }
-                    SenderLiveness::Disconnected => {
                         if lanes.clock.now() >= dl {
                             return Err(format!(
                                 "{label} offload lane {lane:?} busy after deadline"
                             ));
                         }
+                        return Err(format!(
+                            "{label} offload lane {lane:?} busy (liveness check timed out)"
+                        ));
+                    }
+                    SenderLiveness::Disconnected => {
                         return Err(format!(
                             "{label} caller {sender} disconnected before {lane:?} execution"
                         ));
@@ -295,6 +283,115 @@ fn identifier_within_limit(method: &str, param: &str, value: &str) -> bool {
     false
 }
 
+fn json_depth_within_limit(method: &str, payload: &str) -> bool {
+    if let Err(err) = ucc_contracts::check_json_depth(payload, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+    {
+        tracing::debug!(
+            "Rejecting deeply nested D-Bus JSON payload on {method}: {}",
+            sanitize_log_arg(&err.message)
+        );
+        return false;
+    }
+    true
+}
+
+const PRE_AUTH_CLASSIFY_OFFLOAD_BYTES: usize = 4 * 1024;
+const MAX_CONCURRENT_PRE_AUTH_CLASSIFY: usize = 8;
+
+fn pre_auth_classify_semaphore() -> &'static Semaphore {
+    static SEM: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_PRE_AUTH_CLASSIFY))
+}
+
+async fn classify_profile_json_async(profile_json: &str) -> Result<bool, String> {
+    if profile_json.len() > MAX_DBUS_JSON_PAYLOAD_BYTES {
+        return Err(format!(
+            "payload exceeds max size of {MAX_DBUS_JSON_PAYLOAD_BYTES} bytes ({})",
+            profile_json.len()
+        ));
+    }
+    if profile_json.len() <= PRE_AUTH_CLASSIFY_OFFLOAD_BYTES {
+        return validate_and_classify_profile_json(profile_json).map(|(_, req)| req);
+    }
+    let _permit = match tokio::time::timeout(
+        Duration::from_millis(250),
+        pre_auth_classify_semaphore().acquire(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => return Err("pre-auth profile classification busy".to_string()),
+    };
+    let owned = profile_json.to_owned();
+    tokio::task::spawn_blocking(move || {
+        validate_and_classify_profile_json(&owned).map(|(_, req)| req)
+    })
+    .await
+    .map_err(|e| format!("pre-auth profile classification join error: {e}"))?
+}
+
+async fn classify_fan_profile_json_async(fan_json: &str) -> (Result<(), String>, bool) {
+    if fan_json.len() > MAX_DBUS_JSON_PAYLOAD_BYTES {
+        return (
+            Err("fan profile payload exceeds maximum size".to_string()),
+            true,
+        );
+    }
+    if fan_json.len() <= PRE_AUTH_CLASSIFY_OFFLOAD_BYTES {
+        return crate::ipc::validate_and_classify_fan_profile_json(fan_json);
+    }
+    let _permit = match tokio::time::timeout(
+        Duration::from_millis(250),
+        pre_auth_classify_semaphore().acquire(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            return (
+                Err("pre-auth fan profile classification busy".to_string()),
+                true,
+            )
+        }
+    };
+    let owned = fan_json.to_owned();
+    match tokio::task::spawn_blocking(move || {
+        crate::ipc::validate_and_classify_fan_profile_json(&owned)
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => (
+            Err(format!(
+                "pre-auth fan profile classification join error: {e}"
+            )),
+            true,
+        ),
+    }
+}
+
+async fn classify_fan_points_json_async(points_json: &str) -> Result<bool, String> {
+    if points_json.len() > MAX_DBUS_JSON_PAYLOAD_BYTES {
+        return Err("fan points payload exceeds maximum size".to_string());
+    }
+    if points_json.len() <= PRE_AUTH_CLASSIFY_OFFLOAD_BYTES {
+        return validate_and_classify_fan_points_json(points_json);
+    }
+    let _permit = match tokio::time::timeout(
+        Duration::from_millis(250),
+        pre_auth_classify_semaphore().acquire(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => return Err("pre-auth fan points classification busy".to_string()),
+    };
+    let owned = points_json.to_owned();
+    tokio::task::spawn_blocking(move || validate_and_classify_fan_points_json(&owned))
+        .await
+        .map_err(|e| format!("pre-auth fan points classification join error: {e}"))?
+}
+
 fn sanitize_log_arg(s: &str) -> String {
     const MAX_LOG_CHARS: usize = 64;
     let mut chars = s.chars();
@@ -311,13 +408,6 @@ enum SenderLiveness {
     Alive,
     Disconnected,
     TimedOut,
-}
-
-async fn sender_is_alive(conn: &zbus::Connection, sender: &str) -> bool {
-    matches!(
-        sender_is_alive_with_timeout(conn, sender, Duration::from_secs(4)).await,
-        SenderLiveness::Alive
-    )
 }
 
 async fn sender_is_alive_with_timeout(
@@ -411,7 +501,17 @@ impl OffloadWorkerPool {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.total_workers = st.total_workers.saturating_sub(1);
                 if st.total_workers == 0 {
-                    st.queue.clear();
+                    // Drain under the lock and drop outside it so captured oneshot senders
+                    // close immediately (failing callers fast) without holding the pool mutex.
+                    let dropped = std::mem::take(&mut st.queue);
+                    let dropped_jobs = dropped.len();
+                    drop(st);
+                    tracing::error!(
+                        error = %err,
+                        dropped_jobs,
+                        "Failed to spawn uccd-dbus-io worker; draining pending queue"
+                    );
+                    drop(dropped);
                     return Err(err);
                 }
                 tracing::warn!(
@@ -452,18 +552,25 @@ impl OffloadWorkerPool {
                         let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.total_workers = st.total_workers.saturating_sub(1);
                         if st.total_workers == 0 {
+                            // Drain under the lock and drop outside it so captured oneshot senders
+                            // close immediately (failing callers fast) without holding the pool mutex.
+                            let dropped = std::mem::take(&mut st.queue);
+                            let dropped_jobs = dropped.len();
+                            drop(st);
                             tracing::error!(
                                 error = %err,
-                                dropped_jobs = st.queue.len(),
-                                "Failed to spawn replacement uccd-dbus-io worker; clearing pending queue"
+                                dropped_jobs,
+                                "Failed to spawn replacement uccd-dbus-io worker; draining pending queue"
                             );
-                            st.queue.clear();
+                            drop(dropped);
                         } else {
                             tracing::warn!(
                                 error = %err,
                                 remaining_workers = st.total_workers,
                                 "Failed to spawn replacement uccd-dbus-io worker"
                             );
+                            drop(st);
+                            self.pool.cvar.notify_one();
                         }
                     }
                 } else if !st.queue.is_empty() {
@@ -528,18 +635,26 @@ where
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<R, String>>();
     match lanes.pool.execute(Box::new(move || {
         let _permit = permit;
+        if tx.is_closed() {
+            tracing::debug!("{label} offload job cancelled before execution ({lane:?})");
+            return;
+        }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&backend)))
             .map_err(format_panic_payload);
         let _ = tx.send(outcome);
     })) {
-        Ok(()) => match rx.await {
-            Ok(Ok(val)) => val,
-            Ok(Err(panic_msg)) => {
+        Ok(()) => match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(Ok(val))) => val,
+            Ok(Ok(Err(panic_msg))) => {
                 tracing::error!("{label} offload worker panicked: {panic_msg}");
                 fallback()
             }
-            Err(_) => {
+            Ok(Err(_)) => {
                 tracing::error!("{label} offload worker closed channel unexpectedly");
+                fallback()
+            }
+            Err(_) => {
+                tracing::error!("{label} offload worker timed out after 30s ({lane:?})");
                 fallback()
             }
         },
@@ -565,12 +680,22 @@ where
     R: Send + 'static,
 {
     let permit = acquire_lane_permit(lanes, lane, label, live_check, deadline).await?;
+    let exec_timeout = deadline
+        .map(|dl| dl.saturating_duration_since(lanes.clock.now()))
+        .unwrap_or_else(|| Duration::from_secs(30));
+    if exec_timeout.is_zero() {
+        return Err(format!("{label} offload lane {lane:?} busy after deadline"));
+    }
     let backend = Arc::clone(backend);
     let (tx, rx) = tokio::sync::oneshot::channel();
     lanes
         .pool
         .execute(Box::new(move || {
             let _permit = permit;
+            if tx.is_closed() {
+                tracing::debug!("{label} offload job cancelled before execution ({lane:?})");
+                return;
+            }
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&backend)));
             let _ = tx.send(res);
         }))
@@ -578,14 +703,18 @@ where
             tracing::error!(label, ?lane, %err, "D-Bus offload worker rejected task");
             format!("{label} offload worker unavailable ({lane:?})")
         })?;
-    match rx.await {
-        Ok(Ok(val)) => Ok(val),
-        Ok(Err(payload)) => {
+    match tokio::time::timeout(exec_timeout, rx).await {
+        Ok(Ok(Ok(val))) => Ok(val),
+        Ok(Ok(Err(payload))) => {
             let reason = crate::panic_payload_str(payload.as_ref());
             tracing::error!(label, ?lane, reason, "D-Bus offload worker panicked");
             Err(format!("{label} offload worker panicked ({lane:?})"))
         }
-        Err(_) => Err(format!("{label} offload worker dropped channel ({lane:?})")),
+        Ok(Err(_)) => Err(format!("{label} offload worker dropped channel ({lane:?})")),
+        Err(_) => {
+            tracing::error!(label, ?lane, "D-Bus offload worker timed out");
+            Err(format!("{label} offload worker timed out ({lane:?})"))
+        }
     }
 }
 
@@ -612,23 +741,33 @@ where
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<Result<(), String>, String>>();
     match lanes.pool.execute(Box::new(move || {
         let _permit = permit;
+        if tx.is_closed() {
+            tracing::debug!("{label} offload job cancelled before execution ({lane:?})");
+            return;
+        }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&backend)))
             .map_err(format_panic_payload);
         let _ = tx.send(outcome);
     })) {
-        Ok(()) => match rx.await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(msg))) => Err(zbus::fdo::Error::Failed(msg)),
-            Ok(Err(panic_msg)) => {
+        Ok(()) => match tokio::time::timeout(Duration::from_secs(30), rx).await {
+            Ok(Ok(Ok(Ok(())))) => Ok(()),
+            Ok(Ok(Ok(Err(msg)))) => Err(zbus::fdo::Error::Failed(msg)),
+            Ok(Ok(Err(panic_msg))) => {
                 tracing::error!("{label} offload worker panicked: {panic_msg}");
                 Err(zbus::fdo::Error::Failed(format!(
                     "{label} offload worker panicked ({lane:?})"
                 )))
             }
-            Err(_) => {
+            Ok(Err(_)) => {
                 tracing::error!("{label} offload worker closed channel unexpectedly");
                 Err(zbus::fdo::Error::Failed(format!(
                     "{label} offload worker terminated unexpectedly ({lane:?})"
+                )))
+            }
+            Err(_) => {
+                tracing::error!("{label} offload worker timed out after 30s ({lane:?})");
+                Err(zbus::fdo::Error::Timeout(format!(
+                    "{label} offload worker timed out ({lane:?})"
                 )))
             }
         },
@@ -1560,7 +1699,9 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 json: &str,
             ) -> bool {
-                if !payload_within_limit("SetPowerDeviceSettingsJSON", json) {
+                if !payload_within_limit("SetPowerDeviceSettingsJSON", json)
+                    || !json_depth_within_limit("SetPowerDeviceSettingsJSON", json)
+                {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1688,7 +1829,9 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 mode: &str,
             ) -> bool {
-                if !payload_within_limit("SetMuxBootMode", mode) {
+                if !identifier_within_limit("SetMuxBootMode", "mode", mode)
+                    || !crate::is_valid_mux_boot_mode(mode)
+                {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1713,7 +1856,9 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 json: &str,
             ) -> bool {
-                if !payload_within_limit("SetLightbarSettingsJSON", json) {
+                if !payload_within_limit("SetLightbarSettingsJSON", json)
+                    || !json_depth_within_limit("SetLightbarSettingsJSON", json)
+                {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1792,7 +1937,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 mode_val: &str,
             ) -> bool {
-                if !payload_within_limit("SetManualPowerMode", mode_val) {
+                if !identifier_within_limit("SetManualPowerMode", "mode_val", mode_val) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1823,9 +1968,18 @@ macro_rules! impl_uccd_methods {
                 reason: &str,
                 mode_val: &str,
             ) -> bool {
-                if !payload_within_limit("RegisterPowerRequest", name)
-                    || !payload_within_limit("RegisterPowerRequest", reason)
-                    || !payload_within_limit("RegisterPowerRequest", mode_val)
+                if reason.len() > crate::MAX_POWER_REQUEST_REASON_BYTES {
+                    tracing::warn!(
+                        method = "RegisterPowerRequest",
+                        len = reason.len(),
+                        limit = crate::MAX_POWER_REQUEST_REASON_BYTES,
+                        "rejected power request: reason exceeds byte limit"
+                    );
+                    return false;
+                }
+                if !identifier_within_limit("RegisterPowerRequest", "name", name)
+                    || !identifier_within_limit("RegisterPowerRequest", "mode_val", mode_val)
+                    || !crate::is_valid_power_request_mode(mode_val)
                 {
                     return false;
                 }
@@ -1837,40 +1991,87 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                let sender_owned = sender.unwrap_or("").to_owned();
-                if !sender_is_alive(conn, &sender_owned).await {
+                let Some(sender_str) = sender else {
                     return false;
+                };
+                let sender_owned = sender_str.to_owned();
+                match sender_is_alive_with_timeout(conn, &sender_owned, Duration::from_secs(4)).await
+                {
+                    SenderLiveness::Alive => {}
+                    SenderLiveness::Disconnected => {
+                        self.backend.revoke_disconnected_client_fast(&sender_owned);
+                        return false;
+                    }
+                    SenderLiveness::TimedOut => return false,
                 }
                 let sender_for_req = sender_owned.clone();
                 let name_owned = name.to_owned();
                 let name_for_req = name_owned.clone();
                 let reason = reason.to_owned();
                 let mode_val = mode_val.to_owned();
-                let ok = self
-                    .offload_or_checked(
-                        OffloadLane::PowerGpu,
-                        conn,
-                        sender,
-                        || false,
-                        move |b| {
-                            b.register_power_request_with_sender(
-                                &sender_for_req,
-                                &name_for_req,
-                                &reason,
-                                &mode_val,
-                            )
-                        },
-                    )
-                    .await;
-                if ok
-                    && matches!(
-                        sender_is_alive_with_timeout(conn, &sender_owned, Duration::from_secs(4))
-                            .await,
-                        SenderLiveness::Disconnected
-                    )
+                let ok = match self
+                    .offload_try(OffloadLane::PowerGpu, Some((conn, sender)), move |b| {
+                        b.register_power_request_with_sender(
+                            &sender_for_req,
+                            &name_for_req,
+                            &reason,
+                            &mode_val,
+                        )
+                    })
+                    .await
                 {
-                    self.backend.revoke_disconnected_client_fast(&sender_owned);
-                    return false;
+                    Ok(ok) => ok,
+                    Err(msg) => {
+                        if msg.contains("disconnected before") {
+                            self.backend.revoke_disconnected_client_fast(&sender_owned);
+                        }
+                        if msg.contains("worker timed out") {
+                            let rollback_sender = sender_owned.clone();
+                            let rollback_name = name_owned.clone();
+                            let _ = self
+                                .offload_or(
+                                    OffloadLane::PowerGpu,
+                                    || false,
+                                    move |b| {
+                                        b.unregister_power_request_with_sender(
+                                            &rollback_sender,
+                                            &rollback_name,
+                                        )
+                                    },
+                                )
+                                .await;
+                        }
+                        tracing::warn!(%msg, "RegisterPowerRequest offload failed");
+                        return false;
+                    }
+                };
+                if ok {
+                    match sender_is_alive_with_timeout(conn, &sender_owned, Duration::from_secs(4))
+                        .await
+                    {
+                        SenderLiveness::Alive => {}
+                        SenderLiveness::Disconnected => {
+                            self.backend.revoke_disconnected_client_fast(&sender_owned);
+                            return false;
+                        }
+                        SenderLiveness::TimedOut => {
+                            let rollback_sender = sender_owned.clone();
+                            let rollback_name = name_owned.clone();
+                            let _ = self
+                                .offload_or(
+                                    OffloadLane::PowerGpu,
+                                    || false,
+                                    move |b| {
+                                        b.unregister_power_request_with_sender(
+                                            &rollback_sender,
+                                            &rollback_name,
+                                        )
+                                    },
+                                )
+                                .await;
+                            return false;
+                        }
+                    }
                 }
                 ok
             }
@@ -1882,7 +2083,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 name: &str,
             ) -> bool {
-                if !payload_within_limit("UnregisterPowerRequest", name) {
+                if !identifier_within_limit("UnregisterPowerRequest", "name", name) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1893,7 +2094,10 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                let sender_owned = sender.unwrap_or("").to_owned();
+                let Some(sender_str) = sender else {
+                    return false;
+                };
+                let sender_owned = sender_str.to_owned();
                 let name = name.to_owned();
                 self.offload_or_checked(
                     OffloadLane::PowerGpu,
@@ -1912,7 +2116,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_name: &str,
             ) -> bool {
-                if !payload_within_limit("SetTempProfile", profile_name) {
+                if !identifier_within_limit("SetTempProfile", "profile_name", profile_name) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1941,7 +2145,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 id: &str,
             ) -> bool {
-                if !payload_within_limit("SetActiveProfile", id) {
+                if !identifier_within_limit("SetActiveProfile", "id", id) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1970,8 +2174,19 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_json: &str,
             ) -> bool {
-                let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
-                    Ok((_, requires_manage_hw)) => requires_manage_hw,
+                if !payload_within_limit("ApplyProfile", profile_json) {
+                    return false;
+                }
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
+                {
+                    return false;
+                }
+                let requires_manage_hw = match classify_profile_json_async(profile_json).await {
+                    Ok(requires_manage_hw) => requires_manage_hw,
                     Err(err) => {
                         tracing::debug!(
                             "Rejecting invalid profile JSON on ApplyProfile: {:?}",
@@ -1980,13 +2195,12 @@ macro_rules! impl_uccd_methods {
                         return false;
                     }
                 };
-                let sender = header.sender().map(|s| s.as_str());
-                let action = if requires_manage_hw {
-                    AuthAction::ManageHardware
-                } else {
-                    AuthAction::Control
-                };
-                if !self.authorizer.check_auth(conn, sender, action).await {
+                if requires_manage_hw
+                    && !self
+                        .authorizer
+                        .check_auth(conn, sender, AuthAction::ManageHardware)
+                        .await
+                {
                     return false;
                 }
                 let profile_json = profile_json.to_owned();
@@ -2045,12 +2259,23 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                let action = if fan_points_require_manage_hardware(points_json) {
-                    AuthAction::ManageHardware
-                } else {
-                    AuthAction::Control
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
+                {
+                    return false;
+                }
+                let Ok(requires_manage_hw) = classify_fan_points_json_async(points_json).await
+                else {
+                    return false;
                 };
-                if !self.authorizer.check_auth(conn, sender, action).await {
+                if requires_manage_hw
+                    && !self
+                        .authorizer
+                        .check_auth(conn, sender, AuthAction::ManageHardware)
+                        .await
+                {
                     return false;
                 }
                 let points_json = points_json.to_owned();
@@ -2075,12 +2300,23 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                let action = if fan_points_require_manage_hardware(points_json) {
-                    AuthAction::ManageHardware
-                } else {
-                    AuthAction::Control
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
+                {
+                    return false;
+                }
+                let Ok(requires_manage_hw) = classify_fan_points_json_async(points_json).await
+                else {
+                    return false;
                 };
-                if !self.authorizer.check_auth(conn, sender, action).await {
+                if requires_manage_hw
+                    && !self
+                        .authorizer
+                        .check_auth(conn, sender, AuthAction::ManageHardware)
+                        .await
+                {
                     return false;
                 }
                 let points_json = points_json.to_owned();
@@ -2104,19 +2340,26 @@ macro_rules! impl_uccd_methods {
                 if !payload_within_limit("ApplyFanProfiles", fan_profiles_json) {
                     return false;
                 }
-                let (pump_res, requires_manage_hw) =
-                    crate::ipc::validate_and_classify_fan_profile_json(fan_profiles_json);
-                if let Err(reason) = pump_res {
-                    tracing::warn!(%reason, "Rejecting ApplyFanProfiles with invalid/forbidden pump curve");
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
+                {
                     return false;
                 }
-                let sender = header.sender().map(|s| s.as_str());
-                let action = if requires_manage_hw {
-                    AuthAction::ManageHardware
-                } else {
-                    AuthAction::Control
-                };
-                if !self.authorizer.check_auth(conn, sender, action).await {
+                let (pump_res, requires_manage_hw) =
+                    classify_fan_profile_json_async(fan_profiles_json).await;
+                if requires_manage_hw
+                    && !self
+                        .authorizer
+                        .check_auth(conn, sender, AuthAction::ManageHardware)
+                        .await
+                {
+                    return false;
+                }
+                if let Err(reason) = pump_res {
+                    tracing::warn!(%reason, "Rejecting ApplyFanProfiles with invalid/forbidden pump curve");
                     return false;
                 }
                 let fan_profiles_json = fan_profiles_json.to_owned();
@@ -2232,8 +2475,19 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_json: &str,
             ) -> bool {
-                let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
-                    Ok((_, requires_manage_hw)) => requires_manage_hw,
+                if !payload_within_limit("AddCustomProfile", profile_json) {
+                    return false;
+                }
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
+                {
+                    return false;
+                }
+                let requires_manage_hw = match classify_profile_json_async(profile_json).await {
+                    Ok(requires_manage_hw) => requires_manage_hw,
                     Err(err) => {
                         tracing::debug!(
                             "Rejecting invalid profile JSON on AddCustomProfile: {:?}",
@@ -2242,13 +2496,12 @@ macro_rules! impl_uccd_methods {
                         return false;
                     }
                 };
-                let sender = header.sender().map(|s| s.as_str());
-                let action = if requires_manage_hw {
-                    AuthAction::ManageHardware
-                } else {
-                    AuthAction::Control
-                };
-                if !self.authorizer.check_auth(conn, sender, action).await {
+                if requires_manage_hw
+                    && !self
+                        .authorizer
+                        .check_auth(conn, sender, AuthAction::ManageHardware)
+                        .await
+                {
                     return false;
                 }
                 let profile_json = profile_json.to_owned();
@@ -2269,8 +2522,19 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_json: &str,
             ) -> bool {
-                let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
-                    Ok((_, requires_manage_hw)) => requires_manage_hw,
+                if !payload_within_limit("SaveCustomProfile", profile_json) {
+                    return false;
+                }
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
+                {
+                    return false;
+                }
+                let requires_manage_hw = match classify_profile_json_async(profile_json).await {
+                    Ok(requires_manage_hw) => requires_manage_hw,
                     Err(err) => {
                         tracing::debug!(
                             "Rejecting invalid profile JSON on SaveCustomProfile: {:?}",
@@ -2279,13 +2543,12 @@ macro_rules! impl_uccd_methods {
                         return false;
                     }
                 };
-                let sender = header.sender().map(|s| s.as_str());
-                let action = if requires_manage_hw {
-                    AuthAction::ManageHardware
-                } else {
-                    AuthAction::Control
-                };
-                if !self.authorizer.check_auth(conn, sender, action).await {
+                if requires_manage_hw
+                    && !self
+                        .authorizer
+                        .check_auth(conn, sender, AuthAction::ManageHardware)
+                        .await
+                {
                     return false;
                 }
                 let profile_json = profile_json.to_owned();
@@ -2306,7 +2569,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_id: &str,
             ) -> bool {
-                if !payload_within_limit("DeleteCustomProfile", profile_id) {
+                if !identifier_within_limit("DeleteCustomProfile", "profile_id", profile_id) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2335,8 +2598,19 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_json: &str,
             ) -> bool {
-                let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
-                    Ok((_, requires_manage_hw)) => requires_manage_hw,
+                if !payload_within_limit("UpdateCustomProfile", profile_json) {
+                    return false;
+                }
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
+                {
+                    return false;
+                }
+                let requires_manage_hw = match classify_profile_json_async(profile_json).await {
+                    Ok(requires_manage_hw) => requires_manage_hw,
                     Err(err) => {
                         tracing::debug!(
                             "Rejecting invalid profile JSON on UpdateCustomProfile: {:?}",
@@ -2345,13 +2619,12 @@ macro_rules! impl_uccd_methods {
                         return false;
                     }
                 };
-                let sender = header.sender().map(|s| s.as_str());
-                let action = if requires_manage_hw {
-                    AuthAction::ManageHardware
-                } else {
-                    AuthAction::Control
-                };
-                if !self.authorizer.check_auth(conn, sender, action).await {
+                if requires_manage_hw
+                    && !self
+                        .authorizer
+                        .check_auth(conn, sender, AuthAction::ManageHardware)
+                        .await
+                {
                     return false;
                 }
                 let profile_json = profile_json.to_owned();
@@ -2372,7 +2645,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 name: &str,
             ) -> String {
-                if !payload_within_limit("GetFanProfile", name) {
+                if !identifier_within_limit("GetFanProfile", "name", name) {
                     return "{}".to_string();
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2412,24 +2685,31 @@ macro_rules! impl_uccd_methods {
                 name: &str,
                 json: &str,
             ) -> bool {
-                if !payload_within_limit("SetFanProfile", name)
+                if !identifier_within_limit("SetFanProfile", "name", name)
                     || !payload_within_limit("SetFanProfile", json)
                 {
                     return false;
                 }
-                let (pump_res, requires_manage_hw) =
-                    crate::ipc::validate_and_classify_fan_profile_json(json);
-                if let Err(reason) = pump_res {
-                    tracing::warn!(%reason, "Rejecting SetFanProfile with invalid/forbidden pump curve");
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
+                {
                     return false;
                 }
-                let sender = header.sender().map(|s| s.as_str());
-                let action = if requires_manage_hw {
-                    AuthAction::ManageHardware
-                } else {
-                    AuthAction::Control
-                };
-                if !self.authorizer.check_auth(conn, sender, action).await {
+                let (pump_res, requires_manage_hw) =
+                    classify_fan_profile_json_async(json).await;
+                if requires_manage_hw
+                    && !self
+                        .authorizer
+                        .check_auth(conn, sender, AuthAction::ManageHardware)
+                        .await
+                {
+                    return false;
+                }
+                if let Err(reason) = pump_res {
+                    tracing::warn!(%reason, "Rejecting SetFanProfile with invalid/forbidden pump curve");
                     return false;
                 }
                 let name = name.to_owned();
@@ -2469,8 +2749,8 @@ macro_rules! impl_uccd_methods {
                 state: &str,
                 profile_id: &str,
             ) -> bool {
-                if !payload_within_limit("SetStateMap", state)
-                    || !payload_within_limit("SetStateMap", profile_id)
+                if !identifier_within_limit("SetStateMap", "state", state)
+                    || !identifier_within_limit("SetStateMap", "profile_id", profile_id)
                 {
                     return false;
                 }
@@ -2501,7 +2781,9 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 state_map_json: &str,
             ) -> bool {
-                if !payload_within_limit("SetBatchStateMap", state_map_json) {
+                if !payload_within_limit("SetBatchStateMap", state_map_json)
+                    || !json_depth_within_limit("SetBatchStateMap", state_map_json)
+                {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2601,6 +2883,9 @@ macro_rules! impl_uccd_methods {
                 if !payload_within_limit(
                     "SetKeyboardBacklightStatesJSON",
                     keyboard_backlight_states_json,
+                ) || !json_depth_within_limit(
+                    "SetKeyboardBacklightStatesJSON",
+                    keyboard_backlight_states_json,
                 ) {
                     return false;
                 }
@@ -2652,6 +2937,7 @@ macro_rules! impl_uccd_methods {
                 if !crate::is_valid_profile_label(id)
                     || !crate::is_valid_profile_label(name)
                     || !payload_within_limit("SaveCustomKeyboardProfile", json)
+                    || !json_depth_within_limit("SaveCustomKeyboardProfile", json)
                 {
                     return false;
                 }
@@ -2683,7 +2969,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 id: &str,
             ) -> bool {
-                if !payload_within_limit("DeleteCustomKeyboardProfile", id) {
+                if !crate::is_valid_profile_label(id) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2731,25 +3017,32 @@ macro_rules! impl_uccd_methods {
                 name: &str,
                 json: &str,
             ) -> bool {
-                if !crate::is_valid_profile_label(id)
+                if !payload_within_limit("SaveCustomFanProfile", json)
+                    || !crate::is_valid_profile_label(id)
                     || !crate::is_valid_profile_label(name)
-                    || !payload_within_limit("SaveCustomFanProfile", json)
+                {
+                    return false;
+                }
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
                 {
                     return false;
                 }
                 let (pump_res, requires_manage_hw) =
-                    crate::ipc::validate_and_classify_fan_profile_json(json);
+                    classify_fan_profile_json_async(json).await;
                 if let Err(reason) = pump_res {
                     tracing::warn!(%reason, "Rejecting SaveCustomFanProfile with invalid/forbidden pump curve");
                     return false;
                 }
-                let sender = header.sender().map(|s| s.as_str());
-                let action = if requires_manage_hw {
-                    AuthAction::ManageHardware
-                } else {
-                    AuthAction::Control
-                };
-                if !self.authorizer.check_auth(conn, sender, action).await {
+                if requires_manage_hw
+                    && !self
+                        .authorizer
+                        .check_auth(conn, sender, AuthAction::ManageHardware)
+                        .await
+                {
                     return false;
                 }
                 let id = id.to_owned();
@@ -2772,7 +3065,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 id: &str,
             ) -> bool {
-                if !payload_within_limit("DeleteCustomFanProfile", id) {
+                if !crate::is_valid_profile_label(id) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2869,7 +3162,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_descriptor: &str,
             ) -> bool {
-                if !payload_within_limit("SetChargingProfile", profile_descriptor) {
+                if !identifier_within_limit("SetChargingProfile", "profile_descriptor", profile_descriptor) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2932,7 +3225,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 priority_descriptor: &str,
             ) -> bool {
-                if !payload_within_limit("SetChargingPriority", priority_descriptor) {
+                if !identifier_within_limit("SetChargingPriority", "priority_descriptor", priority_descriptor) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -3104,7 +3397,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 type_val: &str,
             ) -> bool {
-                if !payload_within_limit("SetChargeType", type_val) {
+                if !identifier_within_limit("SetChargeType", "type_val", type_val) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -3798,6 +4091,9 @@ macro_rules! impl_uccd_methods {
                 {
                     return Vec::new();
                 }
+                if since_timestamp_ms < 0 {
+                    return Vec::new();
+                }
                 self.offload_or(OffloadLane::Read, || Vec::new(), move |b| b.get_monitor_data_since(since_timestamp_ms)).await
             }
 
@@ -4039,25 +4335,89 @@ macro_rules! impl_uccd_methods {
                         "requestJson exceeds 256 KiB payload limit",
                     ));
                 }
-                let (parsed, base_required) =
-                    match ucc_contracts::ActionRequest::parse_pre_auth_and_privilege(request_json) {
-                        Ok(pair) => pair,
-                        Err(mut err) => {
-                            if err.message.len() > 256 {
-                                let mut cut = 256;
-                                while cut > 0 && !err.message.is_char_boundary(cut) {
-                                    cut -= 1;
-                                }
-                                err.message.truncate(cut);
+                let parsed = match ucc_contracts::ActionRequest::parse_raw_pre_auth(request_json) {
+                    Ok(parsed) => parsed,
+                    Err(mut err) => {
+                        tracing::debug!(
+                            "Rejecting invalid D-Bus JSON payload on ExecuteActionJSON: {}",
+                            sanitize_log_arg(&err.message)
+                        );
+                        if err.message.len() > 256 {
+                            let mut cut = 256;
+                            while cut > 0 && !err.message.is_char_boundary(cut) {
+                                cut -= 1;
                             }
-                            return reject_json(err);
+                            err.message.truncate(cut);
                         }
-                    };
+                        return reject_json(err);
+                    }
+                };
                 let deadline = parsed.deadline_ms.and_then(|ms| {
                     ingress_now.checked_add(std::time::Duration::from_millis(ms))
                 });
-                let required =
-                    effective_required_privilege_with_base(&parsed.payload, base_required);
+                let base_required = match parsed.validate_pre_auth_and_privilege() {
+                    Ok(base_required) => base_required,
+                    Err(mut err) => {
+                        let required_auth = match parsed.best_effort_required_privilege() {
+                            ucc_contracts::PrivilegeLevel::Control => Some(AuthAction::Control),
+                            ucc_contracts::PrivilegeLevel::ManageHardware => {
+                                Some(AuthAction::ManageHardware)
+                            }
+                            ucc_contracts::PrivilegeLevel::Read
+                            | ucc_contracts::PrivilegeLevel::ManagePlugins => None,
+                        };
+                        if let Some(auth_action) = required_auth {
+                            let auth_ok = if let Some(dl) = deadline {
+                                let now = self.lanes.clock.now();
+                                if now >= dl {
+                                    let dto = ucc_contracts::ExecuteActionResponseDto {
+                                        contract_version: ucc_contracts::CONTRACT_VERSION,
+                                        correlation_id: 0,
+                                        outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                                    };
+                                    return serde_json::to_string(&dto)
+                                        .unwrap_or_else(|_| "{}".to_string());
+                                }
+                                let rem = dl.saturating_duration_since(now);
+                                match tokio::time::timeout(
+                                    rem,
+                                    self.authorizer.check_auth(conn, sender, auth_action),
+                                )
+                                .await
+                                {
+                                    Ok(ok) => ok,
+                                    Err(_) => {
+                                        let dto = ucc_contracts::ExecuteActionResponseDto {
+                                            contract_version: ucc_contracts::CONTRACT_VERSION,
+                                            correlation_id: 0,
+                                            outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                                        };
+                                        return serde_json::to_string(&dto)
+                                            .unwrap_or_else(|_| "{}".to_string());
+                                    }
+                                }
+                            } else {
+                                self.authorizer.check_auth(conn, sender, auth_action).await
+                            };
+                            if !auth_ok {
+                                return reject_json(ucc_contracts::ActionError::non_retryable(
+                                    ucc_contracts::ActionErrorCode::AuthDenied,
+                                    "Polkit authorization denied for ExecuteActionJSON",
+                                ));
+                            }
+                        }
+                        if err.message.len() > 256 {
+                            let mut cut = 256;
+                            while cut > 0 && !err.message.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            err.message.truncate(cut);
+                        }
+                        return reject_json(err);
+                    }
+                };
+                // `validate_pre_auth_and_privilege` already parsed and classified any embedded `profile_json`.
+                let required = base_required;
                 let (auth_action, granted) = match required {
                     ucc_contracts::PrivilegeLevel::Read => {
                         (AuthAction::Read, ucc_contracts::PrivilegeLevel::Read)
@@ -4072,7 +4432,7 @@ macro_rules! impl_uccd_methods {
                     ucc_contracts::PrivilegeLevel::ManagePlugins => {
                         return reject_json(ucc_contracts::ActionError::non_retryable(
                             ucc_contracts::ActionErrorCode::UnsupportedInVersion,
-                            "ManagePlugins is unsupported in v1.2",
+                            "ManagePlugins actions are reserved and rejected in v1.1/v1.2",
                         ));
                     }
                 };
@@ -4172,6 +4532,7 @@ macro_rules! impl_uccd_methods {
                     match sender_is_alive_with_timeout(conn, sender_str, liveness_timeout).await {
                         SenderLiveness::Alive => {}
                         SenderLiveness::Disconnected => {
+                            self.backend.revoke_disconnected_client_fast(sender_str);
                             return reject_json(ucc_contracts::ActionError::non_retryable(
                                 ucc_contracts::ActionErrorCode::ValidationError,
                                 "D-Bus caller disconnected before SessionBound lease acquisition",
@@ -4206,7 +4567,7 @@ macro_rules! impl_uccd_methods {
                 let req_owned = request_json.to_owned();
                 let caller = sender_str.to_owned();
                 let worker_clock = deadline.map(|_| std::sync::Arc::clone(&self.lanes.clock));
-                let out = match self
+                let (executed, out) = match self
                     .offload_try_with_deadline(lane, Some((conn, Some(sender_str))), deadline, move |b| {
                         let remaining_budget = deadline.zip(worker_clock.as_ref()).map(|(dl, clk)| {
                             dl.saturating_duration_since(clk.now())
@@ -4217,35 +4578,99 @@ macro_rules! impl_uccd_methods {
                                 correlation_id: 0,
                                 outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
                             };
-                            return serde_json::to_string(&dto)
-                                .unwrap_or_else(|_| "{}".to_string());
+                            return (
+                                false,
+                                serde_json::to_string(&dto)
+                                    .unwrap_or_else(|_| "{}".to_string()),
+                            );
                         }
-                        b.execute_action_json_with_deadline(
-                            &req_owned,
-                            &caller,
-                            Some(caller_uid),
-                            granted,
-                            false,
-                            deadline,
-                            remaining_budget,
+                        (
+                            true,
+                            b.execute_action_json_with_deadline(
+                                &req_owned,
+                                &caller,
+                                Some(caller_uid),
+                                granted,
+                                false,
+                                deadline,
+                                remaining_budget,
+                            ),
                         )
                     })
                     .await
                 {
-                    Ok(out) => out,
-                    Err(msg) if msg.contains("busy") => {
-                        if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
-                            let dto = ucc_contracts::ExecuteActionResponseDto {
-                                contract_version: ucc_contracts::CONTRACT_VERSION,
-                                correlation_id: 0,
-                                outcome: ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                    Ok(res) => res,
+                    Err(msg) if msg.contains("disconnected before") => {
+                        self.backend.revoke_disconnected_client_fast(sender_str);
+                        return reject_json(ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::ValidationError,
+                            msg,
+                        ));
+                    }
+                    Err(msg) if msg.contains("busy") || msg.contains("timed out") => {
+                        let is_busy = msg.contains("busy");
+                        if acquires_session_bound {
+                            let alive_timeout = match deadline {
+                                Some(dl) => Duration::from_secs(4)
+                                    .min(dl.saturating_duration_since(self.lanes.clock.now())),
+                                None => Duration::from_secs(4),
                             };
-                            return serde_json::to_string(&dto)
-                                .unwrap_or_else(|_| "{}".to_string());
+                            if !alive_timeout.is_zero() {
+                                match sender_is_alive_with_timeout(conn, sender_str, alive_timeout)
+                                    .await
+                                {
+                                    SenderLiveness::Alive | SenderLiveness::TimedOut => {}
+                                    SenderLiveness::Disconnected => {
+                                        self.backend.revoke_disconnected_client_fast(sender_str);
+                                        return reject_json(
+                                            ucc_contracts::ActionError::non_retryable(
+                                                ucc_contracts::ActionErrorCode::ValidationError,
+                                                "D-Bus caller disconnected during SessionBound lease acquisition",
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
+                            if is_busy {
+                                let dto = ucc_contracts::ExecuteActionResponseDto {
+                                    contract_version: ucc_contracts::CONTRACT_VERSION,
+                                    correlation_id: 0,
+                                    outcome:
+                                        ucc_contracts::ActionOutcome::CancelledBeforeExecution,
+                                };
+                                return serde_json::to_string(&dto)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                            }
+                            if acquires_session_bound {
+                                return reject_json(ucc_contracts::ActionError::non_retryable(
+                                    ucc_contracts::ActionErrorCode::DeadlineExceeded,
+                                    format!(
+                                        "{msg}; reconcile lease state with GetActiveLeasesJSON"
+                                    ),
+                                ));
+                            }
+                            return reject_json(ucc_contracts::ActionError::retryable(
+                                ucc_contracts::ActionErrorCode::DeadlineExceeded,
+                                msg,
+                            ));
+                        }
+                        if is_busy {
+                            return reject_json(ucc_contracts::ActionError::retryable(
+                                ucc_contracts::ActionErrorCode::QueueFull,
+                                "ExecuteActionJSON offload lane busy".to_string(),
+                            ));
+                        }
+                        if acquires_session_bound {
+                            return reject_json(ucc_contracts::ActionError::non_retryable(
+                                ucc_contracts::ActionErrorCode::DeadlineExceeded,
+                                format!("{msg}; reconcile lease state with GetActiveLeasesJSON"),
+                            ));
                         }
                         return reject_json(ucc_contracts::ActionError::retryable(
-                            ucc_contracts::ActionErrorCode::QueueFull,
-                            "ExecuteActionJSON offload lane busy",
+                            ucc_contracts::ActionErrorCode::DeadlineExceeded,
+                            msg,
                         ));
                     }
                     Err(msg) => {
@@ -4255,18 +4680,40 @@ macro_rules! impl_uccd_methods {
                         ));
                     }
                 };
-                if acquires_session_bound
-                    && matches!(
-                        sender_is_alive_with_timeout(conn, sender_str, Duration::from_secs(4))
-                            .await,
-                        SenderLiveness::Disconnected
-                    )
-                {
-                    self.backend.revoke_disconnected_client_fast(sender_str);
-                    return reject_json(ucc_contracts::ActionError::non_retryable(
-                        ucc_contracts::ActionErrorCode::ValidationError,
-                        "D-Bus caller disconnected during SessionBound lease acquisition",
-                    ));
+                if executed && acquires_session_bound {
+                    let alive_timeout = match deadline {
+                        Some(dl) => Duration::from_secs(4)
+                            .min(dl.saturating_duration_since(self.lanes.clock.now())),
+                        None => Duration::from_secs(4),
+                    };
+                    if alive_timeout.is_zero() {
+                        return reject_json(ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::DeadlineExceeded,
+                            "Deadline elapsed after SessionBound action executed and before post-execution liveness check; reconcile lease state with GetActiveLeasesJSON",
+                        ));
+                    }
+                    match sender_is_alive_with_timeout(conn, sender_str, alive_timeout).await {
+                        SenderLiveness::Alive => {}
+                        SenderLiveness::Disconnected => {
+                            self.backend.revoke_disconnected_client_fast(sender_str);
+                            return reject_json(ucc_contracts::ActionError::non_retryable(
+                                ucc_contracts::ActionErrorCode::ValidationError,
+                                "D-Bus caller disconnected during SessionBound lease acquisition",
+                            ));
+                        }
+                        SenderLiveness::TimedOut => {
+                            if deadline.is_some_and(|dl| self.lanes.clock.now() >= dl) {
+                                return reject_json(ucc_contracts::ActionError::non_retryable(
+                                    ucc_contracts::ActionErrorCode::DeadlineExceeded,
+                                    "Deadline elapsed during post-execution SessionBound liveness check; reconcile lease state with GetActiveLeasesJSON",
+                                ));
+                            }
+                            return reject_json(ucc_contracts::ActionError::non_retryable(
+                                ucc_contracts::ActionErrorCode::QueueFull,
+                                "D-Bus caller liveness check timed out after SessionBound lease acquisition; reconcile lease state with GetActiveLeasesJSON",
+                            ));
+                        }
+                    }
                 }
                 out
             }

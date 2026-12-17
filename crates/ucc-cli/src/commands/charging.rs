@@ -383,6 +383,9 @@ pub async fn run_charging(
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()));
             if start_avail_empty && end_avail_nonempty {
+                write_stderr_line(&format!(
+                    "Warning: hardware does not support charge start threshold; start threshold ({start}) was not applied"
+                ));
                 return client
                     .run_write_rpc(client.proxy().set_charge_end_threshold(*end), json_mode)
                     .await;

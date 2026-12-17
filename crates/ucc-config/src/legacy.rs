@@ -125,32 +125,52 @@ impl SettingsManager {
         let mut settings = TccSettings::default();
 
         // stateMap
-        if let Some(state_map) = parsed.get("stateMap").and_then(|v| v.as_object()) {
-            for (k, v) in state_map {
-                if let Some(val_str) = v.as_str() {
+        match parsed.get("stateMap") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(state_map)) => {
+                for (k, v) in state_map {
+                    if k.trim().is_empty() || k.trim() != k {
+                        return None;
+                    }
+                    let val_str = v.as_str()?;
+                    if val_str.trim().is_empty() || val_str.trim() != val_str {
+                        return None;
+                    }
                     settings.state_map.insert(k.clone(), val_str.to_string());
                 }
             }
+            Some(_) => return None,
         }
 
         // profiles
-        if let Some(profiles) = parsed.get("profiles").and_then(|v| v.as_object()) {
-            for (k, v) in profiles {
-                validate_legacy_profile_pump_safety(k, v).ok()?;
-                settings.profiles.insert(k.clone(), v.to_string());
+        match parsed.get("profiles") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(profiles)) => {
+                for (k, v) in profiles {
+                    if k.trim().is_empty() || k.trim() != k {
+                        return None;
+                    }
+                    validate_legacy_profile_pump_safety(k, v).ok()?;
+                    settings.profiles.insert(k.clone(), v.to_string());
+                }
             }
+            Some(_) => return None,
         }
 
         // customKeyboardProfiles
-        if let Some(kbps) = parsed
-            .get("customKeyboardProfiles")
-            .and_then(|v| v.as_object())
-        {
-            for (k, v) in kbps {
-                settings
-                    .custom_keyboard_profiles
-                    .insert(k.clone(), v.to_string());
+        match parsed.get("customKeyboardProfiles") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(kbps)) => {
+                for (k, v) in kbps {
+                    if k.trim().is_empty() || k.trim() != k {
+                        return None;
+                    }
+                    settings
+                        .custom_keyboard_profiles
+                        .insert(k.clone(), v.to_string());
+                }
             }
+            Some(_) => return None,
         }
 
         // customFanProfiles
@@ -158,7 +178,7 @@ impl SettingsManager {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::Object(fps)) => {
                 for (k, v) in fps {
-                    if k.trim().is_empty() {
+                    if k.trim().is_empty() || k.trim() != k {
                         return None;
                     }
                     validate_legacy_custom_fan_entry_id(k, v).ok()?;
@@ -170,69 +190,96 @@ impl SettingsManager {
             }
             Some(serde_json::Value::Array(arr)) => {
                 for v in arr {
-                    let obj = v.as_object()?;
+                    let parsed_v;
+                    let effective = match v {
+                        serde_json::Value::String(s) => {
+                            parsed_v = serde_json::from_str::<serde_json::Value>(s).ok()?;
+                            &parsed_v
+                        }
+                        other => other,
+                    };
+                    let obj = effective.as_object()?;
                     let raw_id = obj.get("id").and_then(|id| id.as_str())?;
-                    let id = raw_id.trim();
-                    if id.is_empty() || settings.custom_fan_profiles.contains_key(id) {
+                    if raw_id.trim().is_empty()
+                        || raw_id.trim() != raw_id
+                        || settings.custom_fan_profiles.contains_key(raw_id)
+                    {
                         return None;
                     }
-                    validate_legacy_fan_profile_pump_safety(id, v, 0).ok()?;
-                    let serialized = if raw_id != id {
-                        let mut normalized = obj.clone();
-                        normalized
-                            .insert("id".to_string(), serde_json::Value::String(id.to_string()));
-                        serde_json::Value::Object(normalized).to_string()
-                    } else {
-                        v.to_string()
-                    };
+                    validate_legacy_fan_profile_pump_safety(raw_id, effective, 0).ok()?;
                     settings
                         .custom_fan_profiles
-                        .insert(id.to_string(), serialized);
+                        .insert(raw_id.to_string(), effective.to_string());
                 }
             }
             Some(_) => return None,
         }
 
         // booleans
-        if let Some(b) = parsed.get("fahrenheit").and_then(|v| v.as_bool()) {
-            settings.fahrenheit = b;
+        match parsed.get("fahrenheit") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Bool(b)) => settings.fahrenheit = *b,
+            Some(_) => return None,
         }
-        if let Some(b) = parsed.get("cpuSettingsEnabled").and_then(|v| v.as_bool()) {
-            settings.cpu_settings_enabled = b;
+        match parsed.get("cpuSettingsEnabled") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Bool(b)) => settings.cpu_settings_enabled = *b,
+            Some(_) => return None,
         }
-        if let Some(b) = parsed.get("fanControlEnabled").and_then(|v| v.as_bool()) {
-            settings.fan_control_enabled = b;
+        match parsed.get("fanControlEnabled") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Bool(b)) => settings.fan_control_enabled = *b,
+            Some(_) => return None,
         }
-        if let Some(b) = parsed
-            .get("keyboardBacklightControlSupported")
-            .and_then(|v| v.as_bool())
-        {
-            settings.keyboard_backlight_control_supported = b;
+        match parsed.get("keyboardBacklightControlSupported") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Bool(b)) => settings.keyboard_backlight_control_supported = *b,
+            Some(_) => return None,
         }
 
         // strings and objects
-        if let Some(s) = parsed.get("keyboardLayout").and_then(|v| v.as_str()) {
-            settings.keyboard_layout = s.to_string();
+        match parsed.get("keyboardLayout") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) => settings.keyboard_layout = s.to_string(),
+            Some(_) => return None,
         }
-        if let Some(v) = parsed.get("keyboardBacklightStates") {
-            settings.keyboard_backlight_states = v.to_string();
+        match parsed.get("keyboardBacklightStates") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v @ serde_json::Value::Array(_)) => {
+                settings.keyboard_backlight_states = v.to_string();
+            }
+            Some(_) => return None,
         }
-        if let Some(v) = parsed.get("powerDevices") {
-            settings.power_device_settings = v.to_string();
+        match parsed.get("powerDevices") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v @ serde_json::Value::Object(_)) => {
+                settings.power_device_settings = v.to_string();
+            }
+            Some(_) => return None,
         }
-        if let Some(v) = parsed.get("lightbar") {
-            settings.lightbar_settings = v.to_string();
+        match parsed.get("lightbar") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v @ serde_json::Value::Object(_)) => {
+                settings.lightbar_settings = v.to_string();
+            }
+            Some(_) => return None,
         }
 
         // optional string fields
-        if let Some(s) = parsed.get("shutdownTime").and_then(|v| v.as_str()) {
-            settings.shutdown_time = Some(s.to_string());
+        match parsed.get("shutdownTime") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) => settings.shutdown_time = Some(s.to_string()),
+            Some(_) => return None,
         }
-        if let Some(s) = parsed.get("chargingProfile").and_then(|v| v.as_str()) {
-            settings.charging_profile = Some(s.to_string());
+        match parsed.get("chargingProfile") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) => settings.charging_profile = Some(s.to_string()),
+            Some(_) => return None,
         }
-        if let Some(s) = parsed.get("chargingPriority").and_then(|v| v.as_str()) {
-            settings.charging_priority = Some(s.to_string());
+        match parsed.get("chargingPriority") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) => settings.charging_priority = Some(s.to_string()),
+            Some(_) => return None,
         }
         match parsed.get("chargeType") {
             None | Some(serde_json::Value::Null) => {}
@@ -261,25 +308,49 @@ impl SettingsManager {
             return None;
         }
 
-        // Parse ycbcr420Workaround array matching C++ structure
-        if let Some(ycbcr) = parsed.get("ycbcr420Workaround").and_then(|v| v.as_array()) {
+        // Parse ycbcr420Workaround array supporting all YCbCrWorkaroundEntry variants.
+        if let Some(ycbcr_val) = parsed.get("ycbcr420Workaround").filter(|v| !v.is_null()) {
+            let ycbcr = ycbcr_val.as_array()?;
             let mut cards = Vec::new();
             for (i, card_val) in ycbcr.iter().enumerate() {
                 let Ok(card_idx) = i32::try_from(i) else {
                     break;
                 };
-                let mut card = YCbCr420Card {
-                    card: card_idx,
-                    ports: Vec::new(),
-                };
-                if let Some(obj) = card_val.as_object() {
-                    for (port, enabled) in obj {
-                        card.ports.push(YCbCr420Port {
-                            port: port.clone(),
-                            enabled: enabled.as_bool().unwrap_or(false),
-                        });
+                let entry: crate::settings::YCbCrWorkaroundEntry =
+                    serde_json::from_value(card_val.clone()).ok()?;
+                let card = match entry {
+                    crate::settings::YCbCrWorkaroundEntry::Map(map) => YCbCr420Card {
+                        card: card_idx,
+                        ports: map
+                            .into_iter()
+                            .map(|(port, enabled)| YCbCr420Port { port, enabled })
+                            .collect(),
+                    },
+                    crate::settings::YCbCrWorkaroundEntry::Port { port, enabled } => YCbCr420Card {
+                        card: card_idx,
+                        ports: vec![YCbCr420Port { port, enabled }],
+                    },
+                    crate::settings::YCbCrWorkaroundEntry::Card { card, ports } => {
+                        let mut parsed_ports = Vec::with_capacity(ports.len());
+                        for p in ports {
+                            let port_obj = p.as_object()?;
+                            let port = port_obj.get("port")?.as_str()?.to_string();
+                            let enabled = port_obj.get("enabled")?.as_bool()?;
+                            parsed_ports.push(YCbCr420Port { port, enabled });
+                        }
+                        YCbCr420Card {
+                            card,
+                            ports: parsed_ports,
+                        }
                     }
-                }
+                    crate::settings::YCbCrWorkaroundEntry::String(port) => YCbCr420Card {
+                        card: card_idx,
+                        ports: vec![YCbCr420Port {
+                            port,
+                            enabled: true,
+                        }],
+                    },
+                };
                 cards.push(card);
             }
             settings.ycbcr420_workaround = cards;
@@ -303,6 +374,11 @@ impl SettingsManager {
         } else {
             serde_json::from_str(&settings.lightbar_settings)?
         };
+        if !lightbar.is_object() {
+            return Err(ConfigError::Validation(
+                "lightbar must be a JSON object".to_string(),
+            ));
+        }
         map.insert("lightbar".to_string(), lightbar);
 
         let power_devices: serde_json::Value = if settings.power_device_settings.trim().is_empty() {
@@ -310,6 +386,11 @@ impl SettingsManager {
         } else {
             serde_json::from_str(&settings.power_device_settings)?
         };
+        if !power_devices.is_object() {
+            return Err(ConfigError::Validation(
+                "powerDevices must be a JSON object".to_string(),
+            ));
+        }
         map.insert("powerDevices".to_string(), power_devices);
 
         let kb_states: serde_json::Value = if settings.keyboard_backlight_states.trim().is_empty() {
@@ -317,6 +398,11 @@ impl SettingsManager {
         } else {
             serde_json::from_str(&settings.keyboard_backlight_states)?
         };
+        if !kb_states.is_array() {
+            return Err(ConfigError::Validation(
+                "keyboardBacklightStates must be a JSON array".to_string(),
+            ));
+        }
         map.insert("keyboardBacklightStates".to_string(), kb_states);
 
         map.insert(
@@ -326,6 +412,16 @@ impl SettingsManager {
 
         let mut state_map_json = serde_json::Map::new();
         for (k, v) in &settings.state_map {
+            if k.trim().is_empty() || k.trim() != k {
+                return Err(ConfigError::Validation(
+                    "stateMap key must not be empty or whitespace-padded".to_string(),
+                ));
+            }
+            if v.trim().is_empty() || v.trim() != v {
+                return Err(ConfigError::Validation(
+                    "stateMap value must not be empty or whitespace-padded".to_string(),
+                ));
+            }
             state_map_json.insert(k.clone(), serde_json::json!(v));
         }
         map.insert(
@@ -335,6 +431,11 @@ impl SettingsManager {
 
         let mut profiles_json = serde_json::Map::new();
         for (k, v) in &settings.profiles {
+            if k.trim().is_empty() || k.trim() != k {
+                return Err(ConfigError::Validation(
+                    "profiles key must not be empty or whitespace-padded".to_string(),
+                ));
+            }
             let val: serde_json::Value = serde_json::from_str(v)?;
             validate_legacy_profile_pump_safety(k, &val)?;
             profiles_json.insert(k.clone(), val);
@@ -346,6 +447,11 @@ impl SettingsManager {
 
         let mut kbp_json = serde_json::Map::new();
         for (k, v) in &settings.custom_keyboard_profiles {
+            if k.trim().is_empty() || k.trim() != k {
+                return Err(ConfigError::Validation(
+                    "customKeyboardProfiles key must not be empty or whitespace-padded".to_string(),
+                ));
+            }
             let val: serde_json::Value = serde_json::from_str(v)?;
             kbp_json.insert(k.clone(), val);
         }
@@ -356,9 +462,9 @@ impl SettingsManager {
 
         let mut fanp_json = serde_json::Map::new();
         for (k, v) in &settings.custom_fan_profiles {
-            if k.trim().is_empty() {
+            if k.trim().is_empty() || k.trim() != k {
                 return Err(ConfigError::Validation(
-                    "customFanProfiles key must not be empty".to_string(),
+                    "customFanProfiles key must not be empty or whitespace-padded".to_string(),
                 ));
             }
             let val: serde_json::Value = serde_json::from_str(v)?;
@@ -388,14 +494,33 @@ impl SettingsManager {
             serde_json::json!(settings.keyboard_backlight_control_supported),
         );
 
-        // Serialize ycbcr420Workaround array matching C++ format
+        // Serialize ycbcr420Workaround array matching C++ format, preserving explicit card index
+        // and empty ports lists using the structured Card variant.
         let mut ycbcr_arr = Vec::new();
-        for card in &settings.ycbcr420_workaround {
-            let mut card_obj = serde_json::Map::new();
-            for port in &card.ports {
-                card_obj.insert(port.port.clone(), serde_json::Value::Bool(port.enabled));
+        for (idx, card) in settings.ycbcr420_workaround.iter().enumerate() {
+            let mut seen_ports = std::collections::HashSet::with_capacity(card.ports.len());
+            let has_dup_ports = card
+                .ports
+                .iter()
+                .any(|p| !seen_ports.insert(p.port.as_str()));
+            if i32::try_from(idx).ok() != Some(card.card) || card.ports.is_empty() || has_dup_ports
+            {
+                let ports = card
+                    .ports
+                    .iter()
+                    .map(|p| serde_json::json!({"port": p.port, "enabled": p.enabled}))
+                    .collect::<Vec<_>>();
+                ycbcr_arr.push(serde_json::json!({
+                    "card": card.card,
+                    "ports": ports,
+                }));
+            } else {
+                let mut card_obj = serde_json::Map::new();
+                for port in &card.ports {
+                    card_obj.insert(port.port.clone(), serde_json::Value::Bool(port.enabled));
+                }
+                ycbcr_arr.push(serde_json::Value::Object(card_obj));
             }
-            ycbcr_arr.push(serde_json::Value::Object(card_obj));
         }
         map.insert(
             "ycbcr420Workaround".to_string(),
@@ -498,9 +623,6 @@ impl SettingsManager {
             }
             return Err(ConfigError::Io(io_err));
         }
-        if let Some(msg) = backup_perm_err {
-            return Err(ConfigError::PermissionDenied(msg));
-        }
 
         Err(ConfigError::ParseError)
     }
@@ -575,7 +697,7 @@ fn validate_legacy_charging_thresholds(
     Ok(())
 }
 
-const MAX_LEGACY_PUMP_VALIDATION_DEPTH: usize = 32;
+pub(crate) const MAX_LEGACY_PUMP_VALIDATION_DEPTH: usize = 32;
 const MAX_SAFE_LEGACY_PUMP_TABLE_SPEED: i64 = 3;
 
 fn parse_optional_i32_field(obj: &serde_json::Value, key: &str) -> Result<Option<i32>, ()> {
@@ -797,18 +919,19 @@ fn validate_legacy_profile_pump_safety(
             "Invalid profiles.{profile_id}: expected JSON object or JSON string encoding a JSON object"
         )));
     };
-    let Some(fan) = obj.get("fan") else {
-        return Ok(());
-    };
-    if fan.is_null() {
-        return Ok(());
+    if let Some(fan) = obj.get("fan") {
+        if !fan.is_null() && !fan.is_object() {
+            return Err(ConfigError::Validation(format!(
+                "Invalid profiles.{profile_id}.fan: expected JSON object or null"
+            )));
+        }
     }
-    if !fan.is_object() {
-        return Err(ConfigError::Validation(format!(
-            "Invalid profiles.{profile_id}.fan: expected JSON object or null"
-        )));
-    }
-    validate_legacy_fan_profile_pump_safety(&format!("profiles.{profile_id}.fan"), fan, 0)
+    validate_legacy_fan_profile_pump_safety_inner(
+        &format!("profiles.{profile_id}"),
+        effective,
+        0,
+        true,
+    )
 }
 
 fn validate_legacy_custom_fan_entry_id(
@@ -845,6 +968,15 @@ fn validate_legacy_fan_profile_pump_safety(
     val: &serde_json::Value,
     depth: usize,
 ) -> Result<(), ConfigError> {
+    validate_legacy_fan_profile_pump_safety_inner(context, val, depth, false)
+}
+
+fn validate_legacy_fan_profile_pump_safety_inner(
+    context: &str,
+    val: &serde_json::Value,
+    depth: usize,
+    root_is_ucc_profile: bool,
+) -> Result<(), ConfigError> {
     if depth > MAX_LEGACY_PUMP_VALIDATION_DEPTH {
         return Err(ConfigError::Validation(format!(
             "Fan profile JSON nesting exceeds {MAX_LEGACY_PUMP_VALIDATION_DEPTH} in {context}"
@@ -872,6 +1004,14 @@ fn validate_legacy_fan_profile_pump_safety(
                 "waterCoolerFan",
             ] {
                 if let Some(tbl) = obj.get(key) {
+                    if root_is_ucc_profile && depth == 0 && key == "cpu" && tbl.is_object() {
+                        validate_legacy_fan_profile_pump_safety(
+                            &format!("{context}.cpu"),
+                            tbl,
+                            depth + 1,
+                        )?;
+                        continue;
+                    }
                     validate_legacy_fan_table(&format!("{context}.{key}"), tbl)?;
                 }
             }
@@ -887,6 +1027,9 @@ fn validate_legacy_fan_profile_pump_safety(
                 )?;
             }
             for (k, v) in obj {
+                if k == "json" && v.is_string() {
+                    continue;
+                }
                 if !matches!(
                     k.as_str(),
                     "tablePump"
@@ -899,9 +1042,25 @@ fn validate_legacy_fan_profile_pump_safety(
                         | "gpu"
                         | "tableWaterCoolerFan"
                         | "waterCoolerFan"
-                ) && (v.is_object() || v.is_array())
-                {
-                    validate_legacy_fan_profile_pump_safety(context, v, depth + 1)?;
+                ) {
+                    if v.is_object() || v.is_array() {
+                        validate_legacy_fan_profile_pump_safety(
+                            &format!("{context}.{k}"),
+                            v,
+                            depth + 1,
+                        )?;
+                    } else if let Some(s) = v.as_str() {
+                        let trimmed = s.trim_start();
+                        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                                validate_legacy_fan_profile_pump_safety(
+                                    &format!("{context}.{k}"),
+                                    &parsed,
+                                    depth + 1,
+                                )?;
+                            }
+                        }
+                    }
                 }
             }
             Ok(())
@@ -926,6 +1085,13 @@ fn validate_legacy_fan_profile_pump_safety(
             for item in arr {
                 if item.is_object() || item.is_array() {
                     validate_legacy_fan_profile_pump_safety(context, item, depth + 1)?;
+                } else if let Some(s) = item.as_str() {
+                    let trimmed = s.trim_start();
+                    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                            validate_legacy_fan_profile_pump_safety(context, &parsed, depth + 1)?;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1091,5 +1257,116 @@ mod tests {
             mgr.parse_settings_json(dup_arr).is_none(),
             "W22-09: duplicate customFanProfiles array ids must be rejected"
         );
+    }
+
+    #[test]
+    fn wave27_fixer_a_legacy_strict_types_and_cpu_recursion() {
+        let mgr = SettingsManager::new("/tmp/nonexistent-ucc-legacy-w27");
+        assert!(mgr.parse_settings_json(r#"{"profiles": []}"#).is_none());
+        assert!(mgr.parse_settings_json(r#"{"profiles": "bad"}"#).is_none());
+        assert!(mgr
+            .parse_settings_json(r#"{"customKeyboardProfiles": []}"#)
+            .is_none());
+        assert!(mgr
+            .parse_settings_json(r#"{"customKeyboardProfiles": 42}"#)
+            .is_none());
+
+        // Root UCC profile with nested object `cpu` containing unsafe pump voltage must be rejected.
+        let unsafe_cpu_nested = serde_json::json!({
+            "id": "p_nested",
+            "name": "Nested",
+            "cpu": {
+                "manualPumpVoltage": 5
+            }
+        });
+        let err = validate_legacy_profile_pump_safety("p_nested", &unsafe_cpu_nested)
+            .expect_err("unsafe nested cpu.manualPumpVoltage must be rejected");
+        assert!(
+            err.to_string()
+                .contains("profiles.p_nested.cpu.manualPumpVoltage"),
+            "expected profiles.p_nested.cpu.manualPumpVoltage in error context, got: {err}"
+        );
+
+        // Valid UCC profile with object-typed `cpu` field must be accepted.
+        let valid_cpu_nested = serde_json::json!({
+            "id": "p_valid",
+            "name": "Valid",
+            "cpu": {
+                "noTurbo": false,
+                "governor": "powersave"
+            }
+        });
+        validate_legacy_profile_pump_safety("p_valid", &valid_cpu_nested)
+            .expect("valid object-typed cpu field on UccProfile must be accepted");
+    }
+
+    #[test]
+    fn parse_settings_json_rejects_wrong_bool_and_string_types() {
+        let mgr = SettingsManager::new("/tmp/nonexistent-ucc-legacy-w33");
+        for field in [
+            "fahrenheit",
+            "cpuSettingsEnabled",
+            "fanControlEnabled",
+            "keyboardBacklightControlSupported",
+        ] {
+            let bad = format!(r#"{{"{field}": "yes"}}"#);
+            assert!(
+                mgr.parse_settings_json(&bad).is_none(),
+                "expected wrong type for {field} to return None"
+            );
+            let null_ok = format!(r#"{{"{field}": null}}"#);
+            assert!(
+                mgr.parse_settings_json(&null_ok).is_some(),
+                "expected null for {field} to be accepted"
+            );
+        }
+        for field in [
+            "keyboardLayout",
+            "shutdownTime",
+            "chargingProfile",
+            "chargingPriority",
+        ] {
+            let bad = format!(r#"{{"{field}": 123}}"#);
+            assert!(
+                mgr.parse_settings_json(&bad).is_none(),
+                "expected wrong type for {field} to return None"
+            );
+            let null_ok = format!(r#"{{"{field}": null}}"#);
+            assert!(
+                mgr.parse_settings_json(&null_ok).is_some(),
+                "expected null for {field} to be accepted"
+            );
+        }
+        assert!(mgr
+            .parse_settings_json(r#"{"keyboardBacklightStates": null}"#)
+            .is_some());
+        assert!(mgr
+            .parse_settings_json(r#"{"keyboardBacklightStates": []}"#)
+            .is_some());
+        for bad in [
+            r#"{"keyboardBacklightStates": {}}"#,
+            r#"{"keyboardBacklightStates": "bad"}"#,
+            r#"{"keyboardBacklightStates": 42}"#,
+        ] {
+            assert!(
+                mgr.parse_settings_json(bad).is_none(),
+                "expected wrong type to return None: {bad}"
+            );
+        }
+        for field in ["powerDevices", "lightbar"] {
+            assert!(mgr
+                .parse_settings_json(&format!(r#"{{"{field}": null}}"#))
+                .is_some());
+            assert!(mgr
+                .parse_settings_json(&format!(r#"{{"{field}": {{}}}}"#))
+                .is_some());
+            for bad_val in ["[]", r#""bad""#, "42"] {
+                let bad = format!(r#"{{"{field}": {bad_val}}}"#);
+                assert!(
+                    mgr.parse_settings_json(&bad).is_none(),
+                    "expected wrong type for {field} to return None: {bad}"
+                );
+            }
+        }
     }
 }

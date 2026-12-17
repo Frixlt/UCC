@@ -244,6 +244,39 @@ pub async fn run_keyboard(
             let zones = parse_clamped_keyboard_zones(&cap_val);
             let br = resolve_keyboard_brightness(&cap_val, *brightness)
                 .map_err(|msg| err_json(&msg, json_mode, 1))?;
+            let mut all_zero_rgb = true;
+            let mut saw_any_rgb_cap = false;
+            for key in ["maxRed", "maxGreen", "maxBlue"] {
+                if let Some(raw_max) = cap_val.get(key).and_then(|v| v.as_i64()) {
+                    saw_any_rgb_cap = true;
+                    if raw_max.max(0) > 0 {
+                        all_zero_rgb = false;
+                    }
+                }
+            }
+            if saw_any_rgb_cap && all_zero_rgb {
+                return Err(err_json(
+                    "RGB color is not supported on monochrome keyboard hardware",
+                    json_mode,
+                    1,
+                ));
+            }
+            for (name, val, key) in [
+                ("red", *r, "maxRed"),
+                ("green", *g, "maxGreen"),
+                ("blue", *b, "maxBlue"),
+            ] {
+                if let Some(raw_max) = cap_val.get(key).and_then(|v| v.as_i64()) {
+                    let max_val = raw_max.max(0);
+                    if i64::from(val) > max_val {
+                        return Err(err_json(
+                            &format!("{name} value {val} exceeds capability {key} ({max_val})"),
+                            json_mode,
+                            1,
+                        ));
+                    }
+                }
+            }
 
             let zone = json!({
                 "mode": 0,

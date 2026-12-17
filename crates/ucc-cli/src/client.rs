@@ -633,7 +633,11 @@ impl CliClient {
             Ok(Ok(Err(err))) => {
                 let code = match &err {
                     ucc_dbus::NamedPipeError::InvalidAcl(_) => 1,
-                    ucc_dbus::NamedPipeError::Io(msg) if msg.contains("(Win32 error 5)") => 1,
+                    ucc_dbus::NamedPipeError::Io(msg)
+                        if crate::win_ipc::is_access_denied_io_msg(msg) =>
+                    {
+                        1
+                    }
                     _ => 2,
                 };
                 return Err(crate::format::err_json(

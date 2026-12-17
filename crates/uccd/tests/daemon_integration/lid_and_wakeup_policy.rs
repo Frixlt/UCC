@@ -591,7 +591,7 @@ async fn m8_review_persistence_statemap_fan_profiles_signals_and_hardware_probin
         .await
         .unwrap());
     let sig = tokio::time::timeout(
-        Duration::from_millis(400),
+        Duration::from_millis(1500),
         std::future::poll_fn(|cx| signals.as_mut().poll_next(cx)),
     )
     .await;

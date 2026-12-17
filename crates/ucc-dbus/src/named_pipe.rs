@@ -8,7 +8,7 @@
 //! - Portable [`NamedPipeTransport`], [`NamedPipeConnection`], [`MockNamedPipeTransport`], and
 //!   [`NamedPipeServer`] serving framed JSON-RPC requests via [`dispatch_json_rpc_with_identity_and_clock`]
 //!   with [`MAX_IPC_FRAME_BYTES`] enforcement and clean `AtomicBool` shutdown.
-//! - Real `#[cfg(windows)]` [`Win32NamedPipeTransport`] and [`Win32NamedPipeClient`] bound directly
+//! - Real `#[cfg(windows)]` `Win32NamedPipeTransport` and `Win32NamedPipeClient` bound directly
 //!   to `kernel32` and `advapi32` with zero additional Cargo dependencies.
 
 use crate::backend::UccdBackend;
@@ -1702,9 +1702,11 @@ mod win32 {
     const ERROR_PIPE_BUSY: u32 = 231;
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_TIMEOUT: u32 = 258;
+    const WAIT_FAILED: u32 = 0xFFFF_FFFF;
     const INFINITE_WAIT_MS: u32 = 0xFFFF_FFFF;
     const SERVER_IO_TIMEOUT_MS: u32 = 30_000;
 
+    #[allow(dead_code)]
     #[repr(C)]
     struct Overlapped {
         internal: usize,
@@ -1785,18 +1787,29 @@ mod win32 {
             };
         }
         // Cancel pending I/O and ALWAYS wait for GetOverlappedResult(..., 1) before returning.
+        let mut transferred: u32 = 0;
         // SAFETY: `handle` is an open overlapped pipe handle and `ov` points to a live `Overlapped` struct; blocking `GetOverlappedResult(..., 1)` drains pending I/O before returning.
-        unsafe {
+        let ok = unsafe {
             CancelIoEx(handle, ov);
-            let mut transferred: u32 = 0;
-            let _ = GetOverlappedResult(handle, ov, &mut transferred, 1);
+            GetOverlappedResult(handle, ov, &mut transferred, 1)
+        };
+        if ok != 0 {
+            return OverlappedWait::Completed(transferred);
         }
+        // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
+        let ov_err = unsafe { GetLastError() };
         if count == 2 && wait_res == WAIT_OBJECT_0 + 1 {
             OverlappedWait::Shutdown
         } else if wait_res == WAIT_TIMEOUT {
             OverlappedWait::TimedOut
-        } else {
+        } else if ov_err == ERROR_MORE_DATA {
+            OverlappedWait::MoreData(transferred)
+        } else if matches!(ov_err, ERROR_BROKEN_PIPE | ERROR_NO_DATA) {
+            OverlappedWait::Disconnected
+        } else if wait_res == WAIT_FAILED {
             OverlappedWait::Error(wait_err)
+        } else {
+            OverlappedWait::Error(ov_err)
         }
     }
 
@@ -1873,13 +1886,19 @@ mod win32 {
             }
             // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let ov_err = unsafe { GetLastError() };
-            if ov_err == ERROR_OPERATION_ABORTED {
-                if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
-                    return OverlappedWait::Shutdown;
-                }
+            if ov_err == ERROR_OPERATION_ABORTED
+                && shutdown.is_some_and(|s| s.load(Ordering::SeqCst))
+            {
+                return OverlappedWait::Shutdown;
+            }
+            if matches!(ov_err, ERROR_BROKEN_PIPE | ERROR_NO_DATA) {
                 return OverlappedWait::Disconnected;
             }
-            return OverlappedWait::Error(wait_err);
+            return if wait_res == WAIT_FAILED {
+                OverlappedWait::Error(wait_err)
+            } else {
+                OverlappedWait::Error(ov_err)
+            };
         }
     }
 
@@ -2401,6 +2420,11 @@ mod win32 {
         )))
     }
 
+    /// Formats the transport principal key for a connected named-pipe client.
+    ///
+    /// When `query_token_user_sid` returns `None`, this emits `"{role}:pid:..."` or
+    /// `"{role}:conn:..."` without a `:sid:` segment, which intentionally fails closed in
+    /// `CallerPrincipal::is_privileged_admin()`.
     fn pipe_client_principal(
         handle: *mut c_void,
         role: &str,
@@ -2538,13 +2562,26 @@ mod win32 {
         } else {
             None
         };
-        let deadline =
-            overlapped.then(|| clock.now() + Duration::from_millis(u64::from(timeout_ms)));
+        let deadline = if overlapped {
+            Some(
+                clock
+                    .now()
+                    .checked_add(Duration::from_millis(u64::from(timeout_ms)))
+                    .ok_or(NamedPipeError::Disconnected)?,
+            )
+        } else {
+            None
+        };
         let max_wire_bytes = max_bytes.saturating_add(2);
         let mut message = Vec::new();
         let mut chunk = [0u8; 4096];
 
         loop {
+            if let Some(dl) = deadline {
+                if clock.now() >= dl {
+                    return Err(NamedPipeError::Disconnected);
+                }
+            }
             let mut bytes_read: u32 = 0;
             let mut more_data = false;
             let ev_raw = io_event
@@ -2657,6 +2694,11 @@ mod win32 {
                 }
             }
 
+            if more_data && bytes_read == 0 {
+                return Err(NamedPipeError::Io(
+                    "ReadFile returned ERROR_MORE_DATA with zero bytes read".to_string(),
+                ));
+            }
             if bytes_read > 0 {
                 message.extend_from_slice(&chunk[..bytes_read as usize]);
                 if message.len() > max_wire_bytes {
@@ -2691,8 +2733,16 @@ mod win32 {
         } else {
             None
         };
-        let deadline =
-            overlapped.then(|| clock.now() + Duration::from_millis(u64::from(timeout_ms)));
+        let deadline = if overlapped {
+            Some(
+                clock
+                    .now()
+                    .checked_add(Duration::from_millis(u64::from(timeout_ms)))
+                    .ok_or(NamedPipeError::Disconnected)?,
+            )
+        } else {
+            None
+        };
         while offset < bytes.len() {
             if let Some(dl) = deadline {
                 if clock.now() >= dl {
@@ -3162,7 +3212,16 @@ mod win32 {
                 }
                 return Ok(None);
             }
-            let next = self.create_pipe_instance(false)?;
+            let next = match self.create_pipe_instance(false) {
+                Ok(next) => next,
+                Err(err) => {
+                    // SAFETY: `handle` is a valid, open server named-pipe handle.
+                    unsafe {
+                        DisconnectNamedPipe(handle.as_raw());
+                    }
+                    return Err(err);
+                }
+            };
             if !self.store_next_handle(next, shutdown, true) {
                 // SAFETY: `handle` is a valid, open server named-pipe handle.
                 unsafe {
@@ -3313,7 +3372,13 @@ mod win32 {
                 .as_raw();
             let clock = crate::clock::RealDbusClock;
             let timeout_ms = timeout_ms.clamp(1, INFINITE_WAIT_MS - 1);
-            let deadline = clock.now() + Duration::from_millis(u64::from(timeout_ms));
+            let deadline = clock
+                .now()
+                .checked_add(Duration::from_millis(u64::from(timeout_ms)))
+                .ok_or_else(|| {
+                    self.handle = None;
+                    NamedPipeError::Disconnected
+                })?;
             let wire =
                 encode_frame(req).map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
             if let Err(err) = write_all_and_flush(raw_handle, &wire, true, None, timeout_ms, &clock)

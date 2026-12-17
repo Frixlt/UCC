@@ -987,10 +987,11 @@ fn ipc_validate_fan_profile_pump_table_and_required_access_level_edges() {
     let deep_err = ucc_dbus::ipc::validate_fan_profile_pump_table(&deep).unwrap_err();
     assert!(deep_err.contains("depth"), "got: {deep_err}");
 
-    // Malformed JSON hits line 390.
+    // Malformed JSON is rejected by check_json_depth before serde_json parsing.
     let bad_err = ucc_dbus::ipc::validate_fan_profile_pump_table("{not-valid").unwrap_err();
     assert!(
-        bad_err.contains("invalid fan profile JSON"),
+        bad_err.contains("invalid fan profile JSON")
+            || bad_err.contains("Unterminated string or bracket in JSON"),
         "got: {bad_err}"
     );
 
@@ -1126,56 +1127,52 @@ fn ipc_single_pass_fan_profiles_and_execute_action_json_edges() {
     );
     assert!(r_set_ok.ok);
 
-    // ExecuteActionJSON: missing param for IU vs BA
-    let missing_iu = dispatch_json_rpc_with_identity(
-        &backend,
-        &IpcRequest {
-            id: 10,
-            method: "ExecuteActionJSON".to_string(),
-            params: json!({}),
-        },
-        &iu,
-    );
-    assert!(!missing_iu.ok);
-    assert!(missing_iu.error.unwrap().contains("authorization denied"));
+    // ExecuteActionJSON: missing param returns structured DTO rejection for IU and BA
+    for (id, caller) in [(10, &iu), (11, &ba)] {
+        let missing = dispatch_json_rpc_with_identity(
+            &backend,
+            &IpcRequest {
+                id,
+                method: "ExecuteActionJSON".to_string(),
+                params: json!({}),
+            },
+            caller,
+        );
+        assert!(missing.ok);
+        let dto: ExecuteActionResponseDto =
+            serde_json::from_str(missing.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+        match dto.outcome {
+            ActionOutcome::Rejected(err) => {
+                assert_eq!(err.code, ActionErrorCode::ValidationError);
+                assert!(err.message.contains("missing string param"));
+            }
+            other => panic!("expected Rejected outcome, got {other:?}"),
+        }
+    }
 
-    let missing_ba = dispatch_json_rpc_with_identity(
-        &backend,
-        &IpcRequest {
-            id: 11,
-            method: "ExecuteActionJSON".to_string(),
-            params: json!({}),
-        },
-        &ba,
-    );
-    assert!(!missing_ba.ok);
-    assert!(missing_ba.error.unwrap().contains("missing string param"));
-
-    // ExecuteActionJSON: oversized payload for IU vs BA
+    // ExecuteActionJSON: oversized payload returns structured DTO rejection for IU and BA
     let huge = "a".repeat(MAX_IPC_FRAME_BYTES + 32);
-    let huge_iu = dispatch_json_rpc_with_identity(
-        &backend,
-        &IpcRequest {
-            id: 12,
-            method: "ExecuteActionJSON".to_string(),
-            params: json!({ "requestJson": huge }),
-        },
-        &iu,
-    );
-    assert!(!huge_iu.ok);
-    assert!(huge_iu.error.unwrap().contains("authorization denied"));
-
-    let huge_ba = dispatch_json_rpc_with_identity(
-        &backend,
-        &IpcRequest {
-            id: 13,
-            method: "ExecuteActionJSON".to_string(),
-            params: json!({ "requestJson": huge }),
-        },
-        &ba,
-    );
-    assert!(!huge_ba.ok);
-    assert!(huge_ba.error.unwrap().contains("exceeds max size"));
+    for (id, caller) in [(12, &iu), (13, &ba)] {
+        let oversized = dispatch_json_rpc_with_identity(
+            &backend,
+            &IpcRequest {
+                id,
+                method: "ExecuteActionJSON".to_string(),
+                params: json!({ "requestJson": huge }),
+            },
+            caller,
+        );
+        assert!(oversized.ok);
+        let dto: ExecuteActionResponseDto =
+            serde_json::from_str(oversized.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+        match dto.outcome {
+            ActionOutcome::Rejected(err) => {
+                assert_eq!(err.code, ActionErrorCode::ValidationError);
+                assert!(err.message.contains("exceeds payload limit"));
+            }
+            other => panic!("expected Rejected outcome, got {other:?}"),
+        }
+    }
 
     // ExecuteActionJSON: ManagePluginReserved -> UnsupportedInVersion DTO for both IU and BA
     let plugin_json = make_action_request_json(
@@ -1214,8 +1211,16 @@ fn ipc_single_pass_fan_profiles_and_execute_action_json_edges() {
         },
         &iu,
     );
-    assert!(!mal_iu.ok);
-    assert!(mal_iu.error.unwrap().contains("authorization denied"));
+    assert!(mal_iu.ok);
+    let dto_mal_iu: ExecuteActionResponseDto =
+        serde_json::from_str(mal_iu.result.unwrap().as_str().unwrap()).unwrap();
+    match dto_mal_iu.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::ValidationError);
+            assert!(err.message.len() <= 256);
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    }
 
     let mal_ba = dispatch_json_rpc_with_identity(
         &backend,
@@ -1250,8 +1255,16 @@ fn ipc_single_pass_fan_profiles_and_execute_action_json_edges() {
         },
         &iu,
     );
-    assert!(!esc_iu.ok);
-    assert!(esc_iu.error.unwrap().contains("authorization denied"));
+    assert!(esc_iu.ok);
+    let dto_esc_iu: ExecuteActionResponseDto =
+        serde_json::from_str(esc_iu.result.unwrap().as_str().unwrap()).unwrap();
+    match dto_esc_iu.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::AuthDenied);
+            assert!(err.message.contains("authorization denied"));
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    }
 
     let benign_profile_action = make_action_request_json(
         CoreCommand::SaveCustomProfile {
@@ -2445,7 +2458,7 @@ mod dbus_and_auth_tests {
         entered_fut.as_mut().enable();
         let h_reg = tokio::spawn(async move {
             let _ = eph1_proxy
-                .register_power_request("app1", "gaming", "performance")
+                .register_power_request("app1", "gaming", "ac")
                 .await;
         });
         tokio::time::timeout(Duration::from_secs(2), entered_fut)
@@ -2776,6 +2789,11 @@ mod dbus_and_auth_tests {
             let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
             match dto.outcome {
                 ActionOutcome::CancelledBeforeExecution => cancelled_count += 1,
+                ActionOutcome::Rejected(ref err)
+                    if err.code == ActionErrorCode::DeadlineExceeded && !err.retryable =>
+                {
+                    cancelled_count += 1;
+                }
                 ActionOutcome::Applied { .. } => applied_count += 1,
                 other => panic!("unexpected outcome at expire_after={expire_after}: {other:?}"),
             }

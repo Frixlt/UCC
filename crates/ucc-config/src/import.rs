@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(unix))]
 use std::fs;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(all(not(unix), not(windows)))]
+use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -134,7 +136,7 @@ pub fn validate_tcc_fan_points(points: &[Value]) -> Result<Vec<TccFanPoint>, Con
             speed_val,
             "Invalid TCC fan temperature/speed or point order",
         )?;
-        if !(previous < temp && temp <= 120) || !(0..=100).contains(&speed) || speed < prev_speed {
+        if temp <= previous || temp > 120 || !(0..=100).contains(&speed) || speed < prev_speed {
             return Err(ConfigError::Validation(
                 "Invalid TCC fan temperature/speed or point order".to_string(),
             ));
@@ -156,7 +158,8 @@ pub fn validate_fan_points_slice(points: &[TccFanPoint]) -> Result<(), ConfigErr
     let mut previous = -1_i64;
     let mut prev_speed = 0_i64;
     for point in points {
-        if !(previous < point.temp && point.temp <= 120)
+        if point.temp <= previous
+            || point.temp > 120
             || !(0..=100).contains(&point.speed)
             || point.speed < prev_speed
         {
@@ -260,9 +263,30 @@ fn extract_export_const_block<'a>(
                                 if pos < bytes.len() && bytes[pos] == b'=' {
                                     pos = skip_ws(bytes, pos + 1);
                                     if pos < bytes.len() && bytes[pos] == open_delim as u8 {
-                                        if let Some(end_rel) = source[pos..].find(close_line) {
+                                        let tail = &source[pos..];
+                                        let crlf_close = close_line
+                                            .strip_prefix('\n')
+                                            .map(|rest| format!("\r\n{rest}"));
+                                        let lf_match =
+                                            tail.find(close_line).map(|r| (r, close_line.len()));
+                                        let crlf_match = crlf_close
+                                            .as_deref()
+                                            .and_then(|c| tail.find(c).map(|r| (r, c.len())));
+                                        let best = match (lf_match, crlf_match) {
+                                            (Some(a), Some(b)) => {
+                                                if a.0 <= b.0 {
+                                                    Some(a)
+                                                } else {
+                                                    Some(b)
+                                                }
+                                            }
+                                            (Some(a), None) => Some(a),
+                                            (None, Some(b)) => Some(b),
+                                            (None, None) => None,
+                                        };
+                                        if let Some((end_rel, close_len)) = best {
                                             // Keep `[... \n]` or `{... \n}` without trailing `;`.
-                                            let end = pos + end_rel + close_line.len() - 1;
+                                            let end = pos + end_rel + close_len - 1;
                                             return Some(&source[pos..end]);
                                         }
                                     }
@@ -789,12 +813,25 @@ pub fn merge_tcc(
         None | Some(Value::Null) => {}
         Some(Value::Object(explicit_fans)) => {
             for (k, v) in explicit_fans {
-                if k.trim().is_empty() {
+                if k.trim().is_empty() || k.trim() != k {
                     return Err(ConfigError::Validation(
-                        "customFanProfiles object key cannot be empty".to_string(),
+                        "customFanProfiles object key cannot be empty or whitespace-padded"
+                            .to_string(),
                     ));
                 }
-                let entry_obj = require_object(v, "Invalid customFanProfiles entry")?;
+                let owned_parsed;
+                let effective = match v {
+                    Value::String(s) => {
+                        owned_parsed = serde_json::from_str::<Value>(s).map_err(|err| {
+                            ConfigError::Validation(format!(
+                                "Invalid customFanProfiles entry JSON: {err}"
+                            ))
+                        })?;
+                        &owned_parsed
+                    }
+                    other => other,
+                };
+                let entry_obj = require_object(effective, "Invalid customFanProfiles entry")?;
                 if let Some(id_val) = entry_obj.get("id").filter(|id| !id.is_null()) {
                     let id = id_val.as_str().ok_or_else(|| {
                         ConfigError::Validation(
@@ -807,33 +844,44 @@ pub fn merge_tcc(
                         )));
                     }
                 }
-                validate_merge_tcc_custom_fan_entry(v)?;
-                custom_fans.insert(k.clone(), v.clone());
+                validate_merge_tcc_custom_fan_entry(effective)?;
+                custom_fans.insert(k.clone(), effective.clone());
             }
         }
         Some(Value::Array(explicit_fans)) => {
             let mut seen_explicit_ids = std::collections::BTreeSet::new();
             for v in explicit_fans {
-                let entry_obj = require_object(v, "Invalid customFanProfiles array entry")?;
-                let id = entry_obj
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        ConfigError::Validation(
-                            "Missing id in customFanProfiles array entry".to_string(),
-                        )
-                    })?;
-                if !seen_explicit_ids.insert(id.to_string()) {
+                let owned_parsed;
+                let effective = match v {
+                    Value::String(s) => {
+                        owned_parsed = serde_json::from_str::<Value>(s).map_err(|err| {
+                            ConfigError::Validation(format!(
+                                "Invalid customFanProfiles array entry JSON: {err}"
+                            ))
+                        })?;
+                        &owned_parsed
+                    }
+                    other => other,
+                };
+                let entry_obj = require_object(effective, "Invalid customFanProfiles array entry")?;
+                let raw_id = entry_obj.get("id").and_then(Value::as_str).ok_or_else(|| {
+                    ConfigError::Validation(
+                        "Missing id in customFanProfiles array entry".to_string(),
+                    )
+                })?;
+                if raw_id.trim().is_empty() || raw_id.trim() != raw_id {
+                    return Err(ConfigError::Validation(
+                        "customFanProfiles array entry id cannot be empty or whitespace-padded"
+                            .to_string(),
+                    ));
+                }
+                if !seen_explicit_ids.insert(raw_id.to_string()) {
                     return Err(ConfigError::Validation(format!(
-                        "Duplicate customFanProfiles entry id '{id}'"
+                        "Duplicate customFanProfiles entry id '{raw_id}'"
                     )));
                 }
-                validate_merge_tcc_custom_fan_entry(v)?;
-                let mut cloned_obj = entry_obj.clone();
-                cloned_obj.insert("id".to_string(), Value::String(id.to_string()));
-                custom_fans.insert(id.to_string(), Value::Object(cloned_obj));
+                validate_merge_tcc_custom_fan_entry(effective)?;
+                custom_fans.insert(raw_id.to_string(), effective.clone());
             }
         }
         Some(_) => {
@@ -1061,129 +1109,12 @@ fn validate_merge_tcc_custom_fan_entry(entry: &Value) -> Result<(), ConfigError>
     validate_merge_tcc_pump_safety(fan_obj)
 }
 
-use crate::manager::parse_curve_coord;
-
 fn validate_merge_tcc_pump_safety(fan: &Map<String, Value>) -> Result<(), ConfigError> {
-    if let Some(v) = fan.get("manualPumpVoltage").filter(|v| !v.is_null()) {
-        let code = require_strict_int(v, "Invalid manualPumpVoltage")?;
-        if !matches!(code, -1 | 0 | 2 | 3 | 4) {
-            return Err(ConfigError::Validation(format!(
-                "Invalid or forbidden manualPumpVoltage={code} (V12=1 is forbidden)"
-            )));
-        }
-    }
-    if let Some(v) = fan.get("manualFanSpeed").filter(|v| !v.is_null()) {
-        let speed = require_strict_int(v, "Invalid manualFanSpeed")?;
-        if speed != -1 && !(0..=100).contains(&speed) {
-            return Err(ConfigError::Validation(format!(
-                "Invalid manualFanSpeed={speed} (expected -1 or 0..=100)"
-            )));
-        }
-    }
-    for key in ["tablePump", "pump"] {
-        if let Some(v) = fan.get(key).filter(|v| !v.is_null()) {
-            let arr = v
-                .as_array()
-                .ok_or_else(|| ConfigError::Validation(format!("Invalid {key}")))?;
-            let mut prev_temp: Option<i64> = None;
-            let mut prev_speed: Option<i64> = None;
-            for point in arr {
-                let obj = require_object(point, "Invalid tablePump point")?;
-                let temp = parse_curve_coord(
-                    obj.get("temp")
-                        .ok_or_else(|| ConfigError::Validation(format!("Missing {key} temp")))?,
-                )
-                .ok_or_else(|| ConfigError::Validation("Invalid tablePump temp".to_string()))?;
-                if !(0..=120).contains(&temp) {
-                    return Err(ConfigError::Validation(format!(
-                        "{key} temp={temp} out of range 0..=120"
-                    )));
-                }
-                if let Some(pt) = prev_temp {
-                    if temp <= pt {
-                        return Err(ConfigError::Validation(format!(
-                            "{key} temperatures must be strictly increasing"
-                        )));
-                    }
-                }
-                prev_temp = Some(temp);
-                let speed = require_strict_int(
-                    obj.get("speed")
-                        .ok_or_else(|| ConfigError::Validation(format!("Missing {key} speed")))?,
-                    "Invalid tablePump speed",
-                )?;
-                if !(0..=3).contains(&speed) {
-                    return Err(ConfigError::Validation(format!(
-                        "Invalid or forbidden {key} speed={speed} (expected 0..=3; V12 is forbidden)"
-                    )));
-                }
-                if let Some(ps) = prev_speed {
-                    if speed < ps {
-                        return Err(ConfigError::Validation(format!(
-                            "{key} speeds must be non-decreasing"
-                        )));
-                    }
-                }
-                prev_speed = Some(speed);
-            }
-        }
-    }
-    for key in [
-        "tableCPU",
-        "cpu",
-        "tableGPU",
-        "gpu",
-        "tableWaterCoolerFan",
-        "waterCoolerFan",
-    ] {
-        if let Some(v) = fan.get(key).filter(|v| !v.is_null()) {
-            let arr = v
-                .as_array()
-                .ok_or_else(|| ConfigError::Validation(format!("Invalid {key}")))?;
-            let mut prev_temp: Option<i64> = None;
-            let mut prev_speed: Option<i64> = None;
-            for point in arr {
-                let obj = require_object(point, "Invalid fan curve point")?;
-                let temp = parse_curve_coord(
-                    obj.get("temp")
-                        .ok_or_else(|| ConfigError::Validation(format!("Missing {key} temp")))?,
-                )
-                .ok_or_else(|| ConfigError::Validation("Invalid fan curve temp".to_string()))?;
-                if !(0..=120).contains(&temp) {
-                    return Err(ConfigError::Validation(format!(
-                        "{key} temp={temp} out of range 0..=120"
-                    )));
-                }
-                if let Some(pt) = prev_temp {
-                    if temp <= pt {
-                        return Err(ConfigError::Validation(format!(
-                            "{key} temperatures must be strictly increasing"
-                        )));
-                    }
-                }
-                prev_temp = Some(temp);
-                let speed = require_strict_int(
-                    obj.get("speed")
-                        .ok_or_else(|| ConfigError::Validation(format!("Missing {key} speed")))?,
-                    "Invalid fan curve speed",
-                )?;
-                if !(0..=100).contains(&speed) {
-                    return Err(ConfigError::Validation(format!(
-                        "{key} speed={speed} out of range 0..=100"
-                    )));
-                }
-                if let Some(ps) = prev_speed {
-                    if speed < ps {
-                        return Err(ConfigError::Validation(format!(
-                            "{key} speeds must be non-decreasing"
-                        )));
-                    }
-                }
-                prev_speed = Some(speed);
-            }
-        }
-    }
-    Ok(())
+    crate::manager::validate_custom_fan_profile_value_recursive(
+        "merge_tcc",
+        &Value::Object(fan.clone()),
+        0,
+    )
 }
 
 fn cpu_policy(name: &str) -> Result<(&'static str, &'static str), ConfigError> {
@@ -2138,16 +2069,13 @@ pub fn write_offline_import_bundle(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let target_name = output_dir.file_name().ok_or_else(|| {
         ConfigError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Invalid output directory name",
         ))
     })?;
-    let base_name = target_name
-        .to_str()
-        .filter(|n| !n.is_empty())
-        .unwrap_or("import-bundle");
 
     // Open and pin parent directory with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC BEFORE
     // probing output_dir or creating any staging directory so symlink parent traversal
@@ -2185,39 +2113,13 @@ pub fn write_offline_import_bundle(
     };
 
     #[cfg(unix)]
-    let parent_dir = {
-        use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                (nix::fcntl::OFlag::O_DIRECTORY
-                    | nix::fcntl::OFlag::O_NOFOLLOW
-                    | nix::fcntl::OFlag::O_CLOEXEC)
-                    .bits(),
-            )
-            .open(parent)
-            .map_err(|err| {
-                if matches!(
-                    err.raw_os_error(),
-                    Some(x)
-                        if x == nix::errno::Errno::ELOOP as i32
-                            || x == nix::errno::Errno::ENOTDIR as i32
-                ) {
-                    ConfigError::PermissionDenied(format!(
-                        "Refusing to write import bundle inside symlink or non-directory parent {}",
-                        parent.display()
-                    ))
-                } else {
-                    map_io_perm(
-                        err,
-                        &format!("Permission denied opening parent {}", parent.display()),
-                    )
-                }
-            })?
-    };
+    let parent_dir = crate::persistence::open_dir_nofollow(parent)?;
 
     #[cfg(not(unix))]
     {
+        // TOCTOU limitation: non-Unix/Windows targets lack handle-relative `NtCreateFile` under
+        // `#![forbid(unsafe_code)]`, so `verify_ancestors_no_reparse` / `symlink_metadata`
+        // followed by path-based staging/rename leaves an ancestor-directory-swap TOCTOU window.
         crate::persistence::verify_ancestors_no_reparse(parent)?;
         let pmeta = fs::symlink_metadata(parent).map_err(|err| {
             if err.kind() == std::io::ErrorKind::PermissionDenied {
@@ -2244,8 +2146,9 @@ pub fn write_offline_import_bundle(
             target_name,
             nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
         ) {
-            if (st.st_mode & nix::sys::stat::SFlag::S_IFMT.bits())
-                == nix::sys::stat::SFlag::S_IFLNK.bits()
+            #[allow(clippy::unnecessary_cast)]
+            if (st.st_mode as u32 & nix::sys::stat::SFlag::S_IFMT.bits() as u32)
+                == nix::sys::stat::SFlag::S_IFLNK.bits() as u32
             {
                 return Err(ConfigError::PermissionDenied(format!(
                     "Refusing to write import bundle over symlink target {}",
@@ -2274,7 +2177,8 @@ pub fn write_offline_import_bundle(
 
     let (staging_name_str, staging_dir) = loop {
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".{base_name}.staging-{}-{seq}", std::process::id());
+        // Use a fixed short prefix so long custom output names never exceed NAME_MAX (255 bytes).
+        let name = format!(".ucc-import.staging-{}-{seq}", std::process::id());
         let candidate = parent.join(&name);
         #[cfg(unix)]
         let created = {
@@ -2351,7 +2255,20 @@ pub fn write_offline_import_bundle(
                     }
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                let path = staging_dir.join(name);
+                let mut file = crate::persistence::windows_io::open_temp_write_through(&path)
+                    .map_err(|e| {
+                        map_io_perm(
+                            e,
+                            &format!("Permission denied creating staged file {}", path.display()),
+                        )
+                    })?;
+                file.write_all(serialized.as_bytes())?;
+                file.sync_all()?;
+            }
+            #[cfg(all(not(unix), not(windows)))]
             {
                 let path = staging_dir.join(name);
                 let mut file = OpenOptions::new()
@@ -2416,26 +2333,22 @@ pub fn write_offline_import_bundle(
             match nix::unistd::fsync(&staging_dir_fd) {
                 Ok(()) => break,
                 Err(nix::errno::Errno::EINTR) => continue,
-                Err(
-                    nix::errno::Errno::EINVAL
-                    | nix::errno::Errno::EOPNOTSUPP
-                    | nix::errno::Errno::ENOSYS,
-                ) => {
-                    tracing::debug!(
-                        path = %staging_dir.display(),
-                        "Staging directory fsync unsupported on underlying filesystem"
-                    );
-                    break;
-                }
                 Err(e) => {
-                    return Err(map_errno_perm(
-                        e,
-                        "Permission denied syncing staging directory",
-                    ));
+                    let io_err = std::io::Error::from(e);
+                    tracing::warn!(
+                        path = %staging_dir.display(),
+                        error = %io_err,
+                        "Failed to sync staging directory for offline import bundle"
+                    );
+                    return Err(ConfigError::Io(io_err));
                 }
             }
         }
 
+        // TOCTOU limitation: non-Unix/Windows targets lack atomic no-replace directory
+        // rename and handle-relative `NtCreateFile` (`#![forbid(unsafe_code)]`), so
+        // `symlink_metadata` + `fs::rename` has both a target-race and an
+        // ancestor-directory-swap TOCTOU window between the check and the rename.
         #[cfg(not(unix))]
         if fs::symlink_metadata(output_dir).is_ok() {
             return Err(ConfigError::Io(std::io::Error::new(
@@ -2470,6 +2383,11 @@ pub fn write_offline_import_bundle(
                     | nix::errno::Errno::EINVAL
                     | nix::errno::Errno::EOPNOTSUPP,
                 ) => {
+                    // TOCTOU limitation: when the kernel or filesystem does not support
+                    // `renameat2(RENAME_NOREPLACE)`, `fstatat` + `renameat` cannot atomically
+                    // prevent replacing an empty directory created at `target_name` between
+                    // the check and the rename (non-empty directories and non-directories still
+                    // fail in `renameat` with `ENOTEMPTY`/`EEXIST`/`ENOTDIR`).
                     if nix::sys::stat::fstatat(
                         &parent_dir,
                         target_name,
@@ -2509,6 +2427,10 @@ pub fn write_offline_import_bundle(
                     "Invalid output directory name",
                 ))
             })?;
+            // TOCTOU limitation: non-Linux Unix targets lack `RENAME_NOREPLACE`, so
+            // `fstatat` + `renameat` cannot atomically prevent replacing an empty directory
+            // created at `target_name` between the check and the rename (non-empty
+            // directories and non-directories still fail in `renameat`).
             if nix::sys::stat::fstatat(
                 &parent_dir,
                 target_name,
@@ -2526,6 +2448,10 @@ pub fn write_offline_import_bundle(
         }
         #[cfg(not(unix))]
         {
+            // TOCTOU limitation: non-Unix/Windows targets lack atomic no-replace directory
+            // rename and handle-relative `NtCreateFile` (`#![forbid(unsafe_code)]`), so the
+            // preceding `symlink_metadata` check and `fs::rename` have both a target-race and
+            // an ancestor-directory-swap TOCTOU window between the check and the rename.
             fs::rename(&staging_dir, output_dir)
                 .map_err(|e| map_io_perm(e, "Permission denied finalizing import bundle"))?;
         }
@@ -2567,10 +2493,11 @@ pub fn write_offline_import_bundle(
 
     #[cfg(unix)]
     loop {
-        match parent_dir.sync_all() {
+        match nix::unistd::fsync(&parent_dir) {
             Ok(()) => break,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(nix::errno::Errno::EINTR) => continue,
             Err(err) => {
+                let err = std::io::Error::from(err);
                 tracing::warn!(
                     path = %parent.display(),
                     error = %err,

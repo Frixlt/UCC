@@ -44,7 +44,29 @@ pub use proxy::{UccdLegacyProxy, UccdProxy};
 /// Single source of truth for the maximum JSON payload / IPC frame size in bytes (256 KiB).
 pub const MAX_JSON_PAYLOAD_BYTES: usize = ucc_contracts::MAX_ACTION_REQUEST_BYTES;
 /// Single source of truth for the maximum byte length of short D-Bus / IPC identifiers (64 bytes).
+/// Intentionally tighter than `ucc_contracts::MAX_IDENTIFIER_LEN` (256), which covers broader `CoreCommand` identifiers,
+/// and than `ucc-contracts`'s 128-byte limit for profile/label names (see [`MAX_PROFILE_LABEL_BYTES`]).
+/// `RegisterPowerRequest.name` is intentionally kept at this 64-byte cap to match existing D-Bus/IPC contracts.
 pub const MAX_IDENTIFIER_BYTES: usize = 64;
+
+/// Maximum byte length of `RegisterPowerRequest.reason`, matching `PowerPolicy::register_request`.
+pub const MAX_POWER_REQUEST_REASON_BYTES: usize = 512;
+
+/// Returns `true` if `mode` is an accepted `SetMuxBootMode` string (trimmed, ASCII case-insensitive).
+pub fn is_valid_mux_boot_mode(mode: &str) -> bool {
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "dynamic" | "dgpu_only" | "igpu_only" | "mshybrid"
+    )
+}
+
+/// Returns `true` if `mode` is an accepted `RegisterPowerRequest` mode value.
+pub fn is_valid_power_request_mode(mode: &str) -> bool {
+    matches!(mode, "" | "ac" | "type_c" | "bat")
+}
+/// Single source of truth for the maximum byte length of profile IDs and human-readable names (128 bytes).
+/// Distinct from [`MAX_IDENTIFIER_BYTES`] (64 bytes), which bounds short D-Bus/IPC identifiers.
+pub const MAX_PROFILE_LABEL_BYTES: usize = 128;
 /// Single source of truth for the allowed NVIDIA cTGP power offset range in watts (`-50..=100`),
 /// re-exported from [`ucc_core`].
 pub const NVIDIA_POWER_OFFSET_MIN_W: i32 = ucc_core::NVIDIA_CTGP_OFFSET_MIN;
@@ -219,9 +241,10 @@ pub fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
     panic_payload_str(&*payload).to_string()
 }
 
-/// Validate that a profile ID or name is at most 128 bytes and contains no control characters.
+/// Validate that a profile ID or name is non-empty (not whitespace-only), at most
+/// [`MAX_PROFILE_LABEL_BYTES`] (128 bytes), and contains no control characters.
 pub fn is_valid_profile_label(s: &str) -> bool {
-    s.len() <= 128 && !s.chars().any(char::is_control)
+    !s.trim().is_empty() && s.len() <= MAX_PROFILE_LABEL_BYTES && !s.chars().any(char::is_control)
 }
 
 /// Encode a UTF-8 string as a NUL-terminated UTF-16 `Vec<u16>` for Win32 wide APIs.

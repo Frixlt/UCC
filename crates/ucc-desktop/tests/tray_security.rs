@@ -4,7 +4,9 @@
 
 use ksni::Tray;
 use tokio::sync::mpsc;
-use ucc_desktop::{find_gui_binary, ProcessTerminator, SessionPaths, SessionReader, UccTray};
+#[cfg(unix)]
+use ucc_desktop::{find_gui_binary, ProcessTerminator};
+use ucc_desktop::{SessionPaths, SessionReader, UccTray};
 
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -61,6 +63,7 @@ fn t_desk_02_session_reader_d3cold_safe_snapshot() {
     assert!(snap.processes.is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn t_desk_03_pidfd_terminator_and_launcher_handle_edge_cases() {
     use std::ffi::OsString;

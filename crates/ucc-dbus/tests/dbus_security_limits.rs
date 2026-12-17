@@ -367,35 +367,18 @@ async fn t_sec_07_auth_action_matrix_for_privileged_and_wc_methods() {
         .unwrap();
 
     let recorded = tracker.recorded_actions();
+    let actions: Vec<AuthAction> = recorded.iter().map(|(_, a)| *a).collect();
     assert_eq!(
-        recorded.len(),
-        5,
-        "unexpected auth call count: {recorded:?}"
-    );
-    assert_eq!(
-        recorded[0].1,
-        AuthAction::ManageHardware,
-        "SetWaterCoolerPumpVoltage should use AuthAction::ManageHardware"
-    );
-    assert_eq!(
-        recorded[1].1,
-        AuthAction::ManageHardware,
-        "TurnOffWaterCoolerFan should use AuthAction::ManageHardware"
-    );
-    assert_eq!(
-        recorded[2].1,
-        AuthAction::ManageHardware,
-        "TurnOffWaterCoolerPump should use AuthAction::ManageHardware"
-    );
-    assert_eq!(
-        recorded[3].1,
-        AuthAction::ManageHardware,
-        "SetNVIDIAPowerOffset should use AuthAction::ManageHardware"
-    );
-    assert_eq!(
-        recorded[4].1,
-        AuthAction::ManageHardware,
-        "ApplyProfile with custom TDP or fan.useControl=false must require AuthAction::ManageHardware"
+        actions,
+        vec![
+            AuthAction::ManageHardware,
+            AuthAction::ManageHardware,
+            AuthAction::ManageHardware,
+            AuthAction::ManageHardware,
+            AuthAction::Control,
+            AuthAction::ManageHardware,
+        ],
+        "unexpected auth actions (ApplyProfile checks Control before escalating to ManageHardware): {recorded:?}"
     );
 }
 

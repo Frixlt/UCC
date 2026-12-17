@@ -82,7 +82,7 @@ async fn test_contract_power_and_state_group() {
 
     // 3. Register & unregister power request
     let req_ok = proxy
-        .register_power_request("game.exe", "High performance demand", "power_ac")
+        .register_power_request("game.exe", "High performance demand", "ac")
         .await
         .unwrap();
     assert!(req_ok);

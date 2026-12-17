@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! Integration tests for `ucc-desktop` launcher and process-termination behavior:
 //! - R09: Preview tray fallback must fail rather than launching production `ucc-gui`.

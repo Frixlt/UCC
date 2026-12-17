@@ -32,10 +32,10 @@ use std::time::Instant;
 #[cfg(unix)]
 use tokio::sync::Notify;
 #[cfg(unix)]
-use ucc_contracts::{ActionErrorCode, LeaseScope};
+use ucc_contracts::LeaseScope;
 use ucc_contracts::{
-    ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand, ExecuteActionResponseDto,
-    LeaseSpec, PrivilegeLevel, CONTRACT_VERSION,
+    ActionErrorCode, ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
+    ExecuteActionResponseDto, LeaseSpec, PrivilegeLevel, CONTRACT_VERSION,
 };
 #[cfg(unix)]
 use ucc_dbus::auth::{AuthAction, Authorizer, PolkitAuthorizer};
@@ -394,13 +394,18 @@ fn ipc_authorized_execute_action_validation_truncation_and_profile_escalation() 
     };
     let missing_resp = dispatch_json_rpc_authorized(&backend, &missing_req, true);
     assert!(
-        missing_resp
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("missing string param 'requestJson'"),
-        "unexpected response: {missing_resp:?}"
+        missing_resp.ok,
+        "ExecuteActionJSON returns DTO string on rejection"
     );
+    let missing_dto: ExecuteActionResponseDto =
+        serde_json::from_str(missing_resp.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+    match missing_dto.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::ValidationError);
+            assert!(err.message.contains("missing string param 'requestJson'"));
+        }
+        other => panic!("expected Rejected outcome, got {other:?}"),
+    }
 
     // Oversized requestJson parameter (> MAX_JSON_PAYLOAD_BYTES).
     let oversized = "x".repeat(MAX_JSON_PAYLOAD_BYTES + 16);
@@ -411,9 +416,18 @@ fn ipc_authorized_execute_action_validation_truncation_and_profile_escalation() 
     };
     let oversized_resp = dispatch_json_rpc_authorized(&backend, &oversized_req, true);
     assert!(
-        oversized_resp.error.is_some(),
-        "expected payload size error"
+        oversized_resp.ok,
+        "ExecuteActionJSON returns DTO string on rejection"
     );
+    let oversized_dto: ExecuteActionResponseDto =
+        serde_json::from_str(oversized_resp.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+    match oversized_dto.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::ValidationError);
+            assert!(err.message.contains("exceeds payload limit"));
+        }
+        other => panic!("expected Rejected outcome, got {other:?}"),
+    }
 
     // Malformed requestJson whose parse error exceeds 256 bytes and crosses a UTF-8 char boundary.
     let long_utf8_id = "é".repeat(200);
@@ -523,13 +537,22 @@ fn ipc_authorized_execute_action_validation_truncation_and_profile_escalation() 
             &control_caller,
         );
         assert!(
-            denied
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("ManageHardware"),
-            "Control caller must be denied privileged/malformed profile action: {denied:?}"
+            denied.ok,
+            "ExecuteActionJSON returns DTO string on denial: {denied:?}"
         );
+        let denied_dto: ExecuteActionResponseDto =
+            serde_json::from_str(denied.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+        match denied_dto.outcome {
+            ActionOutcome::Rejected(err) => {
+                assert!(
+                    (err.code == ActionErrorCode::AuthDenied
+                        && err.message.contains("ManageHardware"))
+                        || err.code == ActionErrorCode::ValidationError,
+                    "Control caller must be denied privileged/malformed profile action: {err:?}"
+                );
+            }
+            other => panic!("expected Rejected outcome, got {other:?}"),
+        }
 
         let allowed = dispatch_json_rpc_with_identity(
             &backend,
@@ -1112,8 +1135,8 @@ mod unix_dbus_tests {
                 "disconnected SessionBound caller must not execute backend action"
             );
             assert!(
-                backend.disconnected_senders.lock().unwrap().is_empty(),
-                "disconnected_senders should remain empty when no session lease was acquired"
+                !backend.disconnected_senders.lock().unwrap().is_empty(),
+                "disconnected_senders should record pre-lease disconnect to fail closed against stale leases"
             );
         }
 

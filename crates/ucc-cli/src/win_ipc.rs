@@ -25,6 +25,15 @@ pub fn windows_connect_error(pipe_path: &str) -> String {
     )
 }
 
+pub(crate) fn is_access_denied_io_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("(win32 error 5)")
+        || lower.contains("(os error 5)")
+        || lower.contains("access is denied")
+        || lower.contains("access denied")
+        || lower.contains("permission denied")
+}
+
 fn map_named_pipe_error(err: NamedPipeError) -> zbus::Error {
     match err {
         NamedPipeError::Disconnected => zbus::Error::InputOutput(Arc::new(io::Error::new(
@@ -32,7 +41,11 @@ fn map_named_pipe_error(err: NamedPipeError) -> zbus::Error {
             "uccd named pipe disconnected",
         ))),
         NamedPipeError::Io(msg) => {
-            zbus::Error::InputOutput(Arc::new(io::Error::new(io::ErrorKind::NotConnected, msg)))
+            if is_access_denied_io_msg(&msg) {
+                zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(msg)))
+            } else {
+                zbus::Error::InputOutput(Arc::new(io::Error::new(io::ErrorKind::NotConnected, msg)))
+            }
         }
         NamedPipeError::FrameTooLarge { actual, max } => {
             zbus::Error::Failure(format!("IPC frame too large ({actual} > {max} bytes)"))
@@ -197,19 +210,9 @@ impl Win32IpcProxy {
                 if let Some(path) = pipe_path.as_deref() {
                     match Win32NamedPipeClient::connect(path) {
                         Ok(reconnected) => *guard = Some(reconnected),
-                        Err(err @ NamedPipeError::InvalidAcl(_)) => {
+                        Err(err) => {
                             return Err(map_named_pipe_error(err));
                         }
-                        Err(NamedPipeError::Io(ref msg))
-                            if msg.contains("(Win32 error 5)")
-                                || msg.to_ascii_lowercase().contains("access denied")
-                                || msg.to_ascii_lowercase().contains("permission denied") =>
-                        {
-                            return Err(zbus::Error::FDO(Box::new(
-                                zbus::fdo::Error::AccessDenied(msg.clone()),
-                            )));
-                        }
-                        Err(_) => {}
                     }
                 }
             }
@@ -227,10 +230,12 @@ impl Win32IpcProxy {
                 Ok(resp) if resp.id == id => Ok(resp),
                 Ok(resp) if resp.id == 0 && !resp.ok => {
                     *guard = None;
-                    let reason = resp
-                        .error
-                        .unwrap_or_else(|| "server rejected IPC request before decode".to_string());
-                    Err(map_named_pipe_error(NamedPipeError::InvalidFrame(reason)))
+                    match resp.error {
+                        Some(reason) => Err(map_ipc_failure(reason)),
+                        None => Err(map_named_pipe_error(NamedPipeError::InvalidFrame(
+                            "server rejected IPC request before decode".to_string(),
+                        ))),
+                    }
                 }
                 Ok(resp) => {
                     *guard = None;
@@ -240,7 +245,11 @@ impl Win32IpcProxy {
                     ))))
                 }
                 Err(err @ (NamedPipeError::Disconnected | NamedPipeError::Io(_)))
-                    if allow_reconnect_retry =>
+                    if allow_reconnect_retry
+                        && !matches!(
+                            &err,
+                            NamedPipeError::Io(msg) if is_access_denied_io_msg(msg)
+                        ) =>
                 {
                     *guard = None;
                     let Some(path) = pipe_path.as_deref() else {
@@ -272,12 +281,14 @@ impl Win32IpcProxy {
                                     *guard = Some(reconnected);
                                     Ok(resp)
                                 }
-                                Ok(resp) if resp.id == 0 && !resp.ok => {
-                                    let reason = resp.error.unwrap_or_else(|| {
-                                        "server rejected IPC request before decode".to_string()
-                                    });
-                                    Err(map_named_pipe_error(NamedPipeError::InvalidFrame(reason)))
-                                }
+                                Ok(resp) if resp.id == 0 && !resp.ok => match resp.error {
+                                    Some(reason) => Err(map_ipc_failure(reason)),
+                                    None => {
+                                        Err(map_named_pipe_error(NamedPipeError::InvalidFrame(
+                                            "server rejected IPC request before decode".to_string(),
+                                        )))
+                                    }
+                                },
                                 Ok(resp) => Err(map_named_pipe_error(
                                     NamedPipeError::InvalidFrame(format!(
                                         "mismatched IPC response id (expected {id}, got {})",
@@ -290,15 +301,9 @@ impl Win32IpcProxy {
                         Err(connect_err @ NamedPipeError::InvalidAcl(_)) => {
                             Err(map_named_pipe_error(connect_err))
                         }
-                        Err(NamedPipeError::Io(ref msg))
-                            if msg.contains("(Win32 error 5)")
-                                || msg.to_ascii_lowercase().contains("access denied")
-                                || msg.to_ascii_lowercase().contains("permission denied") =>
-                        {
-                            Err(zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
-                                msg.clone(),
-                            ))))
-                        }
+                        Err(NamedPipeError::Io(ref msg)) if is_access_denied_io_msg(msg) => Err(
+                            zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(msg.clone()))),
+                        ),
                         Err(_) => Err(map_named_pipe_error(err)),
                     }
                 }
@@ -680,6 +685,22 @@ mod tests {
         assert_eq!(extract_variant_i32(map.get("temp").unwrap()), Some(62));
         assert_eq!(extract_variant_i32(map.get("speed").unwrap()), Some(45));
         assert_eq!(extract_variant_i32(map.get("realRpm").unwrap()), Some(3200));
+    }
+
+    #[test]
+    fn map_named_pipe_error_maps_access_denied_io_to_fdo_access_denied() {
+        let err = map_named_pipe_error(NamedPipeError::Io(
+            "CreateFileW failed (win32 error 5): Access denied".into(),
+        ));
+        assert!(matches!(
+            err,
+            zbus::Error::FDO(ref inner) if matches!(**inner, zbus::fdo::Error::AccessDenied(_))
+        ));
+        assert!(ucc_dbus::is_access_denied(&err));
+
+        let non_denied = map_named_pipe_error(NamedPipeError::Io("pipe busy".into()));
+        assert!(matches!(non_denied, zbus::Error::InputOutput(_)));
+        assert!(!ucc_dbus::is_access_denied(&non_denied));
     }
 
     #[test]

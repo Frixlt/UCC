@@ -142,14 +142,14 @@ fn merge_tcc_explicit_profiles_custom_fans_and_safety_validation() {
             &empty_profiles,
             &presets
         ),
-        Err(ConfigError::Validation(msg)) if msg.contains("Missing id")
+        Err(ConfigError::Validation(msg)) if msg.contains("empty or whitespace-padded")
     ));
 
     // Valid array + JSON-string entry
     let (merged_fans, _) = merge_tcc(
         &json!({
             "customFanProfiles": [
-                {"id": " arr_fan ", "name": "Arr", "json": "{\"manualFanSpeed\": 50, \"manualPumpVoltage\": 2}"}
+                {"id": "arr_fan", "name": "Arr", "json": "{\"manualFanSpeed\": 50, \"manualPumpVoltage\": 2}"}
             ]
         }),
         &empty_tcc,

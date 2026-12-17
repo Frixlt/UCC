@@ -557,7 +557,7 @@ bool ProfileManager::saveProfile( const QString &profileJSON )
   QString profileId = profileObj.value( "id" ).toString();
   QString profileName = profileObj.value( "name" ).toString();
 
-  if ( profileId.isEmpty() || profileName.isEmpty() )
+  if ( profileId.trimmed().isEmpty() || profileName.trimmed().isEmpty() )
   {
     emit error( "Profile missing id or name" );
     return false;
@@ -610,7 +610,7 @@ void ProfileManager::saveProfileAsync( const QString &profileJSON,
   QString profileId = profileObj.value( "id" ).toString();
   QString profileName = profileObj.value( "name" ).toString();
 
-  if ( profileId.isEmpty() || profileName.isEmpty() )
+  if ( profileId.trimmed().isEmpty() || profileName.trimmed().isEmpty() )
   {
     emit error( "Profile missing id or name" );
     if ( callback ) callback( false, QStringLiteral( "Profile missing id or name" ) );
@@ -1446,7 +1446,7 @@ void ProfileManager::renameKeyboardProfileAsync(
   QObject *context,
   std::function< void( bool, const QString & ) > callback )
 {
-  if ( newName.isEmpty() || !m_client || !m_client->isConnected() )
+  if ( newName.trimmed().isEmpty() || !m_client || !m_client->isConnected() )
   {
     if ( callback ) callback( false, QStringLiteral( "Invalid keyboard profile rename request" ) );
     return;
@@ -1538,7 +1538,7 @@ void ProfileManager::renameFanProfileAsync(
   QObject *context,
   std::function< void( bool, const QString & ) > callback )
 {
-  if ( newName.isEmpty() || !m_client || !m_client->isConnected() )
+  if ( newName.trimmed().isEmpty() || !m_client || !m_client->isConnected() )
   {
     if ( callback ) callback( false, QStringLiteral( "Invalid fan profile rename request" ) );
     return;

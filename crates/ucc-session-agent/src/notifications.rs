@@ -242,7 +242,6 @@ async fn run_compositor_command(
     args: &[&str],
     capture_stdout: bool,
 ) -> std::io::Result<std::process::Output> {
-    use std::os::unix::process::ExitStatusExt;
     use tokio::io::AsyncReadExt;
 
     let mut cmd = Command::new(prog);
@@ -313,11 +312,22 @@ async fn run_compositor_command(
                 "Compositor helper `{prog} {:?}` timed out after {:?} and was killed",
                 args, timeout
             );
-            Ok(std::process::Output {
-                status: std::process::ExitStatus::from_raw(9),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            })
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(9),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("Compositor helper `{prog}` timed out"),
+                ))
+            }
         }
     }
 }

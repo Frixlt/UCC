@@ -355,7 +355,18 @@ fn ipc_execute_action_json_enforces_privilege_tiers_and_named_pipe_eof_revokes_s
         Some(IpcAccessLevel::ManageHardware)
     );
     let denied = dispatch_json_rpc_authorized(&backend, &priv_req, false);
-    assert!(!denied.ok, "unprivileged ExecuteActionJSON must be denied");
+    assert!(
+        denied.ok,
+        "ExecuteActionJSON returns structured DTO on denial"
+    );
+    let denied_dto: ucc_contracts::ExecuteActionResponseDto =
+        serde_json::from_str(denied.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+    match denied_dto.outcome {
+        ucc_contracts::ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ucc_contracts::ActionErrorCode::AuthDenied);
+        }
+        other => panic!("unprivileged ExecuteActionJSON must be denied, got {other:?}"),
+    }
     let allowed = dispatch_json_rpc_authorized(&backend, &priv_req, true);
     assert!(allowed.ok, "privileged ExecuteActionJSON must be allowed");
 

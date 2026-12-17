@@ -122,18 +122,20 @@ fn nvidia_panel(name: &str, drm_root: &Path) -> bool {
         };
         if let Some(card) = fname_str.strip_suffix(&suffix) {
             use std::io::Read as _;
-            use std::os::unix::fs::OpenOptionsExt as _;
             let vendor_path = drm_root.join(card).join("device/vendor");
-            if let Ok(file) = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.custom_flags(
                     nix::libc::O_NOFOLLOW
                         | nix::libc::O_NONBLOCK
                         | nix::libc::O_NOCTTY
                         | nix::libc::O_CLOEXEC,
-                )
-                .open(&vendor_path)
-            {
+                );
+            }
+            if let Ok(file) = opts.open(&vendor_path) {
                 if file.metadata().is_ok_and(|m| m.is_file()) {
                     let mut vendor = String::new();
                     if file.take(64).read_to_string(&mut vendor).is_ok()

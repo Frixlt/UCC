@@ -191,27 +191,17 @@ async fn r02_apply_profile_with_charging_fields_requires_manage_hardware() {
     );
 
     let recorded = tracker.recorded_actions();
+    let actions: Vec<AuthAction> = recorded.iter().map(|(_, a)| *a).collect();
     assert_eq!(
-        recorded.len(),
-        3,
-        "expected 3 authorization checks, got {recorded:?}"
-    );
-    assert_eq!(
-        recorded[0].1,
-        AuthAction::ManageHardware,
-        "SetChargeStartThreshold must require AuthAction::ManageHardware"
-    );
-    assert_eq!(
-        recorded[1].1,
-        AuthAction::ManageHardware,
-        "R02: ApplyProfile with nested `charging` fields must require AuthAction::ManageHardware, got {:?}",
-        recorded[1].1
-    );
-    assert_eq!(
-        recorded[2].1,
-        AuthAction::ManageHardware,
-        "R02: ApplyProfile with `chargeStartThreshold` must require AuthAction::ManageHardware, got {:?}",
-        recorded[2].1
+        actions,
+        vec![
+            AuthAction::ManageHardware,
+            AuthAction::Control,
+            AuthAction::ManageHardware,
+            AuthAction::Control,
+            AuthAction::ManageHardware,
+        ],
+        "expected Control pre-check followed by ManageHardware escalation for charging ApplyProfile calls, got {recorded:?}"
     );
 }
 

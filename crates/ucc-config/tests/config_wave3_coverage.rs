@@ -125,7 +125,7 @@ fn write_atomic_rejects_symlink_target_inside_symlink_parent_directory() {
     let err = write_atomic(&via_sym_parent, br#"{"ok":true}"#)
         .expect_err("write_atomic must reject symlink target inside symlink parent");
     assert!(
-        matches!(err, ConfigError::PermissionDenied(ref msg) if msg.contains("parent directory")),
+        matches!(err, ConfigError::PermissionDenied(ref msg) if msg.contains("symlink or non-directory ancestor")),
         "expected symlink parent PermissionDenied error, got {err:?}"
     );
 }

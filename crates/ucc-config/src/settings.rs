@@ -92,9 +92,9 @@ where
     match val {
         serde_json::Value::Object(map) => {
             for (k, v) in map {
-                if k.trim().is_empty() {
+                if k.trim().is_empty() || k.trim() != k {
                     return Err(serde::de::Error::custom(
-                        "customFanProfiles object key cannot be empty",
+                        "customFanProfiles object key cannot be empty or whitespace-padded",
                     ));
                 }
                 let entry = parse_entry(Some(&k), v).map_err(serde::de::Error::custom)?;
@@ -110,18 +110,19 @@ where
         serde_json::Value::Array(arr) => {
             for v in arr {
                 let entry = parse_entry(None, v).map_err(serde::de::Error::custom)?;
-                if entry.id.trim().is_empty() {
+                let raw_id = entry.id.as_str();
+                if raw_id.trim().is_empty() || raw_id.trim() != raw_id {
                     return Err(serde::de::Error::custom(
-                        "customFanProfiles array entry must have a non-empty id",
+                        "customFanProfiles array entry id must not be empty or whitespace-padded",
                     ));
                 }
-                if out.contains_key(&entry.id) {
+                if out.contains_key(raw_id) {
                     return Err(serde::de::Error::custom(format!(
                         "duplicate customFanProfiles entry id '{}'",
-                        entry.id
+                        raw_id
                     )));
                 }
-                out.insert(entry.id.clone(), entry);
+                out.insert(raw_id.to_string(), entry);
             }
         }
         other => {

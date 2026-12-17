@@ -940,7 +940,7 @@ fn ipc_register_power_request_passes_caller_principal() {
             params: json!({
                 "name": "game-boost",
                 "reason": "shader compilation",
-                "mode": "performance"
+                "mode": "ac"
             }),
         },
         &interactive,
@@ -968,7 +968,7 @@ fn ipc_register_power_request_passes_caller_principal() {
         params: json!({
             "name": "backup-job",
             "reason": "nightly snapshot",
-            "mode_val": "balanced"
+            "mode_val": "type_c"
         }),
     })
     .unwrap();
@@ -1006,13 +1006,13 @@ fn ipc_register_power_request_passes_caller_principal() {
                 "IU:pid:9876".to_string(),
                 "game-boost".to_string(),
                 "shader compilation".to_string(),
-                "performance".to_string(),
+                "ac".to_string(),
             ),
             (
                 "BA:pid:4321".to_string(),
                 "backup-job".to_string(),
                 "nightly snapshot".to_string(),
-                "balanced".to_string(),
+                "type_c".to_string(),
             ),
         ]
     );

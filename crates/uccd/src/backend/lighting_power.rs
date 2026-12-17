@@ -70,7 +70,8 @@ pub fn lighting_transport_kind_for(
     if matches!(
         backend_kind,
         PlatformBackendKind::Uwcc | PlatformBackendKind::WindowsWmi
-    ) || !has_ite_sysfs_leds(sysfs, sys_root)
+    ) || (cfg!(windows) && matches!(backend_kind, PlatformBackendKind::Unsupported))
+        || !has_ite_sysfs_leds(sysfs, sys_root)
     {
         LightingTransportKind::Hidraw
     } else {
@@ -1469,7 +1470,7 @@ impl LiveUccdBackend {
             ucc_daemon_core::HardwareDomain::HidLighting,
             ucc_daemon_core::ArbiterPriority::P2Interactive,
             || {
-                let Some(_op_guard) = self.enter_hardware_op() else {
+                let Some(_op_guard) = self.try_enter_hardware_op() else {
                     return;
                 };
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
@@ -1489,7 +1490,7 @@ impl LiveUccdBackend {
             ucc_daemon_core::HardwareDomain::HidLighting,
             ucc_daemon_core::ArbiterPriority::P2Interactive,
             || {
-                let Some(_op_guard) = self.enter_hardware_op() else {
+                let Some(_op_guard) = self.try_enter_hardware_op() else {
                     return;
                 };
                 let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
@@ -1530,7 +1531,7 @@ impl LiveUccdBackend {
             ucc_daemon_core::HardwareDomain::BleCooler,
             ucc_daemon_core::ArbiterPriority::P2Interactive,
             || {
-                let Some(_op_guard) = self.enter_hardware_op() else {
+                let Some(_op_guard) = self.try_enter_hardware_op() else {
                     return;
                 };
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
@@ -1686,10 +1687,16 @@ impl LiveUccdBackend {
                 } else {
                     None
                 };
-                let my_settings_seq =
-                    Some(self.kb_settings_commit_seq.fetch_add(1, Ordering::SeqCst) + 1);
+                let my_settings_seq = Some(
+                    self.kb_settings_commit_seq
+                        .fetch_add(1, Ordering::SeqCst)
+                        .wrapping_add(1),
+                );
                 self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-                let my_writer_seq = self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let my_writer_seq = self
+                    .kb_hw_writer_seq
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_add(1);
                 (
                     prev_kb,
                     post_snap,
@@ -2107,7 +2114,10 @@ impl LiveUccdBackend {
                         Some(())
                     },
                     || {
-                        my_seq = self.lightbar_commit_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        my_seq = self
+                            .lightbar_commit_seq
+                            .fetch_add(1, Ordering::SeqCst)
+                            .wrapping_add(1);
                         self.clear_lightbar_recovery();
                     },
                 );
@@ -2515,7 +2525,15 @@ impl LiveUccdBackend {
                     self.sys_root.join("sys"),
                     self.sys_root.join("proc"),
                 );
-                let _ = policy.apply(true, self.sysfs.as_ref());
+                let res = policy.apply(true, self.sysfs.as_ref());
+                if res.failed > 0 {
+                    tracing::warn!(
+                        enabled = res.enabled,
+                        disabled = res.disabled,
+                        failed = res.failed,
+                        "failed to apply wakeup policy entries"
+                    );
+                }
             }
         }
     }

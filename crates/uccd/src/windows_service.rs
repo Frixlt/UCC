@@ -837,29 +837,36 @@ fn poll_windows_telemetry_tick(backend: &LiveUccdBackend) {
     if !backend.get_sensor_data_collection_status() || backend.is_telemetry_poll_blocked() {
         return;
     }
-    let snap = backend.poll_telemetry_once_arc();
-    if backend.is_telemetry_poll_blocked() {
-        return;
+    #[cfg(windows)]
+    {
+        let _ = backend.poll_telemetry_once_arc();
     }
-    let cpu_temp = snap.cpu.temp_c;
-    let igpu_temp = snap
-        .igpu
-        .as_ref()
-        .and_then(|g| g.temp_c)
-        .filter(|t| t.is_finite());
-    let dgpu_temp = snap
-        .dgpu
-        .as_ref()
-        .and_then(|g| g.temp_c)
-        .filter(|t| t.is_finite());
-    let gpu_temp = match (igpu_temp, dgpu_temp) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    if cpu_temp.is_some() || gpu_temp.is_some() {
-        backend.facade().record_thermal_sample(cpu_temp, gpu_temp);
+    #[cfg(not(windows))]
+    {
+        let snap = backend.poll_telemetry_once_arc();
+        if !backend.get_sensor_data_collection_status() || backend.is_telemetry_poll_blocked() {
+            return;
+        }
+        let cpu_temp = snap.cpu.temp_c.filter(|t| t.is_finite());
+        let igpu_temp = snap
+            .igpu
+            .as_ref()
+            .and_then(|g| g.temp_c)
+            .filter(|t| t.is_finite());
+        let dgpu_temp = snap
+            .dgpu
+            .as_ref()
+            .and_then(|g| g.temp_c)
+            .filter(|t| t.is_finite());
+        let gpu_temp = match (igpu_temp, dgpu_temp) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if cpu_temp.is_some() || gpu_temp.is_some() {
+            backend.facade().record_thermal_sample(cpu_temp, gpu_temp);
+        }
     }
 }
 
@@ -1024,7 +1031,7 @@ where
 /// 2. Call `backend.begin_shutdown()` before waiting on the worker thread so in-flight hardware
 ///    operations abort and EC fan handoff is guaranteed.
 /// 3. Join `uccd-win-periodic` with a bounded 2-second deadline (`join_thread_with_deadline`),
-///    followed by [`BackendShutdownGuard`] completing hardware handoff.
+///    followed by `BackendShutdownGuard` completing hardware handoff.
 pub fn run_named_pipe_server_lifecycle_arc_with_readiness<T, F>(
     server: &NamedPipeServer<T>,
     backend: Arc<LiveUccdBackend>,
@@ -1069,6 +1076,10 @@ where
     if server.is_shutdown() {
         return Ok(ServerStats::default());
     }
+    // `bind_active_service_backend` attaches `PowerEventDispatcher` (`uccd-win-power`),
+    // which already runs the 1-second periodic tick loop in Windows SCM service mode;
+    // pass `None` to avoid spawning a duplicate `uccd-win-periodic` worker (unlike
+    // console mode `run_named_pipe_server_lifecycle_arc_with_readiness`, which passes `Some(...)`).
     run_named_pipe_server_body_with_readiness(server, backend.as_ref(), None, on_ready)
 }
 

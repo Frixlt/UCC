@@ -347,18 +347,31 @@ pub async fn run_profile(
                     // Consume the immediate first tick so the first keepalive fires after 120s.
                     keepalive.tick().await;
                     let mut keepalive_active = true;
+                    let mut keepalive_fut: Option<super::KeepaliveFuture<'_>> = None;
+                    let mut ctrl_c_dropped = false;
                     let code = loop {
                         tokio::select! {
                             biased;
-                            _ = &mut ctrl_c_rx => break Some(130),
+                            res = &mut ctrl_c_rx, if !ctrl_c_dropped => {
+                                match res {
+                                    Ok(()) => break Some(130),
+                                    Err(_) => {
+                                        ctrl_c_dropped = true;
+                                    }
+                                }
+                            }
                             _ = &mut sleep => break None,
-                            _ = keepalive.tick(), if keepalive_active => {
-                                if let Err(err) = client.keepalive_session_lease().await {
+                            res = async { if let Some(fut) = keepalive_fut.as_mut() { fut.await } else { std::future::pending().await } }, if keepalive_fut.is_some() => {
+                                keepalive_fut = None;
+                                if let Err(err) = res {
                                     keepalive_active = false;
                                     crate::format::write_stderr_line(&format!(
                                         "Warning: temporary profile lease for '{id}' may have been revoked early (daemon connection lost during keepalive: {err})"
                                     ));
                                 }
+                            }
+                            _ = keepalive.tick(), if keepalive_active && keepalive_fut.is_none() => {
+                                keepalive_fut = Some(Box::pin(client.keepalive_session_lease()));
                             }
                         }
                     };

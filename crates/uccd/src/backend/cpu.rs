@@ -929,8 +929,35 @@ impl LiveUccdBackend {
                     val.clamp(lo, hi)
                 };
 
-                let mut target_min = cpu.min_freq_khz.map(clamp_hw).or(hw_min);
-                let mut target_max = cpu.max_freq_khz.map(clamp_hw).or(hw_max);
+                let resolved_max = match cpu.max_freq_sentinel {
+                    Some(-1) => {
+                        let avail_mid = self
+                            .sysfs
+                            .read(&cpufreq.join("scaling_available_frequencies"))
+                            .ok()
+                            .and_then(|raw| {
+                                let mut freqs: Vec<u32> = raw
+                                    .split_whitespace()
+                                    .filter_map(|s| s.parse::<u32>().ok())
+                                    .collect();
+                                freqs.sort_unstable();
+                                freqs.dedup();
+                                freqs.get(freqs.len() / 2).copied()
+                            });
+                        avail_mid
+                            .or_else(|| match (hw_min, hw_max) {
+                                (Some(lo), Some(hi)) => Some(lo.midpoint(hi)),
+                                _ => hw_max,
+                            })
+                            .map(clamp_hw)
+                    }
+                    _ => cpu.max_freq_khz.map(clamp_hw).or(hw_max),
+                };
+                let mut target_max = resolved_max;
+                let mut target_min = match cpu.min_freq_sentinel {
+                    Some(-2) => target_max.or(hw_max).or(cur_max).map(clamp_hw),
+                    _ => cpu.min_freq_khz.map(clamp_hw).or(hw_min),
+                };
                 if let (Some(lo), Some(hi)) = (target_min, target_max) {
                     if lo > hi {
                         target_min = Some(hi);
@@ -1418,7 +1445,12 @@ impl LiveUccdBackend {
             .mode_name();
         self.power_devices.overlay_cpu(&mut overlaid, mode_name);
         let cpu = &overlaid.cpu;
-        if cpu.governor.is_empty() && cpu.min_freq_khz.is_none() && cpu.max_freq_khz.is_none() {
+        if cpu.governor.is_empty()
+            && cpu.min_freq_khz.is_none()
+            && cpu.max_freq_khz.is_none()
+            && cpu.min_freq_sentinel.is_none()
+            && cpu.max_freq_sentinel.is_none()
+        {
             return;
         }
 
@@ -1487,8 +1519,10 @@ impl LiveUccdBackend {
                 }
                 path_buf.pop();
             }
-            if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
-                let cur_min = if cpu.min_freq_khz.is_some() {
+            let has_min = cpu.min_freq_khz.is_some() || cpu.min_freq_sentinel.is_some();
+            let has_max = cpu.max_freq_khz.is_some() || cpu.max_freq_sentinel.is_some();
+            if has_min || has_max {
+                let cur_min = if has_min {
                     path_buf.push("scaling_min_freq");
                     let v = self.read_u32_sysfs(&path_buf);
                     path_buf.pop();
@@ -1496,7 +1530,7 @@ impl LiveUccdBackend {
                 } else {
                     None
                 };
-                let cur_max = if cpu.max_freq_khz.is_some() {
+                let cur_max = if has_max {
                     path_buf.push("scaling_max_freq");
                     let v = self.read_u32_sysfs(&path_buf);
                     path_buf.pop();
@@ -1504,13 +1538,15 @@ impl LiveUccdBackend {
                 } else {
                     None
                 };
-                let min_matches_raw = match (cpu.min_freq_khz, cur_min) {
-                    (Some(req), Some(cur)) => cur == req,
-                    _ => true,
+                let min_matches_raw = match (cpu.min_freq_khz, cpu.min_freq_sentinel, cur_min) {
+                    (Some(req), None, Some(cur)) => cur == req,
+                    (None, None, _) => true,
+                    _ => false,
                 };
-                let max_matches_raw = match (cpu.max_freq_khz, cur_max) {
-                    (Some(req), Some(cur)) => cur == req,
-                    _ => true,
+                let max_matches_raw = match (cpu.max_freq_khz, cpu.max_freq_sentinel, cur_max) {
+                    (Some(req), None, Some(cur)) => cur == req,
+                    (None, None, _) => true,
+                    _ => false,
                 };
                 if !min_matches_raw || !max_matches_raw {
                     path_buf.push("cpuinfo_min_freq");
@@ -1524,8 +1560,32 @@ impl LiveUccdBackend {
                         let hi = hw_max.unwrap_or(val).max(lo);
                         val.clamp(lo, hi)
                     };
-                    let mut expected_min = cpu.min_freq_khz.map(clamp_hw);
-                    let expected_max = cpu.max_freq_khz.map(clamp_hw);
+                    let expected_max = match cpu.max_freq_sentinel {
+                        Some(-1) => {
+                            path_buf.push("scaling_available_frequencies");
+                            let avail_mid = self.sysfs.read(&path_buf).ok().and_then(|raw| {
+                                let mut freqs: Vec<u32> = raw
+                                    .split_whitespace()
+                                    .filter_map(|s| s.parse::<u32>().ok())
+                                    .collect();
+                                freqs.sort_unstable();
+                                freqs.dedup();
+                                freqs.get(freqs.len() / 2).copied()
+                            });
+                            path_buf.pop();
+                            avail_mid
+                                .or_else(|| match (hw_min, hw_max) {
+                                    (Some(lo), Some(hi)) => Some(lo.midpoint(hi)),
+                                    _ => hw_max,
+                                })
+                                .map(clamp_hw)
+                        }
+                        _ => cpu.max_freq_khz.map(clamp_hw).or(hw_max),
+                    };
+                    let mut expected_min = match cpu.min_freq_sentinel {
+                        Some(-2) => expected_max.or(hw_max).or(cur_max).map(clamp_hw),
+                        _ => cpu.min_freq_khz.map(clamp_hw).or(hw_min),
+                    };
                     if let (Some(lo), Some(hi)) = (expected_min, expected_max) {
                         if lo > hi {
                             expected_min = Some(hi);
@@ -1563,7 +1623,10 @@ impl LiveUccdBackend {
                     {
                         return;
                     }
-                    let attempt = self.cpu_reapply_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    let attempt = self
+                        .cpu_reapply_attempts
+                        .fetch_add(1, Ordering::SeqCst)
+                        .wrapping_add(1);
                     if attempt <= MAX_REAPPLY_ATTEMPTS {
                         let active = self.read_rw(&self.active_profile).clone();
                         let _ = self.apply_cpu_settings_inner(&active, false, true, false, None);

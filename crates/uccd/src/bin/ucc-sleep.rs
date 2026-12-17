@@ -239,8 +239,14 @@ mod unix_impl {
                 .name("ucc-sleep-dbus".to_string())
                 .spawn(move || {
                     let res = (|| -> Result<SleepState, String> {
-                        let service_env = std::env::var("UCCD_DBUS_SERVICE").ok();
-                        let session_env = std::env::var("UCCD_DBUS_SESSION").ok();
+                        let (service_env, session_env) = if cfg!(test) {
+                            (
+                                std::env::var("UCCD_DBUS_SERVICE").ok(),
+                                std::env::var("UCCD_DBUS_SESSION").ok(),
+                            )
+                        } else {
+                            (None, None)
+                        };
                         let (use_session, targets) =
                             resolve_dbus_targets(service_env.as_deref(), session_env.as_deref());
                         let conn = if use_session {
@@ -423,10 +429,18 @@ mod unix_impl {
                     Ok(())
                 }
                 Err(err) => {
-                    super::write_stderr_line(&format!(
-                        "ucc-sleep: clearing unreadable/corrupted sleep snapshot: {err}"
-                    ));
-                    let _ = store.clear();
+                    if err == "Invalid sleep snapshot"
+                        || err == "Sleep snapshot exceeds maximum size"
+                    {
+                        super::write_stderr_line(&format!(
+                            "ucc-sleep: clearing corrupted sleep snapshot: {err}"
+                        ));
+                        let _ = store.clear();
+                    } else {
+                        super::write_stderr_line(&format!(
+                            "ucc-sleep: preserving unreadable/unsafe sleep snapshot: {err}"
+                        ));
+                    }
                     restore_if_inactive();
                     Err(err)
                 }

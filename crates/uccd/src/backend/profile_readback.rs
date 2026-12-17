@@ -52,6 +52,16 @@ fn fallback_odm_profile_code(vendor: DeviceVendor, name: &str) -> Option<i32> {
     }
 }
 
+#[derive(Default)]
+struct HwReadbackFields {
+    odm_power_limits: Option<Vec<u32>>,
+    odm_profile_name: Option<String>,
+    no_turbo: Option<bool>,
+    hwp_dynamic_boost: Option<bool>,
+    governor: Option<String>,
+    energy_performance_preference: Option<String>,
+}
+
 impl LiveUccdBackend {
     pub(super) fn resolve_odm_profile_code(&self, name: &str) -> Option<i32> {
         let code = fallback_odm_profile_code(self.capabilities.device.vendor, name)?;
@@ -86,26 +96,24 @@ impl LiveUccdBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn populate_profile_from_hw_readback(
-        profile: &mut UccProfile,
+    fn read_hw_readback_fields(
         platform: &dyn PlatformBackend,
         sysfs: &dyn Sysfs,
         sys_root: &Path,
         capabilities: &PlatformCapabilities,
         preserve_empty_tdps: bool,
+        existing_tdp_len: usize,
         ec_poisoned: bool,
         sysfs_cpu_poisoned: bool,
-    ) {
+    ) -> HwReadbackFields {
+        let mut fields = HwReadbackFields::default();
         if !ec_poisoned
             && platform.is_available()
             && capabilities.tdp_channels > 0
-            && (!preserve_empty_tdps || !profile.odm_power_limits.is_empty())
+            && (!preserve_empty_tdps || existing_tdp_len > 0)
         {
             let target_len = if preserve_empty_tdps {
-                profile
-                    .odm_power_limits
-                    .len()
-                    .min(capabilities.tdp_channels)
+                existing_tdp_len.min(capabilities.tdp_channels)
             } else {
                 capabilities.tdp_channels
             };
@@ -127,25 +135,25 @@ impl LiveUccdBackend {
                 }
             }
             if all_ok {
-                profile.odm_power_limits = read_tdps;
+                fields.odm_power_limits = Some(read_tdps);
             }
         }
         if !ec_poisoned && platform.is_available() && capabilities.perf_profiles_available > 0 {
             if let Ok(code) = platform.read_perf_profile() {
                 if let Some(name) = Self::odm_profile_name_for_code(capabilities, code) {
-                    profile.odm_profile_name = Some(name);
+                    fields.odm_profile_name = Some(name);
                 }
             }
         }
         if !sysfs_cpu_poisoned {
             let cpu_root = sys_root.join("sys/devices/system/cpu");
             if let Ok(nt) = sysfs.read(&cpu_root.join("intel_pstate/no_turbo")) {
-                profile.cpu.no_turbo = nt.trim() == "1";
+                fields.no_turbo = Some(nt.trim() == "1");
             } else if let Ok(boost) = sysfs.read(&cpu_root.join("cpufreq/boost")) {
-                profile.cpu.no_turbo = boost.trim() == "0";
+                fields.no_turbo = Some(boost.trim() == "0");
             }
             if let Ok(hwp) = sysfs.read(&cpu_root.join("intel_pstate/hwp_dynamic_boost")) {
-                profile.cpu.hwp_dynamic_boost = hwp.trim() == "1";
+                fields.hwp_dynamic_boost = Some(hwp.trim() == "1");
             }
             if let Some((_, first_cpu)) = Self::discover_all_cpu_dirs_for(sysfs, sys_root)
                 .into_iter()
@@ -160,17 +168,18 @@ impl LiveUccdBackend {
                 if let Ok(gov) = sysfs.read(&cpufreq.join("scaling_governor")) {
                     let g = gov.trim();
                     if !g.is_empty() {
-                        profile.cpu.governor = g.to_string();
+                        fields.governor = Some(g.to_string());
                     }
                 }
                 if let Ok(epp) = sysfs.read(&cpufreq.join("energy_performance_preference")) {
                     let e = epp.trim();
                     if !e.is_empty() {
-                        profile.cpu.energy_performance_preference = e.to_string();
+                        fields.energy_performance_preference = Some(e.to_string());
                     }
                 }
             }
         }
+        fields
     }
 
     pub(super) fn build_unapplied_hardware_profile(
@@ -182,42 +191,94 @@ impl LiveUccdBackend {
         let mut profile = UccProfile::new("unapplied", "Hardware Baseline (Unapplied)");
         profile.description =
             "Confirmed hardware readback (configured profile not yet applied)".to_string();
-        Self::populate_profile_from_hw_readback(
-            &mut profile,
+        let readback = Self::read_hw_readback_fields(
             platform,
             sysfs,
             sys_root,
             capabilities,
             false,
+            0,
             false,
             false,
         );
+        if let Some(limits) = readback.odm_power_limits {
+            profile.odm_power_limits = limits;
+        }
+        if let Some(name) = readback.odm_profile_name {
+            profile.odm_profile_name = Some(name);
+        }
+        if let Some(no_turbo) = readback.no_turbo {
+            profile.cpu.no_turbo = no_turbo;
+        }
+        if let Some(hwp) = readback.hwp_dynamic_boost {
+            profile.cpu.hwp_dynamic_boost = hwp;
+        }
+        if let Some(governor) = readback.governor {
+            profile.cpu.governor = governor;
+        }
+        if let Some(epp) = readback.energy_performance_preference {
+            profile.cpu.energy_performance_preference = epp;
+        }
         profile
     }
 
     pub(super) fn sync_active_profile_from_hw_readback(&self) {
-        let mut snapshot = self.read_rw(&self.active_profile).clone();
-        let suspending = self
-            .cooler_suspending
-            .load(std::sync::atomic::Ordering::SeqCst);
-        Self::populate_profile_from_hw_readback(
-            &mut snapshot,
+        use std::sync::atomic::Ordering;
+        let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+        let start_replace_seq = self.active_profile_replace_seq.load(Ordering::SeqCst);
+        let start_tdp_seq = self.tdp_write_seq.load(Ordering::SeqCst);
+        let start_odm_seq = self.odm_write_seq.load(Ordering::SeqCst);
+        let start_cpu_seq = self.cpu_write_seq.load(Ordering::SeqCst);
+        let existing_tdp_len = self.read_rw(&self.active_profile).odm_power_limits.len();
+        let suspending = self.cooler_suspending.load(Ordering::SeqCst);
+        let readback = Self::read_hw_readback_fields(
             self.platform.as_ref(),
             self.sysfs.as_ref(),
             &self.sys_root,
             &self.capabilities,
             true,
+            existing_tdp_len,
             self.is_ec_poisoned() || suspending,
             self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu) || suspending,
         );
-        // Update only readback-owned fields in place so concurrent orthogonal mutations
-        // (e.g., webcam, water cooler, or cTGP direct setters) are never clobbered.
+        // Apply only confirmed readback-owned fields in place when neither the profile commit
+        // epoch, active_profile replacement sequence, nor the corresponding domain write sequence
+        // advanced during readback.
         let mut active = self.write_rw(&self.active_profile);
-        active.odm_power_limits = snapshot.odm_power_limits;
-        active.odm_profile_name = snapshot.odm_profile_name;
-        active.cpu.no_turbo = snapshot.cpu.no_turbo;
-        active.cpu.hwp_dynamic_boost = snapshot.cpu.hwp_dynamic_boost;
-        active.cpu.governor = snapshot.cpu.governor;
-        active.cpu.energy_performance_preference = snapshot.cpu.energy_performance_preference;
+        if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch
+            || self.active_profile_replace_seq.load(Ordering::SeqCst) != start_replace_seq
+        {
+            return;
+        }
+        let suspending_now = self.cooler_suspending.load(Ordering::SeqCst);
+        let ec_ok = !suspending_now && !self.is_ec_poisoned();
+        let cpu_ok =
+            !suspending_now && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu);
+        if ec_ok {
+            if let Some(limits) = readback.odm_power_limits {
+                if self.tdp_write_seq.load(Ordering::SeqCst) == start_tdp_seq {
+                    active.odm_power_limits = limits;
+                }
+            }
+            if let Some(name) = readback.odm_profile_name {
+                if self.odm_write_seq.load(Ordering::SeqCst) == start_odm_seq {
+                    active.odm_profile_name = Some(name);
+                }
+            }
+        }
+        if cpu_ok && self.cpu_write_seq.load(Ordering::SeqCst) == start_cpu_seq {
+            if let Some(no_turbo) = readback.no_turbo {
+                active.cpu.no_turbo = no_turbo;
+            }
+            if let Some(hwp) = readback.hwp_dynamic_boost {
+                active.cpu.hwp_dynamic_boost = hwp;
+            }
+            if let Some(governor) = readback.governor {
+                active.cpu.governor = governor;
+            }
+            if let Some(epp) = readback.energy_performance_preference {
+                active.cpu.energy_performance_preference = epp;
+            }
+        }
     }
 }

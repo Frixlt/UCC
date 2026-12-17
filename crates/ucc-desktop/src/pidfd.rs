@@ -3,9 +3,18 @@
 //! Race-free GPU process terminator using Linux `pidfd_open` + `startTime` verification.
 
 use crate::telemetry::{SessionPaths, SessionReader};
+#[cfg(target_os = "linux")]
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminationTarget {
@@ -20,6 +29,7 @@ pub struct TerminationReport {
     pub errors: Vec<String>,
 }
 
+#[cfg(target_os = "linux")]
 struct OpenTarget {
     pid: i64,
     fd: OwnedFd,
@@ -27,16 +37,40 @@ struct OpenTarget {
     done: bool,
 }
 
+#[cfg(target_os = "linux")]
+struct WorkerState {
+    open_targets: Vec<OpenTarget>,
+    drained: bool,
+    terminated: usize,
+    errors: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl WorkerState {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            open_targets: Vec::with_capacity(cap),
+            drained: false,
+            terminated: 0,
+            errors: Vec::new(),
+        }
+    }
+}
+
 const MAX_TERMINATION_TIMEOUT: Duration = Duration::from_secs(3600);
 
+#[cfg(target_os = "linux")]
 fn safe_deadline(now: Instant, timeout: Duration) -> Instant {
     now.checked_add(timeout.min(MAX_TERMINATION_TIMEOUT))
         .unwrap_or(now)
 }
 
 pub struct ProcessTerminator {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     reader: SessionReader,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     escalation: Duration,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     deadline: Duration,
 }
 
@@ -55,6 +89,7 @@ impl ProcessTerminator {
         self
     }
 
+    #[cfg(target_os = "linux")]
     fn pidfd_open(pid: i64) -> Result<OwnedFd, String> {
         let Ok(raw_pid) = nix::libc::pid_t::try_from(pid) else {
             return Err(format!("PID {pid}: invalid PID"));
@@ -71,6 +106,7 @@ impl ProcessTerminator {
         Ok(unsafe { OwnedFd::from_raw_fd(raw as i32) })
     }
 
+    #[cfg(target_os = "linux")]
     fn pidfd_send_signal(fd: &OwnedFd, sig: i32) -> std::io::Result<()> {
         // SAFETY: `fd` is a valid open pidfd, `info` is NULL (permitted by `pidfd_send_signal`), and `flags` is 0.
         let rc = unsafe {
@@ -89,6 +125,7 @@ impl ProcessTerminator {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn pidfd_exited(fd: &OwnedFd) -> bool {
         let mut pfd = nix::libc::pollfd {
             fd: fd.as_raw_fd(),
@@ -100,6 +137,18 @@ impl ProcessTerminator {
         rc > 0 && (pfd.revents & nix::libc::POLLIN) != 0
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub async fn terminate(&self, targets: &[TerminationTarget]) -> TerminationReport {
+        let mut report = TerminationReport::default();
+        if !targets.is_empty() {
+            report
+                .errors
+                .push("Process termination is only supported on Linux".to_string());
+        }
+        report
+    }
+
+    #[cfg(target_os = "linux")]
     pub async fn terminate(&self, targets: &[TerminationTarget]) -> TerminationReport {
         let mut report = TerminationReport::default();
         if targets.is_empty() {
@@ -122,41 +171,58 @@ impl ProcessTerminator {
 
         let reader = self.reader.clone();
         let targets_owned = targets.to_vec();
-        let (mut report, mut open_targets) = match tokio::time::timeout(
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let shared_state = Arc::new(Mutex::new(WorkerState::with_capacity(targets.len())));
+        let worker_state = Arc::clone(&shared_state);
+        match tokio::time::timeout(
             Duration::from_secs(5),
             tokio::task::spawn_blocking(move || {
-                let mut report = TerminationReport::default();
                 let self_pid = i64::from(std::process::id());
                 let mut seen = HashSet::with_capacity(targets_owned.len());
-                let mut open_targets = Vec::with_capacity(targets_owned.len());
 
                 for target in targets_owned {
+                    if cancel_worker.load(Ordering::Acquire) {
+                        break;
+                    }
                     if !seen.insert(target.pid) {
                         continue;
                     }
                     let Some(before_start_time) =
                         reader.process_start_time(target.pid, euid, self_pid)
                     else {
-                        report.errors.push(format!(
-                            "PID {} ended or no longer matches the selected GPU process",
-                            target.pid
-                        ));
+                        worker_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .errors
+                            .push(format!(
+                                "PID {} ended or no longer matches the selected GPU process",
+                                target.pid
+                            ));
                         continue;
                     };
                     if before_start_time != target.start_time
                         || !reader.holds_nvidia_device(target.pid)
                     {
-                        report.errors.push(format!(
-                            "PID {} ended or no longer matches the selected GPU process",
-                            target.pid
-                        ));
+                        worker_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .errors
+                            .push(format!(
+                                "PID {} ended or no longer matches the selected GPU process",
+                                target.pid
+                            ));
                         continue;
                     }
 
                     let fd = match Self::pidfd_open(target.pid) {
                         Ok(fd) => fd,
                         Err(msg) => {
-                            report.errors.push(msg);
+                            worker_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .errors
+                                .push(msg);
                             continue;
                         }
                     };
@@ -165,7 +231,9 @@ impl ProcessTerminator {
                     let Some(after_start_time) =
                         reader.process_start_time(target.pid, euid, self_pid)
                     else {
-                        report
+                        worker_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
                             .errors
                             .push(format!("PID {} changed before termination", target.pid));
                         continue;
@@ -173,48 +241,78 @@ impl ProcessTerminator {
                     if after_start_time != before_start_time
                         || !reader.holds_nvidia_device(target.pid)
                     {
-                        report
+                        worker_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
                             .errors
                             .push(format!("PID {} changed before termination", target.pid));
                         continue;
                     }
 
+                    if cancel_worker.load(Ordering::Acquire) {
+                        break;
+                    }
                     if let Err(err) = Self::pidfd_send_signal(&fd, nix::libc::SIGTERM) {
+                        let mut state = worker_state.lock().unwrap_or_else(|e| e.into_inner());
                         if err.raw_os_error() == Some(nix::libc::ESRCH) {
-                            report.terminated += 1;
+                            state.terminated += 1;
                         } else {
-                            report.errors.push(format!("PID {}: {err}", target.pid));
+                            state.errors.push(format!("PID {}: {err}", target.pid));
                         }
                         continue;
                     }
 
-                    open_targets.push(OpenTarget {
-                        pid: target.pid,
-                        fd,
-                        killed: false,
-                        done: false,
-                    });
+                    let late_fd = {
+                        let mut state = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.drained {
+                            Some(fd)
+                        } else {
+                            state.open_targets.push(OpenTarget {
+                                pid: target.pid,
+                                fd,
+                                killed: false,
+                                done: false,
+                            });
+                            None
+                        }
+                    };
+                    if late_fd.is_some() {
+                        tracing::warn!(
+                            "PID {}: SIGTERM sent before timeout; escalation skipped",
+                            target.pid
+                        );
+                        break;
+                    }
                 }
-                (report, open_targets)
             }),
         )
         .await
         {
-            Ok(Ok(res)) => res,
+            Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 report
                     .errors
                     .push(format!("Process termination worker failed: {err}"));
-                return report;
             }
             Err(_) => {
+                cancel.store(true, Ordering::Release);
                 report
                     .errors
                     .push("Process termination worker timed out".to_string());
-                return report;
             }
-        };
+        }
 
+        let (mut open_targets, worker_terminated, worker_errors) = {
+            let mut state = shared_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.drained = true;
+            (
+                std::mem::take(&mut state.open_targets),
+                std::mem::take(&mut state.terminated),
+                std::mem::take(&mut state.errors),
+            )
+        };
+        report.terminated += worker_terminated;
+        report.errors.extend(worker_errors);
         if open_targets.is_empty() {
             return report;
         }
@@ -294,7 +392,7 @@ impl ProcessTerminator {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

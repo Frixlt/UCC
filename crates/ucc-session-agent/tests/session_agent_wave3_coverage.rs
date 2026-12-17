@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! Wave 3 deterministic integration tests for `ucc-session-agent` covering remaining
 //! uncovered branches in `crates/ucc-session-agent/src/main.rs`:

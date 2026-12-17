@@ -404,17 +404,25 @@ fn ipc_execute_action_with_identity_validation_truncation_and_privilege_paths() 
         },
         &priv_caller,
     );
-    assert!(!resp.ok);
     assert!(
-        resp.error
-            .as_deref()
-            .unwrap_or("")
-            .contains("missing string param 'requestJson'"),
-        "unexpected error: {:?}",
-        resp.error
+        resp.ok,
+        "ExecuteActionJSON returns structured DTO on rejection"
     );
+    let dto: ExecuteActionResponseDto =
+        serde_json::from_str(resp.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+    match dto.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::ValidationError);
+            assert!(
+                err.message.contains("missing string param 'requestJson'"),
+                "unexpected error: {}",
+                err.message
+            );
+        }
+        other => panic!("expected Rejected outcome, got {other:?}"),
+    }
 
-    // 2. Oversized `requestJson` -> lines 1340-1342
+    // 2. Oversized `requestJson` -> structured DTO rejection
     let huge = "x".repeat(MAX_JSON_PAYLOAD_BYTES + 64);
     let resp = dispatch_json_rpc_with_identity(
         &backend,
@@ -425,15 +433,23 @@ fn ipc_execute_action_with_identity_validation_truncation_and_privilege_paths() 
         },
         &priv_caller,
     );
-    assert!(!resp.ok);
     assert!(
-        resp.error
-            .as_deref()
-            .unwrap_or("")
-            .contains("exceeds max size"),
-        "unexpected error: {:?}",
-        resp.error
+        resp.ok,
+        "ExecuteActionJSON returns structured DTO on rejection"
     );
+    let dto: ExecuteActionResponseDto =
+        serde_json::from_str(resp.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+    match dto.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::ValidationError);
+            assert!(
+                err.message.contains("exceeds payload limit"),
+                "unexpected error: {}",
+                err.message
+            );
+        }
+        other => panic!("expected Rejected outcome, got {other:?}"),
+    }
 
     // 3. Malformed `requestJson` with >256-byte error message crossing a multi-byte UTF-8 char
     //    boundary -> lines 1343-1366 (including UTF-8 boundary truncation loop)
@@ -594,19 +610,21 @@ async fn dbus_direct_methods_and_execute_action_profile_escalation_matrix() {
         .await
         .unwrap());
 
-    // SaveCustomFanProfile: (a) invalid/forbidden pump curve (`tablePump` voltage 1 = 12V) rejected before auth
+    // SaveCustomFanProfile: (a) invalid fan profile triggers Control pre-check before JSON parse rejection
     let before = auth.recorded_actions().len();
     assert!(!proxy
         .save_custom_fan_profile("f_bad", "Bad Fan", "{not-json",)
         .await
         .unwrap());
-    assert_eq!(
-        auth.recorded_actions().len(),
-        before,
-        "invalid fan profile should be rejected before auth"
-    );
+    let new_actions: Vec<AuthAction> = auth
+        .recorded_actions()
+        .into_iter()
+        .skip(before)
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(new_actions, vec![AuthAction::Control]);
 
-    // SaveCustomFanProfile: (b) ManageHardware-requiring pump table
+    // SaveCustomFanProfile: (b) ManageHardware-requiring pump table checks Control then escalates
     let before = auth.recorded_actions().len();
     let hw_fan_json = r#"{"tableCPU":[{"temp":40,"speed":30}],"tableGPU":[{"temp":40,"speed":30}],"tablePump":[{"temp":40,"speed":0}]}"#;
     assert!(proxy
@@ -619,7 +637,10 @@ async fn dbus_direct_methods_and_execute_action_profile_escalation_matrix() {
         .skip(before)
         .map(|(_, a)| a)
         .collect();
-    assert_eq!(new_actions, vec![AuthAction::ManageHardware]);
+    assert_eq!(
+        new_actions,
+        vec![AuthAction::Control, AuthAction::ManageHardware]
+    );
 
     // SaveCustomFanProfile: (c) Control-only standard fan profile
     let before = auth.recorded_actions().len();

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! Wave 4 deterministic integration tests for `ucc-desktop` (`ucc-desktop-tray`) covering:
 //! - Late `com.uniwill.uccd` D-Bus owner appearance on `owner_stream` (`uccd_owner.is_none()`

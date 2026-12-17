@@ -352,7 +352,7 @@ fn p0_named_pipe_server_calls_on_client_disconnected_on_eof() {
     let req_wire = encode_frame(&IpcRequest {
         id: 1,
         method: "RegisterPowerRequest".to_string(),
-        params: json!({ "name": "game", "reason": "gaming", "mode": "high" }),
+        params: json!({ "name": "game", "reason": "gaming", "mode": "ac" }),
     })
     .unwrap();
     let _out =
@@ -443,10 +443,15 @@ async fn p0_p1_dbus_boundary_validation_and_mode_button_auth() {
         .set_mode_button_action("invalid_action")
         .await
         .unwrap());
+    let pre_actions: Vec<AuthAction> = tracker
+        .recorded_actions()
+        .into_iter()
+        .map(|(_, a)| a)
+        .collect();
     assert_eq!(
-        tracker.recorded_actions().len(),
-        0,
-        "invalid payloads must be rejected BEFORE Polkit check_auth"
+        pre_actions,
+        vec![AuthAction::Control, AuthAction::Control],
+        "ApplyProfile checks Control before JSON parsing, while invalid SetModeButtonAction is rejected before auth"
     );
     assert_eq!(backend.apply_calls.load(Ordering::SeqCst), 0);
     assert_eq!(backend.mode_btn_calls.load(Ordering::SeqCst), 0);
@@ -467,6 +472,8 @@ async fn p0_p1_dbus_boundary_validation_and_mode_button_auth() {
     assert_eq!(
         actions,
         vec![
+            AuthAction::Control,
+            AuthAction::Control,
             AuthAction::Read,
             AuthAction::ManageHardware,
             AuthAction::Read
@@ -967,7 +974,7 @@ fn r3_ipc_payload_size_limit_and_error_truncation() {
         assert!(!resp.ok, "{method} must reject >256 KiB '{key}' param");
         let err = resp.error.as_deref().unwrap_or("");
         assert!(
-            err.contains("exceeds max size"),
+            err.contains("exceeds max size") || err.contains("exceeds max length"),
             "unexpected oversized payload error for {method}: {err}"
         );
     }

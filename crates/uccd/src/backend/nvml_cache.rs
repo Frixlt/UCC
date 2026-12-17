@@ -938,6 +938,7 @@ impl LiveUccdBackend {
         // Priority aligned with `set_nvidia_power_offset_internal`: sysfs -> platform -> NVML.
         if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
             || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
         {
             return self.lock_mutex(&self.nvml_power_cache).power_offset;
         }
@@ -951,6 +952,7 @@ impl LiveUccdBackend {
         if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
             if !self.is_ec_poisoned()
                 && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.write_aborted_by_shutdown()
                 && min_w <= max_w
             {
                 if let Ok(cur_w) = self.platform.read_ctgp_watts() {

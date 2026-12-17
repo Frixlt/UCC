@@ -13,6 +13,7 @@ use notifications::{
 };
 use serde_json::Value;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -71,6 +72,7 @@ fn use_session_bus_for_lid(flag: Option<&str>) -> bool {
     flag.and_then(parse_env_bool_value).unwrap_or(false)
 }
 
+#[cfg(unix)]
 fn open_verified_private_lock_dir(dir: &Path, euid: u32) -> io::Result<std::os::fd::OwnedFd> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -167,6 +169,7 @@ fn open_verified_private_lock_dir(dir: &Path, euid: u32) -> io::Result<std::os::
     Ok(dir_fd)
 }
 
+#[cfg(unix)]
 fn open_verified_existing_private_dir(
     dir: &Path,
     euid: nix::libc::uid_t,
@@ -223,6 +226,7 @@ fn open_verified_existing_private_dir(
     Ok(dir_fd)
 }
 
+#[cfg(unix)]
 fn open_lock_file_at(dir_fd: &std::os::fd::OwnedFd) -> io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     const LOCK_NAME: &[u8] = b"ucc-session-agent.lock\0";
@@ -247,6 +251,18 @@ fn open_lock_file_at(dir_fd: &std::os::fd::OwnedFd) -> io::Result<std::fs::File>
     Ok(unsafe { std::fs::File::from_raw_fd(raw_fd) })
 }
 
+#[cfg(not(unix))]
+fn acquire_single_instance_lock_in(
+    _xdg_runtime_dir: Option<&Path>,
+    _fallback_root: &Path,
+) -> io::Result<Option<std::fs::File>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "ucc-session-agent requires Unix",
+    ))
+}
+
+#[cfg(unix)]
 fn acquire_single_instance_lock_in(
     xdg_runtime_dir: Option<&Path>,
     fallback_root: &Path,
@@ -554,6 +570,7 @@ struct SessionState {
     lid_cmd_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 const MAX_DESKTOP_CONF_BYTES: u64 = 64 * 1024;
 
 fn desktop_settings_conf_path() -> Option<PathBuf> {
@@ -575,6 +592,7 @@ fn desktop_settings_conf_path() -> Option<PathBuf> {
     )
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn parse_refresh_rate_notifications_ini(content: &str) -> bool {
     let mut in_general = true;
     let mut enabled = true;
@@ -607,6 +625,12 @@ fn parse_refresh_rate_notifications_ini(content: &str) -> bool {
     enabled
 }
 
+#[cfg(not(unix))]
+fn read_refresh_rate_notifications_pref(_path: &Path) -> bool {
+    true
+}
+
+#[cfg(unix)]
 fn read_refresh_rate_notifications_pref(path: &Path) -> bool {
     let Ok(fd) = nix::fcntl::open(
         path,
@@ -705,7 +729,7 @@ impl SessionState {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn refresh_offers_enabled_for_path(&self, path: &Path) -> bool {
         read_refresh_rate_notifications_pref(path)
     }
@@ -721,11 +745,21 @@ impl SessionState {
             self.refresh_queued = true;
             return;
         }
-        if self.refresh_task.is_some() {
-            tracing::warn!(
-                "Previous refresh check task finished unexpectedly; clearing stale handle"
-            );
-            self.refresh_task = None;
+        if let Some(mut handle) = self.refresh_task.take() {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::future::Future::poll(std::pin::Pin::new(&mut handle), &mut cx) {
+                std::task::Poll::Ready(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Previous refresh check task failed; clearing stale handle"
+                    );
+                }
+                std::task::Poll::Ready(Ok(())) | std::task::Poll::Pending => {
+                    tracing::debug!(
+                        "Previous refresh check task finished before comp_rx drained; clearing stale handle"
+                    );
+                }
+            }
         }
         self.refresh_gen = self.refresh_gen.wrapping_add(1);
         let generation = self.refresh_gen;
@@ -751,15 +785,19 @@ impl SessionState {
         }));
     }
 
+    fn cancel_pending_lid_check(&mut self) {
+        if let Some(prev) = self.lid_task.take() {
+            prev.abort();
+        }
+        self.lid_gen = self.lid_gen.wrapping_add(1);
+    }
+
     fn schedule_lid_check(
         &mut self,
         closed: bool,
         comp_tx: &tokio::sync::mpsc::UnboundedSender<CompositorEvent>,
     ) {
-        if let Some(prev) = self.lid_task.take() {
-            prev.abort();
-        }
-        self.lid_gen = self.lid_gen.wrapping_add(1);
+        self.cancel_pending_lid_check();
         let generation = self.lid_gen;
         let backend = self.backend;
         let tx = comp_tx.clone();
@@ -1005,12 +1043,11 @@ impl SessionState {
     }
 }
 
+#[cfg(unix)]
+use ucc_dbus::install_shutdown_watch as shared_install_shutdown_watch;
 #[cfg(test)]
 use ucc_dbus::MAX_RPC_TIMEOUT_MS;
-use ucc_dbus::{
-    install_shutdown_watch as shared_install_shutdown_watch, parse_clamped_timeout_ms,
-    DEFAULT_READ_RPC_TIMEOUT, DEFAULT_WRITE_RPC_TIMEOUT,
-};
+use ucc_dbus::{parse_clamped_timeout_ms, DEFAULT_READ_RPC_TIMEOUT, DEFAULT_WRITE_RPC_TIMEOUT};
 
 const MAX_HEALTH_POLL_MS: u64 = 3_600_000;
 
@@ -1044,8 +1081,23 @@ fn write_rpc_timeout_duration() -> Duration {
 }
 
 fn install_shutdown_watch() -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
-    let (_tx, rx, task) = shared_install_shutdown_watch("ucc-session-agent");
-    (rx, task)
+    #[cfg(unix)]
+    {
+        let (_tx, rx, task) = shared_install_shutdown_watch("ucc-session-agent");
+        (rx, task)
+    }
+    #[cfg(not(unix))]
+    {
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            if let Err(err) = tokio::signal::ctrl_c().await {
+                warn!("ucc-session-agent: failed to wait for Ctrl-C signal: {err}");
+                std::future::pending::<()>().await;
+            }
+            let _ = tx.send(true);
+        });
+        (rx, task)
+    }
 }
 
 #[derive(Debug)]
@@ -1637,6 +1689,8 @@ async fn main() {
                                                 lid_seeded = true;
                                             } else if closed != lid_handler.is_lid_closed() {
                                                 state.schedule_lid_check(closed, &comp_tx);
+                                            } else {
+                                                state.cancel_pending_lid_check();
                                             }
                                         }
                                         Some(Err(err)) => {
@@ -1777,6 +1831,8 @@ async fn main() {
                                                     lid_seeded = true;
                                                 } else if closed != lid_handler.is_lid_closed() {
                                                     state.schedule_lid_check(closed, &comp_tx);
+                                                } else {
+                                                    state.cancel_pending_lid_check();
                                                 }
                                             }
                                             Some(Err(err)) => {
@@ -2159,6 +2215,8 @@ async fn main() {
             profile_dirty = false;
             dev_settings_dirty = false;
             lightbar_dirty = false;
+            power_notice_deadline = None;
+            power_alert.reset();
             state.policy_mode = None;
             state.lightbar_notify = None;
             if $drop_conn {
@@ -2317,8 +2375,16 @@ async fn main() {
             } => {
                 notif_reconnect_at = None;
                 connect_notifications!(break);
-                if notif_proxy.is_some() && uccd_conn.is_some() {
-                    state.schedule_refresh_check(&comp_tx);
+                if notif_proxy.is_some() {
+                    if uccd_conn.is_some() {
+                        state.schedule_refresh_check(&comp_tx);
+                    }
+                    if power_notice_deadline.is_none()
+                        && power_alert.has_pending_notice(ucc_config::is_read_only_preview())
+                    {
+                        power_notice_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(800));
+                    }
                 }
             }
             _ = async {
@@ -2789,18 +2855,22 @@ async fn main() {
                 }
             } => {
                 power_notice_deadline = None;
-                if let Some(notice) = power_alert.take_pending_notice(ucc_config::is_read_only_preview()) {
-                    info!("Power source transitioned: {}", notice.title);
-                    let _ = send_notify(
-                        notif_proxy.as_ref(),
-                        Some(&shutdown_rx),
-                        notice.icon,
-                        notice.title,
-                        notice.body,
-                        &[],
-                        5000,
-                    )
-                    .await;
+                if notif_proxy.is_some() {
+                    if let Some(notice) =
+                        power_alert.take_pending_notice(ucc_config::is_read_only_preview())
+                    {
+                        info!("Power source transitioned: {}", notice.title);
+                        let _ = send_notify(
+                            notif_proxy.as_ref(),
+                            Some(&shutdown_rx),
+                            notice.icon,
+                            notice.title,
+                            notice.body,
+                            &[],
+                            5000,
+                        )
+                        .await;
+                    }
                 }
             }
             sig_opt = next_optional_status(&mut profile_stream) => {
@@ -2932,8 +3002,10 @@ async fn main() {
                         if !lid_seeded {
                             let _ = lid_handler.on_lid_state_changed(closed, &[]);
                             lid_seeded = true;
-                        } else {
+                        } else if closed != lid_handler.is_lid_closed() {
                             state.schedule_lid_check(closed, &comp_tx);
+                        } else {
+                            state.cancel_pending_lid_check();
                         }
                     }
                     Some(Err(err)) => {
@@ -2953,8 +3025,10 @@ async fn main() {
                             if !lid_seeded {
                                 let _ = lid_handler.on_lid_state_changed(closed, &[]);
                                 lid_seeded = true;
-                            } else {
+                            } else if closed != lid_handler.is_lid_closed() {
                                 state.schedule_lid_check(closed, &comp_tx);
+                            } else {
+                                state.cancel_pending_lid_check();
                             }
                         }
                         Some(Err(err)) => {
@@ -3242,18 +3316,21 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::acquire_single_instance_lock_in;
     use super::{
-        acquire_single_instance_lock_in, lightbar_notify_enabled, parse_env_bool_value,
-        parse_non_empty_json_object, parse_policy_mode_value, parse_write_rpc_timeout_duration,
-        resolve_uccd_dbus_target, use_session_bus_for_lid, ExponentialBackoff,
-        LightbarNotifyConfig, RpcCallError,
+        lightbar_notify_enabled, parse_env_bool_value, parse_non_empty_json_object,
+        parse_policy_mode_value, parse_write_rpc_timeout_duration, resolve_uccd_dbus_target,
+        use_session_bus_for_lid, ExponentialBackoff, LightbarNotifyConfig, RpcCallError,
     };
     use serde_json::json;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
     use ucc_dbus::DBUS_SERVICE;
     use zbus::names::OwnedErrorName;
 
+    #[cfg(unix)]
     #[test]
     fn single_instance_lock_uses_private_0700_dir_and_distinguishes_contention_vs_error() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3658,6 +3735,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn untrusted_xdg_runtime_dir_falls_back_to_private_lock_dir() {
         use std::os::unix::fs::PermissionsExt;
@@ -3791,6 +3869,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_refresh_rate_notifications_pref_reads_conf_and_defaults_when_missing() {
         let dir = tempfile::tempdir().unwrap();
@@ -3804,6 +3883,7 @@ mod tests {
         assert!(crate::read_refresh_rate_notifications_pref(&conf));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn apply_compositor_config_invalidates_pending_refresh_when_offers_disabled() {
         let drm_dir = tempfile::tempdir().unwrap();

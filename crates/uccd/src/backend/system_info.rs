@@ -123,7 +123,12 @@ impl LiveUccdBackend {
             use std::os::unix::fs::OpenOptionsExt as _;
             std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY | nix::libc::O_CLOEXEC)
+                .custom_flags(
+                    nix::libc::O_NONBLOCK
+                        | nix::libc::O_NOCTTY
+                        | nix::libc::O_CLOEXEC
+                        | nix::libc::O_NOFOLLOW,
+                )
                 .open(path)
                 .ok()?
         };
@@ -824,14 +829,27 @@ impl LiveUccdBackend {
             let uwcc_active = if kind == ucc_hardware::PlatformBackendKind::Uwcc {
                 true
             } else {
-                module_exists == Some(true) || dev_exists == Some(true) || {
-                    let settings_choice = self.read_rw(&self.settings).platform_backend.clone();
-                    let env_override = std::env::var(super::ENV_PLATFORM_BACKEND).ok();
-                    super::resolve_platform_backend_choice(
-                        env_override.as_deref(),
-                        settings_choice.as_deref(),
-                    ) == ucc_hardware::PlatformBackendSelection::Uwcc
-                }
+                let settings_choice = self.read_rw(&self.settings).platform_backend.clone();
+                let env_override = std::env::var(super::ENV_PLATFORM_BACKEND).ok();
+                let selection = super::resolve_platform_backend_choice(
+                    env_override.as_deref(),
+                    settings_choice.as_deref(),
+                );
+                let configured_uwcc = selection == ucc_hardware::PlatformBackendSelection::Uwcc
+                    || (selection == ucc_hardware::PlatformBackendSelection::Auto
+                        && allow_sysfs()
+                        && (self
+                            .sysfs
+                            .exists(&self.sys_root.join("usr/lib/modules-load.d/uwcc_rs.conf"))
+                            || self
+                                .sysfs
+                                .exists(&self.sys_root.join("etc/modules-load.d/uwcc_rs.conf"))
+                            || self.sysfs.exists(
+                                &self
+                                    .sys_root
+                                    .join("usr/lib/modprobe.d/uwcc-blacklist-tuxedo.conf"),
+                            )));
+                module_exists == Some(true) || dev_exists == Some(true) || configured_uwcc
             };
             (uwcc_active, module_exists, dev_exists, module_name)
         } else {
@@ -844,7 +862,10 @@ impl LiveUccdBackend {
                 );
             }
         } else if is_uwcc {
-            if is_host_root && uwcc_module_exists == Some(false) && uwcc_dev_exists == Some(false) {
+            if (is_host_root || !self.platform.is_available())
+                && uwcc_module_exists == Some(false)
+                && uwcc_dev_exists == Some(false)
+            {
                 issues.push(
                     "Не загружен аппаратный драйвер UWCC (/dev/uwcc): датчики и управление вентиляторами недоступны."
                         .to_string(),
@@ -924,8 +945,7 @@ impl LiveUccdBackend {
                             .is_some_and(|n| n.starts_with("rgb:kbd_backlight"))
                     })
                 });
-                let has_kbd = has_sysfs_kbd
-                    || (is_uwcc && self.lock_mutex(&self.keyboard_ctrl).is_available());
+                let has_kbd = has_sysfs_kbd || self.lock_mutex(&self.keyboard_ctrl).is_available();
                 if !has_kbd && allow_sysfs() {
                     issues.push("Не обнаружен драйвер RGB-клавиатуры ITE 8291.".to_string());
                 }
@@ -936,8 +956,8 @@ impl LiveUccdBackend {
                         || self
                             .sysfs
                             .exists(&leds_dir.join("lightbar/multi_intensity"));
-                    let has_lightbar = has_sysfs_lightbar
-                        || (is_uwcc && self.lock_mutex(&self.lightbar_ctrl).is_available());
+                    let has_lightbar =
+                        has_sysfs_lightbar || self.lock_mutex(&self.lightbar_ctrl).is_available();
                     if !has_lightbar && allow_sysfs() {
                         issues.push("Не обнаружен аппаратный интерфейс Lightbar.".to_string());
                     }

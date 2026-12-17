@@ -5,19 +5,22 @@
 use super::{DbusSignalEvent, LiveUccdBackend};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(any(unix, test))]
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::Instant;
 use tokio::sync::watch;
 use tracing::{debug, warn};
 use ucc_core::{FanCurve, FanPoint, FanProfile, PumpPoint, TemporaryFanCurves, UccProfile};
 use ucc_hardware::cooler::{FanTarget, PumpTarget, PumpVoltage, RgbState};
-use ucc_hardware::{
-    BluezCoolerClient, BluezGattSession, CoolerMode, CoolerState, FanTickSnapshot,
-    MockBleTransport, SavedCoolerIdentity,
-};
+#[cfg(unix)]
+use ucc_hardware::{BluezCoolerClient, BluezGattSession, CoolerState};
+use ucc_hardware::{CoolerMode, FanTickSnapshot, MockBleTransport, SavedCoolerIdentity};
 
 #[cfg(not(windows))]
 pub(super) const AQUARIS_CONFIG_PATH: &str = "/etc/ucc/aquaris.json";
@@ -37,9 +40,13 @@ pub(super) fn default_aquaris_config_path() -> std::path::PathBuf {
     }
 }
 use super::MAX_CUSTOM_PROFILES as MAX_CUSTOM_FAN_PROFILES;
+#[cfg(unix)]
 const WC_CONNECT_DEBOUNCE: Duration = Duration::from_secs(3);
+#[cfg(unix)]
 const WC_DISCONNECT_DEBOUNCE: Duration = Duration::from_secs(10);
+#[cfg(unix)]
 const BLE_DISCOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
+#[cfg(unix)]
 const BLE_CONN_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 fn round_point_array_coords(points: &mut [Value]) -> bool {
@@ -683,6 +690,7 @@ pub fn load_saved_cooler_config(path: &Path) -> Option<SavedCoolerConfig> {
     }
 }
 
+#[cfg(unix)]
 pub fn load_saved_cooler_identity(path: &Path) -> Option<SavedCoolerIdentity> {
     load_saved_cooler_config(path).and_then(|c| c.identity)
 }
@@ -2654,12 +2662,10 @@ impl LiveUccdBackend {
 
             if let Some(fp) = resolved_named {
                 let updated = {
+                    let mut saved = self.lock_mutex(&self.temporary_saved_fan_profile_id);
                     let mut active = self.write_rw(&self.active_profile);
-                    {
-                        let mut saved = self.lock_mutex(&self.temporary_saved_fan_profile_id);
-                        if saved.is_none() {
-                            *saved = Some(active.fan.fan_profile.clone());
-                        }
+                    if saved.is_none() {
+                        *saved = Some(active.fan.fan_profile.clone());
                     }
                     active.fan.fan_profile = fp.id;
                     active.clone()
@@ -3102,6 +3108,7 @@ impl LiveUccdBackend {
     /// Returns all ready packets without dropping non-emergency ones; the BLE worker's
     /// [`BlePendingPacketQueue`] retains non-emergency packets until runtime admission
     /// resumes while immediately emitting emergency failsafe packets.
+    #[cfg(unix)]
     fn drain_cooler_commands_if_overheat(&self) -> Vec<[u8; 8]> {
         let now = self.clock.now();
         let mut cooler = self.lock_mutex(&self.cooler_controller);
@@ -3114,6 +3121,7 @@ impl LiveUccdBackend {
     }
 }
 
+#[cfg(unix)]
 async fn sync_wc_power_and_targets(
     backend: &Arc<LiveUccdBackend>,
     replay_targets: bool,
@@ -3144,6 +3152,7 @@ async fn sync_wc_power_and_targets(
     }
 }
 
+#[cfg(unix)]
 async fn sync_wc_pwup_blocking(
     backend: &Arc<LiveUccdBackend>,
     enabled: bool,
@@ -3182,6 +3191,7 @@ async fn sync_wc_pwup_blocking(
     }
 }
 
+#[cfg(any(unix, test))]
 fn is_emergency_wc_packet(pkt: &[u8; 8]) -> bool {
     let fan_100 = ucc_hardware::CoolerPacketEncoder::fan_speed(100).ok();
     let pump_v11 =
@@ -3194,11 +3204,13 @@ fn is_emergency_wc_packet(pkt: &[u8; 8]) -> bool {
 ///
 /// Coalesces by the LCT command opcode (`pkt[1]`) so newer target state for a subsystem
 /// supersedes older queued packets while unrelated subsystems remain preserved.
+#[cfg(any(unix, test))]
 #[derive(Default)]
 struct BlePendingPacketQueue {
     packets: VecDeque<[u8; 8]>,
 }
 
+#[cfg(any(unix, test))]
 impl BlePendingPacketQueue {
     fn push_coalesced(&mut self, pkt: [u8; 8]) {
         let opcode = pkt[1];
@@ -3240,12 +3252,24 @@ impl BlePendingPacketQueue {
         }
     }
 
+    #[cfg(unix)]
     fn clear(&mut self) {
         self.packets.clear();
     }
 }
 
 /// Asynchronous BlueZ BLE GATT worker loop for external liquid coolers (`ISSUE-02`).
+#[cfg(not(unix))]
+pub async fn run_water_cooler_ble_loop(
+    _connection: zbus::Connection,
+    _backend: Arc<LiveUccdBackend>,
+    _stop_rx: watch::Receiver<bool>,
+) {
+    // BlueZ D-Bus is Unix-only; Windows uses WinRT GATT (`LiveWinRtGattBridge`).
+}
+
+/// Asynchronous BlueZ BLE GATT worker loop for external liquid coolers (`ISSUE-02`).
+#[cfg(unix)]
 pub async fn run_water_cooler_ble_loop(
     connection: zbus::Connection,
     backend: Arc<LiveUccdBackend>,
@@ -3261,6 +3285,7 @@ pub async fn run_water_cooler_ble_loop(
     let mut backoff_idx: usize = 0;
     let mut last_wc_enabled = backend.water_cooler_enabled.load(Ordering::SeqCst);
     let mut sig_rx = backend.subscribe_signals();
+    let mut sig_closed = false;
     let mut pending_ble_packets = BlePendingPacketQueue::default();
 
     loop {
@@ -3297,7 +3322,11 @@ pub async fn run_water_cooler_ble_loop(
             }
             tokio::select! {
                 biased;
-                _ = stop_rx.changed() => break,
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
             }
             continue;
@@ -3360,7 +3389,7 @@ pub async fn run_water_cooler_ble_loop(
                         if changed.is_err() || *stop_rx.borrow() {
                             break;
                         }
-                        None
+                        continue;
                     }
                     res = tokio::time::timeout(
                         Duration::from_secs(2),
@@ -3456,7 +3485,31 @@ pub async fn run_water_cooler_ble_loop(
             let session_connected = if controller_connected {
                 if need_conn_check {
                     let connected = match active_session.as_ref() {
-                        Some(sess) => sess.is_connected().await,
+                        Some(sess) => {
+                            let check_res = tokio::select! {
+                                biased;
+                                changed = stop_rx.changed() => {
+                                    if changed.is_err()
+                                        || *stop_rx.borrow()
+                                        || backend.shutting_down.load(Ordering::SeqCst)
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                res = tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    sess.is_connected(),
+                                ) => res,
+                            };
+                            match check_res {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    warn!("BLE water cooler is_connected timed out after 3s");
+                                    false
+                                }
+                            }
+                        }
                         None => false,
                     };
                     if connected {
@@ -3537,6 +3590,7 @@ pub async fn run_water_cooler_ble_loop(
                 }
                 let mut failed = false;
                 let mut aborted = false;
+                let mut should_exit = false;
                 if let Some(ref sess) = active_session {
                     loop {
                         let pop_runtime = backend.allows_runtime_mutation()
@@ -3558,8 +3612,11 @@ pub async fn run_water_cooler_ble_loop(
                             if !wait.is_zero() {
                                 tokio::select! {
                                     biased;
-                                    _ = stop_rx.changed() => {
+                                    changed = stop_rx.changed() => {
                                         pending_ble_packets.requeue_front(pkt);
+                                        if changed.is_err() || *stop_rx.borrow() {
+                                            should_exit = true;
+                                        }
                                         aborted = true;
                                         break;
                                     }
@@ -3595,6 +3652,9 @@ pub async fn run_water_cooler_ble_loop(
                         last_ble_write_done = Some(done_at);
                         last_conn_check = Some(done_at);
                     }
+                }
+                if should_exit {
+                    break;
                 }
                 if aborted {
                     continue;
@@ -3674,13 +3734,14 @@ pub async fn run_water_cooler_ble_loop(
 
         let sleep = tokio::time::sleep(sleep_dur);
         tokio::pin!(sleep);
-        let mut sig_closed = false;
         let mut should_exit = false;
         loop {
             tokio::select! {
                 biased;
-                _ = stop_rx.changed() => {
-                    should_exit = true;
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        should_exit = true;
+                    }
                     break;
                 }
                 sig = sig_rx.recv(), if !sig_closed => {
