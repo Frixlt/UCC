@@ -16,9 +16,6 @@ use std::path::{Path, PathBuf};
 /// Standard system-wide settings path.
 pub const SYSTEM_CONFIG_PATH: &str = "/etc/ucc/settings";
 
-/// Alternate system-wide settings path (with .json extension).
-pub const SYSTEM_CONFIG_JSON_PATH: &str = "/etc/ucc/settings.json";
-
 /// Relative path under user config directory.
 pub const USER_CONFIG_REL_PATH: &str = "ucc/settings";
 
@@ -245,6 +242,14 @@ fn validate_charging_thresholds(
         }
     }
     Ok(())
+}
+
+pub(crate) fn parse_curve_coord(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && (0.0..=120.0).contains(f))
+            .map(|f| f.round() as i64)
+    })
 }
 
 impl ConfigManager {
@@ -690,13 +695,7 @@ impl ConfigManager {
                 )));
             }
         }
-        fn parse_curve_coord(v: &serde_json::Value) -> Option<i64> {
-            v.as_i64().or_else(|| {
-                v.as_f64()
-                    .filter(|f| f.is_finite() && (0.0..=120.0).contains(f))
-                    .map(|f| f.round() as i64)
-            })
-        }
+
         for pump_key in ["tablePump", "pump"] {
             if let Some(v) = obj.get(pump_key).filter(|v| !v.is_null()) {
                 let arr = v.as_array().ok_or_else(|| {

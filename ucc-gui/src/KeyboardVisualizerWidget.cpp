@@ -430,7 +430,6 @@ void KeyboardVisualizerWidget::selectButton(QPushButton *button, bool toggle)
   }
   if (zoneId >= 0 && zoneId < static_cast<int>(m_keys.size()))
     updateKeyAppearance(button, m_keys[zoneId].color, m_keys[zoneId].brightness);
-  emit keySelected(zoneId);
 }
 
 void KeyboardVisualizerWidget::showSelectionColorDialog()
@@ -594,11 +593,10 @@ QColor ucc::KeyboardVisualizerWidget::applyBrightness( const QColor &color, int 
   return QColor( r, g, b );
 }
 
-void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states, int overrideBrightness )
+void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states )
 {
   const int limit = qMin( static_cast< int >( states.size() ), static_cast< int >( m_keys.size() ) );
   const int maxBrightness = std::max( 0, m_maxBrightness );
-  const int clampedOverride = ( overrideBrightness >= 0 ) ? std::clamp( overrideBrightness, 0, maxBrightness ) : -1;
   QVector< bool > changed( static_cast< int >( m_keys.size() ), false );
   bool anyChanged = false;
   for ( int i = 0; i < limit; ++i )
@@ -608,27 +606,13 @@ void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states, in
     const int g = std::clamp( state["green"].toInt(), 0, 255 );
     const int b = std::clamp( state["blue"].toInt(), 0, 255 );
     const QColor color( r, g, b );
-    const int brightness = ( clampedOverride >= 0 )
-        ? clampedOverride
-        : std::clamp( state["brightness"].toInt(), 0, maxBrightness );
+    const int brightness = std::clamp( state["brightness"].toInt(), 0, maxBrightness );
     if ( m_keys[i].color != color || m_keys[i].brightness != brightness )
     {
       m_keys[i].color = color;
       m_keys[i].brightness = brightness;
       changed[i] = true;
       anyChanged = true;
-    }
-  }
-  if ( clampedOverride >= 0 )
-  {
-    for ( int i = limit; i < static_cast< int >( m_keys.size() ); ++i )
-    {
-      if ( m_keys[i].brightness != clampedOverride )
-      {
-        m_keys[i].brightness = clampedOverride;
-        changed[i] = true;
-        anyChanged = true;
-      }
     }
   }
   if ( !anyChanged )

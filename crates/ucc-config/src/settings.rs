@@ -115,6 +115,12 @@ where
                         "customFanProfiles array entry must have a non-empty id",
                     ));
                 }
+                if out.contains_key(&entry.id) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate customFanProfiles entry id '{}'",
+                        entry.id
+                    )));
+                }
                 out.insert(entry.id.clone(), entry);
             }
         }
@@ -814,6 +820,23 @@ mod tests {
             .expect("kb-key-1 present");
         assert_eq!(kb.id, "");
         assert_eq!(kb.name, "");
+    }
+
+    #[test]
+    fn w22_09_duplicate_custom_fan_profile_array_ids_rejected() {
+        let json = r#"{
+            "customFanProfiles": [
+                { "id": "dup-fan", "name": "First", "tableCPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 90}], "tableGPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 90}] },
+                { "id": "dup-fan", "name": "Second", "tableCPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 90}], "tableGPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 90}] }
+            ]
+        }"#;
+        let err = UccSettings::from_json(json)
+            .expect_err("duplicate customFanProfiles array ids must be rejected");
+        assert!(
+            err.to_string()
+                .contains("duplicate customFanProfiles entry id"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

@@ -636,22 +636,18 @@ fn default_privileged_reserved(max_workers: usize) -> usize {
     }
 }
 
-fn client_quota_key(principal: &str) -> String {
-    if let Some((_, after_sid)) = principal.split_once(":sid:") {
-        let sid = after_sid
+fn client_quota_key(principal: &str) -> &str {
+    if let Some(idx) = principal.find(":sid:") {
+        let after = &principal[idx + 1..];
+        return after
             .split(":pid:")
             .next()
-            .unwrap_or(after_sid)
+            .unwrap_or(after)
             .split(":conn:")
             .next()
-            .unwrap_or(after_sid);
-        return format!("sid:{sid}");
+            .unwrap_or(after);
     }
-    principal
-        .split(":conn:")
-        .next()
-        .unwrap_or(principal)
-        .to_string()
+    principal.split(":conn:").next().unwrap_or(principal)
 }
 
 fn decrement_key_count(map: &mut HashMap<String, usize>, key: &str) {
@@ -718,20 +714,22 @@ impl WorkerPermit {
                         state.active_unprivileged, self.pool.max_unprivileged
                     ));
                 }
-                let client_active = state.unprivileged_by_client.get(&key).copied().unwrap_or(0);
+                let client_active = state.unprivileged_by_client.get(key).copied().unwrap_or(0);
                 if client_active >= self.pool.max_per_unprivileged_client {
                     return Err(format!(
                         "per-client connection quota ({}/{}) exhausted for {key}",
                         client_active, self.pool.max_per_unprivileged_client
                     ));
                 }
-                let old = std::mem::replace(&mut self.kind, PermitKind::Unprivileged(key.clone()));
+                let key_owned = key.to_string();
+                let old =
+                    std::mem::replace(&mut self.kind, PermitKind::Unprivileged(key_owned.clone()));
                 state.active_unidentified = state.active_unidentified.saturating_sub(1);
                 if let PermitKind::Unidentified(Some(pre_key)) = old {
                     decrement_key_count(&mut state.active_by_pre_read_key, &pre_key);
                 }
                 state.active_unprivileged += 1;
-                *state.unprivileged_by_client.entry(key).or_insert(0) += 1;
+                *state.unprivileged_by_client.entry(key_owned).or_insert(0) += 1;
                 self.pool.cvar.notify_all();
                 Ok(())
             }
@@ -752,35 +750,36 @@ impl WorkerPermit {
                         self.pool.max_unprivileged
                     ));
                 }
-                let client_active = state.unprivileged_by_client.get(&key).copied().unwrap_or(0);
+                let client_active = state.unprivileged_by_client.get(key).copied().unwrap_or(0);
                 if client_active >= self.pool.max_per_unprivileged_client {
                     return Err(format!(
                         "per-client connection quota ({}/{}) exhausted for {key}",
                         client_active, self.pool.max_per_unprivileged_client
                     ));
                 }
-                self.kind = PermitKind::Unprivileged(key.clone());
+                let key_owned = key.to_string();
+                self.kind = PermitKind::Unprivileged(key_owned.clone());
                 state.active_unprivileged += 1;
-                *state.unprivileged_by_client.entry(key).or_insert(0) += 1;
+                *state.unprivileged_by_client.entry(key_owned).or_insert(0) += 1;
                 self.pool.cvar.notify_all();
                 Ok(())
             }
             PermitKind::Unprivileged(old_key) => {
                 if caller.is_privileged {
-                    let old_key = old_key.clone();
+                    decrement_key_count(&mut state.unprivileged_by_client, old_key);
                     self.kind = PermitKind::Privileged;
                     state.active_unprivileged = state.active_unprivileged.saturating_sub(1);
-                    decrement_key_count(&mut state.unprivileged_by_client, &old_key);
+                    drop(state);
                     self.pool.cvar.notify_all();
                     return Ok(());
                 }
                 let new_key = client_quota_key(&caller.principal);
-                if *old_key == new_key {
+                if old_key == new_key {
                     return Ok(());
                 }
                 let client_active = state
                     .unprivileged_by_client
-                    .get(&new_key)
+                    .get(new_key)
                     .copied()
                     .unwrap_or(0);
                 if client_active >= self.pool.max_per_unprivileged_client {
@@ -789,13 +788,14 @@ impl WorkerPermit {
                         client_active, self.pool.max_per_unprivileged_client
                     ));
                 }
-                let old_key = old_key.clone();
-                decrement_key_count(&mut state.unprivileged_by_client, &old_key);
+                decrement_key_count(&mut state.unprivileged_by_client, old_key);
+                let new_key_owned = new_key.to_string();
                 *state
                     .unprivileged_by_client
-                    .entry(new_key.clone())
+                    .entry(new_key_owned.clone())
                     .or_insert(0) += 1;
-                self.kind = PermitKind::Unprivileged(new_key);
+                self.kind = PermitKind::Unprivileged(new_key_owned);
+                drop(state);
                 self.pool.cvar.notify_all();
                 Ok(())
             }
@@ -905,7 +905,7 @@ impl BoundedWorkerPool {
                 Some(client_quota_key(&id.principal))
             }
         });
-        let req_kind = match (caller, unpriv_key.as_deref()) {
+        let req_kind = match (caller, unpriv_key) {
             (Some(_), None) => AcquireKind::Privileged,
             (Some(_), Some(key)) => AcquireKind::Unprivileged(key),
             (None, _) => AcquireKind::Unidentified(pre_read_key),
@@ -940,8 +940,12 @@ impl BoundedWorkerPool {
             (Some(_), None) => PermitKind::Privileged,
             (Some(_), Some(key)) => {
                 state.active_unprivileged += 1;
-                *state.unprivileged_by_client.entry(key.clone()).or_insert(0) += 1;
-                PermitKind::Unprivileged(key)
+                let key_owned = key.to_string();
+                *state
+                    .unprivileged_by_client
+                    .entry(key_owned.clone())
+                    .or_insert(0) += 1;
+                PermitKind::Unprivileged(key_owned)
             }
             (None, _) => {
                 state.active_unidentified += 1;
@@ -1354,7 +1358,9 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
              workers: &mut HashMap<usize, std::thread::JoinHandle<()>>| {
                 while let Ok(worker_id) = done_rx.try_recv() {
                     if let Some(handle) = workers.remove(&worker_id) {
-                        let _ = handle.join();
+                        if let Err(err) = handle.join() {
+                            tracing::error!(panic = %crate::format_panic_payload(err), "Named pipe worker thread panicked");
+                        }
                     }
                 }
             };
@@ -1477,9 +1483,10 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                                 "Named Pipe client session terminated with error: {err}"
                             );
                         }
-                        Err(_) => {
+                        Err(payload) => {
+                            let msg = crate::panic_payload_str(payload.as_ref());
                             tracing::error!(
-                                "Named Pipe worker thread panicked while serving client session"
+                                "Named Pipe worker thread panicked while serving client session: {msg}"
                             );
                         }
                     }
@@ -1516,14 +1523,18 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
             match done_rx.recv_timeout(remaining.min(WORKER_JOIN_POLL_SLICE)) {
                 Ok(worker_id) => {
                     if let Some(handle) = active_workers.remove(&worker_id) {
-                        let _ = handle.join();
+                        if let Err(err) = handle.join() {
+                            tracing::error!(panic = %crate::format_panic_payload(err), "Named pipe worker thread panicked");
+                        }
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     reap_completed(&done_rx, &mut active_workers);
                     for (_, handle) in active_workers.drain() {
-                        let _ = handle.join();
+                        if let Err(err) = handle.join() {
+                            tracing::error!(panic = %crate::format_panic_payload(err), "Named pipe worker thread panicked");
+                        }
                     }
                     break;
                 }
@@ -1557,8 +1568,7 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
 #[cfg(windows)]
 mod win32 {
     use super::*;
-    use std::ffi::{c_void, OsStr};
-    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::c_void;
     use std::ptr;
 
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
@@ -1720,6 +1730,7 @@ mod win32 {
         // SAFETY: Valid null-name manual-reset event creation.
         let raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
         Win32Handle::new(raw).ok_or_else(|| {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             NamedPipeError::Io(format!("CreateEventW failed (Win32 error {err})"))
         })
@@ -1754,6 +1765,7 @@ mod win32 {
         // SAFETY: `handles[..count]` are valid kernel event handles.
         let wait_res =
             unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, bounded_timeout_ms) };
+        // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
         let wait_err = unsafe { GetLastError() };
         if wait_res == WAIT_OBJECT_0 {
             let mut transferred: u32 = 0;
@@ -1762,6 +1774,7 @@ mod win32 {
             if ok != 0 {
                 return OverlappedWait::Completed(transferred);
             }
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return match err {
                 ERROR_MORE_DATA => OverlappedWait::MoreData(transferred),
@@ -1772,6 +1785,7 @@ mod win32 {
             };
         }
         // Cancel pending I/O and ALWAYS wait for GetOverlappedResult(..., 1) before returning.
+        // SAFETY: `handle` is an open overlapped pipe handle and `ov` points to a live `Overlapped` struct; blocking `GetOverlappedResult(..., 1)` drains pending I/O before returning.
         unsafe {
             CancelIoEx(handle, ov);
             let mut transferred: u32 = 0;
@@ -1798,6 +1812,7 @@ mod win32 {
         loop {
             // SAFETY: `handles` are valid kernel event handles.
             let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, poll_ms) };
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let wait_err = unsafe { GetLastError() };
             if wait_res == WAIT_OBJECT_0 {
                 let mut transferred: u32 = 0;
@@ -1806,6 +1821,7 @@ mod win32 {
                 if ok != 0 {
                     return OverlappedWait::Completed(transferred);
                 }
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                 let err = unsafe { GetLastError() };
                 return match err {
                     ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_OPERATION_ABORTED => {
@@ -1821,11 +1837,13 @@ mod win32 {
                 }
                 // Real shutdown requested: cancel pending I/O and drain GetOverlappedResult.
                 let mut transferred: u32 = 0;
+                // SAFETY: `handle` is an open overlapped pipe handle and `ov` points to a live `Overlapped` struct; blocking `GetOverlappedResult(..., 1)` drains pending I/O before returning.
                 let ok = unsafe {
                     CancelIoEx(handle, ov);
                     GetOverlappedResult(handle, ov, &mut transferred, 1)
                 };
                 if ok != 0 {
+                    // SAFETY: `handle` is a valid, open server named-pipe handle.
                     unsafe {
                         DisconnectNamedPipe(handle);
                     }
@@ -1835,12 +1853,14 @@ mod win32 {
             // Shutdown event signaled or WaitForMultipleObjects failed: cancel pending I/O
             // and ALWAYS wait for GetOverlappedResult(..., 1) before returning.
             let mut transferred: u32 = 0;
+            // SAFETY: `handle` is an open overlapped pipe handle and `ov` points to a live `Overlapped` struct; blocking `GetOverlappedResult(..., 1)` drains pending I/O before returning.
             let ok = unsafe {
                 CancelIoEx(handle, ov);
                 GetOverlappedResult(handle, ov, &mut transferred, 1)
             };
             if wait_res == WAIT_OBJECT_0 + 1 {
                 if ok != 0 {
+                    // SAFETY: `handle` is a valid, open server named-pipe handle.
                     unsafe {
                         DisconnectNamedPipe(handle);
                     }
@@ -1851,6 +1871,7 @@ mod win32 {
                 // ConnectNamedPipe completed concurrently before CancelIoEx took effect.
                 return OverlappedWait::Completed(transferred);
             }
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let ov_err = unsafe { GetLastError() };
             if ov_err == ERROR_OPERATION_ABORTED {
                 if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
@@ -1908,9 +1929,7 @@ mod win32 {
         fn GetSidSubAuthority(p_sid: *const c_void, n_sub_authority: u32) -> *mut u32;
     }
 
-    fn encode_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(Some(0)).collect()
-    }
+    use crate::encode_wide;
 
     /// RAII wrapper ensuring Win32 `HANDLE` values are always closed on drop.
     struct Win32Handle(*mut c_void);
@@ -1963,6 +1982,7 @@ mod win32 {
                 )
             };
             if ok == 0 || sd.is_null() {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                 let err = unsafe { GetLastError() };
                 return Err(NamedPipeError::Io(format!(
                     "SDDL conversion failed (Win32 error {err})"
@@ -2179,6 +2199,7 @@ mod win32 {
         groups.iter().any(|group| {
             let enabled = (group.attributes & SE_GROUP_ENABLED) != 0
                 && (group.attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0;
+            // SAFETY: `group.sid` was checked non-null in the token groups buffer and `target_sid` is a valid SID pointer.
             enabled && !group.sid.is_null() && unsafe { EqualSid(group.sid, target_sid) != 0 }
         })
     }
@@ -2196,6 +2217,7 @@ mod win32 {
             );
         }
         if needed == 0 || needed > 4096 {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return Err(NamedPipeError::Io(format!(
                 "GetTokenInformation(TokenIntegrityLevel) size query failed (Win32 error {err})"
@@ -2215,6 +2237,7 @@ mod win32 {
             )
         };
         if ok == 0 || (ret_len as usize) < std::mem::size_of::<SidAndAttributes>() {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return Err(NamedPipeError::Io(format!(
                 "GetTokenInformation(TokenIntegrityLevel) failed (Win32 error {err})"
@@ -2222,7 +2245,9 @@ mod win32 {
         }
         // SAFETY: `TOKEN_MANDATORY_LABEL` starts with `SID_AND_ATTRIBUTES`.
         let label = unsafe { &*(buf.as_ptr().cast::<SidAndAttributes>()) };
-        if label.sid.is_null() || unsafe { IsValidSid(label.sid) } == 0 {
+        // SAFETY: `label.sid` is checked non-null and points into the live `buf` filled by `GetTokenInformation`.
+        let sid_valid = !label.sid.is_null() && unsafe { IsValidSid(label.sid) } != 0;
+        if !sid_valid {
             return Err(NamedPipeError::Io(
                 "TokenIntegrityLevel returned an invalid SID".to_string(),
             ));
@@ -2266,6 +2291,7 @@ mod win32 {
             )
         };
         if ok == 0 || ret_len != std::mem::size_of::<u32>() as u32 {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return Err(NamedPipeError::Io(format!(
                 "GetTokenInformation(TokenSessionId) failed (Win32 error {err})"
@@ -2311,6 +2337,7 @@ mod win32 {
             )
         };
         if ok == 0 || (ret_len as usize) < std::mem::size_of::<TokenStatistics>() {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return Err(NamedPipeError::Io(format!(
                 "GetTokenInformation(TokenStatistics) failed (Win32 error {err})"
@@ -2417,6 +2444,7 @@ mod win32 {
     ) -> Result<VerifiedPipeClient, NamedPipeError> {
         // SAFETY: `handle` is an active connected named pipe handle.
         if unsafe { ImpersonateNamedPipeClient(handle) } == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return Err(NamedPipeError::Io(format!(
                 "ImpersonateNamedPipeClient failed (Win32 error {err})"
@@ -2427,6 +2455,7 @@ mod win32 {
         let mut raw_token: *mut c_void = ptr::null_mut();
         // SAFETY: Querying the current thread's impersonation token opened as self.
         if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut raw_token) } == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return Err(NamedPipeError::Io(format!(
                 "OpenThreadToken failed (Win32 error {err})"
@@ -2451,6 +2480,7 @@ mod win32 {
             )
         };
         if ok == 0 || ret_len != std::mem::size_of::<u32>() as u32 {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return Err(NamedPipeError::Io(format!(
                 "GetTokenInformation(TokenImpersonationLevel) failed (Win32 error {err})"
@@ -2522,6 +2552,7 @@ mod win32 {
                 .map(|e| e.as_raw())
                 .unwrap_or(ptr::null_mut());
             if let Some(ref ev) = io_event {
+                // SAFETY: `ev` / `io_event` is a valid Win32 event handle owned by this scope.
                 unsafe {
                     ResetEvent(ev.as_raw());
                 }
@@ -2533,6 +2564,7 @@ mod win32 {
             } else {
                 (&mut bytes_read as *mut u32, ptr::null_mut())
             };
+            // SAFETY: `handle` is an open pipe handle, `chunk` is valid for writes up to its length, and `ov_raw` (when non-null) points to a live `Overlapped` drained before drop.
             let ok = unsafe {
                 ReadFile(
                     handle,
@@ -2544,8 +2576,10 @@ mod win32 {
             };
             if ok != 0 {
                 if overlapped {
+                    // SAFETY: `handle` is an open overlapped pipe handle, `ov_raw` points to a live `Overlapped` struct, and the byte-count out-pointer is valid.
                     let got = unsafe { GetOverlappedResult(handle, ov_raw, &mut bytes_read, 0) };
                     if got == 0 {
+                        // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                         let err = unsafe { GetLastError() };
                         if err == ERROR_MORE_DATA {
                             more_data = true;
@@ -2557,9 +2591,11 @@ mod win32 {
                     }
                 }
             } else {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                 let err = unsafe { GetLastError() };
                 if err == ERROR_MORE_DATA {
                     if overlapped {
+                        // SAFETY: `handle` is an open overlapped pipe handle, `ov_raw` points to a live `Overlapped` struct, and the byte-count out-pointer is valid.
                         let _ = unsafe { GetOverlappedResult(handle, ov_raw, &mut bytes_read, 0) };
                     }
                     if bytes_read == 0 {
@@ -2573,6 +2609,7 @@ mod win32 {
                         Some(dl) => {
                             let rem_dur = dl.saturating_duration_since(clock.now());
                             if rem_dur.is_zero() {
+                                // SAFETY: `handle` is an open overlapped pipe handle and `ov` points to a live `Overlapped` struct; blocking `GetOverlappedResult(..., 1)` drains pending I/O before returning.
                                 unsafe {
                                     CancelIoEx(handle, ov_raw);
                                     let mut transferred: u32 = 0;
@@ -2670,6 +2707,7 @@ mod win32 {
                 .map(|e| e.as_raw())
                 .unwrap_or(ptr::null_mut());
             if let Some(ref ev) = io_event {
+                // SAFETY: `ev` / `io_event` is a valid Win32 event handle owned by this scope.
                 unsafe {
                     ResetEvent(ev.as_raw());
                 }
@@ -2681,6 +2719,7 @@ mod win32 {
             } else {
                 (&mut written as *mut u32, ptr::null_mut())
             };
+            // SAFETY: `handle` is an open pipe handle, `remaining` is valid for reads up to its length, and `ov_raw` (when non-null) points to a live `Overlapped` drained before drop.
             let ok = unsafe {
                 WriteFile(
                     handle,
@@ -2692,8 +2731,10 @@ mod win32 {
             };
             if ok != 0 {
                 if overlapped {
+                    // SAFETY: `handle` is an open overlapped pipe handle, `ov_raw` points to a live `Overlapped` struct, and the byte-count out-pointer is valid.
                     let got = unsafe { GetOverlappedResult(handle, ov_raw, &mut written, 0) };
                     if got == 0 {
+                        // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                         let err = unsafe { GetLastError() };
                         return Err(NamedPipeError::Io(format!(
                             "GetOverlappedResult after synchronous WriteFile failed (Win32 error {err})"
@@ -2701,12 +2742,14 @@ mod win32 {
                     }
                 }
             } else {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                 let err = unsafe { GetLastError() };
                 if overlapped && err == ERROR_IO_PENDING {
                     let rem_ms = match deadline {
                         Some(dl) => {
                             let rem_dur = dl.saturating_duration_since(clock.now());
                             if rem_dur.is_zero() {
+                                // SAFETY: `handle` is an open overlapped pipe handle and `ov` points to a live `Overlapped` struct; blocking `GetOverlappedResult(..., 1)` drains pending I/O before returning.
                                 unsafe {
                                     CancelIoEx(handle, ov_raw);
                                     let mut transferred: u32 = 0;
@@ -2771,6 +2814,7 @@ mod win32 {
 
     impl Drop for Win32NamedPipeConnection {
         fn drop(&mut self) {
+            // SAFETY: `handle` is a valid, open server named-pipe handle.
             unsafe {
                 DisconnectNamedPipe(self.handle.as_raw());
             }
@@ -2925,6 +2969,7 @@ mod win32 {
             let wide_name = encode_wide(&self.pipe_path);
             let buf_size = MAX_IPC_FRAME_BYTES as u32;
 
+            // SAFETY: `wide_name` is NUL-terminated UTF-16 and `sa` references a valid `SecurityAttributes` with a live security descriptor.
             let raw_handle = unsafe {
                 CreateNamedPipeW(
                     wide_name.as_ptr(),
@@ -2938,6 +2983,7 @@ mod win32 {
                 )
             };
             let last_err = if raw_handle.is_null() || raw_handle == invalid_handle_value() {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                 unsafe { GetLastError() }
             } else {
                 0
@@ -3039,16 +3085,19 @@ mod win32 {
                     self.signal_shutdown();
                     return Ok(None);
                 }
+                // SAFETY: `ev` / `io_event` is a valid Win32 event handle owned by this scope.
                 unsafe {
                     ResetEvent(io_event.as_raw());
                 }
                 let mut ov = Overlapped::with_event(io_event.as_raw());
                 let ov_raw: *mut Overlapped = &mut ov;
                 let connected =
+                    // SAFETY: `handle` is a valid overlapped server named-pipe handle and `ov_raw` points to a live `Overlapped` struct drained before drop.
                     unsafe { ConnectNamedPipe(handle.as_raw(), ov_raw.cast::<c_void>()) };
                 if connected != 0 {
                     break;
                 }
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                 let err = unsafe { GetLastError() };
                 if err == ERROR_PIPE_CONNECTED {
                     break;
@@ -3070,6 +3119,7 @@ mod win32 {
                             return Ok(None);
                         }
                         OverlappedWait::Disconnected => {
+                            // SAFETY: `handle` is a valid, open server named-pipe handle.
                             unsafe {
                                 DisconnectNamedPipe(handle.as_raw());
                             }
@@ -3089,6 +3139,7 @@ mod win32 {
                     }
                 }
                 if err == ERROR_NO_DATA || err == ERROR_BROKEN_PIPE {
+                    // SAFETY: `handle` is a valid, open server named-pipe handle.
                     unsafe {
                         DisconnectNamedPipe(handle.as_raw());
                     }
@@ -3105,6 +3156,7 @@ mod win32 {
             }
 
             if self.is_shutdown_active(shutdown) {
+                // SAFETY: `handle` is a valid, open server named-pipe handle.
                 unsafe {
                     DisconnectNamedPipe(handle.as_raw());
                 }
@@ -3112,6 +3164,7 @@ mod win32 {
             }
             let next = self.create_pipe_instance(false)?;
             if !self.store_next_handle(next, shutdown, true) {
+                // SAFETY: `handle` is a valid, open server named-pipe handle.
                 unsafe {
                     DisconnectNamedPipe(handle.as_raw());
                 }
@@ -3145,6 +3198,7 @@ mod win32 {
 
         fn signal_shutdown(&self) {
             self.shutting_down.store(true, Ordering::SeqCst);
+            // SAFETY: `self.shutdown_event` is a valid Win32 event handle owned by `self`.
             unsafe {
                 SetEvent(self.shutdown_event.as_raw());
             }
@@ -3179,6 +3233,7 @@ mod win32 {
             let wide_name = encode_wide(pipe_path);
             let mut last_err = 0u32;
             for attempt in 0..5 {
+                // SAFETY: `wide_name` is NUL-terminated UTF-16 and all other pointer arguments are null.
                 let raw_handle = unsafe {
                     CreateFileW(
                         wide_name.as_ptr(),
@@ -3191,6 +3246,7 @@ mod win32 {
                     )
                 };
                 if let Some(handle) = Win32Handle::new(raw_handle) {
+                    // SAFETY: `handle` is a valid, open Win32 handle.
                     if unsafe { GetFileType(handle.as_raw()) } != FILE_TYPE_PIPE {
                         return Err(NamedPipeError::Io(format!(
                             "endpoint '{}' is not a Windows Named Pipe (FILE_TYPE_PIPE)",
@@ -3208,6 +3264,7 @@ mod win32 {
                         )
                     } == 0
                     {
+                        // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                         let err = unsafe { GetLastError() };
                         return Err(NamedPipeError::Io(format!(
                             "SetNamedPipeHandleState(PIPE_READMODE_MESSAGE) failed for '{}' (Win32 error {err})",
@@ -3219,8 +3276,10 @@ mod win32 {
                         max_response_bytes: MAX_IPC_RESPONSE_BYTES,
                     });
                 }
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                 last_err = unsafe { GetLastError() };
                 if last_err == ERROR_PIPE_BUSY && attempt < 4 {
+                    // SAFETY: `wide_name` is a NUL-terminated UTF-16 pipe path.
                     unsafe {
                         WaitNamedPipeW(wide_name.as_ptr(), 500);
                     }
@@ -3232,13 +3291,6 @@ mod win32 {
                 "CreateFileW failed for '{}' (Win32 error {last_err})",
                 pipe_path
             )))
-        }
-
-        /// Overrides the maximum response frame size accepted by this client (defaults to
-        /// [`MAX_IPC_RESPONSE_BYTES`]).
-        pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
-            self.max_response_bytes = max_bytes.max(1);
-            self
         }
 
         /// Sends one framed [`IpcRequest`] and reads the framed [`IpcResponse`] using
@@ -3306,6 +3358,12 @@ mod win32 {
             };
             if resp.id != req.id {
                 self.handle = None;
+                if resp.id == 0 && !resp.ok {
+                    let reason = resp
+                        .error
+                        .unwrap_or_else(|| "server rejected IPC request before decode".to_string());
+                    return Err(NamedPipeError::InvalidFrame(reason));
+                }
                 return Err(NamedPipeError::InvalidFrame(format!(
                     "mismatched IPC response id: expected {}, got {}",
                     req.id, resp.id

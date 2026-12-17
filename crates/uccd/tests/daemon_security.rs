@@ -697,7 +697,7 @@ fn t_hw_07_no_dgpu_returns_neutral_unknown_vendor() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
     let main_src =
@@ -726,15 +726,14 @@ fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
-    let out = cmd
-        .arg("--start")
+    cmd.arg("--start")
         .env("XDG_RUNTIME_DIR", tmp.path())
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",
             "unix:path=/nonexistent/uccd_audit_test.sock",
         )
-        .env_remove("UCC_ALLOW_SESSION_BUS")
-        .output()
+        .env_remove("UCC_ALLOW_SESSION_BUS");
+    let out = common::run_output_with_timeout(cmd, std::time::Duration::from_secs(15))
         .expect("spawn uccd");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -928,7 +927,7 @@ fn sleep_state_store_rejects_symlink_and_oversized_file() {
     std::fs::create_dir(&state_dir).unwrap();
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let uid = unsafe { nix::libc::geteuid() };
+    let uid = nix::unistd::geteuid().as_raw();
 
     // 1. Symlink at snapshot path must be rejected by both load() and save().
     let target_path = state_dir.join("real-target.json");

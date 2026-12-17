@@ -253,20 +253,26 @@ pub async fn activate_or_launch_gui(
     }
     let handle = tokio::runtime::Handle::current();
     if preview {
-        let bin = find_preview_gui_binary().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "Preview ucc-gui instance not running and no preview binary available",
-            )
-        })?;
+        let bin = tokio::task::spawn_blocking(find_preview_gui_binary)
+            .await
+            .map_err(|err| std::io::Error::other(format!("GUI lookup task failed: {err}")))?
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Preview ucc-gui instance not running and no preview binary available",
+                )
+            })?;
         spawn_gui_binary_tokio(&handle, &bin, activation_token, true)
     } else {
-        let bin = find_gui_binary().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "ucc-gui executable not found in UCC_GUI_BIN, sibling directory, or PATH",
-            )
-        })?;
+        let bin = tokio::task::spawn_blocking(find_gui_binary)
+            .await
+            .map_err(|err| std::io::Error::other(format!("GUI lookup task failed: {err}")))?
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "ucc-gui executable not found in UCC_GUI_BIN, sibling directory, or PATH",
+                )
+            })?;
         spawn_gui_binary_tokio(&handle, &bin, activation_token, false)
     }
 }
@@ -345,22 +351,36 @@ mod tests {
     }
 
     impl PrivateDbusDaemon {
-        fn spawn() -> Self {
-            let mut child = std::process::Command::new("dbus-daemon")
+        async fn spawn() -> Self {
+            let child = std::process::Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("dbus-daemon must be installed to run launcher D-Bus tests");
-            let stdout = child.stdout.take().expect("piped stdout");
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            reader
-                .read_line(&mut line)
-                .expect("failed reading dbus-daemon address");
+            let mut daemon = Self {
+                child,
+                address: String::new(),
+            };
+            let stdout = daemon.child.stdout.take().expect("piped stdout");
+            let line = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || {
+                    let mut reader = BufReader::new(stdout);
+                    let mut line = String::new();
+                    reader
+                        .read_line(&mut line)
+                        .expect("failed reading dbus-daemon address");
+                    line
+                }),
+            )
+            .await
+            .expect("timed out reading dbus-daemon address")
+            .expect("dbus-daemon address reader panicked");
             let address = line.trim().to_string();
             assert!(!address.is_empty(), "empty dbus-daemon address");
-            Self { child, address }
+            daemon.address = address;
+            daemon
         }
     }
 
@@ -468,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn preview_activation_never_falls_back_to_production_gui() {
         let _lock = ENV_LOCK.lock().await;
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let tmp = TempDirGuard::new("ucc-r09-test");
 
         let prod_marker = tmp.path().join("prod-launched");
@@ -555,7 +575,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn activate_gui_dbus_on_does_not_fallback_on_non_unknown_method_error() {
         let _lock = ENV_LOCK.lock().await;
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let calls = Arc::new(StdMutex::new(Vec::new()));
 
         let _gui_conn = zbus::connection::Builder::address(daemon.address.as_str())
@@ -592,7 +612,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn activate_or_launch_gui_does_not_spawn_on_non_service_absent_error() {
         let _lock = ENV_LOCK.lock().await;
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let tmp = TempDirGuard::new("ucc-no-dup-spawn");
         let calls = Arc::new(StdMutex::new(Vec::new()));
 

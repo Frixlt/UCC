@@ -138,18 +138,27 @@ async fn v2_p2_15_notifications_dbus_calls_are_behaviorally_time_bounded() {
         }
     }
 
-    let mut dbus = StdCommand::new("dbus-daemon")
-        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn private dbus-daemon");
-    let mut bus_addr = String::new();
-    BufReader::new(dbus.stdout.take().unwrap())
-        .read_line(&mut bus_addr)
-        .unwrap();
+    let mut dbus_guard = ChildGuard(
+        StdCommand::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn private dbus-daemon"),
+    );
+    let stdout = dbus_guard.0.stdout.take().unwrap();
+    let bus_addr = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let mut bus_addr = String::new();
+            BufReader::new(stdout).read_line(&mut bus_addr).unwrap();
+            bus_addr
+        }),
+    )
+    .await
+    .expect("timed out reading dbus-daemon address")
+    .expect("dbus-daemon address reader panicked");
     let bus_addr = bus_addr.trim().to_string();
-    let _dbus_guard = ChildGuard(dbus);
 
     let addr: zbus::Address = bus_addr.parse().expect("valid dbus address");
     let _server = zbus::connection::Builder::address(addr.clone())

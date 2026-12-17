@@ -628,7 +628,7 @@ pub fn merge_tcc(
             .to_string();
         let custom = name == "Custom";
         let source_preset = if custom {
-            if let Some(curve_val) = fan.get("customFanCurve") {
+            if let Some(curve_val) = fan.get("customFanCurve").filter(|v| !v.is_null()) {
                 Some(preset_from_value(curve_val)?)
             } else {
                 presets.get("Custom").cloned()
@@ -812,6 +812,7 @@ pub fn merge_tcc(
             }
         }
         Some(Value::Array(explicit_fans)) => {
+            let mut seen_explicit_ids = std::collections::BTreeSet::new();
             for v in explicit_fans {
                 let entry_obj = require_object(v, "Invalid customFanProfiles array entry")?;
                 let id = entry_obj
@@ -824,6 +825,11 @@ pub fn merge_tcc(
                             "Missing id in customFanProfiles array entry".to_string(),
                         )
                     })?;
+                if !seen_explicit_ids.insert(id.to_string()) {
+                    return Err(ConfigError::Validation(format!(
+                        "Duplicate customFanProfiles entry id '{id}'"
+                    )));
+                }
                 validate_merge_tcc_custom_fan_entry(v)?;
                 let mut cloned_obj = entry_obj.clone();
                 cloned_obj.insert("id".to_string(), Value::String(id.to_string()));
@@ -863,9 +869,7 @@ pub fn merge_tcc(
         }
     }
 
-    let merged_value = Value::Object(result_map);
-    let mut validation_value = merged_value.clone();
-    if let Some(Value::Object(profiles_map)) = validation_value.get_mut("profiles") {
+    if let Some(Value::Object(profiles_map)) = result_map.get_mut("profiles") {
         for (key, prof_val) in profiles_map.iter_mut() {
             if let Some(prof_obj) = prof_val.as_object_mut() {
                 prof_obj
@@ -877,8 +881,10 @@ pub fn merge_tcc(
             }
         }
     }
-    let parsed: crate::UccSettings = serde_json::from_value(validation_value)
-        .map_err(|e| ConfigError::Validation(format!("Invalid merged TCC settings: {e}")))?;
+    let merged_value = Value::Object(result_map);
+    let parsed: crate::UccSettings =
+        <crate::UccSettings as serde::Deserialize>::deserialize(&merged_value)
+            .map_err(|e| ConfigError::Validation(format!("Invalid merged TCC settings: {e}")))?;
     crate::ConfigManager::validate_settings(&parsed)?;
 
     let report = json!({
@@ -1055,13 +1061,7 @@ fn validate_merge_tcc_custom_fan_entry(entry: &Value) -> Result<(), ConfigError>
     validate_merge_tcc_pump_safety(fan_obj)
 }
 
-fn parse_curve_coord(v: &Value) -> Option<i64> {
-    v.as_i64().or_else(|| {
-        v.as_f64()
-            .filter(|f| f.is_finite() && (0.0..=120.0).contains(f))
-            .map(|f| f.round() as i64)
-    })
-}
+use crate::manager::parse_curve_coord;
 
 fn validate_merge_tcc_pump_safety(fan: &Map<String, Value>) -> Result<(), ConfigError> {
     if let Some(v) = fan.get("manualPumpVoltage").filter(|v| !v.is_null()) {
@@ -1307,6 +1307,11 @@ pub fn convert_offline_import(
                             "Ambiguous keyboardBacklightStates mix with missing ledId".to_string(),
                         )
                     })?;
+                if map.contains_key(&led_id) {
+                    return Err(ConfigError::Validation(format!(
+                        "Duplicate keyboardBacklightStates ledId {led_id}"
+                    )));
+                }
                 map.insert(led_id, obj.clone());
             }
             Some(map)
@@ -2213,6 +2218,7 @@ pub fn write_offline_import_bundle(
 
     #[cfg(not(unix))]
     {
+        crate::persistence::verify_ancestors_no_reparse(parent)?;
         let pmeta = fs::symlink_metadata(parent).map_err(|err| {
             if err.kind() == std::io::ErrorKind::PermissionDenied {
                 ConfigError::PermissionDenied(format!(
@@ -2584,13 +2590,14 @@ pub fn write_offline_import_bundle(
     }
     #[cfg(all(not(unix), not(windows)))]
     {
-        return Err(ConfigError::DurabilityUncertain {
+        Err(ConfigError::DurabilityUncertain {
             path: parent.to_path_buf(),
             source: std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "parent directory durability cannot be verified on this target",
             ),
-        });
+        })
     }
+    #[cfg(any(unix, windows))]
     Ok(())
 }

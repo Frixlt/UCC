@@ -17,7 +17,6 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
-#[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -34,16 +33,12 @@ use ucc_config::migration::{
     downgrade_settings_v1_2_to_v1_0, MigrationGuardState, CONFIG_V1_2_META_KEY,
     REVOCATION_FLOOR_KEY,
 };
-#[cfg(unix)]
 use ucc_config::persistence::cleanup_temp_files;
-#[cfg(unix)]
 use ucc_config::persistence::write_atomic;
 use ucc_config::platform_paths::{resolve_platform_paths, PathPlatform};
 
-#[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
 
-#[cfg(unix)]
 #[test]
 fn open_nofollow_read_rejects_root_path_without_file_name() {
     // Path "/" has no file_name(), hitting InvalidInput in open_nofollow_read_unix.
@@ -70,7 +65,6 @@ fn open_nofollow_read_returns_not_found_for_missing_archive() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn open_nofollow_read_rejects_directory_as_non_regular_file() {
     let dir = TempDir::new().expect("tempdir");
@@ -85,7 +79,6 @@ fn open_nofollow_read_rejects_directory_as_non_regular_file() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn open_nofollow_read_maps_eacces_on_unreadable_file() {
     // Only meaningful when running as non-root (root bypasses 0o000 read checks).
@@ -113,7 +106,6 @@ fn open_nofollow_read_maps_eacces_on_unreadable_file() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn write_atomic_rejects_symlink_target_inside_symlink_parent_directory() {
     let dir = TempDir::new().expect("tempdir");
@@ -138,7 +130,6 @@ fn write_atomic_rejects_symlink_target_inside_symlink_parent_directory() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn cleanup_temp_files_skips_malformed_temp_names_without_pid_and_removes_dead_pid() {
     let dir = TempDir::new().expect("tempdir");

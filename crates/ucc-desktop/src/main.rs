@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
-use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH, DBUS_SERVICE};
+use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH};
 use ucc_desktop::{
     activate_or_launch_gui, spawn_tray_bounded_with_quit, update_fan_auto,
     update_water_cooler_state, TrayAction,
@@ -23,23 +23,16 @@ use zbus::Connection;
 const TRAY_DBUS_SERVICE: &str = "com.uniwill.UccDesktopTray";
 const TRAY_PREVIEW_DBUS_SERVICE: &str = "com.uniwill.UccDesktopTrayPreview";
 const ACTION_CHANNEL_CAPACITY: usize = 32;
-const MAX_CONCURRENT_READ_RPCS: usize = 6;
-const MIN_RPC_TIMEOUT_MS: u64 = 50;
-const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
-const DEFAULT_READ_RPC_TIMEOUT: Duration = Duration::from_secs(12);
-const DEFAULT_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+use ucc_dbus::{
+    install_shutdown_watch as shared_install_shutdown_watch, parse_clamped_timeout_ms,
+    DEFAULT_READ_RPC_TIMEOUT, DEFAULT_WRITE_RPC_TIMEOUT, MAX_CONCURRENT_READ_RPCS,
+};
+#[cfg(test)]
+use ucc_dbus::{MAX_RPC_TIMEOUT_MS, MIN_RPC_TIMEOUT_MS};
+
 const CONNECTED_REFRESH_PERIOD: Duration = Duration::from_secs(60);
 const DISCONNECTED_REFRESH_PERIOD: Duration = Duration::from_secs(5);
 const MAX_FAN_CURVES_JSON: &str = r#"{"cpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"gpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"waterCoolerFan":[{"temp":20,"speed":100},{"temp":100,"speed":100}]}"#;
-
-fn parse_clamped_timeout_ms(raw: Option<&str>, default: Duration) -> Duration {
-    if let Some(raw) = raw {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.clamp(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS));
-        }
-    }
-    default
-}
 
 fn rpc_timeout_duration() -> Duration {
     static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
@@ -57,13 +50,7 @@ fn write_rpc_timeout_duration() -> Duration {
     })
 }
 
-fn parse_env_bool(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
+use ucc_dbus::parse_env_bool;
 
 fn parse_preview_env(preview_env: Option<&str>) -> bool {
     preview_env.and_then(parse_env_bool).unwrap_or(false)
@@ -73,97 +60,19 @@ fn resolve_uccd_dbus_target(
     service_env: Option<&str>,
     session_env: Option<&str>,
 ) -> (String, bool) {
-    let custom_service = service_env
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let explicit_session = session_env.and_then(parse_env_bool);
-    let use_session = explicit_session.unwrap_or(custom_service.is_some());
-    let service_name = custom_service.unwrap_or_else(|| DBUS_SERVICE.to_string());
-    (service_name, use_session)
+    let target = ucc_dbus::resolve_dbus_target(service_env, session_env);
+    (target.service_name, target.use_session)
 }
 
-fn install_shutdown_watch() -> (watch::Sender<bool>, watch::Receiver<bool>) {
-    let (tx, rx) = watch::channel(false);
-    let signal_tx = tx.clone();
-    #[cfg(unix)]
-    let (mut sigint, mut sigterm, mut sighup) = {
-        let sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-        {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!("Failed to install SIGINT handler: {err}");
-                None
-            }
-        };
-        let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!("Failed to install SIGTERM handler: {err}");
-                None
-            }
-        };
-        let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!("Failed to install SIGHUP handler: {err}");
-                None
-            }
-        };
-        (sigint, sigterm, sighup)
-    };
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            let sigint_fut = async {
-                match sigint.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                        info!("Received SIGINT, closing tray");
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let sigterm_fut = async {
-                match sigterm.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                        info!("Received SIGTERM, closing tray");
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let sighup_fut = async {
-                match sighup.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                        info!("Received SIGHUP, closing tray");
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            tokio::select! {
-                _ = sigint_fut => {}
-                _ = sigterm_fut => {}
-                _ = sighup_fut => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            match tokio::signal::ctrl_c().await {
-                Ok(()) => info!("Received SIGINT, closing tray"),
-                Err(err) => {
-                    warn!("SIGINT listener failed: {err}");
-                    std::future::pending::<()>().await;
-                }
-            }
-        }
-        signal_tx.send_replace(true);
-    });
-    (tx, rx)
+fn install_shutdown_watch() -> (
+    watch::Sender<bool>,
+    watch::Receiver<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    shared_install_shutdown_watch("ucc-desktop")
 }
 
+#[derive(Debug)]
 enum RpcError {
     Timeout,
     Dbus(zbus::Error),
@@ -178,58 +87,53 @@ impl std::fmt::Display for RpcError {
     }
 }
 
-fn is_disconnect_error(err: &RpcError) -> bool {
+fn is_service_absent_error(err: &RpcError) -> bool {
     match err {
         RpcError::Timeout => false,
         RpcError::Dbus(zbus::Error::MethodError(name, _, _)) => matches!(
             name.as_str(),
             "org.freedesktop.DBus.Error.ServiceUnknown"
                 | "org.freedesktop.DBus.Error.NameHasNoOwner"
-                | "org.freedesktop.DBus.Error.Disconnected"
         ),
         RpcError::Dbus(zbus::Error::FDO(fdo)) => matches!(
             **fdo,
-            zbus::fdo::Error::ServiceUnknown(_)
-                | zbus::fdo::Error::NameHasNoOwner(_)
-                | zbus::fdo::Error::Disconnected(_)
+            zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_)
         ),
+        RpcError::Dbus(_) => false,
+    }
+}
+
+fn is_transport_disconnect_error(err: &RpcError) -> bool {
+    match err {
+        RpcError::Timeout => false,
+        RpcError::Dbus(zbus::Error::MethodError(name, _, _)) => {
+            name.as_str() == "org.freedesktop.DBus.Error.Disconnected"
+        }
+        RpcError::Dbus(zbus::Error::FDO(fdo)) => {
+            matches!(**fdo, zbus::fdo::Error::Disconnected(_))
+        }
         RpcError::Dbus(zbus::Error::InputOutput(_) | zbus::Error::Connection(_, _)) => true,
         RpcError::Dbus(_) => false,
     }
 }
 
+#[cfg(test)]
+fn is_disconnect_error(err: &RpcError) -> bool {
+    is_service_absent_error(err) || is_transport_disconnect_error(err)
+}
+
 fn is_access_denied(err: &RpcError) -> bool {
-    match err {
-        RpcError::Timeout => false,
-        RpcError::Dbus(zbus::Error::MethodError(name, _, _)) => {
-            let s = name.as_str();
-            s == "org.freedesktop.DBus.Error.AccessDenied"
-                || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
-                || s.ends_with(".AccessDenied")
-        }
-        RpcError::Dbus(zbus::Error::FDO(fdo)) => {
-            matches!(**fdo, zbus::fdo::Error::AccessDenied(_))
-        }
-        RpcError::Dbus(_) => false,
-    }
+    matches!(err, RpcError::Dbus(e) if ucc_dbus::is_access_denied(e))
 }
 
 fn is_unknown_method(err: &RpcError) -> bool {
-    match err {
-        RpcError::Timeout => false,
-        RpcError::Dbus(zbus::Error::MethodError(name, _, _)) => {
-            name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
-        }
-        RpcError::Dbus(zbus::Error::FDO(fdo)) => {
-            matches!(**fdo, zbus::fdo::Error::UnknownMethod(_))
-        }
-        RpcError::Dbus(_) => false,
-    }
+    matches!(err, RpcError::Dbus(e) if ucc_dbus::is_unknown_method(e))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SnapshotError {
     Shutdown,
+    ServiceAbsent(String),
     Disconnected(String),
     Transient(String),
     Unauthorized,
@@ -258,11 +162,19 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BusNameOwnerLookup {
+    Owned(String),
+    NoOwner,
+    Error,
+}
+
 async fn resolve_bus_name_owner(
     conn: &Connection,
     dest: zbus::names::BusName<'_>,
     shutdown_rx: &watch::Receiver<bool>,
-) -> Option<Result<String, ()>> {
+) -> Option<BusNameOwnerLookup> {
+    let dest_name = dest.to_string();
     let dbus_proxy = match run_rpc_raw_with_timeout_or_shutdown(
         shutdown_rx,
         rpc_timeout_duration(),
@@ -274,7 +186,14 @@ async fn resolve_bus_name_owner(
     {
         None => return None,
         Some(Ok(p)) => p,
-        Some(Err(_)) => return Some(Err(())),
+        Some(Err(err)) => {
+            tracing::debug!(
+                error = ?err,
+                dest = %dest_name,
+                "Failed to build D-Bus proxy for GetNameOwner"
+            );
+            return Some(BusNameOwnerLookup::Error);
+        }
     };
     if *shutdown_rx.borrow() {
         return None;
@@ -285,8 +204,20 @@ async fn resolve_bus_name_owner(
         _ = stop_rx.wait_for(|&stop| stop) => None,
         res = tokio::time::timeout(rpc_timeout_duration(), dbus_proxy.get_name_owner(dest)) => {
             match res {
-                Ok(Ok(owner)) => Some(Ok(owner.as_str().to_string())),
-                Ok(Err(_)) | Err(_) => Some(Err(())),
+                Ok(Ok(owner)) => Some(BusNameOwnerLookup::Owned(owner.as_str().to_string())),
+                Ok(Err(zbus::fdo::Error::NameHasNoOwner(_))) => Some(BusNameOwnerLookup::NoOwner),
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        error = ?err,
+                        dest = %dest_name,
+                        "GetNameOwner RPC failed"
+                    );
+                    Some(BusNameOwnerLookup::Error)
+                }
+                Err(_) => {
+                    tracing::debug!(dest = %dest_name, "GetNameOwner RPC timed out");
+                    Some(BusNameOwnerLookup::Error)
+                }
             }
         }
     }
@@ -502,7 +433,14 @@ impl WriteTaskTracker {
         self.abort_category(WriteCategory::Fan);
         self.abort_category(WriteCategory::WaterCooler);
         self.note_snapshot_refresh();
-        self.tasks.shutdown().await;
+        self.tasks.abort_all();
+        while let Some(res) = self.tasks.join_next().await {
+            if let Err(err) = res {
+                if err.is_panic() {
+                    warn!(error = %err, "Tray write task panicked during abort");
+                }
+            }
+        }
     }
 }
 
@@ -947,8 +885,18 @@ fn merge_snapshot(prev: &DaemonSnapshot, mut next: DaemonSnapshot) -> DaemonSnap
     next
 }
 
+#[cfg(test)]
 fn classify_all_failed_snapshot(
     saw_disconnect_err: bool,
+    saw_access_denied: bool,
+    first_err: Option<String>,
+) -> SnapshotError {
+    classify_all_failed_snapshot_detailed(saw_disconnect_err, false, saw_access_denied, first_err)
+}
+
+fn classify_all_failed_snapshot_detailed(
+    saw_transport_disconnect: bool,
+    saw_service_absent: bool,
     saw_access_denied: bool,
     first_err: Option<String>,
 ) -> SnapshotError {
@@ -956,8 +904,10 @@ fn classify_all_failed_snapshot(
         return SnapshotError::Unauthorized;
     }
     let msg = first_err.unwrap_or_else(|| "uccd D-Bus service unavailable".to_string());
-    if saw_disconnect_err {
+    if saw_transport_disconnect {
         SnapshotError::Disconnected(msg)
+    } else if saw_service_absent {
+        SnapshotError::ServiceAbsent(msg)
     } else {
         SnapshotError::Transient(msg)
     }
@@ -1076,7 +1026,8 @@ async fn fetch_snapshot(
     );
 
     let mut any_ok = false;
-    let mut saw_disconnect_err = false;
+    let mut saw_transport_disconnect = false;
+    let mut saw_service_absent = false;
     let mut saw_access_denied = false;
     let mut first_err: Option<String> = None;
     let mut default_ok = false;
@@ -1086,8 +1037,10 @@ async fn fetch_snapshot(
     let mut fetched_defaults: Option<Vec<(String, String)>> = None;
 
     let mut record_err = |err: RpcError| {
-        if is_disconnect_error(&err) {
-            saw_disconnect_err = true;
+        if is_transport_disconnect_error(&err) {
+            saw_transport_disconnect = true;
+        } else if is_service_absent_error(&err) {
+            saw_service_absent = true;
         }
         if is_access_denied(&err) {
             saw_access_denied = true;
@@ -1258,8 +1211,9 @@ async fn fetch_snapshot(
     }
 
     if !any_ok {
-        return Err(classify_all_failed_snapshot(
-            saw_disconnect_err,
+        return Err(classify_all_failed_snapshot_detailed(
+            saw_transport_disconnect,
+            saw_service_absent,
             saw_access_denied,
             first_err,
         ));
@@ -1282,8 +1236,9 @@ async fn fetch_snapshot(
             }
             Some(Err(err)) => {
                 record_err(err);
-                return Err(classify_all_failed_snapshot(
-                    saw_disconnect_err,
+                return Err(classify_all_failed_snapshot_detailed(
+                    saw_transport_disconnect,
+                    saw_service_absent,
                     saw_access_denied,
                     first_err,
                 ));
@@ -1396,9 +1351,11 @@ async fn main() {
         std::process::exit(1);
     }
 
-    tracing_subscriber::fmt::init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let (shutdown_tx, shutdown_rx) = install_shutdown_watch();
+    let (shutdown_tx, shutdown_rx, shutdown_task) = install_shutdown_watch();
 
     let preview = ucc_config::is_read_only_preview()
         || args.iter().any(|a| a == "--preview")
@@ -1413,7 +1370,15 @@ async fn main() {
     let mut session_stop_rx = shutdown_rx.clone();
     let singleton_conn = tokio::select! {
         biased;
-        _ = session_stop_rx.wait_for(|&stop| stop) => return,
+        _ = session_stop_rx.wait_for(|&stop| stop) => {
+            shutdown_task.abort();
+            if let Err(err) = shutdown_task.await {
+                if err.is_panic() {
+                    warn!(error = %err, "Shutdown signal watch task panicked");
+                }
+            }
+            return;
+        }
         res = tokio::time::timeout(startup_timeout, Connection::session()) => match res {
             Ok(Ok(c)) => c,
             Ok(Err(err)) => {
@@ -1475,6 +1440,7 @@ async fn main() {
     let mut wc_stream = None;
     let mut owner_stream = None;
     let mut uccd_owner: Option<String> = None;
+    let mut owner_lookup_pending = false;
     let mut snapshot_cache = SnapshotCache::default();
 
     macro_rules! subscribe_uccd_signals {
@@ -1565,10 +1531,16 @@ async fn main() {
                         .await
                         {
                             None => $on_shutdown,
-                            Some(Ok(owner)) => {
+                            Some(BusNameOwnerLookup::Owned(owner)) => {
                                 uccd_owner = Some(owner);
+                                owner_lookup_pending = false;
                             }
-                            Some(Err(())) => {}
+                            Some(BusNameOwnerLookup::NoOwner) => {
+                                owner_lookup_pending = false;
+                            }
+                            Some(BusNameOwnerLookup::Error) => {
+                                owner_lookup_pending = true;
+                            }
                         }
                     }
                 }
@@ -1581,7 +1553,17 @@ async fn main() {
         biased;
         _ = conn_rx.wait_for(|&stop| stop) => return,
         res = tokio::time::timeout(rpc_timeout_duration(), connect_uccd()) => {
-            res.ok().and_then(Result::ok)
+            match res {
+                Ok(Ok(pair)) => Some(pair),
+                Ok(Err(err)) => {
+                    warn!("Initial uccd D-Bus connection failed: {err}");
+                    None
+                }
+                Err(_) => {
+                    warn!("Initial uccd D-Bus connection timed out");
+                    None
+                }
+            }
         }
     };
     if let Some((ref conn, ref proxy)) = conn_pair {
@@ -1589,12 +1571,22 @@ async fn main() {
     }
     let read_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READ_RPCS));
     let (mut connected, mut state) = match conn_pair.as_ref() {
-        Some((_, proxy)) => {
+        Some((_, proxy)) if uccd_owner.is_some() => {
             match fetch_snapshot(proxy, &read_sem, &shutdown_rx, &mut snapshot_cache).await {
-                Ok(snap) => (true, snap),
+                Ok(snap) => {
+                    owner_lookup_pending = false;
+                    (true, snap)
+                }
                 Err(SnapshotError::Shutdown) => return,
                 Err(SnapshotError::Unauthorized) => {
                     warn!("Initial uccd snapshot incomplete or unauthorized; waiting for authorization");
+                    (false, DaemonSnapshot::default())
+                }
+                Err(SnapshotError::ServiceAbsent(err)) => {
+                    warn!("Initial uccd service absent on healthy D-Bus connection: {err}");
+                    uccd_owner = None;
+                    owner_lookup_pending = false;
+                    snapshot_cache.clear();
                     (false, DaemonSnapshot::default())
                 }
                 Err(SnapshotError::Disconnected(err)) => {
@@ -1604,6 +1596,7 @@ async fn main() {
                     wc_stream = None;
                     owner_stream = None;
                     uccd_owner = None;
+                    owner_lookup_pending = false;
                     snapshot_cache.clear();
                     (false, DaemonSnapshot::default())
                 }
@@ -1613,7 +1606,7 @@ async fn main() {
                 }
             }
         }
-        None => (false, DaemonSnapshot::default()),
+        _ => (false, DaemonSnapshot::default()),
     };
     if *shutdown_rx.borrow() {
         return;
@@ -1675,7 +1668,7 @@ async fn main() {
     let mut write_tasks = WriteTaskTracker::new();
     let mut open_gui_task: Option<tokio::task::JoinHandle<()>> = None;
 
-    macro_rules! mark_disconnected {
+    macro_rules! mark_service_absent {
         ($reason:expr) => {{
             if connected {
                 connected = false;
@@ -1688,22 +1681,29 @@ async fn main() {
                     .await
                     .is_none()
                 {
-                    warn!("Tray handle closed while marking daemon disconnected");
+                    warn!("Tray handle closed while marking uccd service absent");
                 }
                 warn!(
-                    "Lost connection to uccd ({}); waiting to reconnect",
+                    "uccd service unavailable ({}); keeping D-Bus watcher active",
                     $reason
                 );
             }
             write_tasks.abort_all().await;
+            uccd_owner = None;
+            owner_lookup_pending = false;
+            snapshot_cache.clear();
+            slow_refresh = false;
+            refresh = make_refresh_interval(false);
+        }};
+    }
+
+    macro_rules! mark_disconnected {
+        ($reason:expr) => {{
+            mark_service_absent!($reason);
             conn_pair = None;
             profile_stream = None;
             wc_stream = None;
             owner_stream = None;
-            uccd_owner = None;
-            snapshot_cache.clear();
-            slow_refresh = false;
-            refresh = make_refresh_interval(false);
         }};
     }
 
@@ -1802,6 +1802,12 @@ async fn main() {
                             "Transient uccd snapshot error; keeping connection and in-flight writes: {err}"
                         );
                     }
+                    Err(SnapshotError::ServiceAbsent(err)) => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        mark_service_absent!(err);
+                    }
                     Err(SnapshotError::Disconnected(err)) => {
                         if *shutdown_rx.borrow() {
                             break;
@@ -1857,8 +1863,10 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Stale SelectProfile({id}) failed: {err}");
-                                if is_disconnect_error(&err) {
+                                if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
+                                } else if is_service_absent_error(&err) {
+                                    mark_service_absent!(err);
                                 }
                             }
                         },
@@ -1882,8 +1890,10 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Stale ToggleFanAuto failed: {err}");
-                                if is_disconnect_error(&err) {
+                                if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
+                                } else if is_service_absent_error(&err) {
+                                    mark_service_absent!(err);
                                 }
                             }
                         },
@@ -1902,8 +1912,10 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Stale EnableWaterCooler({target}) failed: {err}");
-                                if is_disconnect_error(&err) {
+                                if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
+                                } else if is_service_absent_error(&err) {
+                                    mark_service_absent!(err);
                                 }
                             }
                         },
@@ -1964,8 +1976,10 @@ async fn main() {
                                 }
                                 Some(Err(err)) => {
                                     warn!("Failed to switch profile to {id}: {err}");
-                                    if is_disconnect_error(&err) {
+                                    if is_transport_disconnect_error(&err) {
                                         mark_disconnected!(err);
+                                    } else if is_service_absent_error(&err) {
+                                        mark_service_absent!(err);
                                     } else {
                                         let current_idx = state.active_idx;
                                         let current_name = state.active_name.clone();
@@ -1998,8 +2012,10 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Failed to toggle fan Auto/Max: {err}");
-                                if is_disconnect_error(&err) {
+                                if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
+                                } else if is_service_absent_error(&err) {
+                                    mark_service_absent!(err);
                                 } else {
                                     update_fan_auto(&handle, fan_auto).await;
                                 }
@@ -2010,8 +2026,10 @@ async fn main() {
                         match res {
                             None => break,
                             Some(Ok(true)) => {
-                                let (enabled, wc_conn) = readback
-                                    .unwrap_or((target, state.wc_connected.unwrap_or(false)));
+                                let (enabled, wc_conn) = readback.unwrap_or((
+                                    target,
+                                    target && state.wc_connected.unwrap_or(false),
+                                ));
                                 state.wc_enabled = Some(enabled);
                                 state.wc_connected = Some(wc_conn);
                                 update_water_cooler_state(&handle, enabled, wc_conn).await;
@@ -2027,8 +2045,10 @@ async fn main() {
                             }
                             Some(Err(err)) => {
                                 warn!("Failed to toggle EnableWaterCooler({target}): {err}");
-                                if is_disconnect_error(&err) {
+                                if is_transport_disconnect_error(&err) {
                                     mark_disconnected!(err);
+                                } else if is_service_absent_error(&err) {
+                                    mark_service_absent!(err);
                                 } else {
                                     update_water_cooler_state(
                                         &handle,
@@ -2048,9 +2068,10 @@ async fn main() {
                         mark_disconnected!("uccd owner-change stream terminated");
                     }
                     Some(None) => {
-                        mark_disconnected!("uccd D-Bus owner disappeared");
+                        mark_service_absent!("uccd D-Bus owner disappeared");
                     }
                     Some(Some(new_owner)) => {
+                        owner_lookup_pending = false;
                         let new_name = new_owner.as_str();
                         if uccd_owner.is_none() {
                             uccd_owner = Some(new_name.to_string());
@@ -2060,8 +2081,10 @@ async fn main() {
                                 refresh_from_proxy!();
                             }
                         } else if uccd_owner.as_deref() != Some(new_name) {
-                            info!("uccd D-Bus owner changed to {new_name}; resetting connection");
-                            mark_disconnected!("uccd D-Bus owner changed");
+                            info!("uccd D-Bus owner changed to {new_name}; refreshing snapshot");
+                            uccd_owner = Some(new_name.to_string());
+                            snapshot_cache.clear();
+                            refresh_from_proxy!();
                         }
                     }
                 }
@@ -2086,8 +2109,16 @@ async fn main() {
                     conn_pair = tokio::select! {
                         biased;
                         _ = inner_stop_rx.wait_for(|&stop| stop) => break,
-                        res = tokio::time::timeout(rpc_timeout_duration(), connect_uccd()) => {
-                            res.ok().and_then(Result::ok)
+                        res = tokio::time::timeout(rpc_timeout_duration(), connect_uccd()) => match res {
+                            Ok(Ok(pair)) => Some(pair),
+                            Ok(Err(err)) => {
+                                tracing::debug!(error = %err, "Failed to reconnect to uccd");
+                                None
+                            }
+                            Err(_) => {
+                                tracing::debug!("Timed out reconnecting to uccd");
+                                None
+                            }
                         }
                     };
                     if let Some((ref conn, ref proxy)) = conn_pair {
@@ -2098,8 +2129,32 @@ async fn main() {
                     if let Some((ref conn, ref proxy)) = conn_pair {
                         subscribe_uccd_signals!(conn, proxy, break);
                     }
+                } else if !connected && uccd_owner.is_none() && owner_lookup_pending {
+                    if let Some((ref conn, ref proxy)) = conn_pair {
+                        match resolve_bus_name_owner(
+                            conn,
+                            proxy.inner().destination().clone(),
+                            &shutdown_rx,
+                        )
+                        .await
+                        {
+                            None => break,
+                            Some(BusNameOwnerLookup::Owned(owner)) => {
+                                uccd_owner = Some(owner);
+                                owner_lookup_pending = false;
+                            }
+                            Some(BusNameOwnerLookup::NoOwner) => {
+                                owner_lookup_pending = false;
+                            }
+                            Some(BusNameOwnerLookup::Error) => {
+                                owner_lookup_pending = true;
+                            }
+                        }
+                    }
                 }
-                refresh_from_proxy!();
+                if conn_pair.is_some() && (connected || uccd_owner.is_some()) {
+                    refresh_from_proxy!();
+                }
             }
             action = rx.recv() => {
                 let Some(action) = action else {
@@ -2110,6 +2165,11 @@ async fn main() {
                     TrayAction::OpenGui(token) => {
                         if let Some(prev) = open_gui_task.take() {
                             prev.abort();
+                            if let Err(err) = prev.await {
+                                if err.is_panic() {
+                                    warn!(error = %err, "Previous OpenGui task panicked");
+                                }
+                            }
                         }
                         let mut open_stop_rx = shutdown_rx.clone();
                         open_gui_task = Some(tokio::spawn(async move {
@@ -2137,7 +2197,7 @@ async fn main() {
                             warn!("Ignoring SelectProfile in preview mode");
                             continue;
                         }
-                        let Some((_, ref proxy)) = conn_pair else {
+                        let Some((_, ref proxy)) = (if connected { conn_pair.as_ref() } else { None }) else {
                             warn!("Ignoring SelectProfile while uccd is disconnected");
                             continue;
                         };
@@ -2159,7 +2219,7 @@ async fn main() {
                             warn!("Ignoring ToggleFanAuto in preview mode");
                             continue;
                         }
-                        let Some((_, ref proxy)) = conn_pair else {
+                        let Some((_, ref proxy)) = (if connected { conn_pair.as_ref() } else { None }) else {
                             warn!("Ignoring ToggleFanAuto while uccd is disconnected");
                             continue;
                         };
@@ -2196,7 +2256,7 @@ async fn main() {
                             warn!("Ignoring ToggleWaterCooler on unsupported hardware");
                             continue;
                         }
-                        let Some((_, ref proxy)) = conn_pair else {
+                        let Some((_, ref proxy)) = (if connected { conn_pair.as_ref() } else { None }) else {
                             warn!("Ignoring ToggleWaterCooler while uccd is disconnected");
                             continue;
                         };
@@ -2204,7 +2264,7 @@ async fn main() {
                         let task_proxy = proxy.clone();
                         let task_read_sem = Arc::clone(&read_sem);
                         let task_shutdown = shutdown_rx.clone();
-                        let fallback_connected = state.wc_connected.unwrap_or(false);
+                        let fallback_connected = target && state.wc_connected.unwrap_or(false);
                         write_tasks.spawn_category(WriteCategory::WaterCooler, async move {
                             let res = run_write_rpc_or_shutdown(
                                 &task_shutdown,
@@ -2276,7 +2336,11 @@ async fn main() {
 
     if let Some(task) = open_gui_task.take() {
         task.abort();
-        let _ = task.await;
+        if let Err(err) = task.await {
+            if err.is_panic() {
+                warn!(error = %err, "OpenGui task panicked during shutdown");
+            }
+        }
     }
     write_tasks.abort_all().await;
     if tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
@@ -2284,6 +2348,12 @@ async fn main() {
         .is_err()
     {
         warn!("Timed out waiting for tray handle shutdown");
+    }
+    shutdown_task.abort();
+    if let Err(err) = shutdown_task.await {
+        if err.is_panic() {
+            warn!(error = %err, "Shutdown signal watch task panicked");
+        }
     }
 }
 
@@ -2951,21 +3021,30 @@ mod tests {
             }
         }
 
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("dbus-daemon must be installed");
-        let stdout = child.stdout.take().expect("stdout");
-        let mut line = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut line)
-            .expect("read dbus address");
-        let bus = PrivateBus {
-            child,
-            address: line.trim().to_string(),
+        let mut bus = PrivateBus {
+            child: Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed"),
+            address: String::new(),
         };
+        let stdout = bus.child.stdout.take().expect("stdout");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut line = String::new();
+                BufReader::new(stdout)
+                    .read_line(&mut line)
+                    .expect("read dbus address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus address")
+        .expect("dbus address reader panicked");
+        bus.address = line.trim().to_string();
 
         struct MockModernUccd {
             temp_curves: Arc<AtomicBool>,
@@ -3231,18 +3310,27 @@ mod tests {
             }
         }
 
-        let mut dbus = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn dbus-daemon");
-        let mut line = String::new();
-        BufReader::new(dbus.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        let mut bus_guard = BusGuard(
+            Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn dbus-daemon"),
+        );
+        let stdout = bus_guard.0.stdout.take().unwrap();
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut line = String::new();
+                BufReader::new(stdout).read_line(&mut line).unwrap();
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus address")
+        .expect("dbus address reader panicked");
         let addr = line.trim().to_string();
-        let _bus_guard = BusGuard(dbus);
 
         let locked = Arc::new(AtomicBool::new(false));
         let fail_default_probe = Arc::new(AtomicBool::new(false));

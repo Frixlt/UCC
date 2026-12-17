@@ -51,6 +51,7 @@
 #include <limits>
 #include <map>
 #include <string_view>
+#include <string>
 #include <vector>
 #include <functional>
 #include "AsyncOpSlot.hpp"

@@ -62,7 +62,7 @@ pub enum IpcTransportKind {
 }
 
 impl IpcTransportKind {
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     pub const fn host_default() -> Self {
         Self::Dbus
     }
@@ -1614,14 +1614,14 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            if let Err(resp) = check_payload_size(req.id, "id", id) {
-                return resp;
+            if !crate::is_valid_profile_label(id) {
+                return IpcResponse::failure(req.id, "invalid or oversized 'id'");
             }
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            if let Err(resp) = check_payload_size(req.id, "name", name) {
-                return resp;
+            if !crate::is_valid_profile_label(name) {
+                return IpcResponse::failure(req.id, "invalid or oversized 'name'");
             }
             let Some(json_str) = str_param(p, "json") else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");
@@ -1652,14 +1652,14 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            if let Err(resp) = check_payload_size(req.id, "id", id) {
-                return resp;
+            if !crate::is_valid_profile_label(id) {
+                return IpcResponse::failure(req.id, "invalid or oversized 'id'");
             }
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            if let Err(resp) = check_payload_size(req.id, "name", name) {
-                return resp;
+            if !crate::is_valid_profile_label(name) {
+                return IpcResponse::failure(req.id, "invalid or oversized 'name'");
             }
             let Some(json_str) = str_param(p, "json") else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");

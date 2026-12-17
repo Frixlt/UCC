@@ -118,6 +118,16 @@ impl LiveUccdBackend {
     fn lookup_pci_ids_in_file(path: &str, vendor: u32, device: u32) -> Option<String> {
         use std::io::{BufRead as _, Read as _};
         const MAX_PCI_IDS_BYTES: u64 = 4 * 1024 * 1024;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY | nix::libc::O_CLOEXEC)
+                .open(path)
+                .ok()?
+        };
+        #[cfg(not(unix))]
         let file = std::fs::File::open(path).ok()?;
         if !file.metadata().ok()?.is_file() {
             return None;
@@ -399,6 +409,76 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_system_info_json_impl(&self) -> String {
+        let fallback_info;
+        let info = if let Some(cached) = self.cached_system_info.get() {
+            cached
+        } else {
+            let sysfs_blocked = || {
+                self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            };
+            let probed = if sysfs_blocked() {
+                None
+            } else if let Some(_op_guard) = self.enter_worker_hw_op() {
+                if sysfs_blocked() {
+                    None
+                } else {
+                    let sv = self.read_dmi_field("sys_vendor");
+                    let bv = if sysfs_blocked() {
+                        String::new()
+                    } else {
+                        self.read_dmi_field("board_vendor")
+                    };
+                    let bn = if sysfs_blocked() {
+                        String::new()
+                    } else {
+                        self.read_dmi_field("board_name")
+                    };
+                    let sku = if sysfs_blocked() {
+                        String::new()
+                    } else {
+                        self.read_dmi_field("product_sku")
+                    };
+                    let mfg = classify_manufacturer(&sv, &bv);
+                    let cpu = if sysfs_blocked() {
+                        String::new()
+                    } else {
+                        self.read_cpu_model()
+                    };
+                    let (igpu, dgpu) = if sysfs_blocked() {
+                        (String::new(), String::new())
+                    } else {
+                        self.detect_pci_gpus()
+                    };
+                    if sysfs_blocked() {
+                        None
+                    } else {
+                        let _ = self
+                            .cached_system_info
+                            .set((sv, bv, bn, sku, mfg, cpu, igpu, dgpu));
+                        self.cached_system_info.get()
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(cached) = probed {
+                cached
+            } else {
+                fallback_info = (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    classify_manufacturer("", ""),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                );
+                &fallback_info
+            }
+        };
         let (
             sys_vendor,
             board_vendor,
@@ -408,16 +488,7 @@ impl LiveUccdBackend {
             cpu_model,
             pci_igpu,
             pci_dgpu,
-        ) = self.cached_system_info.get_or_init(|| {
-            let sv = self.read_dmi_field("sys_vendor");
-            let bv = self.read_dmi_field("board_vendor");
-            let bn = self.read_dmi_field("board_name");
-            let sku = self.read_dmi_field("product_sku");
-            let mfg = classify_manufacturer(&sv, &bv);
-            let cpu = self.read_cpu_model();
-            let (igpu, dgpu) = self.detect_pci_gpus();
-            (sv, bv, bn, sku, mfg, cpu, igpu, dgpu)
-        });
+        ) = info;
 
         let (fallback_dgpu, fallback_igpu) = if pci_dgpu.is_empty() || pci_igpu.is_empty() {
             let guard = self.read_rw(&self.latest_telemetry);
@@ -470,12 +541,21 @@ impl LiveUccdBackend {
             "perfProfilesAvailable": self.capabilities.perf_profiles_available,
         });
         if let Some(obj) = payload.as_object_mut() {
-            let tcc_offset_res =
-                if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
-                    Err(ucc_hardware::PlatformError::Unavailable)
-                } else {
-                    self.platform.read_tcc_offset()
-                };
+            let ec_blocked = || {
+                self.write_aborted_by_shutdown()
+                    || self.is_ec_poisoned()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+            };
+            let _op_guard = if ec_blocked() {
+                None
+            } else {
+                self.enter_worker_hw_op()
+            };
+            let tcc_offset_res = if _op_guard.is_none() || ec_blocked() {
+                Err(ucc_hardware::PlatformError::Unavailable)
+            } else {
+                self.platform.read_tcc_offset()
+            };
             let tcc_supported = !matches!(
                 tcc_offset_res,
                 Err(ucc_hardware::PlatformError::Unsupported(_)
@@ -508,9 +588,7 @@ impl LiveUccdBackend {
                     obj.insert("realRpm".to_string(), val);
                 }
                 Some(None) => {}
-                None if !self.is_ec_poisoned()
-                    && !self.cooler_suspending.load(Ordering::SeqCst) =>
-                {
+                None if _op_guard.is_some() && !ec_blocked() => {
                     let rpms = self.sample_fan_rpms(self.capabilities.device.number_of_fans);
                     if rpms.iter().any(Option::is_some) {
                         obj.insert("realRpm".to_string(), json!(rpms));
@@ -518,7 +596,7 @@ impl LiveUccdBackend {
                 }
                 None => {}
             }
-            if !self.is_ec_poisoned() && !self.cooler_suspending.load(Ordering::SeqCst) {
+            if _op_guard.is_some() && !ec_blocked() {
                 if let Ok(mux) = self.platform.read_mux_state() {
                     obj.insert(
                         "mux".to_string(),
@@ -556,103 +634,155 @@ impl LiveUccdBackend {
             }
         }
 
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
         let mut result = None;
+        let mut aborted = false;
         if let Some(bin) = MODINFO_BINS.into_iter().find(|p| Path::new(p).is_file()) {
-            if let Ok(mut child) = std::process::Command::new(bin)
+            match std::process::Command::new(bin)
                 .args(["-k", kernel, "-F", "srcversion", module_name])
+                .env_remove("LD_PRELOAD")
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("LD_AUDIT")
+                .env(
+                    "PATH",
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                )
+                .env("LANG", "C")
+                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
             {
-                const MAX_MODINFO_STDOUT_BYTES: u64 = 64 * 1024;
-                const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
-                let reader = child.stdout.take().and_then(|stdout| {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::Builder::new()
-                        .name("modinfo-read".into())
-                        .spawn(move || {
-                            let mut buf = Vec::new();
-                            let mut limited = std::io::Read::take(stdout, MAX_MODINFO_STDOUT_BYTES);
-                            let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
-                            drop(limited);
-                            let _ = tx.send(buf);
-                        })
-                        .ok()
-                        .map(|handle| (handle, rx))
-                });
-                let deadline = self.clock.now() + MODINFO_TIMEOUT;
-                let mut exit_status = None;
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            exit_status = Some(status);
-                            break;
-                        }
-                        Ok(None) => {
-                            if self.clock.now() >= deadline {
+                Ok(mut child) => {
+                    const MAX_MODINFO_STDOUT_BYTES: u64 = 64 * 1024;
+                    use crate::backend::READER_DRAIN_TIMEOUT;
+                    let reader = child.stdout.take().and_then(|stdout| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::Builder::new()
+                            .name("modinfo-read".into())
+                            .spawn(move || {
+                                let mut buf = Vec::new();
+                                let mut limited =
+                                    std::io::Read::take(stdout, MAX_MODINFO_STDOUT_BYTES);
+                                let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
+                                drop(limited);
+                                let _ = tx.send(buf);
+                            })
+                            .map_err(|err| {
+                                tracing::warn!(
+                                    worker = "modinfo-read",
+                                    error = %err,
+                                    "Failed to spawn stdout reader thread"
+                                );
+                            })
+                            .ok()
+                            .map(|handle| (handle, rx))
+                    });
+                    let deadline = self.clock.now() + MODINFO_TIMEOUT;
+                    let mut exit_status = None;
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                exit_status = Some(status);
+                                break;
+                            }
+                            Ok(None) => {
+                                if sysfs_blocked() {
+                                    aborted = true;
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    break;
+                                }
+                                if self.clock.now() >= deadline {
+                                    aborted = true;
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+                            Err(_) => {
+                                aborted = true;
                                 let _ = child.kill();
                                 let _ = child.wait();
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(15));
                         }
-                        Err(_) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
+                    }
+                    // Only collect stdout when the child exited normally, and bound the wait so a
+                    // grandchild holding the pipe fd open cannot block forever on `handle.join()`.
+                    let stdout_bytes = if exit_status.is_some() {
+                        let drained =
+                            super::drain_reader_thread("modinfo", reader, READER_DRAIN_TIMEOUT);
+                        if drained.is_none() {
+                            aborted = true;
+                        }
+                        drained
+                    } else {
+                        drop(reader);
+                        None
+                    };
+                    if let (Some(status), Some(bytes)) = (exit_status, stdout_bytes) {
+                        if status.success() {
+                            result = String::from_utf8(bytes)
+                                .ok()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
                         }
                     }
                 }
-                // Only collect stdout when the child exited normally, and bound the wait so a
-                // grandchild holding the pipe fd open cannot block forever on `handle.join()`.
-                let stdout_bytes = if exit_status.is_some() {
-                    reader.and_then(|(handle, rx)| match rx.recv_timeout(READER_DRAIN_TIMEOUT) {
-                        Ok(bytes) => {
-                            let _ = handle.join();
-                            Some(bytes)
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                "Timed out draining modinfo stdout reader thread; detaching"
-                            );
-                            None
-                        }
-                    })
-                } else {
-                    drop(reader);
-                    None
-                };
-                if let (Some(status), Some(bytes)) = (exit_status, stdout_bytes) {
-                    if status.success() {
-                        result = String::from_utf8(bytes)
-                            .ok()
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty());
-                    }
+                Err(err) => {
+                    tracing::warn!(error = %err, module = %module_name, "Failed to spawn modinfo");
+                    aborted = true;
                 }
             }
         }
 
-        let cached_at_ns = self.facade.clock().awake_now().as_nanos();
-        *self.lock_mutex(cache) = Some(ModinfoCacheEntry {
-            cached_at_ns,
-            kernel: kernel.to_string(),
-            module: module_name,
-            srcversion: result.clone(),
-        });
+        if !aborted && !sysfs_blocked() {
+            let cached_at_ns = self.facade.clock().awake_now().as_nanos();
+            *self.lock_mutex(cache) = Some(ModinfoCacheEntry {
+                cached_at_ns,
+                kernel: kernel.to_string(),
+                module: module_name,
+                srcversion: result.clone(),
+            });
+        }
         result
     }
 
     pub(super) fn get_driver_health_json_impl(&self) -> String {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        let _op_guard = if sysfs_blocked() {
+            None
+        } else {
+            self.enter_worker_hw_op()
+        };
+        let allow_sysfs = || _op_guard.is_some() && !sysfs_blocked();
         let mut issues = Vec::<String>::new();
         let kind = self.platform.kind();
         let is_host_root = self.sys_root == Path::new("/");
-        let dev_node_exists = |rel: &str| {
+        let dev_node_exists = |rel: &str| -> Option<bool> {
+            if !allow_sysfs() {
+                return None;
+            }
             let path = self.sys_root.join(rel);
-            if is_host_root {
+            let exists = if is_host_root {
                 path.exists()
             } else {
                 path.exists() || self.sysfs.exists(&path)
+            };
+            if allow_sysfs() {
+                Some(exists)
+            } else {
+                None
             }
         };
         let is_windows_wmi = kind == ucc_hardware::PlatformBackendKind::WindowsWmi
@@ -665,17 +795,36 @@ impl LiveUccdBackend {
             ) {
             let uwcc_rs_dir = self.sys_root.join("sys/module/uwcc_rs");
             let uwcc_dir = self.sys_root.join("sys/module/uwcc");
-            let uwcc_rs_exists =
-                self.sysfs.exists(&uwcc_rs_dir) || self.sysfs.read_dir(&uwcc_rs_dir).is_ok();
-            let module_exists = uwcc_rs_exists
-                || self.sysfs.exists(&uwcc_dir)
-                || self.sysfs.read_dir(&uwcc_dir).is_ok();
-            let module_name = if uwcc_rs_exists { "uwcc_rs" } else { "uwcc" };
+            let uwcc_rs_exists = if allow_sysfs() {
+                let exists =
+                    self.sysfs.exists(&uwcc_rs_dir) || self.sysfs.read_dir(&uwcc_rs_dir).is_ok();
+                allow_sysfs().then_some(exists)
+            } else {
+                None
+            };
+            let module_exists = match uwcc_rs_exists {
+                Some(true) => Some(true),
+                Some(false) => {
+                    if allow_sysfs() {
+                        let exists =
+                            self.sysfs.exists(&uwcc_dir) || self.sysfs.read_dir(&uwcc_dir).is_ok();
+                        allow_sysfs().then_some(exists)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            let module_name = if uwcc_rs_exists == Some(true) {
+                "uwcc_rs"
+            } else {
+                "uwcc"
+            };
             let dev_exists = dev_node_exists("dev/uwcc");
             let uwcc_active = if kind == ucc_hardware::PlatformBackendKind::Uwcc {
                 true
             } else {
-                module_exists || dev_exists || {
+                module_exists == Some(true) || dev_exists == Some(true) || {
                     let settings_choice = self.read_rw(&self.settings).platform_backend.clone();
                     let env_override = std::env::var(super::ENV_PLATFORM_BACKEND).ok();
                     super::resolve_platform_backend_choice(
@@ -686,7 +835,7 @@ impl LiveUccdBackend {
             };
             (uwcc_active, module_exists, dev_exists, module_name)
         } else {
-            (false, false, false, "uwcc_rs")
+            (false, None, None, "uwcc_rs")
         };
         if is_windows_wmi {
             if !self.platform.is_available() {
@@ -695,12 +844,12 @@ impl LiveUccdBackend {
                 );
             }
         } else if is_uwcc {
-            if is_host_root && !uwcc_module_exists && !uwcc_dev_exists {
+            if is_host_root && uwcc_module_exists == Some(false) && uwcc_dev_exists == Some(false) {
                 issues.push(
                     "Не загружен аппаратный драйвер UWCC (/dev/uwcc): датчики и управление вентиляторами недоступны."
                         .to_string(),
                 );
-            } else if uwcc_module_exists && !uwcc_dev_exists {
+            } else if uwcc_module_exists == Some(true) && uwcc_dev_exists == Some(false) {
                 issues.push(
                     "Драйвер UWCC загружен, но аппаратный интерфейс /dev/uwcc отсутствует."
                         .to_string(),
@@ -712,33 +861,42 @@ impl LiveUccdBackend {
                 );
             }
         } else {
-            let module_exists = self
-                .sysfs
-                .exists(&self.sys_root.join("sys/module/tuxedo_io"));
+            let module_exists = if allow_sysfs() {
+                let exists = self
+                    .sysfs
+                    .exists(&self.sys_root.join("sys/module/tuxedo_io"));
+                allow_sysfs().then_some(exists)
+            } else {
+                None
+            };
             let dev_exists = dev_node_exists("dev/tuxedo_io");
-            if is_host_root {
-                if !module_exists {
-                    issues.push(
-                        "Не загружен аппаратный драйвер TUXEDO: датчики, вентиляторы и часть управления недоступны. Проверьте сборку DKMS для текущего ядра."
-                            .to_string(),
-                    );
-                } else if !dev_exists {
-                    issues.push(
-                        "Драйвер TUXEDO загружен, но аппаратный интерфейс /dev/tuxedo_io отсутствует."
-                            .to_string(),
-                    );
-                } else if !self.platform.is_available() {
-                    issues.push(
-                        "Служба запущена без рабочего аппаратного интерфейса. После загрузки драйвера перезапустите uccd.service."
-                            .to_string(),
-                    );
-                }
-            } else if module_exists && !dev_exists {
+            if is_host_root && module_exists == Some(false) {
+                issues.push(
+                    "Не загружен аппаратный драйвер TUXEDO: датчики, вентиляторы и часть управления недоступны. Проверьте сборку DKMS для текущего ядра."
+                        .to_string(),
+                );
+            } else if is_host_root && module_exists == Some(true) && dev_exists == Some(false) {
                 issues.push(
                     "Драйвер TUXEDO загружен, но аппаратный интерфейс /dev/tuxedo_io отсутствует."
                         .to_string(),
                 );
-            } else if !self.platform.is_available() {
+            } else if is_host_root
+                && module_exists == Some(true)
+                && dev_exists == Some(true)
+                && !self.platform.is_available()
+            {
+                issues.push(
+                    "Служба запущена без рабочего аппаратного интерфейса. После загрузки драйвера перезапустите uccd.service."
+                        .to_string(),
+                );
+            } else if !is_host_root && module_exists == Some(true) && dev_exists == Some(false) {
+                issues.push(
+                    "Драйвер TUXEDO загружен, но аппаратный интерфейс /dev/tuxedo_io отсутствует."
+                        .to_string(),
+                );
+            } else if !self.platform.is_available()
+                && (!is_host_root || (module_exists.is_none() && dev_exists.is_none()))
+            {
                 issues.push(
                     "Не загружен аппаратный драйвер TUXEDO: датчики, вентиляторы и часть управления недоступны. Проверьте сборку DKMS для текущего ядра."
                         .to_string(),
@@ -749,12 +907,15 @@ impl LiveUccdBackend {
         if !is_windows_wmi {
             let board_name: std::borrow::Cow<'_, str> = match self.cached_system_info.get() {
                 Some(c) => std::borrow::Cow::Borrowed(c.2.as_str()),
-                None => std::borrow::Cow::Owned(self.read_dmi_field("board_name")),
+                None if allow_sysfs() => std::borrow::Cow::Owned(self.read_dmi_field("board_name")),
+                None => std::borrow::Cow::Borrowed(""),
             };
-            if matches!(
-                board_name.as_ref(),
-                "YAOSHI Series-X6AR55xY" | "X6AR55xY" | "X6AR5xxY"
-            ) {
+            if allow_sysfs()
+                && matches!(
+                    board_name.as_ref(),
+                    "YAOSHI Series-X6AR55xY" | "X6AR55xY" | "X6AR5xxY"
+                )
+            {
                 let leds_dir = self.sys_root.join("sys/class/leds");
                 let has_sysfs_kbd = self.sysfs.read_dir(&leds_dir).is_ok_and(|entries| {
                     entries.iter().any(|p| {
@@ -765,34 +926,50 @@ impl LiveUccdBackend {
                 });
                 let has_kbd = has_sysfs_kbd
                     || (is_uwcc && self.lock_mutex(&self.keyboard_ctrl).is_available());
-                if !has_kbd {
+                if !has_kbd && allow_sysfs() {
                     issues.push("Не обнаружен драйвер RGB-клавиатуры ITE 8291.".to_string());
                 }
-                let has_sysfs_lightbar = self
-                    .sysfs
-                    .exists(&leds_dir.join("rgb:lightbar/multi_intensity"))
-                    || self
+                if allow_sysfs() {
+                    let has_sysfs_lightbar = self
                         .sysfs
-                        .exists(&leds_dir.join("lightbar/multi_intensity"));
-                let has_lightbar = has_sysfs_lightbar
-                    || (is_uwcc && self.lock_mutex(&self.lightbar_ctrl).is_available());
-                if !has_lightbar {
-                    issues.push("Не обнаружен аппаратный интерфейс Lightbar.".to_string());
+                        .exists(&leds_dir.join("rgb:lightbar/multi_intensity"))
+                        || self
+                            .sysfs
+                            .exists(&leds_dir.join("lightbar/multi_intensity"));
+                    let has_lightbar = has_sysfs_lightbar
+                        || (is_uwcc && self.lock_mutex(&self.lightbar_ctrl).is_available());
+                    if !has_lightbar && allow_sysfs() {
+                        issues.push("Не обнаружен аппаратный интерфейс Lightbar.".to_string());
+                    }
                 }
             }
         }
 
         let kernel_owned: Option<String>;
         let kernel: &str = if is_host_root {
-            HOST_KERNEL_RELEASE
-                .get_or_init(|| {
-                    self.sysfs
-                        .read(&self.sys_root.join("proc/sys/kernel/osrelease"))
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default()
-                })
-                .as_str()
-        } else {
+            if let Some(cached) = HOST_KERNEL_RELEASE.get() {
+                cached.as_str()
+            } else if allow_sysfs() {
+                let probed = self
+                    .sysfs
+                    .read(&self.sys_root.join("proc/sys/kernel/osrelease"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(val) = probed {
+                    if allow_sysfs() {
+                        let _ = HOST_KERNEL_RELEASE.set(val);
+                        HOST_KERNEL_RELEASE.get().map(String::as_str).unwrap_or("")
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+        } else if allow_sysfs() {
             kernel_owned = Some(
                 self.sysfs
                     .read(&self.sys_root.join("proc/sys/kernel/osrelease"))
@@ -800,16 +977,22 @@ impl LiveUccdBackend {
                     .unwrap_or_default(),
             );
             kernel_owned.as_deref().unwrap_or_default()
+        } else {
+            ""
         };
         // #50: Detect stale running `uccd` userspace or `uwcc_rs` kernel module after package upgrade.
         let running_uccd_version = env!("CARGO_PKG_VERSION").to_string();
-        let installed_uccd_version = self
-            .sysfs
-            .read(&self.sys_root.join("usr/share/ucc/installed_version"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let installed_uccd_version = if allow_sysfs() {
+            self.sysfs
+                .read(&self.sys_root.join("usr/share/ucc/installed_version"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         let exe_deleted = is_host_root
+            && allow_sysfs()
             && std::fs::read_link("/proc/self/exe")
                 .ok()
                 .is_some_and(|p| p.to_string_lossy().ends_with(" (deleted)"));
@@ -832,7 +1015,7 @@ impl LiveUccdBackend {
             }
         }
 
-        let loaded_driver_srcversion = if is_uwcc {
+        let loaded_driver_srcversion = if is_uwcc && allow_sysfs() {
             self.sysfs
                 .read(
                     &self
@@ -845,14 +1028,18 @@ impl LiveUccdBackend {
         } else {
             None
         };
-        let installed_driver_srcversion = if is_uwcc {
+        let installed_driver_srcversion = if is_uwcc && allow_sysfs() {
             self.sysfs
                 .read(&self.sys_root.join("run/ucc/installed_uwcc_srcversion"))
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
-                    if is_host_root && uwcc_module_exists && !kernel.is_empty() {
+                    if is_host_root
+                        && uwcc_module_exists == Some(true)
+                        && !kernel.is_empty()
+                        && allow_sysfs()
+                    {
                         self.query_modinfo_srcversion_cached(kernel, uwcc_module_name)
                     } else {
                         None
@@ -942,24 +1129,34 @@ impl LiveUccdBackend {
             return UNKNOWN_DGPU_JSON.to_string();
         }
 
-        let dgpu_snapshot = {
-            let guard = self.read_rw(&self.latest_telemetry);
-            guard.as_ref().and_then(|snap| snap.dgpu.clone())
-        };
+        let telemetry_snapshot = self.read_rw(&self.latest_telemetry).clone();
 
-        let (ctgp_w, dynamic_boost_w) = if self.platform.is_available()
-            && !self.is_ec_poisoned()
-            && !self.cooler_suspending.load(Ordering::SeqCst)
-        {
-            (
-                self.platform.read_ctgp_watts().ok(),
-                self.read_platform_dynamic_boost().ok().map(i32::from),
-            )
+        let ec_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+        };
+        let (ctgp_w, dynamic_boost_w) = if self.platform.is_available() && !ec_blocked() {
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                if ec_blocked() {
+                    (None, None)
+                } else {
+                    let ctgp = self.platform.read_ctgp_watts().ok();
+                    let db = if ec_blocked() {
+                        None
+                    } else {
+                        self.read_platform_dynamic_boost().ok().map(i32::from)
+                    };
+                    (ctgp, db)
+                }
+            } else {
+                (None, None)
+            }
         } else {
             (None, None)
         };
 
-        if let Some(ref sample) = dgpu_snapshot {
+        if let Some(sample) = telemetry_snapshot.as_ref().and_then(|s| s.dgpu.as_ref()) {
             return dgpu_to_legacy_json_string(sample, ctgp_w, dynamic_boost_w);
         }
 
@@ -985,11 +1182,8 @@ impl LiveUccdBackend {
         const UNKNOWN_IGPU_JSON: &str = r#"{"vendor":"unknown","temp":-1.0,"coreFrequency":-1.0,"maxCoreFrequency":-1.0,"powerDraw":-1.0}"#;
 
         if self.sensor_data_collection.load(Ordering::SeqCst) {
-            let igpu_snapshot = {
-                let guard = self.read_rw(&self.latest_telemetry);
-                guard.as_ref().and_then(|snap| snap.igpu.clone())
-            };
-            if let Some(ref sample) = igpu_snapshot {
+            let telemetry_snapshot = self.read_rw(&self.latest_telemetry).clone();
+            if let Some(sample) = telemetry_snapshot.as_ref().and_then(|s| s.igpu.as_ref()) {
                 return igpu_to_legacy_json_string(sample);
             }
         }

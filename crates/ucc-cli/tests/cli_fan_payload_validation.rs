@@ -93,7 +93,7 @@ impl UccdBackend for FanPayloadMockBackend {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r5_5_fan_set_behavioral_rejects_empty_and_empty_curve_profiles() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(FanPayloadMockBackend::default());
     let bus_name = unique_service_name("r5_5_fan_payload");
     let _conn = connect_on_bus(&daemon.address, &bus_name).await;
@@ -107,7 +107,8 @@ async fn r5_5_fan_set_behavioral_rejects_empty_and_empty_curve_profiles() {
             &bus_name,
             "10s",
             &["fan", "set", bad_profile],
-        );
+        )
+        .await;
         assert_eq!(
             out.status.code(),
             Some(1),
@@ -119,7 +120,8 @@ async fn r5_5_fan_set_behavioral_rejects_empty_and_empty_curve_profiles() {
         "ApplyFanProfiles must never be called for empty or empty-curve profiles"
     );
 
-    let ok = run_cli_on_bus_timeout(&daemon.address, &bus_name, "10s", &["fan", "set", "valid"]);
+    let ok =
+        run_cli_on_bus_timeout(&daemon.address, &bus_name, "10s", &["fan", "set", "valid"]).await;
     assert!(
         ok.status.success(),
         "fan set valid must succeed: stderr={}",

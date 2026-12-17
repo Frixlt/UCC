@@ -129,14 +129,6 @@ pub struct Win32IpcProxy {
 }
 
 impl Win32IpcProxy {
-    pub fn from_client(client: Win32NamedPipeClient) -> Self {
-        Self {
-            client: Arc::new(Mutex::new(Some(client))),
-            pipe_path: None,
-            next_id: Arc::new(AtomicU64::new(1)),
-        }
-    }
-
     pub fn from_client_with_path(
         client: Win32NamedPipeClient,
         pipe_path: impl Into<String>,
@@ -155,7 +147,7 @@ impl Win32IpcProxy {
         let _ = self
             .call_raw_with_timeout_and_reconnect(
                 "GetPowerState",
-                json!([]),
+                json!({}),
                 READ_IPC_TIMEOUT_MS,
                 false,
             )
@@ -203,8 +195,21 @@ impl Win32IpcProxy {
             }
             if guard.is_none() && allow_reconnect_retry {
                 if let Some(path) = pipe_path.as_deref() {
-                    if let Ok(reconnected) = Win32NamedPipeClient::connect(path) {
-                        *guard = Some(reconnected);
+                    match Win32NamedPipeClient::connect(path) {
+                        Ok(reconnected) => *guard = Some(reconnected),
+                        Err(err @ NamedPipeError::InvalidAcl(_)) => {
+                            return Err(map_named_pipe_error(err));
+                        }
+                        Err(NamedPipeError::Io(ref msg))
+                            if msg.contains("(Win32 error 5)")
+                                || msg.to_ascii_lowercase().contains("access denied")
+                                || msg.to_ascii_lowercase().contains("permission denied") =>
+                        {
+                            return Err(zbus::Error::FDO(Box::new(
+                                zbus::fdo::Error::AccessDenied(msg.clone()),
+                            )));
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -220,6 +225,13 @@ impl Win32IpcProxy {
             };
             match pipe.call_with_timeout(&req, remaining_ms) {
                 Ok(resp) if resp.id == id => Ok(resp),
+                Ok(resp) if resp.id == 0 && !resp.ok => {
+                    *guard = None;
+                    let reason = resp
+                        .error
+                        .unwrap_or_else(|| "server rejected IPC request before decode".to_string());
+                    Err(map_named_pipe_error(NamedPipeError::InvalidFrame(reason)))
+                }
                 Ok(resp) => {
                     *guard = None;
                     Err(map_named_pipe_error(NamedPipeError::InvalidFrame(format!(
@@ -260,6 +272,12 @@ impl Win32IpcProxy {
                                     *guard = Some(reconnected);
                                     Ok(resp)
                                 }
+                                Ok(resp) if resp.id == 0 && !resp.ok => {
+                                    let reason = resp.error.unwrap_or_else(|| {
+                                        "server rejected IPC request before decode".to_string()
+                                    });
+                                    Err(map_named_pipe_error(NamedPipeError::InvalidFrame(reason)))
+                                }
                                 Ok(resp) => Err(map_named_pipe_error(
                                     NamedPipeError::InvalidFrame(format!(
                                         "mismatched IPC response id (expected {id}, got {})",
@@ -268,6 +286,18 @@ impl Win32IpcProxy {
                                 )),
                                 Err(err2) => Err(map_named_pipe_error(err2)),
                             }
+                        }
+                        Err(connect_err @ NamedPipeError::InvalidAcl(_)) => {
+                            Err(map_named_pipe_error(connect_err))
+                        }
+                        Err(NamedPipeError::Io(ref msg))
+                            if msg.contains("(Win32 error 5)")
+                                || msg.to_ascii_lowercase().contains("access denied")
+                                || msg.to_ascii_lowercase().contains("permission denied") =>
+                        {
+                            Err(zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+                                msg.clone(),
+                            ))))
                         }
                         Err(_) => Err(map_named_pipe_error(err)),
                     }

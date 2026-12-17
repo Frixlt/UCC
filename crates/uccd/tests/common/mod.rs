@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![allow(dead_code)]
 
-#[cfg(unix)]
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Returns `true` when an environment variable is set to a non-empty value
 /// other than `"0"` or `"false"` (case-insensitive, trimmed).
@@ -46,14 +45,12 @@ pub fn require_run_isolation() -> bool {
 }
 
 /// Probes whether `unshare -r -m` can mount a read-only `tmpfs` over `/run`.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn unshare_ro_run_supported() -> bool {
-    Command::new("unshare")
-        .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"]);
+    run_output_with_timeout(cmd, std::time::Duration::from_secs(10))
+        .is_ok_and(|o| o.status.success())
 }
 
 /// Builds a `Command` that executes `program` (optionally under `timeout <dur>`)
@@ -64,7 +61,7 @@ pub fn unshare_ro_run_supported() -> bool {
 /// - Otherwise uses `unshare -r -m` with a read-only `tmpfs` mounted over `/run`
 ///   so `uccd` falls back to `$XDG_RUNTIME_DIR/uccd.pid`.
 /// - Returns `None` if `/run` cannot be isolated safely (e.g., root without userns).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn isolated_run_command(program: &str, timeout_dur: Option<&str>) -> Option<Command> {
     use nix::unistd::{access, geteuid, AccessFlags};
     let run_writable =
@@ -104,4 +101,118 @@ pub fn isolated_run_command(program: &str, timeout_dur: Option<&str>) -> Option<
     }
 
     None
+}
+
+#[allow(dead_code)]
+pub fn run_output_with_timeout(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                let stdout = stdout_handle.join().unwrap_or_default();
+                let stderr = stderr_handle.join().unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("test subprocess timed out after {:?}", timeout),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub struct PrivateDbusDaemon {
+    child: std::process::Child,
+    pub address: String,
+}
+
+#[cfg(unix)]
+impl PrivateDbusDaemon {
+    pub async fn spawn() -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        let child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("dbus-daemon must be installed to run private D-Bus daemon tests");
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().expect("piped stdout");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("failed reading dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
+        let address = line.trim().to_string();
+        assert!(!address.is_empty(), "empty dbus-daemon address");
+        daemon.address = address;
+        daemon
+    }
+
+    pub fn builder(&self) -> zbus::connection::Builder<'_> {
+        zbus::connection::Builder::address(self.address.as_str()).expect("private dbus address")
+    }
+
+    pub async fn connect(&self) -> zbus::Connection {
+        self.builder()
+            .build()
+            .await
+            .expect("connect to private dbus-daemon")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrivateDbusDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }

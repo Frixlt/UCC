@@ -3,6 +3,7 @@
 #include <QWidget>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QHash>
 #include <QTableWidget>
 #include <QCheckBox>

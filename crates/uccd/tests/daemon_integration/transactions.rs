@@ -377,7 +377,7 @@ async fn m8_tx_drained_shutdown_rolls_back_cancelled_tdp_write() {
     .await
     .unwrap();
     let _ = release.send(());
-    let _ = pending_call.await;
+    let _ = pending_call.await.unwrap();
     shutdown.await.unwrap();
     let actual: Vec<_> = (0..3).map(|i| platform.read_tdp(i).unwrap()).collect();
     assert_eq!(actual, vec![55, 80, 95]);
@@ -480,8 +480,9 @@ async fn m8_tx_display_brightness_failure_aborts_profile_apply() {
 #[tokio::test]
 async fn m8_tx_preview_mode_blocks_brightness_and_hardware_writes() {
     if std::env::var_os("UCC_TEST_PREVIEW_REG_CHILD").is_none() {
-        let out = tokio::task::spawn_blocking(|| {
-            std::process::Command::new(std::env::current_exe().unwrap())
+        let out = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "transactions::m8_tx_preview_mode_blocks_brightness_and_hardware_writes",
@@ -489,10 +490,11 @@ async fn m8_tx_preview_mode_blocks_brightness_and_hardware_writes() {
                 ])
                 .env("UCC_TEST_PREVIEW_REG_CHILD", "1")
                 .env("UCC_READ_ONLY_PREVIEW", "1")
-                .output()
-                .unwrap()
-        })
+                .kill_on_drop(true)
+                .output(),
+        )
         .await
+        .expect("preview child test timed out")
         .unwrap();
         assert!(out.status.success(), "{out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);

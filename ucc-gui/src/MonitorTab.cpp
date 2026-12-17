@@ -15,6 +15,7 @@
  */
 
 #include "MonitorTab.hpp"
+#include <QSignalBlocker>
 #include "PreviewMode.hpp"
 #include "FluentTheme.hpp"
 #include "AsyncRead.hpp"
@@ -25,7 +26,6 @@
 #include <QScrollArea>
 #include <QGridLayout>
 #include <QStackedWidget>
-#include <QToolTip>
 #include <QDir>
 #include <QSettings>
 #include <QRegularExpression>
@@ -264,10 +264,9 @@ static QDateTimeAxis *createXAxis()
   return axis;
 }
 
-static QValueAxis *createYAxis( const QString &title, double min, double max )
+static QValueAxis *createYAxis( double min, double max )
 {
   auto *axis = new QValueAxis();
-  Q_UNUSED(title);
   axis->setTitleText(QString());
   axis->setTickCount(3);
   axis->setRange( min, max );
@@ -803,7 +802,7 @@ void MonitorTab::setupUnifiedChart()
 {
   m_unifiedChart = createChart();
   m_unifiedXAxis = createXAxis();
-  m_unifiedYAxis = createYAxis( "%", 0, 100 );
+  m_unifiedYAxis = createYAxis( 0, 100 );
   m_unifiedChart->addAxis( m_unifiedXAxis, Qt::AlignBottom );
   m_unifiedChart->addAxis( m_unifiedYAxis, Qt::AlignLeft );
   m_unifiedChart->legend()->setVisible( false );
@@ -1536,13 +1535,13 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       // Rubber-band zoom drag in progress
       if ( m_zoomDragging )
       {
-        m_zoomBand->setGeometry( QRect( m_zoomOrigin, me->pos() ).normalized() );
+        m_zoomBand->setGeometry( QRect( m_zoomOrigin, me->position().toPoint() ).normalized() );
         return true;
       }
 
-      m_lastCrosshairPos = me->pos();
+      m_lastCrosshairPos = me->position();
       m_cursorInPlot = true;
-      updateCrosshair( me->pos(), m_annotationsVisible );
+      updateCrosshair( me->position(), m_annotationsVisible );
       break;
     }
     case QEvent::MouseButtonPress:
@@ -1553,7 +1552,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       if ( me->button() == Qt::LeftButton
            && ( me->modifiers() & Qt::ControlModifier ) )
       {
-        m_zoomOrigin = me->pos();
+        m_zoomOrigin = me->position().toPoint();
         if ( !m_zoomBand )
           m_zoomBand = new QRubberBand( QRubberBand::Rectangle, m_unifiedChartView->viewport() );
         m_zoomBand->setGeometry( QRect( m_zoomOrigin, QSize() ) );
@@ -1565,9 +1564,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       if ( me->button() == Qt::LeftButton && m_annotationsVisible )
       {
         // Check if the click is on a sticky mark graphics item
-        const QPointF scenePos = m_unifiedChartView->mapToScene(
-            static_cast< int >( me->pos().x() ),
-            static_cast< int >( me->pos().y() ) );
+        const QPointF scenePos = m_unifiedChartView->mapToScene( me->position().toPoint() );
         const auto items = m_unifiedChart->scene()->items( scenePos );
         
         // If a graphics item was clicked (mark bg rect), let it through
@@ -1578,7 +1575,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
         }
         
         // No mark clicked; create a new one on empty space
-        crosshairClick( me->pos() );
+        crosshairClick( me->position() );
         return true;
       }
       break;
@@ -1592,7 +1589,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       {
         m_zoomDragging = false;
         m_zoomBand->hide();
-        const QRect rect = QRect( m_zoomOrigin, me->pos() ).normalized();
+        const QRect rect = QRect( m_zoomOrigin, me->position().toPoint() ).normalized();
         if ( rect.width() > 4 && rect.height() > 4 )
           applyZoomRect( rect );
         return true;
@@ -1601,7 +1598,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       if ( me->button() == Qt::RightButton )
       {
         m_annotationsVisible = !m_annotationsVisible;
-        updateCrosshair( me->pos(), m_annotationsVisible );
+        updateCrosshair( me->position(), m_annotationsVisible );
         return true;  // suppress context menu
       }
       break;
@@ -1977,7 +1974,7 @@ void MonitorTab::setupTemperatureChart()
 {
   m_tempChart = createChart();
   m_tempXAxis = createXAxis();
-  m_tempYAxis = createYAxis( "Temperature (°C)", 0, 105 );
+  m_tempYAxis = createYAxis( 0, 105 );
   m_tempChart->addAxis( m_tempXAxis, Qt::AlignBottom );
   m_tempChart->addAxis( m_tempYAxis, Qt::AlignLeft );
 
@@ -1996,7 +1993,7 @@ void MonitorTab::setupDutyChart()
 {
   m_dutyChart = createChart();
   m_dutyXAxis = createXAxis();
-  m_dutyYAxis = createYAxis( "Fan Duty (%)", 0, 100 );
+  m_dutyYAxis = createYAxis( 0, 100 );
   m_dutyChart->addAxis( m_dutyXAxis, Qt::AlignBottom );
   m_dutyChart->addAxis( m_dutyYAxis, Qt::AlignLeft );
 
@@ -2015,7 +2012,7 @@ void MonitorTab::setupPowerChart()
 {
   m_powerChart = createChart();
   m_powerXAxis = createXAxis();
-  m_powerYAxis = createYAxis( QStringLiteral( "Power (W)" ), 0, 250 );
+  m_powerYAxis = createYAxis( 0, 250 );
   m_powerChart->addAxis( m_powerXAxis, Qt::AlignBottom );
   m_powerChart->addAxis( m_powerYAxis, Qt::AlignLeft );
 
@@ -2034,7 +2031,7 @@ void MonitorTab::setupFrequencyChart()
 {
   m_freqChart = createChart();
   m_freqXAxis = createXAxis();
-  m_freqYAxis = createYAxis( "Frequency (MHz)", 0, 6000 );
+  m_freqYAxis = createYAxis( 0, 6000 );
   m_freqChart->addAxis( m_freqXAxis, Qt::AlignBottom );
   m_freqChart->addAxis( m_freqYAxis, Qt::AlignLeft );
 
@@ -2053,7 +2050,7 @@ void MonitorTab::setupVoltageChart()
 {
   m_voltChart = createChart();
   m_voltXAxis = createXAxis();
-  m_voltYAxis = createYAxis( "Core Voltage (mV)", 0, 1500 );
+  m_voltYAxis = createYAxis( 0, 1500 );
   m_voltChart->addAxis( m_voltXAxis, Qt::AlignBottom );
   m_voltChart->addAxis( m_voltYAxis, Qt::AlignLeft );
 

@@ -18,24 +18,38 @@ struct PrivateDbusDaemon {
 }
 
 impl PrivateDbusDaemon {
-    fn start() -> Self {
-        let mut child = Command::new("dbus-daemon")
+    async fn start() -> Self {
+        let child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn private dbus-daemon");
-        let stdout = child.stdout.take().expect("dbus-daemon stdout");
-        let mut line = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut line)
-            .expect("read dbus-daemon address");
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().expect("dbus-daemon stdout");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut line = String::new();
+                BufReader::new(stdout)
+                    .read_line(&mut line)
+                    .expect("read dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(
             !address.is_empty(),
             "private dbus-daemon printed empty address"
         );
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 }
 
@@ -63,22 +77,16 @@ impl Rules {
 
 #[tokio::test]
 async fn primary_polkit_denial_does_not_fall_back_to_legacy_allow() {
-    assert_ne!(
-        std::str::from_utf8(
-            &std::process::Command::new("id")
-                .arg("-u")
-                .output()
-                .unwrap()
-                .stdout
-        )
+    let euid: u32 = std::fs::read_to_string("/proc/self/status")
         .unwrap()
-        .trim()
-        .parse::<u32>()
-        .unwrap(),
-        0,
-        "audit requires unprivileged caller"
-    );
-    let bus = PrivateDbusDaemon::start();
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(euid, 0, "audit requires unprivileged caller");
+    let bus = PrivateDbusDaemon::start().await;
     let conn = Builder::address(bus.address.as_str())
         .unwrap()
         .name("org.freedesktop.PolicyKit1")
@@ -107,7 +115,7 @@ async fn primary_polkit_denial_does_not_fall_back_to_legacy_allow() {
 
 #[tokio::test]
 async fn default_backend_does_not_report_a_successful_noop_write() {
-    let bus = PrivateDbusDaemon::start();
+    let bus = PrivateDbusDaemon::start().await;
     let conn = Builder::address(bus.address.as_str())
         .unwrap()
         .name(DBUS_SERVICE)

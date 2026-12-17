@@ -10,15 +10,19 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use ucc_config::{
     default_office_profile, default_quiet_profile, ConfigManager, PROFILE_ID_OFFICE,
     PROFILE_ID_QUIET,
 };
+use ucc_contracts::WriteState;
+#[cfg(target_os = "linux")]
 use ucc_contracts::{
-    ActionId, ActionPayload, ActionRequest, CoreCommand, LeaseScope, PrivilegeLevel, WriteState,
+    ActionId, ActionPayload, ActionRequest, CoreCommand, LeaseScope, PrivilegeLevel,
     CONTRACT_VERSION,
 };
 use ucc_core::UccProfile;
@@ -40,8 +44,10 @@ use uccd::{LidPolicyConfig, LiveUccdBackend, UccdDependencies};
 // ============================================================================
 
 type HookFn = Box<dyn FnOnce() + Send>;
+type HookUntilFn = Box<dyn FnMut() -> bool + Send>;
 type TdpHookFn = Box<dyn FnOnce(usize, i32) + Send>;
 type SysfsHookFn = Box<dyn FnOnce(&Path, &str) + Send>;
+type SysfsHookUntilFn = Box<dyn FnMut(&Path, &str) -> bool + Send>;
 
 fn io_err(msg: &'static str) -> PlatformError {
     PlatformError::Io {
@@ -341,6 +347,7 @@ struct Wave4Sysfs {
     fail_write_substrs: Mutex<Vec<String>>,
     fail_read_substr: Mutex<Option<String>>,
     write_hooks: Mutex<HashMap<String, SysfsHookFn>>,
+    write_hooks_until: Mutex<Vec<(String, SysfsHookUntilFn)>>,
     read_hooks: Mutex<HashMap<String, HookFn>>,
 }
 
@@ -351,6 +358,7 @@ impl Wave4Sysfs {
             fail_write_substrs: Mutex::new(Vec::new()),
             fail_read_substr: Mutex::new(None),
             write_hooks: Mutex::new(HashMap::new()),
+            write_hooks_until: Mutex::new(Vec::new()),
             read_hooks: Mutex::new(HashMap::new()),
         })
     }
@@ -381,6 +389,18 @@ impl Wave4Sysfs {
             .insert(substr.to_string(), Box::new(f));
     }
 
+    #[cfg(target_os = "linux")]
+    fn on_write_matching_until(
+        &self,
+        substr: &str,
+        f: impl FnMut(&Path, &str) -> bool + Send + 'static,
+    ) {
+        self.write_hooks_until
+            .lock()
+            .unwrap()
+            .push((substr.to_string(), Box::new(f)));
+    }
+
     fn on_read_matching(&self, substr: &str, f: impl FnOnce() + Send + 'static) {
         self.read_hooks
             .lock()
@@ -392,6 +412,7 @@ impl Wave4Sysfs {
         self.set_fail_write(None);
         self.set_fail_read(None);
         self.write_hooks.lock().unwrap().clear();
+        self.write_hooks_until.lock().unwrap().clear();
         self.read_hooks.lock().unwrap().clear();
     }
 }
@@ -427,6 +448,31 @@ impl Sysfs for Wave4Sysfs {
         if let Some(f) = hook {
             f(path, content);
         }
+        let matching_until = {
+            let mut list = self.write_hooks_until.lock().unwrap();
+            let mut matched = Vec::new();
+            let mut rest = Vec::with_capacity(list.len());
+            for (pat, f) in list.drain(..) {
+                if p_str.contains(pat.as_str()) {
+                    matched.push((pat, f));
+                } else {
+                    rest.push((pat, f));
+                }
+            }
+            *list = rest;
+            matched
+        };
+        if !matching_until.is_empty() {
+            let mut keep = Vec::new();
+            for (pat, mut f) in matching_until {
+                if !f(path, content) {
+                    keep.push((pat, f));
+                }
+            }
+            if !keep.is_empty() {
+                self.write_hooks_until.lock().unwrap().extend(keep);
+            }
+        }
         let matched = self
             .fail_write_substrs
             .lock()
@@ -455,6 +501,7 @@ struct Wave4Lighting {
     inner: Arc<MockLightingTransport>,
     fail_kb_write: AtomicBool,
     on_kb_write: Mutex<Option<HookFn>>,
+    on_kb_write_until: Mutex<Option<HookUntilFn>>,
     on_kb_read: Mutex<Option<HookFn>>,
 }
 
@@ -464,6 +511,7 @@ impl Wave4Lighting {
             inner,
             fail_kb_write: AtomicBool::new(false),
             on_kb_write: Mutex::new(None),
+            on_kb_write_until: Mutex::new(None),
             on_kb_read: Mutex::new(None),
         })
     }
@@ -471,6 +519,7 @@ impl Wave4Lighting {
     fn reset_faults(&self) {
         self.fail_kb_write.store(false, Ordering::SeqCst);
         *self.on_kb_write.lock().unwrap() = None;
+        *self.on_kb_write_until.lock().unwrap() = None;
         *self.on_kb_read.lock().unwrap() = None;
     }
 }
@@ -496,6 +545,15 @@ impl LightingTransport for Wave4Lighting {
         let hook = self.on_kb_write.lock().unwrap().take();
         if let Some(f) = hook {
             f();
+        }
+        let hook_until = self.on_kb_write_until.lock().unwrap().take();
+        if let Some(mut f) = hook_until {
+            if !f() {
+                let mut slot = self.on_kb_write_until.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(f);
+                }
+            }
         }
         if self.fail_kb_write.load(Ordering::SeqCst) {
             return Err(LightingError::WriteFailed(
@@ -765,6 +823,7 @@ fn save_profile(backend: &LiveUccdBackend, p: &UccProfile) {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn acquire_temp_profile_lease_ttl(backend: &LiveUccdBackend, profile_id: &str) {
     let req = ActionRequest {
         id: ActionId::new("core.profile.set_temp"),
@@ -800,6 +859,7 @@ fn acquire_temp_profile_lease_ttl(backend: &LiveUccdBackend, profile_id: &str) {
 // ============================================================================
 
 #[test]
+#[cfg(target_os = "linux")]
 fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
     // A. compute_pending_temp_profile_target active lease closure (lines 829-834).
     {
@@ -814,7 +874,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             facade.pending_expired_temp_profile_target(PROFILE_ID_OFFICE),
             Some(PROFILE_ID_QUIET.to_string())
         );
-        let _ = facade.pending_power_change_temp_profile_target(PROFILE_ID_OFFICE);
+        assert_eq!(
+            facade.pending_power_change_temp_profile_target(PROFILE_ID_OFFICE),
+            None
+        );
     }
 
     // B. commit_reconciled_temp_profile_with_pending_at_epoch status-only branch (lines 965-974).
@@ -881,6 +944,40 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
     {
         let rig = build_rig(true);
         let facade = rig.backend.facade();
+        fn wait_tid_blocked(tid: &std::sync::atomic::AtomicI32) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let raw_tid = loop {
+                let v = tid.load(Ordering::Acquire);
+                if v > 0 {
+                    break v;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for thread tid"
+                );
+                std::thread::yield_now();
+            };
+            let stat_path = format!("/proc/self/task/{raw_tid}/stat");
+            while std::time::Instant::now() < deadline {
+                if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+                    if let Some(rparen) = stat.rfind(") ") {
+                        if let Some(&state_byte) = stat.as_bytes().get(rparen + 2) {
+                            if state_byte == b'S' || state_byte == b'D' {
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!(
+                "timed out after 2s waiting for thread {raw_tid} to enter blocked state (S/D) in {stat_path}"
+            );
+        }
+
         let wait_caller_started = |started: &AtomicBool, gate: &Gate, label: &str| {
             for _ in 0..500 {
                 if started.load(Ordering::Acquire) {
@@ -912,7 +1009,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         let epoch_c = Arc::clone(&epoch);
         let caller_started = Arc::new(AtomicBool::new(false));
         let caller_started_c = Arc::clone(&caller_started);
+        let caller_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let caller_tid_c = Arc::clone(&caller_tid);
         let caller = std::thread::spawn(move || {
+            caller_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             caller_started_c.store(true, Ordering::Release);
             facade_c.commit_reconciled_temp_profile_with_pending_at_epoch(
                 PROFILE_ID_OFFICE,
@@ -922,7 +1022,7 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             )
         });
         wait_caller_started(&caller_started, &gate, "C1 caller");
-        std::thread::sleep(Duration::from_millis(25));
+        wait_tid_blocked(&caller_tid);
         gate.release();
         holder.join().unwrap();
         assert!(!caller.join().unwrap());
@@ -952,7 +1052,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         let facade_c2 = Arc::clone(facade);
         let caller2_started = Arc::new(AtomicBool::new(false));
         let caller2_started_c = Arc::clone(&caller2_started);
+        let caller2_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let caller2_tid_c = Arc::clone(&caller2_tid);
         let caller2 = std::thread::spawn(move || {
+            caller2_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             caller2_started_c.store(true, Ordering::Release);
             facade_c2.commit_reconciled_temp_profile_with_pending_at_epoch(
                 PROFILE_ID_OFFICE,
@@ -962,7 +1065,7 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             )
         });
         wait_caller_started(&caller2_started, &gate2, "C2 caller");
-        std::thread::sleep(Duration::from_millis(25));
+        wait_tid_blocked(&caller2_tid);
         gate2.release();
         holder2.join().unwrap();
         assert!(!caller2.join().unwrap());
@@ -984,7 +1087,10 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
         let epoch_c3 = Arc::clone(&epoch3);
         let caller3_started = Arc::new(AtomicBool::new(false));
         let caller3_started_c = Arc::clone(&caller3_started);
+        let caller3_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let caller3_tid_c = Arc::clone(&caller3_tid);
         let caller3 = std::thread::spawn(move || {
+            caller3_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
             caller3_started_c.store(true, Ordering::Release);
             facade_c3.sync_committed_base_profile_at_epoch_with_emission(
                 PROFILE_ID_QUIET,
@@ -994,7 +1100,7 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             )
         });
         wait_caller_started(&caller3_started, &gate3, "C3 caller");
-        std::thread::sleep(Duration::from_millis(25));
+        wait_tid_blocked(&caller3_tid);
         gate3.release();
         holder3.join().unwrap();
         assert_eq!(caller3.join().unwrap(), (false, false));
@@ -1158,15 +1264,13 @@ fn rollback_brightness_seq_exhaustion_cpu_abort_and_reconcile_abort_stages() {
     //    lines 785, 813, 832, 836, 911, 932, 980, 995, 1032.
     #[derive(Clone, Copy)]
     enum ReconcileStage {
-        PreLockAborted,       // 785
-        LockedEntryAborted,   // 813
-        CpuError,             // 832
-        AfterCpuAbort,        // 836
-        UnmanagedTdpAbort,    // 911
-        AfterTdpLoopAbort,    // 932
-        AfterWebcamAbort,     // 980
-        AfterBrightnessAbort, // 995
-        AfterChargingAbort,   // 1032
+        PreLockAborted,     // 785
+        LockedEntryAborted, // 813
+        CpuError,           // 832
+        AfterCpuAbort,      // 836
+        UnmanagedTdpAbort,  // 911
+        AfterTdpLoopAbort,  // 932
+        AfterChargingAbort, // 1032
     }
 
     for stage in [
@@ -1176,8 +1280,6 @@ fn rollback_brightness_seq_exhaustion_cpu_abort_and_reconcile_abort_stages() {
         ReconcileStage::AfterCpuAbort,
         ReconcileStage::UnmanagedTdpAbort,
         ReconcileStage::AfterTdpLoopAbort,
-        ReconcileStage::AfterWebcamAbort,
-        ReconcileStage::AfterBrightnessAbort,
         ReconcileStage::AfterChargingAbort,
     ] {
         let rig = build_rig(true);
@@ -1234,9 +1336,19 @@ fn rollback_brightness_seq_exhaustion_cpu_abort_and_reconcile_abort_stages() {
                 rig.backend.on_system_suspend();
             }
             ReconcileStage::CpuError => {
+                let gov_path = rig
+                    ._tmp
+                    .path()
+                    .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+                rig.sysfs.inner.set_file(gov_path, "powersave");
                 rig.sysfs.set_fail_write(Some("scaling_governor"));
             }
             ReconcileStage::AfterCpuAbort => {
+                let epp_path = rig
+                    ._tmp
+                    .path()
+                    .join("sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference");
+                rig.sysfs.inner.set_file(epp_path, "power");
                 let b = Arc::clone(&rig.backend);
                 rig.sysfs
                     .on_write_matching("energy_performance_preference", move |_, _| {
@@ -1274,11 +1386,6 @@ fn rollback_brightness_seq_exhaustion_cpu_abort_and_reconcile_abort_stages() {
                     }
                 }));
             }
-            ReconcileStage::AfterWebcamAbort => {
-                // Loser needs to have written webcam before parking; re-run using dynamic boost park
-                //? Wait: loser parked at TCC so didn't write webcam yet. Let's handle below cleanly!
-            }
-            ReconcileStage::AfterBrightnessAbort => {}
             ReconcileStage::AfterChargingAbort => {
                 // Perturb sysfs so apply_charging_settings_for_reconcile must write end_threshold.
                 let end_path = rig
@@ -1295,7 +1402,19 @@ fn rollback_brightness_seq_exhaustion_cpu_abort_and_reconcile_abort_stages() {
         }
 
         gate.release();
-        let _ = loser_handle.join().unwrap();
+        let loser_ok = loser_handle.join().unwrap();
+        assert!(!loser_ok, "superseded loser must return false");
+        let active: serde_json::Value =
+            serde_json::from_str(&rig.backend.get_active_profile_json()).unwrap();
+        assert_eq!(active["id"], winner.id);
+        assert_eq!(
+            rig.backend
+                .facade()
+                .state_store()
+                .snapshot()
+                .transition_status,
+            ucc_daemon_core::TransitionStatus::PartialDegraded
+        );
         rig.platform.reset_faults();
         rig.sysfs.reset_faults();
     }
@@ -1341,7 +1460,19 @@ fn rollback_brightness_seq_exhaustion_cpu_abort_and_reconcile_abort_stages() {
         }
 
         gate.release();
-        let _ = loser_handle.join().unwrap();
+        let loser_ok = loser_handle.join().unwrap();
+        assert!(!loser_ok, "superseded loser must return false");
+        let active: serde_json::Value =
+            serde_json::from_str(&rig.backend.get_active_profile_json()).unwrap();
+        assert_eq!(active["id"], winner.id);
+        assert_eq!(
+            rig.backend
+                .facade()
+                .state_store()
+                .snapshot()
+                .transition_status,
+            ucc_daemon_core::TransitionStatus::PartialDegraded
+        );
         rig.platform.reset_faults();
         rig.sysfs.reset_faults();
     }
@@ -1624,7 +1755,11 @@ fn phase1_and_phase2_remaining_aborts_supersedes_and_temp_finalize() {
         }
 
         gate.release();
-        let _ = handle.join().unwrap();
+        let loser_ok = handle.join().unwrap();
+        assert!(!loser_ok, "superseded loser must return false");
+        let active: serde_json::Value =
+            serde_json::from_str(&rig.backend.get_active_profile_json()).unwrap();
+        assert_eq!(active["id"], winner.id);
         rig.platform.reset_faults();
         rig.sysfs.reset_faults();
         rig.lighting.reset_faults();
@@ -1661,6 +1796,10 @@ fn phase1_and_phase2_remaining_aborts_supersedes_and_temp_finalize() {
         // has mode_reapply_pending true? No, commit clears it unless cooler_suspending/ec_poisoned
         // or mode_reapply_pending is latched. Verify clean recovery.
         assert!(rig.backend.set_temp_profile(PROFILE_ID_OFFICE));
+        assert_eq!(
+            rig.backend.facade().state_store().load().transition_status,
+            TransitionStatus::Converged
+        );
     }
 }
 
@@ -1900,14 +2039,16 @@ fn phase3_dirty_reverify_rollback_failures_and_snapshot_seq_mismatches() {
         let _ = h_r.join().unwrap();
     }
 
-    // D. Phase 3 snapshot seq mismatch for TDP (2545) and KB (2580, 2583).
+    // D. Rich profile commits cleanly with keyboard readback intact.
     {
         let rig = build_rig(true);
         let p = rich_profile("w4-snap-seq", "Wave4 Snap Seq");
         save_profile(&rig.backend, &p);
 
-        // Verify rich profile commits cleanly with keyboard readback intact.
         assert!(rig.backend.set_active_profile(&p.id));
+        let active: serde_json::Value =
+            serde_json::from_str(&rig.backend.get_active_profile_json()).unwrap();
+        assert_eq!(active["id"], p.id);
         rig.lighting.reset_faults();
     }
 }
@@ -2198,8 +2339,9 @@ fn phase3_persistence_state_map_delete_reconcile_and_journal_edges() {
 // ============================================================================
 
 #[test]
+#[cfg(target_os = "linux")]
 fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum ContentionMode {
         AbortAtEntry,     // 1677
         KbReverifyOk,     // 1922, 1930
@@ -2262,9 +2404,17 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
         *rig.lighting.on_kb_write.lock().unwrap() = Some(Box::new(move || {
             waiter_done_c.store(true, Ordering::SeqCst);
         }));
+        let b_tid = Arc::new(std::sync::OnceLock::new());
+        let b_tid_set = Arc::clone(&b_tid);
+        let b_os_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let b_os_tid_c = Arc::clone(&b_os_tid);
         let b_b = Arc::clone(&rig.backend);
         let id_b = p_waiter.id.clone();
-        let h_b = std::thread::spawn(move || b_b.set_active_profile(&id_b));
+        let h_b = std::thread::spawn(move || {
+            b_os_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
+            let _ = b_tid_set.set(std::thread::current().id());
+            b_b.set_active_profile(&id_b)
+        });
 
         for _ in 0..200 {
             if waiter_done_p2.load(Ordering::SeqCst) {
@@ -2273,12 +2423,44 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(waiter_done_p2.load(Ordering::SeqCst));
-        // Give Thread B a moment to reach `lock_mutex(&self.hw_reconcile_lock)`.
-        std::thread::sleep(Duration::from_millis(15));
+        // Wait for Thread B to finish its KB Phase 2 call and park on `hw_reconcile_lock`.
+        let deadline_b = std::time::Instant::now() + Duration::from_secs(2);
+        let raw_b_tid = b_os_tid.load(Ordering::Acquire);
+        if raw_b_tid > 0 {
+            let stat_path = format!("/proc/self/task/{raw_b_tid}/stat");
+            let mut blocked = false;
+            while std::time::Instant::now() < deadline_b {
+                if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+                    if let Some(rparen) = stat.rfind(") ") {
+                        if matches!(stat.as_bytes().get(rparen + 2), Some(b'S' | b'D')) {
+                            blocked = true;
+                            break;
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(20));
+                    blocked = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                blocked,
+                "timed out after 2s waiting for thread {raw_b_tid} to park on hw_reconcile_lock ({stat_path})"
+            );
+        }
 
         // Release Thread A to finish rollback (bumping kb/cpu/charging/brightness seqs) and drop
         // `hw_reconcile_lock`, arming the exact Phase 3 hook for Thread B right before release.
         let b_arm = Arc::clone(&rig.backend);
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let expect_hook_fired = matches!(
+            mode,
+            ContentionMode::AbortAfterKb
+                | ContentionMode::AbortAfterCharge
+                | ContentionMode::AbortAfterCpu
+                | ContentionMode::AbortAfterBright
+        );
         match mode {
             ContentionMode::AbortAtEntry => {
                 // Poison EC while Thread A finishes; Thread B hits line 1677 on Phase 3 entry!
@@ -2295,26 +2477,58 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
                     .store(true, Ordering::SeqCst);
             }
             ContentionMode::AbortAfterKb => {
-                *rig.lighting.on_kb_write.lock().unwrap() = Some(Box::new(move || {
-                    poison_ec(&b_arm);
+                let tid = Arc::clone(&b_tid);
+                let fired = Arc::clone(&hook_fired);
+                *rig.lighting.on_kb_write_until.lock().unwrap() = Some(Box::new(move || {
+                    if tid.get().copied() == Some(std::thread::current().id()) {
+                        poison_ec(&b_arm);
+                        fired.store(true, Ordering::SeqCst);
+                        true
+                    } else {
+                        false
+                    }
                 }));
             }
             ContentionMode::AbortAfterCharge => {
+                let tid = Arc::clone(&b_tid);
+                let fired = Arc::clone(&hook_fired);
                 rig.sysfs
-                    .on_write_matching("charge_control_end_threshold", move |_, _| {
-                        poison_ec(&b_arm);
+                    .on_write_matching_until("charge_control_end_threshold", move |_, _| {
+                        if tid.get().copied() == Some(std::thread::current().id()) {
+                            poison_ec(&b_arm);
+                            fired.store(true, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
+                        }
                     });
             }
             ContentionMode::AbortAfterCpu => {
+                let tid = Arc::clone(&b_tid);
+                let fired = Arc::clone(&hook_fired);
                 rig.sysfs
-                    .on_write_matching("energy_performance_preference", move |_, _| {
-                        poison_ec(&b_arm);
+                    .on_write_matching_until("energy_performance_preference", move |_, _| {
+                        if tid.get().copied() == Some(std::thread::current().id()) {
+                            poison_ec(&b_arm);
+                            fired.store(true, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
+                        }
                     });
             }
             ContentionMode::AbortAfterBright => {
+                let tid = Arc::clone(&b_tid);
+                let fired = Arc::clone(&hook_fired);
                 rig.sysfs
-                    .on_write_matching("intel_backlight/brightness", move |_, _| {
-                        poison_ec(&b_arm);
+                    .on_write_matching_until("intel_backlight/brightness", move |_, _| {
+                        if tid.get().copied() == Some(std::thread::current().id()) {
+                            poison_ec(&b_arm);
+                            fired.store(true, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
+                        }
                     });
             }
         }
@@ -2323,6 +2537,12 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
         let res_a = h_a.join().unwrap();
         let res_b = h_b.join().unwrap();
         assert!(!res_a, "Thread A must fail after profile_gen supersession");
+        if expect_hook_fired {
+            assert!(
+                hook_fired.load(Ordering::SeqCst),
+                "Thread B must have fired Phase 3 abort hook for {mode:?}"
+            );
+        }
         if matches!(mode, ContentionMode::KbReverifyOk) {
             // Thread A advanced tx_engine profile_gen to 999_999, so Thread B's Phase 3
             // reverifications (1922, 1930) all execute before Phase 3 commit is superseded.

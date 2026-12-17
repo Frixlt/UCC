@@ -83,6 +83,7 @@ pub struct TelemetrySnapshot {
     pub timestamp_ms: u64,
 }
 
+#[derive(Clone)]
 pub struct SessionReader {
     paths: SessionPaths,
 }
@@ -93,13 +94,14 @@ impl SessionReader {
     }
 
     fn open_telemetry_file(path: &Path) -> std::io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt as _;
         let mut opts = fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC);
-        }
+        opts.read(true).custom_flags(
+            nix::libc::O_NONBLOCK
+                | nix::libc::O_CLOEXEC
+                | nix::libc::O_NOFOLLOW
+                | nix::libc::O_NOCTTY,
+        );
         opts.open(path)
     }
 
@@ -120,6 +122,9 @@ impl SessionReader {
         let Ok(file) = Self::open_telemetry_file(path) else {
             return "";
         };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return "";
+        }
         if file
             .take(MAX_TELEMETRY_READ_BYTES)
             .read_to_string(buf)
@@ -198,6 +203,7 @@ impl SessionReader {
 
     /// Inspects `/proc/<pid>` ownership, state, start_time (field 19 after `')'`), and comm.
     pub fn process_identity(&self, pid: i64) -> Option<ProcessIdentity> {
+        // SAFETY: `geteuid` takes no pointers and is always safe to call.
         let euid = unsafe { nix::libc::geteuid() };
         let self_pid = i64::from(std::process::id());
         if euid == 0 || pid <= 1 || pid == self_pid {
@@ -217,8 +223,25 @@ impl SessionReader {
         };
 
         // SAFETY: c_path is a valid NUL-terminated path.
-        let dir_ptr = unsafe { nix::libc::opendir(c_path.as_ptr()) };
+        let fd = unsafe {
+            nix::libc::open(
+                c_path.as_ptr(),
+                nix::libc::O_RDONLY
+                    | nix::libc::O_DIRECTORY
+                    | nix::libc::O_NOFOLLOW
+                    | nix::libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: fd is a valid open directory descriptor; fdopendir takes ownership on success.
+        let dir_ptr = unsafe { nix::libc::fdopendir(fd) };
         if dir_ptr.is_null() {
+            // SAFETY: fdopendir failed so fd is still owned by us.
+            unsafe {
+                nix::libc::close(fd);
+            }
             return false;
         }
         let _guard = DirGuard(dir_ptr);
@@ -437,6 +460,7 @@ impl SessionReader {
         let mut truncated = false;
         let mut processes_sampled = include_processes;
         if include_processes && (any_active || any_unknown) {
+            // SAFETY: `geteuid` takes no pointers and is always safe to call.
             let euid = unsafe { nix::libc::geteuid() };
             if euid == 0 {
                 processes_sampled = false;
@@ -460,6 +484,9 @@ impl SessionReader {
                         path_buf.push(&self.paths.proc);
                         path_buf.push(&pid_str);
 
+                        if !self.holds_nvidia_device_at(&mut path_buf) {
+                            continue;
+                        }
                         let Some(before_start_time) =
                             Self::process_start_time_at(&mut path_buf, &mut text_buf, euid)
                         else {
@@ -653,18 +680,15 @@ mod tests {
         assert_eq!(trimmed.len(), 64 * 1024);
 
         // 2. FIFO with no writer must return immediately without blocking.
-        #[cfg(unix)]
-        {
-            let fifo_path = root.path().join("telemetry.fifo");
-            nix::unistd::mkfifo(&fifo_path, nix::sys::stat::Mode::S_IRWXU).unwrap();
-            let started = std::time::Instant::now();
-            let fifo_out = SessionReader::read_trimmed(&fifo_path);
-            assert!(fifo_out.is_empty());
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(2),
-                "reading FIFO blocked unexpectedly: {:?}",
-                started.elapsed()
-            );
-        }
+        let fifo_path = root.path().join("telemetry.fifo");
+        nix::unistd::mkfifo(&fifo_path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let started = std::time::Instant::now();
+        let fifo_out = SessionReader::read_trimmed(&fifo_path);
+        assert!(fifo_out.is_empty());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "reading FIFO blocked unexpectedly: {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -414,6 +414,11 @@ impl OffloadWorkerPool {
                     st.queue.clear();
                     return Err(err);
                 }
+                tracing::warn!(
+                    error = %err,
+                    remaining_workers = st.total_workers,
+                    "Failed to spawn additional uccd-dbus-io worker; falling back to existing pool"
+                );
                 drop(st);
                 self.cvar.notify_one();
             }
@@ -437,23 +442,29 @@ impl OffloadWorkerPool {
                 let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.total_workers = st.total_workers.saturating_sub(1);
                 if st.total_workers == 0 && !st.queue.is_empty() {
-                    if st.total_workers < MAX_OFFLOAD_WORKERS {
-                        st.total_workers += 1;
-                        drop(st);
-                        let pool = Arc::clone(&self.pool);
-                        if std::thread::Builder::new()
-                            .name("uccd-dbus-io".to_string())
-                            .spawn(move || pool.worker_loop())
-                            .is_err()
-                        {
-                            let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.total_workers = st.total_workers.saturating_sub(1);
-                            if st.total_workers == 0 {
-                                st.queue.clear();
-                            }
+                    st.total_workers += 1;
+                    drop(st);
+                    let pool = Arc::clone(&self.pool);
+                    if let Err(err) = std::thread::Builder::new()
+                        .name("uccd-dbus-io".to_string())
+                        .spawn(move || pool.worker_loop())
+                    {
+                        let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.total_workers = st.total_workers.saturating_sub(1);
+                        if st.total_workers == 0 {
+                            tracing::error!(
+                                error = %err,
+                                dropped_jobs = st.queue.len(),
+                                "Failed to spawn replacement uccd-dbus-io worker; clearing pending queue"
+                            );
+                            st.queue.clear();
+                        } else {
+                            tracing::warn!(
+                                error = %err,
+                                remaining_workers = st.total_workers,
+                                "Failed to spawn replacement uccd-dbus-io worker"
+                            );
                         }
-                    } else {
-                        st.queue.clear();
                     }
                 } else if !st.queue.is_empty() {
                     drop(st);
@@ -489,13 +500,7 @@ impl OffloadWorkerPool {
     }
 }
 
-fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "panic payload".to_string())
-}
+use crate::format_panic_payload;
 
 async fn offload_or_impl<B, F, G, R>(
     backend: &Arc<B>,
@@ -569,15 +574,14 @@ where
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&backend)));
             let _ = tx.send(res);
         }))
-        .map_err(|err| format!("{label} offload queue rejected ({lane:?}): {err}"))?;
+        .map_err(|err| {
+            tracing::error!(label, ?lane, %err, "D-Bus offload worker rejected task");
+            format!("{label} offload worker unavailable ({lane:?})")
+        })?;
     match rx.await {
         Ok(Ok(val)) => Ok(val),
         Ok(Err(payload)) => {
-            let reason = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("non-string panic payload");
+            let reason = crate::panic_payload_str(payload.as_ref());
             tracing::error!(label, ?lane, reason, "D-Bus offload worker panicked");
             Err(format!("{label} offload worker panicked ({lane:?})"))
         }
@@ -618,20 +622,20 @@ where
             Ok(Err(panic_msg)) => {
                 tracing::error!("{label} offload worker panicked: {panic_msg}");
                 Err(zbus::fdo::Error::Failed(format!(
-                    "{label} offload worker panicked: {panic_msg}"
+                    "{label} offload worker panicked ({lane:?})"
                 )))
             }
             Err(_) => {
                 tracing::error!("{label} offload worker closed channel unexpectedly");
                 Err(zbus::fdo::Error::Failed(format!(
-                    "{label} offload worker terminated unexpectedly"
+                    "{label} offload worker terminated unexpectedly ({lane:?})"
                 )))
             }
         },
         Err(err) => {
             tracing::error!("Failed to dispatch {label} offload job: {err}");
             Err(zbus::fdo::Error::Failed(format!(
-                "Failed to dispatch {label} offload job: {err}"
+                "{label} offload worker unavailable ({lane:?})"
             )))
         }
     }
@@ -2645,8 +2649,8 @@ macro_rules! impl_uccd_methods {
                 name: &str,
                 json: &str,
             ) -> bool {
-                if !payload_within_limit("SaveCustomKeyboardProfile", id)
-                    || !payload_within_limit("SaveCustomKeyboardProfile", name)
+                if !crate::is_valid_profile_label(id)
+                    || !crate::is_valid_profile_label(name)
                     || !payload_within_limit("SaveCustomKeyboardProfile", json)
                 {
                     return false;
@@ -2727,8 +2731,8 @@ macro_rules! impl_uccd_methods {
                 name: &str,
                 json: &str,
             ) -> bool {
-                if !payload_within_limit("SaveCustomFanProfile", id)
-                    || !payload_within_limit("SaveCustomFanProfile", name)
+                if !crate::is_valid_profile_label(id)
+                    || !crate::is_valid_profile_label(name)
                     || !payload_within_limit("SaveCustomFanProfile", json)
                 {
                     return false;

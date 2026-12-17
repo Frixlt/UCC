@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![cfg(unix)]
+
 //! Regression tests for Subagent 3.5 (v1.0.0 release sprint) P0/P1 fixes in `ucc-cli`:
 //! - `#![forbid(unsafe_code)]` in `lib.rs` and `main.rs`
 //! - `clap` `value_parser` ranges (`0..=100`, `0..=255`, `>= 1` for `--interval`) and `ValueEnum` (`power mode`, `statemap`)
@@ -193,7 +195,7 @@ impl UccdBackend for HugeZonesMockBackend {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyboard_color_clamps_malicious_zone_count_end_to_end() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(HugeZonesMockBackend::default());
     let bus_name = unique_service_name("kb_oom");
     let _conn = connect_on_bus(&daemon.address, &bus_name).await;
@@ -206,7 +208,8 @@ async fn keyboard_color_clamps_malicious_zone_count_end_to_end() {
         &bus_name,
         "5s",
         &["keyboard", "color", "10", "20", "30", "128"],
-    );
+    )
+    .await;
     assert!(
         out.status.success(),
         "keyboard color with huge zone count should succeed after clamping to 256: {}",
@@ -236,7 +239,7 @@ impl PartialRpcFailureService {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dbus_rpc_errors_exit_nonzero_with_stderr_and_distinguish_from_unsupported() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let bus_name = unique_service_name("rpc_err");
     let conn = connect_on_bus(&daemon.address, &bus_name).await;
     conn.object_server()
@@ -262,7 +265,7 @@ async fn dbus_rpc_errors_exit_nonzero_with_stderr_and_distinguish_from_unsupport
         &["profile", "get"][..],
         &["fan", "get", "default"][..],
     ] {
-        let out = run_cli_on_bus_timeout(&daemon.address, &bus_name, "5s", args);
+        let out = run_cli_on_bus_timeout(&daemon.address, &bus_name, "5s", args).await;
         assert!(
             !out.status.success(),
             "command {args:?} must exit non-zero on D-Bus RPC failure; stdout={}",

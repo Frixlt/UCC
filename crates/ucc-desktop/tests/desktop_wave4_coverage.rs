@@ -22,19 +22,34 @@ struct DbusDaemonGuard {
 }
 
 impl DbusDaemonGuard {
-    fn spawn() -> Self {
-        let mut child = std::process::Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("dbus-daemon required");
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut addr = String::new();
-        reader.read_line(&mut addr).unwrap();
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().unwrap();
+        let addr = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut addr = String::new();
+                reader.read_line(&mut addr).unwrap();
+                addr
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = addr.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 }
 
@@ -263,29 +278,26 @@ fn spawn_tray(bus_addr: &str, timeout_ms: u64) -> ChildGuard {
     ChildGuard(child)
 }
 
-fn terminate_and_wait(mut guard: ChildGuard) {
+async fn terminate_and_wait(mut guard: ChildGuard) {
     let pid = nix::unistd::Pid::from_raw(guard.0.id() as i32);
     let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(Some(status)) = guard.0.try_wait() {
-            assert!(
-                status.success() || status.code().is_some(),
-                "unexpected tray exit status: {status:?}"
-            );
+            assert!(status.success(), "unexpected tray exit status: {status:?}");
             return;
         }
         assert!(
             std::time::Instant::now() < deadline,
             "tray did not exit promptly after SIGTERM"
         );
-        std::thread::sleep(Duration::from_millis(25));
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
 #[tokio::test]
 async fn tray_owner_stream_connects_on_late_uccd_appearance_and_handles_owner_swap() {
-    let bus = DbusDaemonGuard::spawn();
+    let bus = DbusDaemonGuard::spawn().await;
     let client_conn = zbus::connection::Builder::address(bus.address.as_str())
         .unwrap()
         .build()
@@ -334,7 +346,7 @@ async fn tray_owner_stream_connects_on_late_uccd_appearance_and_handles_owner_sw
         .unwrap();
 
     // Tray must immediately refresh and display "Office" well before the 5s disconnected poll.
-    wait_for_menu_label(&client_conn, &sni_name, "Office", Duration::from_secs(7)).await;
+    wait_for_menu_label(&client_conn, &sni_name, "Office", Duration::from_secs(3)).await;
 
     // Drop uccd_conn1 and claim com.uniwill.uccd from a second connection to exercise owner
     // disappearance and subsequent re-acquisition.
@@ -358,12 +370,12 @@ async fn tray_owner_stream_connects_on_late_uccd_appearance_and_handles_owner_sw
         .unwrap();
 
     wait_for_menu_label(&client_conn, &sni_name, "Office", Duration::from_secs(6)).await;
-    terminate_and_wait(tray);
+    terminate_and_wait(tray).await;
 }
 
 #[tokio::test]
 async fn tray_open_gui_outer_timeout_keeps_tray_responsive() {
-    let bus = DbusDaemonGuard::spawn();
+    let bus = DbusDaemonGuard::spawn().await;
     let state = Arc::new(StdMutex::new(MockUccdState {
         profiles_json: r#"[{"id":"office","name":"Office"}]"#.to_string(),
         settings_json: r#"{"stateMap":{"power_ac":"office","power_bat":"office"}}"#.to_string(),
@@ -421,24 +433,28 @@ async fn tray_open_gui_outer_timeout_keeps_tray_responsive() {
 
     click_menu_item(&client_conn, &sni_name, open_id).await;
 
-    // Wait past the 2.2s outer timeout (hits main.rs:1962) and verify GUI was called and tray stays responsive.
-    tokio::time::sleep(Duration::from_millis(2600)).await;
+    let invoke_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while gui_calls.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < invoke_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
         gui_calls.load(Ordering::SeqCst) >= 1,
         "stalling GUI D-Bus service should have been invoked"
     );
+    // Wait past the 2.2s outer timeout (hits main.rs:1962) after GUI invocation is confirmed.
+    tokio::time::sleep(Duration::from_millis(2400)).await;
     let after_labels = fetch_menu_labels(&client_conn, &sni_name).await;
     assert!(
         after_labels.iter().any(|(_, l)| l.contains("Office")),
         "tray must remain responsive after OpenGui timeout"
     );
 
-    terminate_and_wait(tray);
+    terminate_and_wait(tray).await;
 }
 
 #[tokio::test]
 async fn tray_select_profile_fdo_disconnected_marks_service_unavailable() {
-    let bus = DbusDaemonGuard::spawn();
+    let bus = DbusDaemonGuard::spawn().await;
     let state = Arc::new(StdMutex::new(MockUccdState {
         profiles_json: r#"[{"id":"office","name":"Office"},{"id":"gaming","name":"Gaming"}]"#
             .to_string(),
@@ -486,5 +502,51 @@ async fn tray_select_profile_fdo_disconnected_marks_service_unavailable() {
     )
     .await;
 
-    terminate_and_wait(tray);
+    terminate_and_wait(tray).await;
+}
+
+#[tokio::test]
+async fn tray_skips_startup_fetch_snapshot_when_uccd_has_no_owner() {
+    let bus = DbusDaemonGuard::spawn().await;
+    let client_conn = zbus::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_ucc-desktop-tray");
+    let mut child = std::process::Command::new(bin)
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus.address)
+        .env("UCCD_DBUS_SESSION", "1")
+        .env("UCC_DBUS_TIMEOUT_MS", "500")
+        .env("UCC_READ_ONLY_PREVIEW", "0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ucc-desktop-tray");
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
+    let tray = ChildGuard(child);
+
+    let sni_name = wait_for_bus_name_prefix(
+        &client_conn,
+        "org.kde.StatusNotifierItem-",
+        Duration::from_secs(5),
+    )
+    .await;
+    wait_for_menu_label(
+        &client_conn,
+        &sni_name,
+        "Service unavailable",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    terminate_and_wait(tray).await;
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut std::io::BufReader::new(stderr_pipe), &mut stderr)
+        .expect("read tray stderr");
+    assert!(
+        !stderr.contains("Initial uccd service absent"),
+        "expected startup fetch_snapshot to be skipped when com.uniwill.uccd has no owner; stderr={stderr:?}"
+    );
 }

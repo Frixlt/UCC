@@ -28,22 +28,36 @@ struct PrivateDbusDaemon {
 }
 
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
-        let mut child = Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("dbus-daemon must be installed to run private D-Bus reproduction tests");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("failed reading dbus-daemon address");
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().expect("piped stdout");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("failed reading dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 }
 
@@ -70,7 +84,7 @@ impl UccdBackend for CountingApplyBackend {
 /// request `AuthAction::ManageHardware` and refuse to invoke the backend when denied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r02_apply_profile_with_charging_fields_requires_manage_hardware() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let allow_service = format!("org.test.uccd.r02_allow_{}", std::process::id());
     let deny_service = format!("org.test.uccd.r02_deny_{}", std::process::id());
 
@@ -238,7 +252,7 @@ impl UccdBackend for BlockingWebcamBackend {
 /// (`OffloadLane::Display` = 4 permits) rather than multiplying concurrency 4x.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r22_dbus_aliases_share_single_offload_lanes_budget() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(BlockingWebcamBackend {
         in_flight: AtomicUsize::new(0),
         max_in_flight: AtomicUsize::new(0),
@@ -373,7 +387,7 @@ impl MockTimeoutPolkitAuthority {
 /// `CheckAuthorization` and invoke `CancelCheckAuthorization` with the matching ID on timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n29_polkit_timeout_sends_cancel_check_authorization() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let received_cancel_ids = Arc::new(Mutex::new(Vec::new()));
     let cancelled_ids = Arc::new(Mutex::new(Vec::new()));
     let cancel_notify = Arc::new(tokio::sync::Notify::new());
@@ -477,7 +491,7 @@ impl MockUidQuotaPolkitAuthority {
 /// `AuthAction::ManageHardware`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m_sec_03_polkit_quotas_keyed_by_uid_and_control_isolated_from_manage_hardware() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let control_in_flight = Arc::new(AtomicUsize::new(0));
     let control_calls = Arc::new(AtomicUsize::new(0));
     let manage_hw_calls = Arc::new(AtomicUsize::new(0));

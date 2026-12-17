@@ -40,7 +40,9 @@ impl ExecTempDirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = base.join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = base.join(format!("{prefix}_{}_{nanos}_{seq}", std::process::id()));
         fs::create_dir_all(&path).expect("create executable temp dir");
         Self { path }
     }
@@ -62,19 +64,34 @@ struct DbusDaemonGuard {
 }
 
 impl DbusDaemonGuard {
-    fn spawn() -> Self {
-        let mut child = std::process::Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("dbus-daemon required");
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut addr = String::new();
-        reader.read_line(&mut addr).unwrap();
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().unwrap();
+        let addr = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut addr = String::new();
+                reader.read_line(&mut addr).unwrap();
+                addr
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = addr.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 }
 
@@ -126,7 +143,7 @@ fn write_fake_dbus_monitor(bin_dir: &Path, feed_path: &Path) -> PidGuard {
     fs::write(
         &script,
         format!(
-            "#!/bin/sh\necho $$ > \"{}\"\nexec tail -n 0 -f \"{}\"\n",
+            "#!/bin/sh\necho $$ > \"{}\"\nexec tail -f -n +1 \"{}\"\n",
             pid_file.display(),
             feed_path.display()
         ),
@@ -319,7 +336,7 @@ impl MockUpower {
 
 #[tokio::test]
 async fn session_agent_refresh_apply_aborts_on_empty_profile_json() {
-    let bus = DbusDaemonGuard::spawn();
+    let bus = DbusDaemonGuard::spawn().await;
     let dir = ExecTempDirGuard::new("ucc_sa_wave4_abort");
     let runtime_dir = dir.path().join("run");
     let drm_dir = dir.path().join("drm");
@@ -347,7 +364,7 @@ async fn session_agent_refresh_apply_aborts_on_empty_profile_json() {
         .unwrap();
 
     let uccd_state = Arc::new(StdMutex::new(MockUccdState {
-        policy_json: r#"{"effectiveSource":"bat","realSource":"bat"}"#.to_string(),
+        policy_json: r#"{"effective_source":"bat","real_power_source":"bat"}"#.to_string(),
         profile_json:
             r#"{"id":"bat60","name":"Battery 60Hz","display":{"useRefreshRate":true,"refreshRate":60}}"#
                 .to_string(),
@@ -452,7 +469,7 @@ async fn session_agent_refresh_apply_aborts_on_empty_profile_json() {
 
 #[tokio::test]
 async fn session_agent_dirty_profile_requested_hz_change_invalidates_pending_refresh() {
-    let bus = DbusDaemonGuard::spawn();
+    let bus = DbusDaemonGuard::spawn().await;
     let dir = ExecTempDirGuard::new("ucc_sa_wave4_dirty_hz");
     let runtime_dir = dir.path().join("run");
     let drm_dir = dir.path().join("drm");
@@ -480,7 +497,7 @@ async fn session_agent_dirty_profile_requested_hz_change_invalidates_pending_ref
         .unwrap();
 
     let uccd_state = Arc::new(StdMutex::new(MockUccdState {
-        policy_json: r#"{"effectiveSource":"bat","realSource":"bat"}"#.to_string(),
+        policy_json: r#"{"effective_source":"bat","real_power_source":"bat"}"#.to_string(),
         profile_json:
             r#"{"id":"bat60","name":"Battery 60Hz","display":{"useRefreshRate":true,"refreshRate":60}}"#
                 .to_string(),
@@ -547,14 +564,14 @@ async fn session_agent_dirty_profile_requested_hz_change_invalidates_pending_ref
         .unwrap()
         .id;
 
-    // Update profile requested refreshRate from 60 -> 240 and emit ProfileChanged so
-    // profile_dirty runs and hits main.rs:2369-2376 (invalidating pending refresh notification).
-    {
+    // First make GetActiveProfileJSON return "{}" so profile_stream fails to parse and leaves
+    // profile_dirty = true without closing the notification; then expose 240Hz so state_tick
+    // polls the dirty profile and invalidates the pending refresh notification.
+    let calls_before_dirty = {
         let mut st = uccd_state.lock().unwrap();
-        st.profile_json =
-            r#"{"id":"ac240","name":"AC 240Hz","display":{"useRefreshRate":true,"refreshRate":240}}"#
-                .to_string();
-    }
+        st.profile_json = "{}".to_string();
+        st.profile_calls
+    };
     let iface_ref = uccd_conn
         .object_server()
         .interface::<_, MockUccd>("/com/uniwill/uccd")
@@ -565,11 +582,33 @@ async fn session_agent_dirty_profile_requested_hz_change_invalidates_pending_ref
         .expect("emit ProfileChanged");
 
     assert!(
-        poll_until(Duration::from_secs(5), || {
+        poll_until(Duration::from_secs(3), || {
+            uccd_state.lock().unwrap().profile_calls > calls_before_dirty
+        })
+        .await,
+        "profile_stream should query GetActiveProfileJSON after ProfileChanged"
+    );
+    assert!(
+        poll_until(Duration::from_secs(3), || {
             notif_state.lock().unwrap().closed_ids.contains(&notif_id)
         })
         .await,
-        "changing requested_hz on dirty profile must close pending RefreshAdvisor notification"
+        "ProfileChanged must close pending RefreshAdvisor notification"
+    );
+    let calls_after_dirty_probe = {
+        let mut st = uccd_state.lock().unwrap();
+        st.profile_json =
+            r#"{"id":"ac240","name":"AC 240Hz","display":{"useRefreshRate":true,"refreshRate":240}}"#
+                .to_string();
+        st.profile_calls
+    };
+
+    assert!(
+        poll_until(Duration::from_secs(8), || {
+            uccd_state.lock().unwrap().profile_calls > calls_after_dirty_probe
+        })
+        .await,
+        "state_tick must poll dirty profile after GetActiveProfileJSON returned empty object"
     );
 
     let status = terminate_agent(&mut agent).await;
@@ -578,7 +617,7 @@ async fn session_agent_dirty_profile_requested_hz_change_invalidates_pending_ref
 
 #[tokio::test]
 async fn session_agent_login1_late_lid_seed_and_lightbar_false_return() {
-    let bus = DbusDaemonGuard::spawn();
+    let bus = DbusDaemonGuard::spawn().await;
     let dir = ExecTempDirGuard::new("ucc_sa_wave4_lid_lb");
     let runtime_dir = dir.path().join("run");
     let drm_dir = dir.path().join("drm");
@@ -761,7 +800,13 @@ async fn session_agent_login1_late_lid_seed_and_lightbar_false_return() {
 
     // 2. Feed an external notification via fake dbus-monitor so TriggerLightbarNotification
     //    is called and returns Ok(false) (hits main.rs:2773).
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        poll_until(Duration::from_secs(4), || bin_dir
+            .join("dbus-monitor.pid")
+            .exists())
+        .await,
+        "fake dbus-monitor must start before feeding external notification"
+    );
     append_external_notify_event(&feed_path, 42);
     assert!(
         poll_until(Duration::from_secs(4), || {

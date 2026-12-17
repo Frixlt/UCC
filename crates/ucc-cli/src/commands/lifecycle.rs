@@ -43,8 +43,9 @@ fn resolve_config_manager(custom_path: Option<&PathBuf>) -> ConfigManager {
 
 /// Executes `ucc-cli export` without requiring a live D-Bus connection.
 pub fn run_export(args: &ExportArgs, json_mode: bool) -> Result<(), i32> {
+    let mgr = resolve_config_manager(args.config.as_ref());
     if let Some(custom_path) = args.config.as_ref() {
-        if !custom_path.exists() {
+        if mgr.resolve_read_path().is_none() {
             return Err(err_json(
                 &format!("Configuration file not found: {}", custom_path.display()),
                 json_mode,
@@ -52,7 +53,6 @@ pub fn run_export(args: &ExportArgs, json_mode: bool) -> Result<(), i32> {
             ));
         }
     }
-    let mgr = resolve_config_manager(args.config.as_ref());
     let settings = match mgr.load() {
         Ok(s) => s,
         Err(err) => {
@@ -285,11 +285,6 @@ const fn unix_read_nofollow_flags() -> i32 {
     libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY
 }
 
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
 fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let file = {
@@ -302,10 +297,17 @@ fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Resul
         }
         #[cfg(windows)]
         {
+            let abs_path = std::path::absolute(path)?;
+            if let Some(parent) = abs_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                ucc_config::verify_ancestors_no_reparse(parent).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+                })?;
+            }
             use std::os::windows::fs::OpenOptionsExt;
             let mut opts = std::fs::OpenOptions::new();
-            opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-            opts.open(path)?
+            opts.read(true)
+                .custom_flags(ucc_config::FILE_FLAG_OPEN_REPARSE_POINT);
+            opts.open(&abs_path)?
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -315,10 +317,7 @@ fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Resul
     let meta = file.metadata()?;
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || meta.file_type().is_symlink()
-        {
+        if ucc_config::is_reparse_point_or_symlink(&meta) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
@@ -411,6 +410,8 @@ fn is_live_system_config_target(custom_config: Option<&PathBuf>) -> bool {
         .cloned()
         .unwrap_or_else(|| ConfigManager::new().resolve_write_path());
     let norm_target = normalize_abs_path(&target);
+    #[cfg(not(any(unix, windows)))]
+    let _ = &norm_target;
     #[cfg(unix)]
     {
         let etc_ucc = normalize_abs_path(std::path::Path::new("/etc/ucc"));
@@ -602,7 +603,8 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
                         e.resource.0 != "__tx_persisted__"
                             && !matches!(
                                 e.state,
-                                ucc_contracts::WriteState::ConfirmedNotApplied
+                                ucc_contracts::WriteState::NotStarted
+                                    | ucc_contracts::WriteState::ConfirmedNotApplied
                                     | ucc_contracts::WriteState::Compensated
                             )
                     })
@@ -665,6 +667,8 @@ fn check_scoped_journal(custom_config: Option<&PathBuf>, live_target: bool) -> J
                 sys_dir.join("run").join("tx_journal.json"),
             ]
         };
+        #[cfg(not(any(unix, windows)))]
+        let sys_paths: [PathBuf; 0] = [];
         for sys_path in sys_paths {
             if !candidates.contains(&sys_path) {
                 candidates.push(sys_path);
@@ -702,17 +706,24 @@ fn resolve_downgrade_guard(
     }
     if live_target {
         #[cfg(unix)]
-        let sys_floor = PathBuf::from("/var/lib/ucc").join(ucc_config::REVOCATION_FLOOR_FILENAME);
+        let sys_floor =
+            Some(PathBuf::from("/var/lib/ucc").join(ucc_config::REVOCATION_FLOOR_FILENAME));
         #[cfg(windows)]
-        let sys_floor = ucc_config::default_system_settings_path()
-            .parent()
-            .map(|d| d.join(ucc_config::REVOCATION_FLOOR_FILENAME))
-            .unwrap_or_else(|| {
-                PathBuf::from(r"C:\ProgramData\ucc-rusted")
-                    .join(ucc_config::REVOCATION_FLOOR_FILENAME)
-            });
-        if !floor_candidates.contains(&sys_floor) {
-            floor_candidates.push(sys_floor);
+        let sys_floor = Some(
+            ucc_config::default_system_settings_path()
+                .parent()
+                .map(|d| d.join(ucc_config::REVOCATION_FLOOR_FILENAME))
+                .unwrap_or_else(|| {
+                    PathBuf::from(r"C:\ProgramData\ucc-rusted")
+                        .join(ucc_config::REVOCATION_FLOOR_FILENAME)
+                }),
+        );
+        #[cfg(not(any(unix, windows)))]
+        let sys_floor: Option<PathBuf> = None;
+        if let Some(sys_floor) = sys_floor {
+            if !floor_candidates.contains(&sys_floor) {
+                floor_candidates.push(sys_floor);
+            }
         }
     }
 
@@ -765,6 +776,9 @@ fn resolve_downgrade_guard(
 
 /// Executes `ucc-cli import` without requiring a live D-Bus connection.
 pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
+    if !args.dry_run {
+        crate::client::ensure_writable(json_mode)?;
+    }
     let raw = match read_file_bounded(&args.input, ucc_config::MAX_CONFIG_FILE_BYTES) {
         Ok(Some(bytes)) => match String::from_utf8(bytes) {
             Ok(s) => s,
@@ -1246,12 +1260,31 @@ pub async fn run_reset(client: &CliClient, args: &ResetArgs, json_mode: bool) ->
         .run_write_rpc_quiet(client.proxy().revert_fan_profiles(), json_mode)
         .await?;
 
-    client
-        .run_write_rpc_quiet(
-            client.proxy().set_active_profile(PROFILE_ID_OFFICE),
-            json_mode,
-        )
-        .await?;
+    match crate::client::with_write_rpc_timeout(
+        client.proxy().set_active_profile(PROFILE_ID_OFFICE),
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(err_json(
+                &format!(
+                    "Manual fan overrides were reverted, but daemon rejected activating safe profile '{PROFILE_ID_OFFICE}'"
+                ),
+                json_mode,
+                1,
+            ));
+        }
+        Err(err) => {
+            return Err(crate::client::emit_rpc_error(
+                &err,
+                &format!(
+                    "Manual fan overrides were reverted, but activating safe profile '{PROFILE_ID_OFFICE}' failed"
+                ),
+                json_mode,
+            ));
+        }
+    }
 
     if json_mode {
         print_json(&json!({
@@ -1374,10 +1407,23 @@ mod tests {
         bad_hex.boot_id = Some("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".to_string());
         assert!(verify_journal_checksum(&bad_hex).is_none());
 
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         // Regression: mismatched boot_id within same tx_id must be flagged as Torn.
-        let tmp_dir =
-            std::env::temp_dir().join(format!("ucc_cli_journal_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&tmp_dir);
+        let tmp_guard = TempDirGuard(std::env::temp_dir().join(format!(
+            "ucc_cli_journal_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        )));
+        let tmp_dir = &tmp_guard.0;
+        let _ = std::fs::create_dir_all(tmp_dir);
         let make_line = |tx_id: u64,
                          boot_bytes: [u8; 16],
                          boot_hex: &str,
@@ -1474,7 +1520,61 @@ mod tests {
             JournalCheckOutcome::Torn(_)
         ));
         let _ = std::fs::remove_file(&p_disp);
-        let _ = std::fs::remove_dir(&tmp_dir);
+
+        // W6-03: NotStarted entries must be excluded from unresolved resource sets to match
+        // TxJournal::classify_unresolved:
+        // (a) ConfirmedApplied(fan:0) + NotStarted(fan:1) cleared once a later commit covers fan:0.
+        let make_line_res = |tx_id: u64,
+                             op_id: u64,
+                             res: &str,
+                             state: ucc_contracts::WriteState| {
+            let e = ucc_contracts::JournalEntry {
+                op_id: ucc_contracts::OpId(op_id),
+                resource: ucc_contracts::ResourceKey::new(res),
+                expected_resource_rev: 0,
+                baseline_value: ucc_contracts::ResourceValue::U64(0),
+                target_value: ucc_contracts::ResourceValue::U64(50),
+                state,
+            };
+            let ej = serde_json::to_vec(&e).unwrap();
+            let es = std::str::from_utf8(&ej).unwrap();
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&schema_version.to_le_bytes());
+            payload.extend_from_slice(&tx_id.to_le_bytes());
+            payload.extend_from_slice(&b1);
+            payload.extend_from_slice(&ej);
+            let csum = journal_fnv1a_64(&payload);
+            format!(
+                "{{\"schema_version\":{schema_version},\"tx_id\":{tx_id},\"checksum_fnv64\":{csum},\"boot_id\":\"11111111111111111111111111111111\",\"entry\":{es}}}\n"
+            )
+        };
+        let p_not_started_cleared = tmp_dir.join("tx_journal_not_started_cleared.jsonl");
+        let content_ns_cleared = format!(
+            "{}{}{}",
+            make_line_res(10, 1, "fan:0", ucc_contracts::WriteState::ConfirmedApplied),
+            make_line_res(10, 2, "fan:1", ucc_contracts::WriteState::NotStarted),
+            make_line_res(11, 1, "fan:0", ucc_contracts::WriteState::ConfirmedApplied),
+        );
+        std::fs::write(&p_not_started_cleared, content_ns_cleared).unwrap();
+        assert!(matches!(
+            inspect_journal_paths(std::slice::from_ref(&p_not_started_cleared)),
+            JournalCheckOutcome::Clean
+        ));
+        let _ = std::fs::remove_file(&p_not_started_cleared);
+
+        // (b) NotStarted-only tx yields empty res_set -> cannot be silently cleared by later commits.
+        let p_not_started_only = tmp_dir.join("tx_journal_not_started_only.jsonl");
+        let content_ns_only = format!(
+            "{}{}",
+            make_line_res(12, 1, "fan:0", ucc_contracts::WriteState::NotStarted),
+            make_line_res(13, 1, "fan:0", ucc_contracts::WriteState::ConfirmedApplied),
+        );
+        std::fs::write(&p_not_started_only, content_ns_only).unwrap();
+        assert!(matches!(
+            inspect_journal_paths(std::slice::from_ref(&p_not_started_only)),
+            JournalCheckOutcome::Torn(_)
+        ));
+        let _ = std::fs::remove_file(&p_not_started_only);
 
         let mut tampered = serde_json::from_str::<CliJournalRecordLine>(&boot_line).unwrap();
         tampered.boot_id = Some("ffffffffffffffffffffffffffffffff".to_string());
@@ -1485,6 +1585,12 @@ mod tests {
     #[test]
     fn r1_03_normalize_abs_path_resolves_symlink_with_nonexistent_and_parent_dir(
     ) -> Result<(), String> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let base = std::env::temp_dir().join(format!(
             "ucc_cli_r1_03_norm_test_{}_{}",
             std::process::id(),
@@ -1492,6 +1598,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
+        let _tmp_guard = TempDirGuard(base.clone());
         let real_dir = base.join("real_target");
         let real_sub = real_dir.join("sub");
         let link_dir = base.join("link_to_target");
@@ -1548,7 +1655,6 @@ mod tests {
             .join("settings.json");
         assert!(is_live_system_config_target(Some(&disguised)));
 
-        let _ = std::fs::remove_dir_all(&base);
         Ok(())
     }
 }

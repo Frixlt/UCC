@@ -85,6 +85,7 @@ impl LiveUccdBackend {
             .find(|n| fallback_odm_profile_code(capabilities.device.vendor, n) == Some(code))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn populate_profile_from_hw_readback(
         profile: &mut UccProfile,
         platform: &dyn PlatformBackend,
@@ -93,6 +94,7 @@ impl LiveUccdBackend {
         capabilities: &PlatformCapabilities,
         preserve_empty_tdps: bool,
         ec_poisoned: bool,
+        sysfs_cpu_poisoned: bool,
     ) {
         if !ec_poisoned
             && platform.is_available()
@@ -135,35 +137,37 @@ impl LiveUccdBackend {
                 }
             }
         }
-        let cpu_root = sys_root.join("sys/devices/system/cpu");
-        if let Ok(nt) = sysfs.read(&cpu_root.join("intel_pstate/no_turbo")) {
-            profile.cpu.no_turbo = nt.trim() == "1";
-        } else if let Ok(boost) = sysfs.read(&cpu_root.join("cpufreq/boost")) {
-            profile.cpu.no_turbo = boost.trim() == "0";
-        }
-        if let Ok(hwp) = sysfs.read(&cpu_root.join("intel_pstate/hwp_dynamic_boost")) {
-            profile.cpu.hwp_dynamic_boost = hwp.trim() == "1";
-        }
-        if let Some((_, first_cpu)) = Self::discover_all_cpu_dirs_for(sysfs, sys_root)
-            .into_iter()
-            .find(|(_, dir)| {
-                sysfs
-                    .read(&dir.join("online"))
-                    .map(|v| v.trim() != "0")
-                    .unwrap_or(true)
-            })
-        {
-            let cpufreq = first_cpu.join("cpufreq");
-            if let Ok(gov) = sysfs.read(&cpufreq.join("scaling_governor")) {
-                let g = gov.trim();
-                if !g.is_empty() {
-                    profile.cpu.governor = g.to_string();
-                }
+        if !sysfs_cpu_poisoned {
+            let cpu_root = sys_root.join("sys/devices/system/cpu");
+            if let Ok(nt) = sysfs.read(&cpu_root.join("intel_pstate/no_turbo")) {
+                profile.cpu.no_turbo = nt.trim() == "1";
+            } else if let Ok(boost) = sysfs.read(&cpu_root.join("cpufreq/boost")) {
+                profile.cpu.no_turbo = boost.trim() == "0";
             }
-            if let Ok(epp) = sysfs.read(&cpufreq.join("energy_performance_preference")) {
-                let e = epp.trim();
-                if !e.is_empty() {
-                    profile.cpu.energy_performance_preference = e.to_string();
+            if let Ok(hwp) = sysfs.read(&cpu_root.join("intel_pstate/hwp_dynamic_boost")) {
+                profile.cpu.hwp_dynamic_boost = hwp.trim() == "1";
+            }
+            if let Some((_, first_cpu)) = Self::discover_all_cpu_dirs_for(sysfs, sys_root)
+                .into_iter()
+                .find(|(_, dir)| {
+                    sysfs
+                        .read(&dir.join("online"))
+                        .map(|v| v.trim() != "0")
+                        .unwrap_or(true)
+                })
+            {
+                let cpufreq = first_cpu.join("cpufreq");
+                if let Ok(gov) = sysfs.read(&cpufreq.join("scaling_governor")) {
+                    let g = gov.trim();
+                    if !g.is_empty() {
+                        profile.cpu.governor = g.to_string();
+                    }
+                }
+                if let Ok(epp) = sysfs.read(&cpufreq.join("energy_performance_preference")) {
+                    let e = epp.trim();
+                    if !e.is_empty() {
+                        profile.cpu.energy_performance_preference = e.to_string();
+                    }
                 }
             }
         }
@@ -186,12 +190,16 @@ impl LiveUccdBackend {
             capabilities,
             false,
             false,
+            false,
         );
         profile
     }
 
     pub(super) fn sync_active_profile_from_hw_readback(&self) {
         let mut snapshot = self.read_rw(&self.active_profile).clone();
+        let suspending = self
+            .cooler_suspending
+            .load(std::sync::atomic::Ordering::SeqCst);
         Self::populate_profile_from_hw_readback(
             &mut snapshot,
             self.platform.as_ref(),
@@ -199,10 +207,8 @@ impl LiveUccdBackend {
             &self.sys_root,
             &self.capabilities,
             true,
-            self.is_ec_poisoned()
-                || self
-                    .cooler_suspending
-                    .load(std::sync::atomic::Ordering::SeqCst),
+            self.is_ec_poisoned() || suspending,
+            self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu) || suspending,
         );
         // Update only readback-owned fields in place so concurrent orthogonal mutations
         // (e.g., webcam, water cooler, or cTGP direct setters) are never clobbered.

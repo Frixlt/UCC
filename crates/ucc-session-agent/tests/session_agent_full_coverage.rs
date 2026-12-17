@@ -27,7 +27,10 @@ impl TempDirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("{prefix}_{}_{nanos}_{seq}", std::process::id()));
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }
@@ -49,19 +52,34 @@ struct DbusDaemonGuard {
 }
 
 impl DbusDaemonGuard {
-    fn spawn() -> Self {
-        let mut child = std::process::Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("dbus-daemon required");
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut addr = String::new();
-        reader.read_line(&mut addr).unwrap();
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().unwrap();
+        let addr = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut addr = String::new();
+                reader.read_line(&mut addr).unwrap();
+                addr
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = addr.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 }
 
@@ -93,6 +111,7 @@ impl Drop for DbusDaemonGuard {
 struct MockNotifState {
     inhibited: bool,
     stall_inhibited: bool,
+    inhibited_calls: usize,
     next_id: u32,
     notified_summaries: Vec<String>,
     closed_ids: Vec<u32>,
@@ -107,7 +126,8 @@ impl MockNotifications {
     #[zbus(property)]
     async fn inhibited(&self) -> bool {
         let (inhibited, stall) = {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            st.inhibited_calls += 1;
             (st.inhibited, st.stall_inhibited)
         };
         if stall {
@@ -354,7 +374,7 @@ fn driver_alert_state_on_notification_closed_clears_matching_id_only() {
 
 #[tokio::test]
 async fn notifications_inhibited_queries_dnd_property_and_respects_shutdown() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let notif_state = Arc::new(StdMutex::new(MockNotifState {
         inhibited: true,
         ..Default::default()
@@ -413,7 +433,7 @@ async fn notifications_inhibited_queries_dnd_property_and_respects_shutdown() {
 
 #[tokio::test]
 async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_sa_lightbar");
     let feed_path = tmp.path().join("monitor.feed");
     fs::write(&feed_path, "").unwrap();
@@ -525,13 +545,39 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
         .env("UCC_LID_BUS_SESSION", "1")
         .env("UCC_HEALTH_POLL_MS", "30000")
         .env("UCC_DBUS_TIMEOUT_MS", "1500")
+        .env("RUST_LOG", "ucc_session_agent=debug")
         .env("PATH", format!("{}:{orig_path}", fake_bin_dir.display()))
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    let agent_stdout = agent.stdout.take().unwrap();
+    let (log_tx, mut stderr_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(agent_stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = log_tx.send(line);
+        }
+    });
+    async fn wait_for_log(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, needle: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for agent log: {needle}"
+            );
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(line)) if line.contains(needle) => return,
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("agent stdout closed before log: {needle}"),
+                Err(_) => panic!("timed out waiting for agent log: {needle}"),
+            }
+        }
+    }
 
     // Wait for initial hydration to complete.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -541,7 +587,11 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(uccd_state.lock().unwrap().lightbar_settings_calls > 0);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let monitor_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !monitor_pid_file.exists() && tokio::time::Instant::now() < monitor_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(monitor_pid_file.exists(), "fake dbus-monitor never started");
 
     // 1. Cached path: Success
     append_external_notify_event(&feed_path, 1);
@@ -557,8 +607,9 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
     );
 
     // 2. Cached path: UnknownMethod -> falls back to TriggerLightbarAnimation(false)
-    tokio::time::sleep(Duration::from_millis(150)).await;
     uccd_state.lock().unwrap().lightbar_mode = LightbarRpcMode::UnknownMethod;
+    // Exceed NotificationMonitorParser's 100ms DEBOUNCE_WINDOW and allow previous lightbar_task to finish.
+    tokio::time::sleep(Duration::from_millis(160)).await;
     append_external_notify_event(&feed_path, 2);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while uccd_state.lock().unwrap().lightbar_anim_calls.is_empty()
@@ -569,8 +620,9 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
     assert_eq!(uccd_state.lock().unwrap().lightbar_anim_calls, vec![false]);
 
     // 3. Cached path: Failed RPC -> logs warning without panicking
-    tokio::time::sleep(Duration::from_millis(150)).await;
     uccd_state.lock().unwrap().lightbar_mode = LightbarRpcMode::Failed;
+    // Exceed NotificationMonitorParser's 100ms DEBOUNCE_WINDOW and allow previous lightbar_task to finish.
+    tokio::time::sleep(Duration::from_millis(160)).await;
     append_external_notify_event(&feed_path, 3);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while uccd_state.lock().unwrap().lightbar_notify_calls.len() < 3
@@ -581,37 +633,59 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
     assert_eq!(uccd_state.lock().unwrap().lightbar_notify_calls.len(), 3);
 
     // 4. Cached path: DND inhibited suppresses lid-logo-only lightbar notification
+    while stderr_rx.try_recv().is_ok() {}
     MockUccd::lightbar_settings_changed(uccd_iface.signal_emitter(), dnd_sensitive_lb)
         .await
         .unwrap();
     notif_state.lock().unwrap().inhibited = true;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let prev_inhibited_calls = notif_state.lock().unwrap().inhibited_calls;
+    wait_for_log(&mut stderr_rx, "Applied LightbarSettingsChanged").await;
+    // Exceed NotificationMonitorParser's 100ms DEBOUNCE_WINDOW and allow previous lightbar_task to finish.
+    tokio::time::sleep(Duration::from_millis(160)).await;
     append_external_notify_event(&feed_path, 4);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while notif_state.lock().unwrap().inhibited_calls <= prev_inhibited_calls
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        notif_state.lock().unwrap().inhibited_calls > prev_inhibited_calls,
+        "expected DND-inhibited lightbar notification check for event 4"
+    );
     assert_eq!(uccd_state.lock().unwrap().lightbar_notify_calls.len(), 3);
 
-    // 5. Cached path: disabled for mode skips immediately
+    // 5. Cached path: disabled for mode skips immediately (verified again after FIFO event 6 below)
+    while stderr_rx.try_recv().is_ok() {}
     MockUccd::lightbar_settings_changed(uccd_iface.signal_emitter(), disabled_lb)
         .await
         .unwrap();
     notif_state.lock().unwrap().inhibited = false;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_log(&mut stderr_rx, "Applied LightbarSettingsChanged").await;
+    // Exceed NotificationMonitorParser's 100ms DEBOUNCE_WINDOW and allow previous lightbar_task to finish.
+    tokio::time::sleep(Duration::from_millis(160)).await;
     append_external_notify_event(&feed_path, 5);
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(uccd_state.lock().unwrap().lightbar_notify_calls.len(), 3);
+    wait_for_log(
+        &mut stderr_rx,
+        "Skipping lightbar notification (disabled for current power mode)",
+    )
+    .await;
 
     // 6. Uncached path: clear cached_ctx via empty PowerPolicyChanged + LightbarSettingsChanged
     MockUccd::power_policy_changed(uccd_iface.signal_emitter(), "{}".to_string())
         .await
         .unwrap();
+    wait_for_log(&mut stderr_rx, "Applied PowerPolicyChanged").await;
     MockUccd::lightbar_settings_changed(uccd_iface.signal_emitter(), "{}".to_string())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_log(&mut stderr_rx, "Applied LightbarSettingsChanged").await;
 
     // 6a. Uncached path with UnknownMethod -> fallback to TriggerLightbarAnimation(false)
     uccd_state.lock().unwrap().lightbar_json = enabled_lb;
     uccd_state.lock().unwrap().lightbar_mode = LightbarRpcMode::UnknownMethod;
+    // Exceed NotificationMonitorParser's 100ms DEBOUNCE_WINDOW and allow previous lightbar_task to finish.
+    tokio::time::sleep(Duration::from_millis(160)).await;
     append_external_notify_event(&feed_path, 6);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while uccd_state.lock().unwrap().lightbar_anim_calls.len() < 2
@@ -623,10 +697,12 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
         uccd_state.lock().unwrap().lightbar_anim_calls,
         vec![false, false]
     );
+    assert_eq!(uccd_state.lock().unwrap().lightbar_notify_calls.len(), 4);
 
     // 6b. Uncached path with Failed RPC
-    tokio::time::sleep(Duration::from_millis(150)).await;
     uccd_state.lock().unwrap().lightbar_mode = LightbarRpcMode::Failed;
+    // Exceed NotificationMonitorParser's 100ms DEBOUNCE_WINDOW and allow previous lightbar_task to finish.
+    tokio::time::sleep(Duration::from_millis(160)).await;
     append_external_notify_event(&feed_path, 7);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while uccd_state.lock().unwrap().lightbar_notify_calls.len() < 5
@@ -652,7 +728,7 @@ async fn session_agent_lightbar_notification_relay_cached_and_uncached_paths() {
 
 #[tokio::test]
 async fn session_agent_dirty_state_polling_health_errors_and_notification_closed() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_sa_dirty");
 
     let notif_state = Arc::new(StdMutex::new(MockNotifState::default()));
@@ -764,6 +840,10 @@ async fn session_agent_dirty_state_polling_health_errors_and_notification_closed
     assert!(uccd_state.lock().unwrap().profile_calls > calls_before);
 
     // Emit ProfileChanged and PowerDeviceStatusChanged with valid JSON, then empty JSON.
+    let (prev_prof, prev_dev) = {
+        let st = uccd_state.lock().unwrap();
+        (st.profile_calls, st.dev_calls)
+    };
     MockUccd::profile_changed(
         uccd_iface.signal_emitter(),
         "gaming".into(),
@@ -775,9 +855,28 @@ async fn session_agent_dirty_state_polling_health_errors_and_notification_closed
     MockUccd::power_device_status_changed(uccd_iface.signal_emitter(), "{}".into())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while {
+        let st = uccd_state.lock().unwrap();
+        st.profile_calls <= prev_prof || st.dev_calls <= prev_dev
+    } && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let st = uccd_state.lock().unwrap();
+        assert!(st.profile_calls > prev_prof, "expected ProfileChanged RPC");
+        assert!(
+            st.dev_calls > prev_dev,
+            "expected PowerDeviceStatusChanged RPC"
+        );
+    }
 
     uccd_state.lock().unwrap().state_mode = StateRpcMode::Empty;
+    let (prev_prof, prev_dev) = {
+        let st = uccd_state.lock().unwrap();
+        (st.profile_calls, st.dev_calls)
+    };
     MockUccd::profile_changed(
         uccd_iface.signal_emitter(),
         "gaming".into(),
@@ -789,7 +888,25 @@ async fn session_agent_dirty_state_polling_health_errors_and_notification_closed
     MockUccd::power_device_status_changed(uccd_iface.signal_emitter(), "{}".into())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while {
+        let st = uccd_state.lock().unwrap();
+        st.profile_calls <= prev_prof || st.dev_calls <= prev_dev
+    } && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let st = uccd_state.lock().unwrap();
+        assert!(
+            st.profile_calls > prev_prof,
+            "expected ProfileChanged RPC (empty)"
+        );
+        assert!(
+            st.dev_calls > prev_dev,
+            "expected PowerDeviceStatusChanged RPC (empty)"
+        );
+    }
 
     // Exit cleanly via SIGHUP
     let pid = nix::unistd::Pid::from_raw(agent.id().unwrap() as i32);
@@ -803,7 +920,7 @@ async fn session_agent_dirty_state_polling_health_errors_and_notification_closed
 
 #[tokio::test]
 async fn session_agent_upower_and_login1_lid_property_streams() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_sa_lid");
 
     // 1. Register UPower FIRST (login1 absent) so session agent subscribes to UPower LidIsClosed.
@@ -958,6 +1075,7 @@ async fn session_agent_upower_and_login1_lid_property_streams() {
 #[tokio::test]
 async fn session_agent_handles_unreachable_session_bus_gracefully() {
     let tmp = TempDirGuard::new("ucc_sa_nobus");
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let mut agent = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-session-agent"))
         .env("XDG_RUNTIME_DIR", tmp.path())
         .env(
@@ -974,7 +1092,15 @@ async fn session_agent_handles_unreachable_session_bus_gracefully() {
         .spawn()
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let lock_path = tmp.path().join("ucc-session-agent.lock");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !lock_path.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        lock_path.exists(),
+        "expected lockfile after shutdown watch setup"
+    );
     let pid = nix::unistd::Pid::from_raw(agent.id().unwrap() as i32);
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
     let status = tokio::time::timeout(Duration::from_secs(3), agent.wait())

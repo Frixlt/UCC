@@ -3,7 +3,6 @@
 #include "AppLogging.hpp"
 #include "PreviewMode.hpp"
 #include <QCheckBox>
-#include <QDir>
 #include <QSignalBlocker>
 #include "FluentTheme.hpp"
 #include "version.h"
@@ -150,8 +149,9 @@ QWidget *createAboutPage(QWidget *parent) {
   QObject::connect(openLogs,&QPushButton::clicked,diagnostics,[loggingStatus] {
     if(readOnlyPreview) return;
     const auto folder=AppLogging::directory();
-    if(!QDir().mkpath(folder) || !QDesktopServices::openUrl(QUrl::fromLocalFile(folder)))
-      loggingStatus->setText("Could not open the logs directory: "+folder);
+    QString err;
+    if(!AppLogging::ensureDirectoryReady(&err) || !QDesktopServices::openUrl(QUrl::fromLocalFile(folder)))
+      loggingStatus->setText("Could not open the logs directory: "+(err.isEmpty() ? folder : err));
   });
   layout->addStretch();scroll->setWidget(content);return scroll;
 }

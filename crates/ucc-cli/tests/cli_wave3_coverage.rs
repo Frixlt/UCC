@@ -19,32 +19,43 @@
 //!   (`Ok(true)`, `Ok(false)`, `Err(AccessDenied)`), and `forward_signal_and_wait` 5s SIGKILL
 //!   escalation when a wrapped child traps `SIGTERM`.
 
+#[cfg(unix)]
 mod common;
 
 use clap::Parser;
+#[cfg(unix)]
 use common::{
-    cli_command_on_bus, connect_on_bus, run_cli_on_bus, unique_service_name, ChildGuard,
-    PrivateDbusDaemon,
+    cli_async_command_on_bus, cli_command_on_bus, connect_on_bus, run_cli_on_bus,
+    unique_service_name, ChildGuard, PrivateDbusDaemon,
 };
 use serde_json::json;
+#[cfg(unix)]
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
 use tokio::sync::Notify;
 use ucc_cli::cli::{Cli, ImportArgs};
 #[cfg(unix)]
 use ucc_cli::client::CliClient;
 use ucc_cli::commands::lifecycle::run_import;
+#[cfg(unix)]
 use ucc_dbus::DBUS_PATH;
 
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "ucc-cli-wave3-{tag}-{}-{}",
+            "ucc-cli-wave3-{tag}-{}-{}-{seq}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -67,11 +78,13 @@ impl Drop for TempDir {
 }
 
 #[derive(Clone)]
+#[cfg(unix)]
 enum MockErr {
     AccessDenied(&'static str),
     Failed(&'static str),
 }
 
+#[cfg(unix)]
 impl MockErr {
     fn into_fdo(self) -> zbus::fdo::Error {
         match self {
@@ -81,6 +94,7 @@ impl MockErr {
     }
 }
 
+#[cfg(unix)]
 struct Wave3MockState {
     errors: Mutex<HashMap<String, MockErr>>,
     strings: Mutex<HashMap<String, String>>,
@@ -90,6 +104,7 @@ struct Wave3MockState {
     set_profile_outcomes: Mutex<VecDeque<Result<bool, MockErr>>>,
 }
 
+#[cfg(unix)]
 impl Wave3MockState {
     fn new() -> Self {
         let mut strings = HashMap::new();
@@ -215,10 +230,12 @@ impl Wave3MockState {
     }
 }
 
+#[cfg(unix)]
 struct Wave3MockUccd {
     state: Arc<Wave3MockState>,
 }
 
+#[cfg(unix)]
 #[zbus::interface(name = "com.uniwill.uccd")]
 impl Wave3MockUccd {
     #[zbus(name = "GetDeviceName")]
@@ -457,6 +474,7 @@ impl Wave3MockUccd {
     }
 }
 
+#[cfg(unix)]
 async fn start_mock_daemon(
     bus: &PrivateDbusDaemon,
     tag: &str,
@@ -498,9 +516,10 @@ fn cli_duration_parser_rejects_zero_overflow_bad_syntax_and_unknown_unit() {
     }
 }
 
-#[test]
-fn cli_json_version_and_read_only_guards_for_import_and_run() {
-    let bus = PrivateDbusDaemon::spawn();
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_json_version_and_read_only_guards_for_import_and_run() {
+    let bus = PrivateDbusDaemon::spawn().await;
     let svc = unique_service_name("ro");
     let tmp = TempDir::new("ro-import");
     let bundle_path = tmp.path().join("bundle.json");
@@ -509,7 +528,7 @@ fn cli_json_version_and_read_only_guards_for_import_and_run() {
 
     // --json --version and -j --version emit JSON version object and exit 0 (lib.rs:152,162,167-168).
     for args in [&["--json", "--version"][..], &["-j", "--version"][..]] {
-        let out = run_cli_on_bus(&bus.address, &svc, args);
+        let out = run_cli_on_bus(&bus.address, &svc, args).await;
         assert_eq!(out.status.code(), Some(0));
         let parsed: serde_json::Value =
             serde_json::from_slice(&out.stdout).expect("valid version json");
@@ -520,17 +539,22 @@ fn cli_json_version_and_read_only_guards_for_import_and_run() {
     }
 
     // UCC_READ_ONLY=1 blocks `import` (without --dry-run) (lib.rs:223).
-    let import_out = cli_command_on_bus(&bus.address, &svc)
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .args([
-            "--json",
-            "import",
-            bundle_path.to_str().unwrap(),
-            "--config",
-            cfg_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("spawn import");
+    let import_out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&bus.address, &svc)
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .args([
+                "--json",
+                "import",
+                bundle_path.to_str().unwrap(),
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("spawn import");
     assert_eq!(import_out.status.code(), Some(1));
     let import_stderr = String::from_utf8_lossy(&import_out.stderr);
     let import_stdout = String::from_utf8_lossy(&import_out.stdout);
@@ -540,11 +564,16 @@ fn cli_json_version_and_read_only_guards_for_import_and_run() {
     );
 
     // UCC_READ_ONLY=1 blocks `run --profile <p>` (lib.rs:233).
-    let run_out = cli_command_on_bus(&bus.address, &svc)
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .args(["--json", "run", "--profile", "office", "--", "true"])
-        .output()
-        .expect("spawn run");
+    let run_out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&bus.address, &svc)
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .args(["--json", "run", "--profile", "office", "--", "true"])
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("spawn run");
     assert_eq!(run_out.status.code(), Some(1));
     let run_stderr = String::from_utf8_lossy(&run_out.stderr);
     let run_stdout = String::from_utf8_lossy(&run_out.stdout);
@@ -558,14 +587,15 @@ fn cli_json_version_and_read_only_guards_for_import_and_run() {
 // 2. commands/charging.rs coverage
 // ===========================================================================
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn charging_status_non_array_errors_access_denied_and_invalid_thresholds() {
-    let bus = PrivateDbusDaemon::spawn();
+    let bus = PrivateDbusDaemon::spawn().await;
     let (svc, state, _conn) = start_mock_daemon(&bus, "charging").await;
 
     // 1. Non-array JSON for GetChargingProfilesAvailable (charging.rs:222-226).
     state.set_string("GetChargingProfilesAvailable", "{}");
-    let out = run_cli_on_bus(&bus.address, &svc, &["--json", "charging", "status"]);
+    let out = run_cli_on_bus(&bus.address, &svc, &["--json", "charging", "status"]).await;
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stdout).contains("expected JSON array"));
     state.set_string(
@@ -578,13 +608,13 @@ async fn charging_status_non_array_errors_access_denied_and_invalid_thresholds()
         "GetChargingPrioritiesAvailable",
         MockErr::AccessDenied("denied priorities"),
     );
-    let out = run_cli_on_bus(&bus.address, &svc, &["charging", "status"]);
+    let out = run_cli_on_bus(&bus.address, &svc, &["charging", "status"]).await;
     assert_eq!(out.status.code(), Some(1));
     state.clear_errors();
 
     // 3. Non-array JSON for GetChargingPrioritiesAvailable (charging.rs:249-253).
     state.set_string("GetChargingPrioritiesAvailable", "{}");
-    let out = run_cli_on_bus(&bus.address, &svc, &["--json", "charging", "status"]);
+    let out = run_cli_on_bus(&bus.address, &svc, &["--json", "charging", "status"]).await;
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stdout).contains("expected JSON array"));
     state.set_string(
@@ -594,7 +624,7 @@ async fn charging_status_non_array_errors_access_denied_and_invalid_thresholds()
 
     // 4. Non-array JSON for GetChargeEndAvailableThresholds (charging.rs:264-268).
     state.set_string("GetChargeEndAvailableThresholds", "{}");
-    let out = run_cli_on_bus(&bus.address, &svc, &["--json", "charging", "status"]);
+    let out = run_cli_on_bus(&bus.address, &svc, &["--json", "charging", "status"]).await;
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stdout).contains("expected JSON array"));
     state.set_string(
@@ -607,7 +637,7 @@ async fn charging_status_non_array_errors_access_denied_and_invalid_thresholds()
         "GetCurrentChargingProfile",
         MockErr::AccessDenied("denied current profile"),
     );
-    let out = run_cli_on_bus(&bus.address, &svc, &["charging", "status"]);
+    let out = run_cli_on_bus(&bus.address, &svc, &["charging", "status"]).await;
     assert_eq!(out.status.code(), Some(1));
     state.clear_errors();
 
@@ -617,7 +647,8 @@ async fn charging_status_non_array_errors_access_denied_and_invalid_thresholds()
             &bus.address,
             &svc,
             &["--json", "charging", "set-thresholds", start, end],
-        );
+        )
+        .await;
         assert_eq!(out.status.code(), Some(1));
         assert!(
             String::from_utf8_lossy(&out.stdout).contains("invalid charging thresholds"),
@@ -631,14 +662,15 @@ async fn charging_status_non_array_errors_access_denied_and_invalid_thresholds()
 // 3. commands/cpu.rs, fan.rs, gpu.rs coverage
 // ===========================================================================
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cpu_fan_gpu_access_denied_and_cpu_nonfatal_fallbacks() {
-    let bus = PrivateDbusDaemon::spawn();
+    let bus = PrivateDbusDaemon::spawn().await;
     let (svc, state, _conn) = start_mock_daemon(&bus, "cfgu").await;
 
     // 1. cpu status AccessDenied (cpu.rs:104-108).
     state.set_error("GetCpuCoreCount", MockErr::AccessDenied("denied cpu"));
-    let out = run_cli_on_bus(&bus.address, &svc, &["cpu", "status"]);
+    let out = run_cli_on_bus(&bus.address, &svc, &["cpu", "status"]).await;
     assert_eq!(out.status.code(), Some(1));
     state.clear_errors();
 
@@ -649,7 +681,7 @@ async fn cpu_fan_gpu_access_denied_and_cpu_nonfatal_fallbacks() {
         "GetCpuFrequencyLimitsJSON",
         MockErr::Failed("not supported"),
     );
-    let out = run_cli_on_bus(&bus.address, &svc, &["--json", "cpu", "status"]);
+    let out = run_cli_on_bus(&bus.address, &svc, &["--json", "cpu", "status"]).await;
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -667,7 +699,7 @@ async fn cpu_fan_gpu_access_denied_and_cpu_nonfatal_fallbacks() {
         "GetCustomFanProfilesJSON",
         MockErr::AccessDenied("denied custom fans"),
     );
-    let out = run_cli_on_bus(&bus.address, &svc, &["fan", "list"]);
+    let out = run_cli_on_bus(&bus.address, &svc, &["fan", "list"]).await;
     assert_eq!(out.status.code(), Some(1));
     state.clear_errors();
 
@@ -676,7 +708,7 @@ async fn cpu_fan_gpu_access_denied_and_cpu_nonfatal_fallbacks() {
         "GetNVIDIAPowerCTRLAvailable",
         MockErr::AccessDenied("denied gpu"),
     );
-    let out = run_cli_on_bus(&bus.address, &svc, &["gpu"]);
+    let out = run_cli_on_bus(&bus.address, &svc, &["gpu"]).await;
     assert_eq!(out.status.code(), Some(1));
     state.clear_errors();
 }
@@ -685,13 +717,14 @@ async fn cpu_fan_gpu_access_denied_and_cpu_nonfatal_fallbacks() {
 // 4. commands/keyboard.rs coverage
 // ===========================================================================
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyboard_status_text_table_and_profile_error_paths() {
-    let bus = PrivateDbusDaemon::spawn();
+    let bus = PrivateDbusDaemon::spawn().await;
     let (svc, state, _conn) = start_mock_daemon(&bus, "kbd").await;
 
     // 1. Text-mode `keyboard status` prints formatted zone table (keyboard.rs:194-210).
-    let out = run_cli_on_bus(&bus.address, &svc, &["keyboard", "get"]);
+    let out = run_cli_on_bus(&bus.address, &svc, &["keyboard", "get"]).await;
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -704,13 +737,13 @@ async fn keyboard_status_text_table_and_profile_error_paths() {
 
     // 2. `keyboard profiles` text mode with empty array (keyboard.rs:294-296).
     state.set_string("GetCustomKeyboardProfilesJSON", "[]");
-    let out = run_cli_on_bus(&bus.address, &svc, &["keyboard", "profiles"]);
+    let out = run_cli_on_bus(&bus.address, &svc, &["keyboard", "profiles"]).await;
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stdout).contains("No custom keyboard profiles found."));
 
     // 3. `keyboard profiles` with non-array JSON (keyboard.rs:282-287).
     state.set_string("GetCustomKeyboardProfilesJSON", "{}");
-    let out = run_cli_on_bus(&bus.address, &svc, &["--json", "keyboard", "profiles"]);
+    let out = run_cli_on_bus(&bus.address, &svc, &["--json", "keyboard", "profiles"]).await;
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stdout).contains("expected JSON array"));
 
@@ -719,7 +752,8 @@ async fn keyboard_status_text_table_and_profile_error_paths() {
         &bus.address,
         &svc,
         &["--json", "keyboard", "activate", "kb1"],
-    );
+    )
+    .await;
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stdout).contains("expected JSON array"));
 
@@ -732,7 +766,8 @@ async fn keyboard_status_text_table_and_profile_error_paths() {
         &bus.address,
         &svc,
         &["--json", "keyboard", "activate", "kb1"],
-    );
+    )
+    .await;
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stdout).contains("missing valid backlight JSON"));
 }
@@ -744,7 +779,7 @@ async fn keyboard_status_text_table_and_profile_error_paths() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_cooler_and_charging_snapshot_nonfatal_error_fallbacks() {
-    let bus = PrivateDbusDaemon::spawn();
+    let bus = PrivateDbusDaemon::spawn().await;
     let (svc, state, _conn) = start_mock_daemon(&bus, "client").await;
 
     let client = CliClient::connect_with_bus_and_service(&bus.address, &svc, true)
@@ -816,9 +851,10 @@ fn lifecycle_import_v1_0_normalizes_nonexistent_dot_and_dotdot_config_path() {
     assert!(res.is_ok(), "dry-run v1.0 import should succeed: {res:?}");
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes() {
-    let bus = PrivateDbusDaemon::spawn();
+    let bus = PrivateDbusDaemon::spawn().await;
     let (svc, state, _conn) = start_mock_daemon(&bus, "prespawn").await;
 
     // Test all 3 restore outcomes when SIGTERM arrives while initial SetActiveProfile is in flight
@@ -849,7 +885,7 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
         let entered = state.set_profile_entered.notified();
         tokio::pin!(entered);
         entered.as_mut().enable();
-        let child = ChildGuard(
+        let mut child = ChildGuard(
             cli_command_on_bus(&bus.address, &svc)
                 .args([
                     "run",
@@ -869,17 +905,20 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
         tokio::time::timeout(Duration::from_secs(3), entered)
             .await
             .expect("SetActiveProfile should be called");
-        let pid = child.0.id().to_string();
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-s", "TERM", &pid])
-            .status();
+        let pid = libc::pid_t::try_from(child.0.id()).expect("child pid fits pid_t");
+        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+        assert_eq!(
+            rc,
+            0,
+            "failed to send SIGTERM to pid {pid}: {}",
+            std::io::Error::last_os_error()
+        );
 
         // Remove delay for the restore call so exit is immediate.
         *state.set_profile_delay_ms.lock().unwrap() = 0;
 
-        let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+        let output = wait_child_output_async(&mut child.0, Duration::from_secs(10))
             .await
-            .unwrap()
             .expect("wait ucc-cli");
         assert_eq!(output.status.code(), Some(143));
 
@@ -899,9 +938,10 @@ async fn lifecycle_run_pre_spawn_sigterm_restores_previous_profile_all_outcomes(
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
-    let bus = PrivateDbusDaemon::spawn();
+    let bus = PrivateDbusDaemon::spawn().await;
     let svc = unique_service_name("sigkill");
     let tmp = TempDir::new("sigkill");
     let ready_file = tmp.path().join("ready");
@@ -912,7 +952,7 @@ async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
         "trap '' TERM; touch '{}'; exec sleep 30",
         ready_file.display()
     );
-    let child = ChildGuard(
+    let mut child = ChildGuard(
         cli_command_on_bus(&bus.address, &svc)
             .args(["run", "--", "sh", "-c", &script])
             .stdout(Stdio::piped())
@@ -929,19 +969,65 @@ async fn lifecycle_run_sigterm_escalates_to_sigkill_when_child_ignores_term() {
     }
     assert!(ready_file.exists(), "wrapped child did not become ready");
 
-    let pid = child.0.id().to_string();
-    let status = std::process::Command::new("/bin/kill")
-        .args(["-s", "TERM", &pid])
-        .status()
-        .expect("invoke /bin/kill");
-    assert!(
-        status.success(),
-        "failed to send SIGTERM to pid {pid}: {status}"
+    let pid = libc::pid_t::try_from(child.0.id()).expect("child pid fits pid_t");
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    assert_eq!(
+        rc,
+        0,
+        "failed to send SIGTERM to pid {pid}: {}",
+        std::io::Error::last_os_error()
     );
 
-    let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+    let output = wait_child_output_async(&mut child.0, Duration::from_secs(10))
         .await
-        .unwrap()
         .expect("wait ucc-cli");
     assert_eq!(output.status.code(), Some(143));
+}
+
+#[cfg(unix)]
+async fn wait_child_output_async(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = tokio::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child output wait timed out",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }

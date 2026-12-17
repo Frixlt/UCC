@@ -22,8 +22,8 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
-use tracing::{info, warn};
-use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH, DBUS_SERVICE};
+use tracing::{debug, info, warn};
+use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH};
 use ucc_session_agent::{
     DriverAlertAction, DriverAlertState, LidDisplayHandler, NotificationMonitorParser,
     PowerSourceAlertState, RefreshAdvisor, RefreshBackend, RefreshPlan,
@@ -57,26 +57,14 @@ impl ExponentialBackoff {
     }
 }
 
-fn parse_env_bool_value(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
+use ucc_dbus::parse_env_bool as parse_env_bool_value;
 
 fn resolve_uccd_dbus_target(
     custom_service: Option<&str>,
     session_flag: Option<&str>,
 ) -> (String, bool) {
-    let trimmed_service = custom_service.map(str::trim).filter(|s| !s.is_empty());
-    let use_session = session_flag
-        .and_then(parse_env_bool_value)
-        .unwrap_or(trimmed_service.is_some());
-    let service_name = trimmed_service
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| DBUS_SERVICE.to_string());
-    (service_name, use_session)
+    let target = ucc_dbus::resolve_dbus_target(custom_service, session_flag);
+    (target.service_name, target.use_session)
 }
 
 fn use_session_bus_for_lid(flag: Option<&str>) -> bool {
@@ -129,6 +117,7 @@ fn open_verified_private_lock_dir(dir: &Path, euid: u32) -> io::Result<std::os::
     // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor.
     let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
+    // SAFETY: `libc::stat` is a C POD struct for which all-zero bytes is a valid bit pattern.
     let mut st: nix::libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dir_fd` is open and `st` is a valid writable `stat` buffer.
     if unsafe { nix::libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
@@ -156,6 +145,7 @@ fn open_verified_private_lock_dir(dir: &Path, euid: u32) -> io::Result<std::os::
         if unsafe { nix::libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `libc::stat` is a C POD struct for which all-zero bytes is a valid bit pattern.
         let mut refreshed: nix::libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `dir_fd` is open and `refreshed` is a valid writable `stat` buffer.
         if unsafe { nix::libc::fstat(dir_fd.as_raw_fd(), &mut refreshed) } != 0 {
@@ -212,6 +202,7 @@ fn open_verified_existing_private_dir(
     }
     // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor.
     let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: `libc::stat` is a C POD struct for which all-zero bytes is a valid bit pattern.
     let mut st: nix::libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dir_fd` is open and `st` is a valid writable `stat` buffer.
     if unsafe { nix::libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
@@ -262,6 +253,7 @@ fn acquire_single_instance_lock_in(
 ) -> io::Result<Option<std::fs::File>> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    // SAFETY: `geteuid` takes no pointers and is always safe to call.
     let euid = unsafe { nix::libc::geteuid() };
 
     let (lock_path, file) = match xdg_runtime_dir
@@ -303,6 +295,7 @@ fn acquire_single_instance_lock_in(
         ));
     }
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    // SAFETY: `file` is a valid open file descriptor and `LOCK_EX | LOCK_NB` are valid `flock` flags.
     let rc = unsafe { nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB) };
     if rc == 0 {
         Ok(Some(file))
@@ -316,12 +309,36 @@ fn acquire_single_instance_lock_in(
     }
 }
 
+fn preferred_private_lock_fallback_root() -> PathBuf {
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        if std::fs::create_dir_all(&state_home).is_ok() {
+            return state_home;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        let state_dir = home.join(".local").join("state");
+        if std::fs::create_dir_all(&state_dir).is_ok() {
+            return state_dir;
+        }
+    }
+    std::env::temp_dir()
+}
+
 fn acquire_single_instance_lock() -> io::Result<Option<std::fs::File>> {
     let xdg = std::env::var("XDG_RUNTIME_DIR")
         .ok()
         .filter(|dir| !dir.trim().is_empty())
         .map(PathBuf::from);
-    acquire_single_instance_lock_in(xdg.as_deref(), &std::env::temp_dir())
+    let fallback_root = preferred_private_lock_fallback_root();
+    acquire_single_instance_lock_in(xdg.as_deref(), &fallback_root)
 }
 
 async fn connect_uccd(
@@ -511,6 +528,7 @@ enum CompositorEvent {
     RefreshConfig {
         generation: u64,
         cfg: Option<Value>,
+        offers_enabled: bool,
     },
     LidConfig {
         generation: u64,
@@ -536,6 +554,142 @@ struct SessionState {
     lid_cmd_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+const MAX_DESKTOP_CONF_BYTES: u64 = 64 * 1024;
+
+fn desktop_settings_conf_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(xdg);
+        if base.is_absolute() {
+            return Some(base.join("UniwillControlCenter").join("desktop.conf"));
+        }
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let base = PathBuf::from(home);
+    if !base.is_absolute() {
+        return None;
+    }
+    Some(
+        base.join(".config")
+            .join("UniwillControlCenter")
+            .join("desktop.conf"),
+    )
+}
+
+fn parse_refresh_rate_notifications_ini(content: &str) -> bool {
+    let mut in_general = true;
+    let mut enabled = true;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = &line[1..line.len() - 1];
+            in_general = section.trim().eq_ignore_ascii_case("general");
+            continue;
+        }
+        if !in_general {
+            continue;
+        }
+        let Some((key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "refreshRateNotifications" {
+            continue;
+        }
+        let val = raw_val.trim().trim_matches('"').trim();
+        if val.eq_ignore_ascii_case("false") || val == "0" {
+            enabled = false;
+        } else if val.eq_ignore_ascii_case("true") || val == "1" {
+            enabled = true;
+        }
+    }
+    enabled
+}
+
+fn read_refresh_rate_notifications_pref(path: &Path) -> bool {
+    let Ok(fd) = nix::fcntl::open(
+        path,
+        nix::fcntl::OFlag::O_RDONLY
+            | nix::fcntl::OFlag::O_NONBLOCK
+            | nix::fcntl::OFlag::O_CLOEXEC
+            | nix::fcntl::OFlag::O_NOCTTY
+            | nix::fcntl::OFlag::O_NOFOLLOW,
+        nix::sys::stat::Mode::empty(),
+    ) else {
+        return true;
+    };
+    let file = std::fs::File::from(fd);
+    let Ok(meta) = file.metadata() else {
+        return true;
+    };
+    if !meta.is_file() {
+        return true;
+    }
+    let mut buf = Vec::new();
+    if std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_DESKTOP_CONF_BYTES),
+        &mut buf,
+    )
+    .is_err()
+    {
+        return true;
+    }
+    let content = String::from_utf8_lossy(&buf);
+    parse_refresh_rate_notifications_ini(&content)
+}
+
+async fn refresh_rate_notifications_enabled_async() -> bool {
+    let Some(path) = desktop_settings_conf_path() else {
+        return true;
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || read_refresh_rate_notifications_pref(&path)),
+    )
+    .await
+    {
+        Ok(Ok(enabled)) => enabled,
+        Ok(Err(err)) => {
+            warn!(
+                error = %err,
+                "Failed to read desktop.conf in blocking worker; defaulting refreshRateNotifications=true"
+            );
+            true
+        }
+        Err(_) => {
+            warn!("Timed out reading desktop.conf; defaulting refreshRateNotifications=true");
+            true
+        }
+    }
+}
+
+async fn plan_refresh_async(
+    cfg: Value,
+    policy_source: String,
+    drm_root: PathBuf,
+    requested_hz: i32,
+) -> Option<RefreshPlan> {
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            RefreshAdvisor::plan(&cfg, &policy_source, &drm_root, requested_hz)
+        }),
+    )
+    .await
+    {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(err)) => {
+            warn!(error = %err, "RefreshAdvisor::plan blocking worker failed");
+            None
+        }
+        Err(_) => {
+            warn!("Timed out computing display refresh plan");
+            None
+        }
+    }
+}
+
 impl SessionState {
     async fn invalidate_pending_refresh(
         &mut self,
@@ -549,6 +703,11 @@ impl SessionState {
         if clear_last_notified {
             self.last_notified_refresh = None;
         }
+    }
+
+    #[cfg(test)]
+    fn refresh_offers_enabled_for_path(&self, path: &Path) -> bool {
+        read_refresh_rate_notifications_pref(path)
     }
 
     fn schedule_refresh_check(
@@ -573,9 +732,18 @@ impl SessionState {
         let backend = self.backend;
         let tx = comp_tx.clone();
         self.refresh_task = Some(tokio::spawn(async move {
-            let cfg = query_compositor_config(backend).await;
+            let offers_enabled = refresh_rate_notifications_enabled_async().await;
+            let cfg = if offers_enabled {
+                query_compositor_config(backend).await
+            } else {
+                None
+            };
             if tx
-                .send(CompositorEvent::RefreshConfig { generation, cfg })
+                .send(CompositorEvent::RefreshConfig {
+                    generation,
+                    cfg,
+                    offers_enabled,
+                })
                 .is_err()
             {
                 tracing::debug!("Compositor event channel closed before RefreshConfig delivery");
@@ -610,25 +778,50 @@ impl SessionState {
         }));
     }
 
+    #[cfg(test)]
     async fn apply_compositor_config_for_refresh(
         &mut self,
         cfg: Option<Value>,
         notif: Option<&NotificationsProxy<'_>>,
         shutdown_rx: Option<&watch::Receiver<bool>>,
     ) {
+        let offers_enabled = refresh_rate_notifications_enabled_async().await;
+        self.apply_compositor_config_for_refresh_with_pref(cfg, notif, shutdown_rx, offers_enabled)
+            .await;
+    }
+
+    async fn apply_compositor_config_for_refresh_with_pref(
+        &mut self,
+        cfg: Option<Value>,
+        notif: Option<&NotificationsProxy<'_>>,
+        shutdown_rx: Option<&watch::Receiver<bool>>,
+        offers_enabled: bool,
+    ) {
+        if !offers_enabled {
+            self.invalidate_pending_refresh(notif, shutdown_rx, true)
+                .await;
+            return;
+        }
         let Some(cfg) = cfg else {
             self.invalidate_pending_refresh(notif, shutdown_rx, true)
                 .await;
             return;
         };
-        let Some(plan) =
-            RefreshAdvisor::plan(&cfg, &self.policy_source, &self.drm_root, self.requested_hz)
+        let Some(plan) = plan_refresh_async(
+            cfg,
+            self.policy_source.clone(),
+            self.drm_root.clone(),
+            self.requested_hz,
+        )
+        .await
         else {
             self.invalidate_pending_refresh(notif, shutdown_rx, true)
                 .await;
             return;
         };
-        if RefreshAdvisor::apply_command_candidates(self.backend, &plan).is_empty() {
+        if RefreshAdvisor::apply_command_candidates_for_config(self.backend, &plan, false)
+            .is_empty()
+        {
             self.invalidate_pending_refresh(notif, shutdown_rx, true)
                 .await;
             return;
@@ -677,22 +870,47 @@ impl SessionState {
         self.last_notified_refresh = None;
         let backend = self.backend;
         let drm_root = self.drm_root.clone();
-        while bg_tasks.try_join_next().is_some() {}
+        while let Some(res) = bg_tasks.try_join_next() {
+            if let Err(err) = res {
+                if !err.is_cancelled() {
+                    warn!("Background refresh task failed: {err}");
+                }
+            }
+        }
         bg_tasks.spawn(async move {
             close_notify(notif.as_ref(), None, id).await;
+
+            if !refresh_rate_notifications_enabled_async().await {
+                warn!("Skipping stale refresh apply: refreshRateNotifications is disabled");
+                return;
+            }
 
             let rpc_timeout = rpc_timeout_duration();
             let (prof_res, policy_res) = tokio::join!(
                 tokio::time::timeout(rpc_timeout, proxy.get_active_profile_json()),
                 tokio::time::timeout(rpc_timeout, proxy.get_power_policy_json()),
             );
-            let Ok(Ok(prof_raw)) = prof_res else {
-                warn!("Aborting refresh apply: active profile re-query failed or timed out");
-                return;
+            let prof_raw = match prof_res {
+                Ok(Ok(raw)) => raw,
+                Ok(Err(err)) => {
+                    warn!(error = ?err, "Aborting refresh apply: active profile re-query failed");
+                    return;
+                }
+                Err(_) => {
+                    warn!("Aborting refresh apply: active profile re-query timed out");
+                    return;
+                }
             };
-            let Ok(Ok(policy_raw)) = policy_res else {
-                warn!("Aborting refresh apply: power policy re-query failed or timed out");
-                return;
+            let policy_raw = match policy_res {
+                Ok(Ok(raw)) => raw,
+                Ok(Err(err)) => {
+                    warn!(error = ?err, "Aborting refresh apply: power policy re-query failed");
+                    return;
+                }
+                Err(_) => {
+                    warn!("Aborting refresh apply: power policy re-query timed out");
+                    return;
+                }
             };
             if parse_non_empty_json_object(&prof_raw).is_none()
                 || parse_non_empty_json_object(&policy_raw).is_none()
@@ -708,7 +926,7 @@ impl SessionState {
                 return;
             };
             let Some(fresh_plan) =
-                RefreshAdvisor::plan(&cfg, &policy_source, &drm_root, requested_hz)
+                plan_refresh_async(cfg, policy_source, drm_root, requested_hz).await
             else {
                 warn!("Skipping stale refresh apply: offer is no longer applicable");
                 return;
@@ -726,7 +944,31 @@ impl SessionState {
                 return;
             }
             if let Some(cmd) = backend.command_name() {
-                let candidates = RefreshAdvisor::apply_command_candidates(backend, &fresh_plan);
+                let prefer_lua = if backend == RefreshBackend::Hyprland {
+                    match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::task::spawn_blocking(RefreshAdvisor::hyprland_lua_config_present),
+                    )
+                    .await
+                    {
+                        Ok(Ok(present)) => present,
+                        Ok(Err(err)) => {
+                            warn!("Hyprland Lua config probe task failed: {err}");
+                            false
+                        }
+                        Err(_) => {
+                            warn!("Hyprland Lua config probe timed out after 2s");
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                let candidates = RefreshAdvisor::apply_command_candidates_for_config(
+                    backend,
+                    &fresh_plan,
+                    prefer_lua,
+                );
                 if candidates.is_empty() {
                     warn!(
                         "Skipping refresh apply for {}@{}: command arguments rejected by validator",
@@ -763,16 +1005,17 @@ impl SessionState {
     }
 }
 
-const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
+#[cfg(test)]
+use ucc_dbus::MAX_RPC_TIMEOUT_MS;
+use ucc_dbus::{
+    install_shutdown_watch as shared_install_shutdown_watch, parse_clamped_timeout_ms,
+    DEFAULT_READ_RPC_TIMEOUT, DEFAULT_WRITE_RPC_TIMEOUT,
+};
+
 const MAX_HEALTH_POLL_MS: u64 = 3_600_000;
 
 fn parse_rpc_timeout_duration(raw: Option<&str>) -> Duration {
-    if let Some(raw) = raw {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.clamp(50, MAX_RPC_TIMEOUT_MS));
-        }
-    }
-    Duration::from_secs(12)
+    parse_clamped_timeout_ms(raw, DEFAULT_READ_RPC_TIMEOUT)
 }
 
 fn rpc_timeout_duration() -> Duration {
@@ -783,12 +1026,7 @@ fn rpc_timeout_duration() -> Duration {
 }
 
 fn parse_write_rpc_timeout_duration(raw: Option<&str>) -> Duration {
-    if let Some(raw) = raw {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.clamp(50, MAX_RPC_TIMEOUT_MS));
-        }
-    }
-    Duration::from_secs(45)
+    parse_clamped_timeout_ms(raw, DEFAULT_WRITE_RPC_TIMEOUT)
 }
 
 fn parse_health_poll_ms(raw: Option<&str>) -> u64 {
@@ -806,84 +1044,7 @@ fn write_rpc_timeout_duration() -> Duration {
 }
 
 fn install_shutdown_watch() -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
-    let (tx, rx) = watch::channel(false);
-    #[cfg(unix)]
-    let (mut sigint, mut sigterm, mut sighup) = {
-        // Register SIGINT/SIGTERM/SIGHUP handlers synchronously before spawning the background task
-        // and before acquiring the single-instance lock.
-        let sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-        {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!("Failed to install SIGINT handler: {err}");
-                None
-            }
-        };
-        let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!("Failed to install SIGTERM handler: {err}");
-                None
-            }
-        };
-        let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-            Ok(s) => Some(s),
-            Err(err) => {
-                warn!("Failed to install SIGHUP handler: {err}");
-                None
-            }
-        };
-        (sigint, sigterm, sighup)
-    };
-    let task = tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            let sigint_fut = async {
-                match sigint.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                        info!("Shutting down ucc-session-agent (SIGINT)");
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let sigterm_fut = async {
-                match sigterm.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                        info!("Shutting down ucc-session-agent (SIGTERM)");
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let sighup_fut = async {
-                match sighup.as_mut() {
-                    Some(s) => {
-                        s.recv().await;
-                        info!("Shutting down ucc-session-agent (SIGHUP)");
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            tokio::select! {
-                _ = sigint_fut => {}
-                _ = sigterm_fut => {}
-                _ = sighup_fut => {}
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            match tokio::signal::ctrl_c().await {
-                Ok(()) => info!("Shutting down ucc-session-agent (SIGINT)"),
-                Err(err) => {
-                    warn!("SIGINT listener failed: {err}");
-                    std::future::pending::<()>().await;
-                }
-            }
-        }
-        tx.send_replace(true);
-    });
+    let (_tx, rx, task) = shared_install_shutdown_watch("ucc-session-agent");
     (rx, task)
 }
 
@@ -895,30 +1056,11 @@ enum RpcCallError<E> {
 
 impl RpcCallError<zbus::Error> {
     fn is_access_denied(&self) -> bool {
-        match self {
-            Self::Call(zbus::Error::MethodError(name, _, _)) => {
-                let s = name.as_str();
-                s == "org.freedesktop.DBus.Error.AccessDenied"
-                    || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
-                    || s.ends_with(".AccessDenied")
-            }
-            Self::Call(zbus::Error::FDO(err)) => {
-                matches!(err.as_ref(), zbus::fdo::Error::AccessDenied(_))
-            }
-            _ => false,
-        }
+        matches!(self, Self::Call(err) if ucc_dbus::is_access_denied(err))
     }
 
     fn is_unknown_method(&self) -> bool {
-        match self {
-            Self::Call(zbus::Error::MethodError(name, _, _)) => {
-                name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
-            }
-            Self::Call(zbus::Error::FDO(err)) => {
-                matches!(err.as_ref(), zbus::fdo::Error::UnknownMethod(_))
-            }
-            _ => false,
-        }
+        matches!(self, Self::Call(err) if ucc_dbus::is_unknown_method(err))
     }
 }
 
@@ -980,7 +1122,7 @@ async fn resolve_bus_name_owner(
     conn: &Connection,
     dest: zbus::names::BusName<'_>,
     shutdown_rx: &watch::Receiver<bool>,
-) -> Option<Result<String, ()>> {
+) -> Option<Result<String, RpcCallError<zbus::Error>>> {
     let dbus_proxy = match run_rpc_or_shutdown(
         shutdown_rx,
         zbus::fdo::DBusProxy::builder(conn)
@@ -991,12 +1133,13 @@ async fn resolve_bus_name_owner(
     {
         None => return None,
         Some(Ok(p)) => p,
-        Some(Err(_)) => return Some(Err(())),
+        Some(Err(err)) => return Some(Err(err)),
     };
     match run_rpc_or_shutdown(shutdown_rx, dbus_proxy.get_name_owner(dest)).await {
         None => None,
         Some(Ok(owner)) => Some(Ok(owner.as_str().to_string())),
-        Some(Err(_)) => Some(Err(())),
+        Some(Err(RpcCallError::Call(err))) => Some(Err(RpcCallError::Call(zbus::Error::from(err)))),
+        Some(Err(RpcCallError::Timeout)) => Some(Err(RpcCallError::Timeout)),
     }
 }
 
@@ -1051,7 +1194,7 @@ async fn hydrate_uccd_state(
                 }
             }
         }
-        Some(Err(_)) => {}
+        Some(Err(err)) => debug!(error = ?err, "Failed to hydrate power policy from uccd"),
     }
     match dev_settings_res {
         None => return None,
@@ -1062,7 +1205,7 @@ async fn hydrate_uccd_state(
                 lid_handler.device_settings_changed(&dev_settings_raw);
             }
         }
-        Some(Err(_)) => {}
+        Some(Err(err)) => debug!(error = ?err, "Failed to hydrate power device settings from uccd"),
     }
     match prof_res {
         None => return None,
@@ -1070,6 +1213,7 @@ async fn hydrate_uccd_state(
             result.any_ok = true;
             if parse_non_empty_json_object(&prof_raw).is_some() {
                 result.profile_ok = true;
+                lid_handler.active_profile_changed(&prof_raw);
                 let new_hz = parse_requested_hz(&prof_raw);
                 if new_hz != state.requested_hz {
                     state.requested_hz = new_hz;
@@ -1077,7 +1221,7 @@ async fn hydrate_uccd_state(
                 }
             }
         }
-        Some(Err(_)) => {}
+        Some(Err(err)) => debug!(error = ?err, "Failed to hydrate active profile from uccd"),
     }
     match lightbar_res {
         None => return None,
@@ -1088,7 +1232,7 @@ async fn hydrate_uccd_state(
                 state.lightbar_notify = Some(LightbarNotifyConfig::from_value(&val));
             }
         }
-        Some(Err(_)) => {}
+        Some(Err(err)) => debug!(error = ?err, "Failed to hydrate lightbar settings from uccd"),
     }
     Some(result)
 }
@@ -1137,7 +1281,9 @@ async fn main() {
         return;
     }
 
-    tracing_subscriber::fmt::init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
     // Register SIGTERM synchronously before acquiring single-instance lock.
     let (shutdown_rx, shutdown_task) = install_shutdown_watch();
@@ -1169,7 +1315,10 @@ async fn main() {
             return;
         }
         Some(Ok(c)) => Some(c),
-        Some(Err(_)) => None,
+        Some(Err(err)) => {
+            debug!(error = ?err, "Initial session D-Bus connection failed");
+            None
+        }
     };
     let own_bus_name = session_conn
         .as_ref()
@@ -1186,7 +1335,10 @@ async fn main() {
                 return;
             }
             Some(Ok(c)) => Some(c),
-            Some(Err(_)) => None,
+            Some(Err(err)) => {
+                debug!(error = ?err, "Initial system D-Bus connection failed");
+                None
+            }
         }
     };
 
@@ -1236,7 +1388,9 @@ async fn main() {
                         parser.set_own_bus_name(c.unique_name().map(|n| n.as_str().to_string()));
                         session_conn = Some(c);
                     }
-                    Some(Err(_)) => {}
+                    Some(Err(err)) => {
+                        debug!(error = ?err, "Failed to connect to session bus for notifications");
+                    }
                 }
             }
             let mut connected = false;
@@ -1260,17 +1414,26 @@ async fn main() {
                         let a_stream = match action_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to notification ActionInvoked signal");
+                                None
+                            }
                         };
                         let c_stream = match closed_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to notification NotificationClosed signal");
+                                None
+                            }
                         };
                         let o_stream = match own_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to notification owner_changed signal");
+                                None
+                            }
                         };
                         if a_stream.is_some() && c_stream.is_some() && o_stream.is_some() {
                             match resolve_bus_name_owner(
@@ -1290,13 +1453,16 @@ async fn main() {
                                     notif_connected_at = Some(Instant::now());
                                     connected = true;
                                 }
-                                Some(Err(_)) => {}
+                                Some(Err(err)) => {
+                                    debug!(error = ?err, "Failed to resolve notifications service owner");
+                                }
                             }
                         } else {
                             drop_conn = true;
                         }
                     }
                     Some(Err(err)) => {
+                        debug!(error = ?err, "Failed to build Notifications D-Bus proxy");
                         if !err.is_access_denied() {
                             drop_conn = true;
                         }
@@ -1382,7 +1548,9 @@ async fn main() {
                                 );
                                 session_conn = Some(c);
                             }
-                            Some(Err(_)) => {}
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to connect to session bus for lid monitoring");
+                            }
                         }
                     }
                     lid_conn = session_conn.clone();
@@ -1392,7 +1560,9 @@ async fn main() {
                         Some(Ok(c)) => {
                             lid_conn = Some(c);
                         }
-                        Some(Err(_)) => {}
+                        Some(Err(err)) => {
+                            debug!(error = ?err, "Failed to connect to system bus for lid monitoring");
+                        }
                     }
                 }
             }
@@ -1426,17 +1596,26 @@ async fn main() {
                         let l_stream = match lid_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to login1 LidClosed signal");
+                                None
+                            }
                         };
                         let s_stream = match slp_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to login1 PrepareForSleep signal");
+                                None
+                            }
                         };
                         let o_stream = match own_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to login1 owner changes");
+                                None
+                            }
                         };
                         if l_stream.is_some() && s_stream.is_some() && o_stream.is_some() {
                             match resolve_bus_name_owner(
@@ -1462,7 +1641,7 @@ async fn main() {
                                         }
                                         Some(Err(err)) => {
                                             tracing::debug!(
-                                                ?err,
+                                                error = ?err,
                                                 "login1 initial LidClosed query failed"
                                             );
                                         }
@@ -1480,7 +1659,7 @@ async fn main() {
                                 }
                                 Some(Err(err)) => {
                                     tracing::warn!(
-                                        ?err,
+                                        error = ?err,
                                         "login1 get_name_owner failed during connect"
                                     );
                                 }
@@ -1490,6 +1669,7 @@ async fn main() {
                         }
                     }
                     Some(Err(err)) => {
+                        debug!(error = ?err, "Failed to build login1 D-Bus proxy");
                         if !err.is_access_denied() {
                             drop_conn = true;
                         }
@@ -1562,12 +1742,18 @@ async fn main() {
                         let l_stream = match lid_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to UPower LidIsClosed signal");
+                                None
+                            }
                         };
                         let o_stream = match own_res {
                             None => $on_shutdown,
                             Some(Ok(s)) => Some(s),
-                            Some(Err(_)) => None,
+                            Some(Err(err)) => {
+                                debug!(error = ?err, "Failed to subscribe to UPower owner changes");
+                                None
+                            }
                         };
                         if l_stream.is_some() && o_stream.is_some() {
                             match resolve_bus_name_owner(
@@ -1595,7 +1781,7 @@ async fn main() {
                                             }
                                             Some(Err(err)) => {
                                                 tracing::debug!(
-                                                    ?err,
+                                                    error = ?err,
                                                     "UPower initial LidIsClosed query failed"
                                                 );
                                             }
@@ -1610,7 +1796,7 @@ async fn main() {
                                 }
                                 Some(Err(err)) => {
                                     tracing::warn!(
-                                        ?err,
+                                        error = ?err,
                                         "UPower get_name_owner failed during connect"
                                     );
                                 }
@@ -1620,6 +1806,7 @@ async fn main() {
                         }
                     }
                     Some(Err(err)) => {
+                        debug!(error = ?err, "Failed to build UPower D-Bus proxy");
                         if !err.is_access_denied() {
                             drop_conn = true;
                         }
@@ -1731,8 +1918,8 @@ async fn main() {
             let p_stream = match p_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(_)) => {
-                    warn!("Failed or timed out subscribing to ProfileChanged");
+                Some(Err(err)) => {
+                    warn!(error = ?err, "Failed or timed out subscribing to ProfileChanged");
                     sub_ok = false;
                     None
                 }
@@ -1740,8 +1927,8 @@ async fn main() {
             let pol_stream = match pol_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(_)) => {
-                    warn!("Failed or timed out subscribing to PowerPolicyChanged");
+                Some(Err(err)) => {
+                    warn!(error = ?err, "Failed or timed out subscribing to PowerPolicyChanged");
                     sub_ok = false;
                     None
                 }
@@ -1749,8 +1936,8 @@ async fn main() {
             let dev_stream = match dev_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(_)) => {
-                    warn!("Failed or timed out subscribing to PowerDeviceStatusChanged");
+                Some(Err(err)) => {
+                    warn!(error = ?err, "Failed or timed out subscribing to PowerDeviceStatusChanged");
                     sub_ok = false;
                     None
                 }
@@ -1758,8 +1945,8 @@ async fn main() {
             let lb_stream = match lb_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(_)) => {
-                    warn!("Failed or timed out subscribing to LightbarSettingsChanged");
+                Some(Err(err)) => {
+                    warn!(error = ?err, "Failed or timed out subscribing to LightbarSettingsChanged");
                     sub_ok = false;
                     None
                 }
@@ -1767,8 +1954,8 @@ async fn main() {
             let own_stream = match own_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
-                Some(Err(_)) => {
-                    warn!("Failed or timed out subscribing to uccd owner changes");
+                Some(Err(err)) => {
+                    warn!(error = ?err, "Failed or timed out subscribing to uccd owner changes");
                     sub_ok = false;
                     None
                 }
@@ -1792,8 +1979,8 @@ async fn main() {
                         own_stream,
                         Some(owner),
                     )),
-                    Some(Err(_)) => {
-                        warn!("Failed or timed out resolving uccd D-Bus owner");
+                    Some(Err(err)) => {
+                        warn!(error = ?err, "Failed or timed out resolving uccd D-Bus owner");
                         Err(false)
                     }
                 }
@@ -1882,10 +2069,11 @@ async fn main() {
                 }
             }
         }
-        Some(Err(_)) => {
+        Some(Err(err)) => {
             drop_shared_uccd_conn!();
             let delay = uccd_backoff.next_delay();
             warn!(
+                error = ?err,
                 "Failed to connect to uccd D-Bus service at startup; retrying in {:?}",
                 delay
             );
@@ -1916,32 +2104,34 @@ async fn main() {
     }
     let mut power_notice_deadline: Option<tokio::time::Instant> = None;
 
-    let spawn_monitor = || {
-        let mut child = Command::new("dbus-monitor")
-            .args([
-                "--session",
-                "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
-        let stdout = child.stdout.take()?;
-        Some((child, stdout))
-    };
+    let spawn_monitor =
+        || -> std::io::Result<(tokio::process::Child, tokio::process::ChildStdout)> {
+            let mut child = Command::new("dbus-monitor")
+                .args([
+                    "--session",
+                    "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| std::io::Error::other("dbus-monitor stdout unavailable"))?;
+            Ok((child, stdout))
+        };
 
     let mut monitor_backoff =
         ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(60));
-    let mut monitor_state = spawn_monitor();
-    let mut monitor_started_at: Option<Instant> = monitor_state.as_ref().map(|_| Instant::now());
-    let mut restart_at: Option<tokio::time::Instant> = if monitor_state.is_none() {
-        let delay = monitor_backoff.next_delay();
-        warn!("Failed to spawn dbus-monitor; retrying in {:?}", delay);
-        Some(tokio::time::Instant::now() + delay)
-    } else {
-        None
+    let (mut monitor_state, mut monitor_started_at, mut restart_at) = match spawn_monitor() {
+        Ok(state) => (Some(state), Some(Instant::now()), None),
+        Err(err) => {
+            let delay = monitor_backoff.next_delay();
+            warn!(error = %err, "Failed to spawn dbus-monitor; retrying in {:?}", delay);
+            (None, None, Some(tokio::time::Instant::now() + delay))
+        }
     };
     let mut buf = [0u8; 4096];
     let mut lightbar_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -1978,10 +2168,20 @@ async fn main() {
             uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
             if let Some(t) = state.refresh_task.take() {
                 t.abort();
+                if let Err(err) = t.await {
+                    if err.is_panic() {
+                        warn!("refresh_task panicked on disconnect: {err}");
+                    }
+                }
             }
             state.refresh_gen = state.refresh_gen.wrapping_add(1);
             if let Some(t) = lightbar_task.take() {
                 t.abort();
+                if let Err(err) = t.await {
+                    if err.is_panic() {
+                        warn!("lightbar_task panicked on disconnect: {err}");
+                    }
+                }
             }
             state.refresh_queued = false;
             state
@@ -2101,7 +2301,8 @@ async fn main() {
                             }
                         }
                     }
-                    Some(Err(_)) => {
+                    Some(Err(err)) => {
+                        debug!(error = ?err, "Failed reconnecting to uccd D-Bus service");
                         drop_shared_uccd_conn!();
                         let delay = uccd_backoff.next_delay();
                         uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
@@ -2225,17 +2426,22 @@ async fn main() {
             }
             Some(ev) = comp_rx.recv() => {
                 match ev {
-                    CompositorEvent::RefreshConfig { generation, cfg } => {
+                    CompositorEvent::RefreshConfig {
+                        generation,
+                        cfg,
+                        offers_enabled,
+                    } => {
                         if generation != state.refresh_gen {
                             continue;
                         }
                         state.refresh_task = None;
                         if uccd_conn.is_some() {
                             state
-                                .apply_compositor_config_for_refresh(
+                                .apply_compositor_config_for_refresh_with_pref(
                                     cfg,
                                     notif_proxy.as_ref(),
                                     Some(&shutdown_rx),
+                                    offers_enabled,
                                 )
                                 .await;
                             if std::mem::take(&mut state.refresh_queued) {
@@ -2261,7 +2467,11 @@ async fn main() {
                             state.lid_cmd_task = Some(tokio::spawn(async move {
                                 if let Some(prev) = prev {
                                     prev.abort();
-                                    let _ = prev.await;
+                                    if let Err(err) = prev.await {
+                                        if !err.is_cancelled() {
+                                            warn!("Superseded lid command task failed: {err}");
+                                        }
+                                    }
                                 }
                                 run_commands(cmds).await;
                             }));
@@ -2290,6 +2500,11 @@ async fn main() {
                             continue;
                         }
                         consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
+                        tracing::debug!(
+                            error = ?err,
+                            consecutive_rpc_errors,
+                            "Failed to poll driver health from uccd"
+                        );
                         if consecutive_rpc_errors >= 2 {
                             disconnect_uccd!("consecutive uccd RPC failures on health poll", true);
                         }
@@ -2361,6 +2576,7 @@ async fn main() {
                 if let Ok(args) = sig.args() {
                     let policy_raw = args.json;
                     let mut source_changed = false;
+                    let was_policy_dirty = policy_dirty;
                     if let Some(policy_val) = parse_non_empty_json_object(&policy_raw) {
                         policy_dirty = false;
                         state.policy_mode = Some(parse_policy_mode_value(&policy_val));
@@ -2393,9 +2609,10 @@ async fn main() {
                             )
                             .await;
                     }
-                    if source_changed {
+                    if source_changed || (was_policy_dirty && !policy_dirty) {
                         state.schedule_refresh_check(&comp_tx);
                     }
+                    tracing::debug!(cached = state.policy_mode.is_some(), "Applied PowerPolicyChanged");
                 }
             }
             _ = state_tick.tick(), if uccd_conn.is_some()
@@ -2476,11 +2693,16 @@ async fn main() {
                                         .await;
                                     state.policy_source.clear();
                                     state.policy_source.push_str(new_source);
-                                    state.schedule_refresh_check(&comp_tx);
                                 }
+                                state.schedule_refresh_check(&comp_tx);
                             }
                         }
-                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
+                        Err(err) => {
+                            debug!(error = ?err, "Failed to poll refresh policy from uccd");
+                            if !err.is_access_denied() {
+                                any_err = true;
+                            }
+                        }
                     }
                 }
                 if let Some(Some(res)) = profile_res {
@@ -2489,6 +2711,7 @@ async fn main() {
                             any_ok = true;
                             if parse_non_empty_json_object(&prof_raw).is_some() {
                                 profile_dirty = false;
+                                lid_handler.active_profile_changed(&prof_raw);
                                 let new_hz = parse_requested_hz(&prof_raw);
                                 if new_hz != state.requested_hz {
                                     state.requested_hz = new_hz;
@@ -2503,7 +2726,12 @@ async fn main() {
                                 state.schedule_refresh_check(&comp_tx);
                             }
                         }
-                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
+                        Err(err) => {
+                            debug!(error = ?err, "Failed to poll active profile from uccd");
+                            if !err.is_access_denied() {
+                                any_err = true;
+                            }
+                        }
                     }
                 }
                 if let Some(Some(res)) = dev_res {
@@ -2515,7 +2743,12 @@ async fn main() {
                                 lid_handler.device_settings_changed(&settings_raw);
                             }
                         }
-                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
+                        Err(err) => {
+                            debug!(error = ?err, "Failed to poll power device settings from uccd");
+                            if !err.is_access_denied() {
+                                any_err = true;
+                            }
+                        }
                     }
                 }
                 if let Some(Some(res)) = lb_res {
@@ -2527,7 +2760,12 @@ async fn main() {
                                 state.lightbar_notify = Some(LightbarNotifyConfig::from_value(&val));
                             }
                         }
-                        Err(err) => { if !err.is_access_denied() { any_err = true; } }
+                        Err(err) => {
+                            debug!(error = ?err, "Failed to poll lightbar settings from uccd");
+                            if !err.is_access_denied() {
+                                any_err = true;
+                            }
+                        }
                     }
                 }
 
@@ -2580,10 +2818,15 @@ async fn main() {
                     None => break,
                     Some(Ok(prof_raw)) if parse_non_empty_json_object(&prof_raw).is_some() => {
                         profile_dirty = false;
+                        lid_handler.active_profile_changed(&prof_raw);
                         state.requested_hz = parse_requested_hz(&prof_raw);
                         state.schedule_refresh_check(&comp_tx);
                     }
-                    Some(Ok(_)) | Some(Err(_)) => {
+                    Some(Ok(_)) => {
+                        mark_state_dirty!(profile_dirty);
+                    }
+                    Some(Err(err)) => {
+                        debug!(error = ?err, "Failed to fetch active profile after ProfileChanged");
                         mark_state_dirty!(profile_dirty);
                     }
                 }
@@ -2602,7 +2845,11 @@ async fn main() {
                         dev_settings_dirty = false;
                         lid_handler.device_settings_changed(&settings_raw);
                     }
-                    Some(Ok(_)) | Some(Err(_)) => {
+                    Some(Ok(_)) => {
+                        mark_state_dirty!(dev_settings_dirty);
+                    }
+                    Some(Err(err)) => {
+                        debug!(error = ?err, "Failed to fetch power device settings after PowerDeviceStatusChanged");
                         mark_state_dirty!(dev_settings_dirty);
                     }
                 }
@@ -2620,6 +2867,7 @@ async fn main() {
                         state.lightbar_notify = None;
                         mark_state_dirty!(lightbar_dirty);
                     }
+                    tracing::debug!(cached = state.lightbar_notify.is_some(), "Applied LightbarSettingsChanged");
                 }
             }
             sig_opt = next_optional_status(&mut action_stream) => {
@@ -2689,7 +2937,7 @@ async fn main() {
                         }
                     }
                     Some(Err(err)) => {
-                        tracing::debug!(?err, "login1 LidClosed property stream read failed");
+                        tracing::debug!(error = ?err, "login1 LidClosed property stream read failed");
                     }
                 }
             }
@@ -2710,7 +2958,7 @@ async fn main() {
                             }
                         }
                         Some(Err(err)) => {
-                            tracing::debug!(?err, "UPower LidIsClosed property stream read failed");
+                            tracing::debug!(error = ?err, "UPower LidIsClosed property stream read failed");
                         }
                     }
                 }
@@ -2723,12 +2971,18 @@ async fn main() {
             } => {
                 restart_at = None;
                 parser.reset();
-                monitor_state = spawn_monitor();
-                monitor_started_at = monitor_state.as_ref().map(|_| Instant::now());
-                if monitor_state.is_none() {
-                    let delay = monitor_backoff.next_delay();
-                    warn!("Failed to respawn dbus-monitor; retrying in {:?}", delay);
-                    restart_at = Some(tokio::time::Instant::now() + delay);
+                match spawn_monitor() {
+                    Ok(state) => {
+                        monitor_state = Some(state);
+                        monitor_started_at = Some(Instant::now());
+                    }
+                    Err(err) => {
+                        monitor_state = None;
+                        monitor_started_at = None;
+                        let delay = monitor_backoff.next_delay();
+                        warn!(error = %err, "Failed to respawn dbus-monitor; retrying in {:?}", delay);
+                        restart_at = Some(tokio::time::Instant::now() + delay);
+                    }
                 }
             }
             read_res = async {
@@ -2739,6 +2993,7 @@ async fn main() {
             } => {
                 match read_res {
                     Ok(0) | Err(_) => {
+                        let read_err = read_res.err();
                         if monitor_started_at
                             .take()
                             .is_some_and(|started| started.elapsed() >= Duration::from_secs(10))
@@ -2754,7 +3009,11 @@ async fn main() {
                             .await;
                         }
                         let delay = monitor_backoff.next_delay();
-                        warn!("dbus-monitor exited; restarting in {:?}", delay);
+                        if let Some(err) = read_err {
+                            warn!(error = %err, "dbus-monitor read failed; restarting in {:?}", delay);
+                        } else {
+                            warn!("dbus-monitor exited; restarting in {:?}", delay);
+                        }
                         restart_at = Some(tokio::time::Instant::now() + delay);
                     }
                     Ok(n) => {
@@ -2771,6 +3030,10 @@ async fn main() {
                                 match (state.lightbar_notify, state.policy_mode.as_deref()) {
                                     (Some(cfg), Some(mode)) => {
                                         if !cfg.enabled_for_mode(mode) {
+                                            tracing::debug!(
+                                                mode,
+                                                "Skipping lightbar notification (disabled for current power mode)"
+                                            );
                                             continue;
                                         }
                                         Some((cfg, mode.to_string()))
@@ -2785,6 +3048,13 @@ async fn main() {
                                     "Coalescing lightbar notification trigger while previous RPC is in flight"
                                 );
                                 continue;
+                            }
+                            if let Some(prev) = lightbar_task.take() {
+                                if let Err(err) = prev.await {
+                                    if err.is_panic() {
+                                        warn!("Previous lightbar_task panicked: {err}");
+                                    }
+                                }
                             }
                             let lightbar_proxy = proxy.clone();
                             let lightbar_notif_proxy = notif_proxy.clone();
@@ -2814,20 +3084,19 @@ async fn main() {
                                                 && (!inhibited
                                                     || !cfg.front_enabled_for_mode(&mode)) =>
                                         {
-                                            if matches!(
+                                            if let Some(Err(legacy_err)) =
                                                 run_rpc_with_timeout_or_shutdown(
                                                     &lightbar_shutdown,
                                                     write_rpc_timeout_duration(),
                                                     lightbar_proxy.trigger_lightbar_animation(false),
                                                 )
-                                                .await,
-                                                Some(Err(_))
-                                            ) {
-                                                warn!("Failed or timed out triggering legacy lightbar notification animation");
+                                                .await
+                                            {
+                                                warn!(error = ?legacy_err, "Failed or timed out triggering legacy lightbar notification animation");
                                             }
                                         }
-                                        Some(Err(_)) => {
-                                            warn!("Failed or timed out triggering lightbar notification animation");
+                                        Some(Err(err)) => {
+                                            warn!(error = ?err, "Failed or timed out triggering lightbar notification animation");
                                         }
                                         _ => {}
                                     }
@@ -2850,17 +3119,27 @@ async fn main() {
                                     );
                                     let settings = match settings_res {
                                         None => return,
-                                        Some(Ok(s)) => {
-                                            serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
+                                        Some(Ok(s)) => serde_json::from_str::<Value>(&s)
+                                            .unwrap_or_else(|err| {
+                                                debug!(error = ?err, "Invalid lightbar settings JSON from uccd; using defaults");
+                                                Value::Null
+                                            }),
+                                        Some(Err(err)) => {
+                                            debug!(error = ?err, "Failed to fetch lightbar settings; using defaults");
+                                            Value::Null
                                         }
-                                        Some(Err(_)) => Value::Null,
                                     };
                                     let policy = match policy_res {
                                         None => return,
-                                        Some(Ok(s)) => {
-                                            serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
+                                        Some(Ok(s)) => serde_json::from_str::<Value>(&s)
+                                            .unwrap_or_else(|err| {
+                                                debug!(error = ?err, "Invalid power policy JSON from uccd; using defaults");
+                                                Value::Null
+                                            }),
+                                        Some(Err(err)) => {
+                                            debug!(error = ?err, "Failed to fetch power policy; using defaults");
+                                            Value::Null
                                         }
-                                        Some(Err(_)) => Value::Null,
                                     };
                                     let cfg = LightbarNotifyConfig::from_value(&settings);
                                     let mode = parse_policy_mode_value(&policy);
@@ -2884,20 +3163,19 @@ async fn main() {
                                                 && (!inhibited
                                                     || !cfg.front_enabled_for_mode(&mode)) =>
                                         {
-                                            if matches!(
+                                            if let Some(Err(legacy_err)) =
                                                 run_rpc_with_timeout_or_shutdown(
                                                     &lightbar_shutdown,
                                                     write_rpc_timeout_duration(),
                                                     lightbar_proxy.trigger_lightbar_animation(false),
                                                 )
-                                                .await,
-                                                Some(Err(_))
-                                            ) {
-                                                warn!("Failed or timed out triggering legacy lightbar notification animation");
+                                                .await
+                                            {
+                                                warn!(error = ?legacy_err, "Failed or timed out triggering legacy lightbar notification animation");
                                             }
                                         }
-                                        Some(Err(_)) => {
-                                            warn!("Failed or timed out triggering lightbar notification animation");
+                                        Some(Err(err)) => {
+                                            warn!(error = ?err, "Failed or timed out triggering lightbar notification animation");
                                         }
                                         _ => {}
                                     }
@@ -2946,8 +3224,20 @@ async fn main() {
             }
         }
     }
-    bg_tasks.shutdown().await;
+    bg_tasks.abort_all();
+    while let Some(res) = bg_tasks.join_next().await {
+        if let Err(err) = res {
+            if !err.is_cancelled() {
+                warn!("Background refresh task failed during shutdown: {err}");
+            }
+        }
+    }
     shutdown_task.abort();
+    if let Err(err) = shutdown_task.await {
+        if err.is_panic() {
+            warn!("Shutdown signal watch task panicked: {err}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2967,6 +3257,7 @@ mod tests {
     #[test]
     fn single_instance_lock_uses_private_0700_dir_and_distinguishes_contention_vs_error() {
         let tmp = tempfile::tempdir().unwrap();
+        // SAFETY: `geteuid` takes no pointers and is always safe to call.
         let euid = unsafe { nix::libc::geteuid() };
         let private_dir = tmp.path().join(format!("ucc-session-agent-{euid}"));
 
@@ -3385,6 +3676,7 @@ mod tests {
             !shared_xdg.join("ucc-session-agent.lock").exists(),
             "must not create lock file inside world-writable XDG_RUNTIME_DIR"
         );
+        // SAFETY: `geteuid` takes no pointers and is always safe to call.
         let euid = unsafe { nix::libc::geteuid() };
         assert!(
             fallback_root
@@ -3474,5 +3766,107 @@ mod tests {
             crate::MAX_HEALTH_POLL_MS
         );
         assert_eq!(crate::parse_health_poll_ms(Some("10")), 10_000);
+    }
+
+    #[test]
+    fn parse_refresh_rate_notifications_ini_handles_sections_and_values() {
+        assert!(crate::parse_refresh_rate_notifications_ini(""));
+        assert!(crate::parse_refresh_rate_notifications_ini(
+            "[General]\nstartMinimized=true\n"
+        ));
+        assert!(!crate::parse_refresh_rate_notifications_ini(
+            "[General]\nrefreshRateNotifications=false\n"
+        ));
+        assert!(!crate::parse_refresh_rate_notifications_ini(
+            "refreshRateNotifications = 0\n"
+        ));
+        assert!(!crate::parse_refresh_rate_notifications_ini(
+            "[general]\nrefreshRateNotifications=\"FALSE\"\n"
+        ));
+        assert!(crate::parse_refresh_rate_notifications_ini(
+            "[Other]\nrefreshRateNotifications=false\n"
+        ));
+        assert!(crate::parse_refresh_rate_notifications_ini(
+            "[General]\nrefreshRateNotifications=false\nrefreshRateNotifications=true\n"
+        ));
+    }
+
+    #[test]
+    fn read_refresh_rate_notifications_pref_reads_conf_and_defaults_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("desktop.conf");
+        assert!(crate::read_refresh_rate_notifications_pref(&conf));
+
+        std::fs::write(&conf, "[General]\nrefreshRateNotifications=false\n").unwrap();
+        assert!(!crate::read_refresh_rate_notifications_pref(&conf));
+
+        std::fs::write(&conf, "[General]\nrefreshRateNotifications=true\n").unwrap();
+        assert!(crate::read_refresh_rate_notifications_pref(&conf));
+    }
+
+    #[tokio::test]
+    async fn apply_compositor_config_invalidates_pending_refresh_when_offers_disabled() {
+        let drm_dir = tempfile::tempdir().unwrap();
+        let connector = drm_dir.path().join("card0-eDP-1");
+        std::fs::create_dir_all(&connector).unwrap();
+        std::fs::write(connector.join("status"), "connected\n").unwrap();
+
+        let cfg = serde_json::json!({
+            "outputs": [{
+                "name": "eDP-1",
+                "connected": true,
+                "enabled": true,
+                "currentModeId": "1",
+                "modes": [
+                    { "id": "1", "size": { "width": 2560, "height": 1600 }, "refreshRate": 165.0 },
+                    { "id": "2", "size": { "width": 2560, "height": 1600 }, "refreshRate": 60.0 }
+                ]
+            }]
+        });
+
+        let expected_plan = crate::RefreshAdvisor::plan(&cfg, "bat", drm_dir.path(), 60)
+            .expect("config must produce a refresh plan");
+        let mut state = crate::SessionState {
+            backend: crate::RefreshBackend::Kde,
+            drm_root: drm_dir.path().to_path_buf(),
+            policy_source: "bat".to_string(),
+            policy_mode: Some("bat".to_string()),
+            lightbar_notify: None,
+            requested_hz: 60,
+            pending_refresh: Some((77, expected_plan.clone())),
+            last_notified_refresh: Some((
+                expected_plan.output.clone(),
+                expected_plan.target_mode.clone(),
+            )),
+            refresh_task: None,
+            refresh_gen: 0,
+            refresh_queued: false,
+            lid_task: None,
+            lid_gen: 0,
+            lid_cmd_task: None,
+        };
+
+        let conf_dir = tempfile::tempdir().expect("tempdir");
+        let conf = conf_dir.path().join("desktop.conf");
+        std::fs::write(&conf, "[General]\nrefreshRateNotifications=false\n")
+            .expect("write desktop.conf");
+        let offers_enabled = state.refresh_offers_enabled_for_path(&conf);
+        assert!(
+            !offers_enabled,
+            "refreshRateNotifications=false must suppress offers even when requested_hz > 0"
+        );
+
+        state
+            .apply_compositor_config_for_refresh_with_pref(Some(cfg), None, None, offers_enabled)
+            .await;
+
+        assert!(
+            state.pending_refresh.is_none(),
+            "pending_refresh must be invalidated when refreshRateNotifications is disabled"
+        );
+        assert!(
+            state.last_notified_refresh.is_none(),
+            "last_notified_refresh must be cleared when refreshRateNotifications is disabled"
+        );
     }
 }

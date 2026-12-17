@@ -60,12 +60,216 @@ pub const CHARGE_START_THRESHOLD_RANGE: std::ops::RangeInclusive<i32> =
 pub const CHARGE_END_THRESHOLD_RANGE: std::ops::RangeInclusive<i32> =
     (ucc_core::CHARGE_END_THRESHOLD_MIN as i32)..=(ucc_core::CHARGE_END_THRESHOLD_MAX as i32);
 
+pub const MIN_RPC_TIMEOUT_MS: u64 = 50;
+pub const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_READ_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+pub const DEFAULT_WRITE_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+pub const MAX_CONCURRENT_READ_RPCS: usize = 6;
+
+pub fn parse_clamped_timeout_ms(
+    raw: Option<&str>,
+    default: std::time::Duration,
+) -> std::time::Duration {
+    if let Some(raw) = raw {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return std::time::Duration::from_millis(
+                ms.clamp(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS),
+            );
+        }
+    }
+    default
+}
+
+#[cfg(unix)]
+pub fn install_shutdown_watch(
+    component: &'static str,
+) -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::watch::Receiver<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let signal_tx = tx.clone();
+    let mut sigint = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+    {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::warn!("Failed to install SIGINT handler: {err}");
+            None
+        }
+    };
+    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::warn!("Failed to install SIGTERM handler: {err}");
+            None
+        }
+    };
+    let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::warn!("Failed to install SIGHUP handler: {err}");
+            None
+        }
+    };
+    let handle = tokio::spawn(async move {
+        let sigint_fut = async {
+            match sigint.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    tracing::info!("Received SIGINT, shutting down {component}");
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let sigterm_fut = async {
+            match sigterm.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    tracing::info!("Received SIGTERM, shutting down {component}");
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let sighup_fut = async {
+            match sighup.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    tracing::info!("Received SIGHUP, shutting down {component}");
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = sigint_fut => {}
+            _ = sigterm_fut => {}
+            _ = sighup_fut => {}
+        }
+        signal_tx.send_replace(true);
+    });
+    (tx, rx, handle)
+}
+
 pub const DBUS_SERVICE: &str = "com.uniwill.uccd";
 pub const DBUS_SERVICE_ALT: &str = "de.uniwill.uccd";
 pub const DBUS_PATH: &str = "/com/uniwill/uccd";
 pub const DBUS_PATH_ALT: &str = "/de/uniwill/uccd";
 pub const DBUS_INTERFACE: &str = "com.uniwill.uccd";
 pub const DBUS_INTERFACE_ALT: &str = "de.uniwill.uccd";
+
+/// Parse an explicit boolean environment variable (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`).
+/// Unrecognized or empty values return `None`.
+pub fn parse_env_bool(val: &str) -> Option<bool> {
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolved D-Bus service name and bus selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbusTarget {
+    pub service_name: String,
+    pub use_session: bool,
+}
+
+/// Resolve D-Bus service name and bus from optional `UCCD_DBUS_SERVICE` and `UCCD_DBUS_SESSION` values.
+///
+/// - `UCCD_DBUS_SERVICE` is trimmed and empty values are ignored (falling back to `DBUS_SERVICE`).
+/// - An explicit `UCCD_DBUS_SESSION` boolean (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`)
+///   overrides the default `custom_service.is_some()` bus selection.
+pub fn resolve_dbus_target(service_env: Option<&str>, session_env: Option<&str>) -> DbusTarget {
+    let custom_service = service_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let session_override = session_env.and_then(parse_env_bool);
+    let use_session = session_override.unwrap_or(custom_service.is_some());
+    let service_name = custom_service.unwrap_or_else(|| DBUS_SERVICE.to_string());
+    DbusTarget {
+        service_name,
+        use_session,
+    }
+}
+
+/// Extract a concise diagnostic slice from a panic payload.
+pub fn panic_payload_str(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
+/// Format a `std::thread::JoinHandle` panic payload into a concise diagnostic string.
+pub fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    panic_payload_str(&*payload).to_string()
+}
+
+/// Validate that a profile ID or name is at most 128 bytes and contains no control characters.
+pub fn is_valid_profile_label(s: &str) -> bool {
+    s.len() <= 128 && !s.chars().any(char::is_control)
+}
+
+/// Encode a UTF-8 string as a NUL-terminated UTF-16 `Vec<u16>` for Win32 wide APIs.
+#[cfg(windows)]
+pub fn encode_wide(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
+}
+
+/// Returns `true` if `err` is a D-Bus or Polkit authorization failure.
+pub fn is_access_denied(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => {
+            let s = name.as_str();
+            s == "org.freedesktop.DBus.Error.AccessDenied"
+                || s == "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
+                || s == "org.freedesktop.DBus.Error.AuthFailed"
+                || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
+                || s.ends_with(".AccessDenied")
+        }
+        zbus::Error::FDO(fdo) => matches!(
+            **fdo,
+            zbus::fdo::Error::AccessDenied(_)
+                | zbus::fdo::Error::InteractiveAuthorizationRequired(_)
+                | zbus::fdo::Error::AuthFailed(_)
+        ),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `err` indicates the remote object does not implement the method/interface.
+pub fn is_unknown_method(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.UnknownMethod"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+        ),
+        zbus::Error::FDO(fdo) => matches!(
+            **fdo,
+            zbus::fdo::Error::UnknownMethod(_) | zbus::fdo::Error::UnknownInterface(_)
+        ),
+        _ => false,
+    }
+}
 
 fn is_dbus_access_denied(err: &zbus::Error) -> bool {
     matches!(

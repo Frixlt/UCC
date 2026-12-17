@@ -8,6 +8,8 @@
 //! All tests use strictly in-memory / tempdir test doubles with zero real host I/O
 //! (never `RealSysfs`).
 
+mod common;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
@@ -794,7 +796,7 @@ fn facade_m16_dispatch_channel_closed_and_worker_dropped_return_retryable_error(
     {
         let (tx, rx) = mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
-            let env: M16HardwareEnvelope = rx.recv().unwrap();
+            let env: M16HardwareEnvelope = rx.recv_timeout(Duration::from_secs(10)).unwrap();
             drop(env.reply);
         });
         let _guard = ScopedM16DispatchGuard::enter(tx);
@@ -896,14 +898,13 @@ fn facade_journal_replay_reapply_pending_with_unknown_status_blocks_mutations() 
 fn facade_read_only_preview_rejects_non_exempt_actions() {
     if std::env::var_os("UCC_WAVE3_PREVIEW_CHILD").is_none() {
         let exe = std::env::current_exe().unwrap();
-        let out = std::process::Command::new(exe)
-            .arg("--exact")
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--exact")
             .arg("facade_read_only_preview_rejects_non_exempt_actions")
             .arg("--nocapture")
             .env("UCC_WAVE3_PREVIEW_CHILD", "1")
-            .env("UCC_READ_ONLY_PREVIEW", "1")
-            .output()
-            .unwrap();
+            .env("UCC_READ_ONLY_PREVIEW", "1");
+        let out = common::run_output_with_timeout(cmd, std::time::Duration::from_secs(15)).unwrap();
         assert!(
             out.status.success(),
             "subprocess failed: stdout={} stderr={}",

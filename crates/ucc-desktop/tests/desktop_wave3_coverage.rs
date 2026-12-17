@@ -31,7 +31,10 @@ impl TempDirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("{prefix}_{}_{nanos}_{seq}", std::process::id()));
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }
@@ -53,19 +56,34 @@ struct DbusDaemonGuard {
 }
 
 impl DbusDaemonGuard {
-    fn spawn() -> Self {
-        let mut child = std::process::Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("dbus-daemon required");
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut addr = String::new();
-        reader.read_line(&mut addr).unwrap();
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().unwrap();
+        let addr = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut addr = String::new();
+                reader.read_line(&mut addr).unwrap();
+                addr
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = addr.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 }
 
@@ -312,31 +330,86 @@ fn tray_startup_times_out_connecting_to_stalled_session_bus() {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
 
+    struct AcceptThreadGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for AcceptThreadGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     // Accept the socket connection and hold it open without speaking D-Bus SASL so the
     // tray's session D-Bus startup connect hits the timeout branch (lines 1345-1346).
-    let accept_thread = std::thread::spawn(move || {
-        let mut held = Vec::new();
-        listener.set_nonblocking(true).ok();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !stop_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            if let Ok((stream, _)) = listener.accept() {
-                held.push(stream);
+    let accept_guard = AcceptThreadGuard {
+        stop,
+        handle: Some(std::thread::spawn(move || {
+            let mut held = Vec::new();
+            listener.set_nonblocking(true).ok();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !stop_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                if let Ok((stream, _)) = listener.accept() {
+                    held.push(stream);
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    });
+        })),
+    };
 
     let bus_addr = format!("unix:path={}", sock_path.display());
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ucc-desktop-tray"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ucc-desktop-tray"))
         .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
         .env("UCCD_DBUS_SESSION", "1")
         .env("UCC_DBUS_TIMEOUT_MS", "200")
         .env("UCC_DBUS_WRITE_TIMEOUT_MS", "200")
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("spawn ucc-desktop-tray");
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("poll ucc-desktop-tray") {
+            break st;
+        }
+        if std::time::Instant::now() >= wait_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            panic!("ucc-desktop-tray timed out on stalled session bus");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let output = std::process::Output {
+        status,
+        stdout: out_reader.join().unwrap_or_default(),
+        stderr: err_reader.join().unwrap_or_default(),
+    };
 
-    stop.store(true, Ordering::SeqCst);
-    let _ = accept_thread.join();
+    drop(accept_guard);
 
     assert_eq!(
         output.status.code(),
@@ -353,7 +426,7 @@ fn tray_startup_times_out_connecting_to_stalled_session_bus() {
 
 #[tokio::test]
 async fn tray_exits_cleanly_when_singleton_name_already_owned() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let conn = zbus::connection::Builder::address(dbus.address.as_str())
         .unwrap()
         .build()
@@ -387,7 +460,7 @@ async fn tray_exits_cleanly_when_singleton_name_already_owned() {
 
 #[tokio::test]
 async fn tray_connects_on_late_uccd_owner_appearance_and_handles_fan_wc_disconnect_errors() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let client_conn = zbus::connection::Builder::address(dbus.address.as_str())
         .unwrap()
         .build()
@@ -447,7 +520,7 @@ async fn tray_connects_on_late_uccd_owner_appearance_and_handles_fan_wc_disconne
         .await
         .expect("start MockUccd");
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let connected_items = loop {
         let items = get_visible_tray_menu_items(&client_conn, &sni_name).await;
         if !items
@@ -543,7 +616,7 @@ async fn tray_connects_on_late_uccd_owner_appearance_and_handles_fan_wc_disconne
 
 #[tokio::test]
 async fn tray_select_profile_resyncs_when_removed_mid_flight_and_open_gui_error_handled() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let state = Arc::new(StdMutex::new(MockUccdState {
         profiles_json: r#"[{"id":"office","name":"Office"},{"id":"gaming","name":"Gaming"}]"#
             .to_string(),
@@ -580,13 +653,39 @@ async fn tray_select_profile_resyncs_when_removed_mid_flight_and_open_gui_error_
         .env("UCC_DBUS_TIMEOUT_MS", "300")
         .env("UCC_DBUS_WRITE_TIMEOUT_MS", "1000")
         .env("UCC_GUI_BIN", "/nonexistent/ucc-gui-wave3-missing")
+        .env("RUST_LOG", "warn")
         .env("PATH", "")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .expect("spawn ucc-desktop-tray");
+    let tray_stdout = tray.stdout.take().expect("tray stdout");
+    let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(tray_stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = log_tx.send(line);
+        }
+    });
+    async fn wait_for_log(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, needle: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for tray log: {needle}"
+            );
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(line)) if line.contains(needle) => return,
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("tray stdout closed before log: {needle}"),
+                Err(_) => panic!("timed out waiting for tray log: {needle}"),
+            }
+        }
+    }
 
     let sni_name = wait_for_bus_name_prefix(
         &client_conn,
@@ -635,8 +734,6 @@ async fn tray_select_profile_resyncs_when_removed_mid_flight_and_open_gui_error_
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Give SetActiveProfile time to complete and hit the "no longer in cached profile list; resyncing" arm.
-    tokio::time::sleep(Duration::from_millis(350)).await;
 
     // 2. Click "Open Control Center" with missing GUI binary -> hits lines 1958-1959 cleanly.
     let refreshed_items = get_visible_tray_menu_items(&client_conn, &sni_name).await;
@@ -646,7 +743,7 @@ async fn tray_select_profile_resyncs_when_removed_mid_flight_and_open_gui_error_
         .map(|(id, _)| *id)
         .expect("Open Control Center menu item");
     click_menu_item(&client_conn, &sni_name, open_id).await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_log(&mut log_rx, "Failed to activate or launch ucc-gui").await;
 
     // Tray must remain responsive after OpenGui failure.
     let after_items = get_visible_tray_menu_items(&client_conn, &sni_name).await;

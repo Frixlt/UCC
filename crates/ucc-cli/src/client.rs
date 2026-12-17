@@ -9,7 +9,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
-use ucc_dbus::DBUS_SERVICE;
 #[cfg(not(windows))]
 use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH};
 #[cfg(not(windows))]
@@ -18,60 +17,17 @@ use zbus::zvariant::{OwnedValue, Value as ZValue};
 #[cfg(not(windows))]
 use zbus::Connection;
 
-pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(12);
-pub const WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+pub const DEFAULT_RPC_TIMEOUT: Duration = ucc_dbus::DEFAULT_READ_RPC_TIMEOUT;
+pub const WRITE_RPC_TIMEOUT: Duration = ucc_dbus::DEFAULT_WRITE_RPC_TIMEOUT;
 
 /// Maximum number of concurrent read RPCs issued by a single `CliClient`.
 /// Kept strictly below the daemon's `MAX_PER_SENDER_READ_AUTH = 8` limit so
 /// multi-call commands such as `ucc-cli status` do not trip read auth throttling.
-pub const MAX_CONCURRENT_READ_RPCS: usize = 6;
+pub const MAX_CONCURRENT_READ_RPCS: usize = ucc_dbus::MAX_CONCURRENT_READ_RPCS;
 
-/// Parse an explicit boolean environment variable (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`).
-/// Unrecognized or empty values return `None`.
-pub fn parse_env_bool(val: &str) -> Option<bool> {
-    let trimmed = val.trim();
-    if trimmed.eq_ignore_ascii_case("1")
-        || trimmed.eq_ignore_ascii_case("true")
-        || trimmed.eq_ignore_ascii_case("yes")
-        || trimmed.eq_ignore_ascii_case("on")
-    {
-        Some(true)
-    } else if trimmed.eq_ignore_ascii_case("0")
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed.eq_ignore_ascii_case("no")
-        || trimmed.eq_ignore_ascii_case("off")
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// Resolved D-Bus service name and bus selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DbusTarget {
-    pub service_name: String,
-    pub use_session: bool,
-}
-
-/// Resolve D-Bus service name and bus from optional `UCCD_DBUS_SERVICE` and `UCCD_DBUS_SESSION` values.
-///
-/// - `UCCD_DBUS_SERVICE` is trimmed and empty values are ignored (falling back to `DBUS_SERVICE`).
-/// - An explicit `UCCD_DBUS_SESSION` boolean (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`)
-///   overrides the default `custom_service.is_some()` bus selection.
-pub fn resolve_dbus_target(service_env: Option<&str>, session_env: Option<&str>) -> DbusTarget {
-    let custom_service = service_env
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let session_override = session_env.and_then(parse_env_bool);
-    let use_session = session_override.unwrap_or(custom_service.is_some());
-    let service_name = custom_service.unwrap_or_else(|| DBUS_SERVICE.to_string());
-    DbusTarget {
-        service_name,
-        use_session,
-    }
-}
+#[cfg(test)]
+use ucc_dbus::DBUS_SERVICE;
+pub use ucc_dbus::{parse_env_bool, resolve_dbus_target, DbusTarget};
 
 /// Format a D-Bus daemon connection error message referencing the actual service name and bus.
 pub fn daemon_connect_error(service_name: &str, use_session: bool) -> String {
@@ -89,23 +45,7 @@ pub fn daemon_connect_error(service_name: &str, use_session: bool) -> String {
 
 /// Returns `true` if `err` is a D-Bus or Polkit `AccessDenied` authorization error.
 pub fn is_access_denied(err: &zbus::Error) -> bool {
-    match err {
-        zbus::Error::MethodError(name, _, _) => {
-            let s = name.as_str();
-            s == "org.freedesktop.DBus.Error.AccessDenied"
-                || s == "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
-                || s == "org.freedesktop.DBus.Error.AuthFailed"
-                || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
-                || s.ends_with(".AccessDenied")
-        }
-        zbus::Error::FDO(fdo) => matches!(
-            **fdo,
-            zbus::fdo::Error::AccessDenied(_)
-                | zbus::fdo::Error::InteractiveAuthorizationRequired(_)
-                | zbus::fdo::Error::AuthFailed(_)
-        ),
-        _ => false,
-    }
+    ucc_dbus::is_access_denied(err)
 }
 
 /// Returns `true` if `err` represents a D-Bus transport or connection failure.
@@ -668,18 +608,7 @@ pub enum TempProfileLeaseHandle {
 
 /// Returns `true` if `err` indicates the daemon does not implement a newer M16 D-Bus/IPC method.
 pub fn is_unknown_method(err: &zbus::Error) -> bool {
-    match err {
-        zbus::Error::MethodError(name, _, _) => matches!(
-            name.as_str(),
-            "org.freedesktop.DBus.Error.UnknownMethod"
-                | "org.freedesktop.DBus.Error.UnknownInterface"
-        ),
-        zbus::Error::FDO(fdo) => matches!(
-            **fdo,
-            zbus::fdo::Error::UnknownMethod(_) | zbus::fdo::Error::UnknownInterface(_)
-        ),
-        _ => false,
-    }
+    ucc_dbus::is_unknown_method(err)
 }
 
 impl CliClient {
@@ -1113,10 +1042,6 @@ impl CliClient {
     }
 
     /// Access the read concurrency semaphore bounding parallel read RPCs.
-    pub fn read_semaphore(&self) -> &Arc<Semaphore> {
-        &self.read_sem
-    }
-
     /// Execute a read RPC bounded by `read_sem` and `DEFAULT_RPC_TIMEOUT`.
     pub async fn read_rpc<T>(&self, fut: impl Future<Output = zbus::Result<T>>) -> zbus::Result<T> {
         let _permit =
@@ -1331,10 +1256,6 @@ impl CliClient {
         (Self::parse_cpu_metrics(fan, freq, pow), errs)
     }
 
-    pub async fn get_cpu_metrics(&self) -> CpuMetrics {
-        self.try_get_cpu_metrics().await.0
-    }
-
     pub async fn try_get_gpu_metrics(&self) -> (GpuMetrics, Vec<zbus::Error>) {
         let (dgpu_res, gpu1_res, gpu2_res) = tokio::join!(
             self.read_rpc(self.proxy.get_dgpu_info_values_json()),
@@ -1364,10 +1285,6 @@ impl CliClient {
             }
         };
         (Self::parse_gpu_metrics(dgpu, gpu1, gpu2), errs)
-    }
-
-    pub async fn get_gpu_metrics(&self) -> GpuMetrics {
-        self.try_get_gpu_metrics().await.0
     }
 
     fn take_primary_rpc_error(mut errs: Vec<zbus::Error>) -> Option<zbus::Error> {
@@ -1454,10 +1371,6 @@ impl CliClient {
         })
     }
 
-    pub async fn get_igpu_metrics(&self) -> IGpuMetrics {
-        self.try_get_igpu_metrics().await.unwrap_or_default()
-    }
-
     pub async fn try_get_hardware_metrics(&self) -> (HardwareMetrics, Vec<zbus::Error>) {
         let (brightness_res, webcam_res, fn_lock_res) = tokio::join!(
             self.read_rpc(self.proxy.get_display_brightness()),
@@ -1495,10 +1408,6 @@ impl CliClient {
             },
             errs,
         )
-    }
-
-    pub async fn get_hardware_metrics(&self) -> HardwareMetrics {
-        self.try_get_hardware_metrics().await.0
     }
 
     /// Query water cooler metrics, propagating D-Bus RPC errors instead of treating them as unsupported.
@@ -1581,12 +1490,6 @@ impl CliClient {
         })
     }
 
-    pub async fn get_water_cooler_metrics(&self) -> WaterCoolerMetrics {
-        self.try_get_water_cooler_metrics()
-            .await
-            .unwrap_or_default()
-    }
-
     pub async fn try_get_charging_metrics(&self) -> zbus::Result<ChargingMetrics> {
         let (profiles_res, priorities_res, end_avail_res) = tokio::join!(
             self.read_rpc(self.proxy.get_charging_profiles_available()),
@@ -1645,10 +1548,6 @@ impl CliClient {
             return Err(fatal);
         }
         Ok(ch)
-    }
-
-    pub async fn get_charging_metrics(&self) -> ChargingMetrics {
-        self.try_get_charging_metrics().await.unwrap_or_default()
     }
 
     pub async fn get_charging_metrics_if_available(&self, has_hw: bool) -> ChargingMetrics {

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #[cfg(unix)]
+mod common;
+
+#[cfg(unix)]
 use std::sync::Arc;
 use ucc_dbus::*;
 
@@ -36,11 +39,8 @@ fn test_auth_action_ids() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_authorizer_allow_and_deny() {
-    let conn = zbus::connection::Builder::session()
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
 
     let allow = AllowAllAuthorizer;
     assert!(
@@ -80,11 +80,8 @@ async fn test_authorizer_allow_and_deny() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_tracking_authorizer_records_action() {
-    let conn = zbus::connection::Builder::session()
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
 
     let tracker = TrackingAuthorizer::new(true);
     assert!(
@@ -119,11 +116,8 @@ async fn test_tracking_authorizer_records_action() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_async_concurrent_authorization_non_blocking() {
-    let conn = zbus::connection::Builder::session()
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
 
     let authorizer = Arc::new(AllowAllAuthorizer);
 

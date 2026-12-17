@@ -158,6 +158,10 @@ impl SettingsManager {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::Object(fps)) => {
                 for (k, v) in fps {
+                    if k.trim().is_empty() {
+                        return None;
+                    }
+                    validate_legacy_custom_fan_entry_id(k, v).ok()?;
                     validate_legacy_fan_profile_pump_safety(k, v, 0).ok()?;
                     settings
                         .custom_fan_profiles
@@ -169,7 +173,7 @@ impl SettingsManager {
                     let obj = v.as_object()?;
                     let raw_id = obj.get("id").and_then(|id| id.as_str())?;
                     let id = raw_id.trim();
-                    if id.is_empty() {
+                    if id.is_empty() || settings.custom_fan_profiles.contains_key(id) {
                         return None;
                     }
                     validate_legacy_fan_profile_pump_safety(id, v, 0).ok()?;
@@ -352,7 +356,13 @@ impl SettingsManager {
 
         let mut fanp_json = serde_json::Map::new();
         for (k, v) in &settings.custom_fan_profiles {
+            if k.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "customFanProfiles key must not be empty".to_string(),
+                ));
+            }
             let val: serde_json::Value = serde_json::from_str(v)?;
+            validate_legacy_custom_fan_entry_id(k, &val)?;
             validate_legacy_fan_profile_pump_safety(k, &val, 0)?;
             fanp_json.insert(k.clone(), val);
         }
@@ -772,7 +782,22 @@ fn validate_legacy_profile_pump_safety(
     profile_id: &str,
     val: &serde_json::Value,
 ) -> Result<(), ConfigError> {
-    let Some(fan) = val.get("fan") else {
+    let parsed_string;
+    let effective = match val {
+        serde_json::Value::String(raw) => {
+            parsed_string = serde_json::from_str::<serde_json::Value>(raw).map_err(|e| {
+                ConfigError::Validation(format!("Invalid profiles.{profile_id} JSON string: {e}"))
+            })?;
+            &parsed_string
+        }
+        other => other,
+    };
+    let Some(obj) = effective.as_object() else {
+        return Err(ConfigError::Validation(format!(
+            "Invalid profiles.{profile_id}: expected JSON object or JSON string encoding a JSON object"
+        )));
+    };
+    let Some(fan) = obj.get("fan") else {
         return Ok(());
     };
     if fan.is_null() {
@@ -784,6 +809,35 @@ fn validate_legacy_profile_pump_safety(
         )));
     }
     validate_legacy_fan_profile_pump_safety(&format!("profiles.{profile_id}.fan"), fan, 0)
+}
+
+fn validate_legacy_custom_fan_entry_id(
+    k: &str,
+    val: &serde_json::Value,
+) -> Result<(), ConfigError> {
+    let parsed_string;
+    let effective = match val {
+        serde_json::Value::String(raw) => {
+            parsed_string = serde_json::from_str::<serde_json::Value>(raw)?;
+            &parsed_string
+        }
+        other => other,
+    };
+    if let Some(id_val) = effective.as_object().and_then(|obj| obj.get("id")) {
+        if !id_val.is_null() {
+            let Some(id_str) = id_val.as_str() else {
+                return Err(ConfigError::Validation(format!(
+                    "customFanProfiles[{k:?}] has non-string id"
+                )));
+            };
+            if !id_str.is_empty() && id_str != k {
+                return Err(ConfigError::Validation(format!(
+                    "customFanProfiles[{k:?}] embedded id {id_str:?} does not match key"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_legacy_fan_profile_pump_safety(
@@ -1025,5 +1079,17 @@ mod tests {
             .parse_settings_json(valid)
             .expect("valid curves must parse");
         assert!(mgr.settings_to_json(&parsed).is_ok());
+
+        // W22-09: duplicate array-form customFanProfiles IDs must be rejected
+        let dup_arr = r#"{
+            "customFanProfiles": [
+                {"id": "dup", "name": "A", "json": {"manualFanSpeed": -1, "tableCPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 90}], "tableGPU": [{"temp": 45, "speed": 35}, {"temp": 85, "speed": 100}]}},
+                {"id": "dup", "name": "B", "json": {"manualFanSpeed": -1, "tableCPU": [{"temp": 40, "speed": 30}, {"temp": 80, "speed": 90}], "tableGPU": [{"temp": 45, "speed": 35}, {"temp": 85, "speed": 100}]}}
+            ]
+        }"#;
+        assert!(
+            mgr.parse_settings_json(dup_arr).is_none(),
+            "W22-09: duplicate customFanProfiles array ids must be rejected"
+        );
     }
 }

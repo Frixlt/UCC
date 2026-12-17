@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+
+#![cfg(unix)]
 mod common;
 
 use common::{connect_on_bus, run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon};
@@ -30,13 +32,14 @@ impl SlowService {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_does_not_wrap_out_of_range_dbus_fan_sample() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let bus_name = unique_service_name("sample");
     let conn = connect_on_bus(&daemon.address, &bus_name).await;
     register_uccd_service(&conn, Arc::new(WideSample), Arc::new(AllowAllAuthorizer))
         .await
         .unwrap();
-    let output = run_cli_on_bus_timeout(&daemon.address, &bus_name, "5s", &["status", "--json"]);
+    let output =
+        run_cli_on_bus_timeout(&daemon.address, &bus_name, "5s", &["status", "--json"]).await;
     assert!(output.status.success(), "{output:?}");
     let data: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
@@ -48,14 +51,15 @@ async fn status_does_not_wrap_out_of_range_dbus_fan_sample() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_handshake_status_rpc_has_a_deadline() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let bus_name = unique_service_name("deadline");
     let conn = connect_on_bus(&daemon.address, &bus_name).await;
     conn.object_server()
         .at(DBUS_PATH, SlowService)
         .await
         .unwrap();
-    let output = run_cli_on_bus_timeout(&daemon.address, &bus_name, "20s", &["status", "--json"]);
+    let output =
+        run_cli_on_bus_timeout(&daemon.address, &bus_name, "20s", &["status", "--json"]).await;
     assert_ne!(
         output.status.code(),
         Some(124),

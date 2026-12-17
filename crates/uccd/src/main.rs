@@ -28,14 +28,19 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(any(unix, windows))]
 use std::sync::Arc;
+#[cfg(any(unix, windows))]
 use std::time::Duration;
-use tracing::{error, info, warn};
+use tracing::info;
+#[cfg(any(unix, windows))]
+use tracing::{error, warn};
 use tracing_subscriber::EnvFilter;
 #[cfg(unix)]
 use ucc_dbus::PolkitAuthorizer;
 #[cfg(unix)]
 use ucc_hardware::traits::Clock;
+#[cfg(any(unix, windows))]
 use uccd::LiveUccdBackend;
 #[cfg(unix)]
 use uccd::{DaemonRuntime, PidLock};
@@ -542,10 +547,7 @@ fn write_stdout_line(line: &str) {
     let _ = write_stdout_lines(&[line]);
 }
 
-fn write_stderr_line(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
-}
+use uccd::write_stderr_line;
 
 fn print_usage(prog: &str) -> i32 {
     let header = format!("Usage: {prog} [OPTIONS]");
@@ -732,6 +734,7 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
         tokio::spawn(async move {
             tokio::select! {
                 _ = sigint.recv() => {
@@ -739,6 +742,9 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ = sigterm.recv() => {
                     info!("Received SIGTERM, initiating bounded shutdown");
+                }
+                _ = sighup.recv() => {
+                    info!("Received SIGHUP, initiating bounded shutdown");
                 }
             }
             let _ = early_stop_tx.send(true);
@@ -767,7 +773,7 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
     let conn_watch = connection.clone();
     let runtime = match DaemonRuntime::start_on_connection_cancellable(
         connection,
-        "com.uniwill.uccd",
+        ucc_dbus::DBUS_SERVICE,
         backend,
         authorizer,
         true,
@@ -805,7 +811,7 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         let mut lost_stream = std::pin::pin!(lost_stream);
-        if let Ok(bus_name) = zbus::names::BusName::try_from("com.uniwill.uccd") {
+        if let Ok(bus_name) = zbus::names::BusName::try_from(ucc_dbus::DBUS_SERVICE) {
             let still_owned = match dbus_proxy.get_name_owner(bus_name).await {
                 Ok(owner) => conn_watch
                     .unique_name()
@@ -813,14 +819,20 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
                 Err(_) => false,
             };
             if !still_owned {
-                warn!("No longer own D-Bus name com.uniwill.uccd after NameLost subscribe; initiating shutdown");
+                warn!(
+                    service = ucc_dbus::DBUS_SERVICE,
+                    "No longer own D-Bus name after NameLost subscribe; initiating shutdown"
+                );
                 return;
             }
         }
         while let Some(sig) = std::future::poll_fn(|cx| lost_stream.as_mut().poll_next(cx)).await {
             if let Ok(args) = sig.args() {
-                if args.name.as_str() == "com.uniwill.uccd" {
-                    warn!("Lost D-Bus name com.uniwill.uccd; initiating shutdown");
+                if args.name.as_str() == ucc_dbus::DBUS_SERVICE {
+                    warn!(
+                        service = ucc_dbus::DBUS_SERVICE,
+                        "Lost D-Bus name; initiating shutdown"
+                    );
                     return;
                 }
             }
@@ -830,17 +842,30 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
     let mut lost_bus = false;
     tokio::select! {
         _ = run_stop_rx.wait_for(|&stopped| stopped) => {
-            let _ = signal_watcher.await;
+            if let Err(err) = signal_watcher.await {
+                if err.is_panic() {
+                    tracing::error!(error = %err, "Signal watcher task panicked");
+                }
+            }
         }
         _ = dbus_lost => {
             lost_bus = true;
             signal_watcher.abort();
+            if let Err(err) = signal_watcher.await {
+                if err.is_panic() {
+                    tracing::error!(error = %err, "Signal watcher task panicked");
+                }
+            }
         }
     }
 
     runtime.shutdown(Duration::from_secs(5)).await;
     if lost_bus {
-        return Err("Lost D-Bus connection or com.uniwill.uccd bus name".into());
+        return Err(format!(
+            "Lost D-Bus connection or {} bus name",
+            ucc_dbus::DBUS_SERVICE
+        )
+        .into());
     }
     info!("uccd daemon stopped");
     Ok(())

@@ -49,11 +49,7 @@ namespace ucc
 
   public:
     explicit DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profileManager, bool waterCoolerSupported,
-                          const QString &laptopModel = {},
-                          const QString &cpuModel = {},
-                          const QString &dGpuModel = {},
-                          const QString &iGpuModel = {},
-                          QWidget *parent = nullptr );
+                           QWidget *parent = nullptr );
     ~DashboardTab() override = default;
 
     /** Update the water-cooler enable checkbox without re-triggering signals. */
@@ -143,7 +139,6 @@ private slots:
     QLabel *m_cpuPowerLabel = nullptr;
     QLabel *m_gpuPowerLabel = nullptr;
     QLabel *m_iGpuTempLabel = nullptr;
-    QLabel *m_iGpuFanSpeedLabel = nullptr;
     QLabel *m_iGpuFrequencyLabel = nullptr;
     QLabel *m_iGpuPowerLabel = nullptr;
     // Extended dGPU metrics (second row, NVIDIA-only)

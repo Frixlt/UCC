@@ -18,7 +18,6 @@
 #include "PowerDevicesTab.hpp"
 #include "LightbarTab.hpp"
 #include "SessionProcessesWidget.hpp"
-#include "DesktopPreferences.hpp"
 #include <QVBoxLayout>
 #include "FluentTheme.hpp"
 #include "NotificationCenter.hpp"
@@ -27,6 +26,7 @@
 #include "FluentSidebar.hpp"
 #include "FluentEntrance.hpp"
 #include "PreviewMode.hpp"
+#include "DesktopPreferences.hpp"
 #include "BatterySettingsWidget.hpp"
 #include <QTabBar>
 #include <QDialog>
@@ -199,7 +199,7 @@ MainWindow::MainWindow( QWidget *parent )
   m_initializing = false;
 
   if ( m_UccdClient && m_UccdClient->isConnected() )
-    m_profileManager->refreshAsync( true );
+    m_profileManager->refreshAsync();
 
   // Start monitoring since dashboard is the first tab
   updateMonitoringActivity();
@@ -380,13 +380,14 @@ void MainWindow::setupUI()
       const quint64 gen = m_powerModeOp.begin();
       powerModeGuard->setEnabled(false);
       m_UccdClient->setManualPowerModeAsync(powerModeGuard->itemData(index).toString().toStdString(), this,
-        [this, gen, powerModeGuard, refreshPowerPolicy](bool ok, const QString &) {
+        [this, gen, powerModeGuard, refreshPowerPolicy](bool ok, const QString &errMsg) {
           if (m_closing || !m_powerModeOp.isCurrent(gen)) return;
           m_powerModeOp.finish(gen);
           if (!powerModeGuard) return;
           powerModeGuard->setEnabled(m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview);
           if (!ok) {
-            statusBar()->showMessage("Could not change power mode");
+            qWarning() << "SetManualPowerMode failed:" << errMsg;
+            statusBar()->showMessage(errMsg.isEmpty() ? QStringLiteral("Could not change power mode") : QStringLiteral("Could not change power mode: %1").arg(errMsg));
             refreshPowerPolicy();
           }
         });
@@ -515,11 +516,8 @@ void MainWindow::setupUI()
   connect( m_tabs, &QTabWidget::currentChanged, this, &MainWindow::onTabChanged );
 
   // System hardware info is fetched asynchronously in fetchStartupCapabilities() (#71).
-  QString laptopModel, boardName, cpuModel, dGpuModel, iGpuModel;
-
   // Now create DashboardTab (daemon-backed water cooler; no controller pointer)
-  m_dashboardTab = new DashboardTab( m_systemMonitor.get(), m_profileManager.get(), m_waterCoolerSupported,
-                                     laptopModel, cpuModel, dGpuModel, iGpuModel, this );
+  m_dashboardTab = new DashboardTab( m_systemMonitor.get(), m_profileManager.get(), m_waterCoolerSupported, this );
   m_tabs->addTab( m_dashboardTab, "Dashboard" );
   setupProfilesPage();
 
@@ -530,7 +528,7 @@ void MainWindow::setupUI()
   m_monitorTab = new MonitorTab( m_UccdClient.get(), this );
   m_tabs->addTab( m_monitorTab, "Monitor" );
 
-  setupLightingPage( boardName, laptopModel );
+  setupLightingPage();
   auto *powerDevices=new PowerDevicesTab(m_UccdClient.get(),this);
   connect(powerDevices, &PowerDevicesTab::message, this, [this](const QString &text){
     if (m_closing) return;
@@ -705,7 +703,7 @@ void MainWindow::setupUI()
   navigation->setCurrentRow(0);
 }
 
-void MainWindow::setupLightingPage( const QString &boardName, const QString &laptopModel )
+void MainWindow::setupLightingPage()
 {
   auto *lightingPage = new QWidget( this );
   auto *lightingLayout = new QVBoxLayout( lightingPage );
@@ -729,7 +727,7 @@ void MainWindow::setupLightingPage( const QString &boardName, const QString &lap
   m_lightingTabs->setMovable( false );
   m_lightingTabs->tabBar()->hide();
 
-  setupKeyboardBacklightPage( m_lightingTabs, boardName, laptopModel );
+  setupKeyboardBacklightPage();
 
   auto *lightbar = new LightbarTab( m_UccdClient.get(), m_lightingTabs );
   connect( lightbar, &LightbarTab::message, this,
@@ -2441,7 +2439,7 @@ void MainWindow::refreshKeyboardLightingState()
             labelsNeedUpdate = true;
           }
           if ( labelsNeedUpdate || m_keyboardVisualizer )
-            updateKeyboardAppearanceLabels( true, m_keyboardVisualizer ? &statesArray : nullptr );
+            updateKeyboardAppearanceLabels( true );
         }
       } );
   }
@@ -2694,9 +2692,9 @@ void MainWindow::onCpuCoresChanged( int value )
 
 // Sub-profile sync helpers: update combo + editor without writing to hardware
 
-void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfileId, bool force )
+void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfileId )
 {
-  if ( !force && ( m_keyboardProfileDirty || m_keyboardMutationOp.busy ) )
+  if ( m_keyboardProfileDirty || m_keyboardMutationOp.busy )
     return;
 
   selectComboByData( m_keyboardProfileCombo, keyboardProfileId );
@@ -4378,10 +4376,14 @@ void MainWindow::onApplyClicked()
 
 void MainWindow::onSaveClicked()
 {
-  if ( readOnlyPreview || m_saveOp.busy || !m_profileManager || !m_profileCombo )
+  if ( readOnlyPreview || m_saveOp.busy || !m_UccdClient || !m_UccdClient->isConnected() )
+    return;
+  if ( !m_profileManager || !m_profileCombo )
     return;
 
   const QString profileId = m_profileCombo->currentData().toString();
+  if ( profileId.isEmpty() )
+    return;
   const bool isCustom = m_profileManager->isCustomProfile( profileId );
 
   // Update stateMap for both checked power-state buttons and unchecked buttons previously mapped to this profile.
@@ -4718,7 +4720,7 @@ void MainWindow::onKeyboardProfileComboRenamed()
   updateKeyboardProfileButtonStates();
 
   m_profileManager->renameKeyboardProfileAsync( keyboardProfileId, newName, this,
-    [this, saveGen, keyboardProfileId, oldName, newName]( bool ok, const QString & ) {
+    [this, saveGen, keyboardProfileId, oldName, newName]( bool ok, const QString &errMsg ) {
       if ( m_closing || !m_keyboardMutationOp.isCurrent( saveGen ) ) return;
       m_keyboardMutationOp.finish( saveGen );
       updateKeyboardProfileButtonStates();
@@ -4729,9 +4731,10 @@ void MainWindow::onKeyboardProfileComboRenamed()
           m_keyboardProfileCombo->setItemText( curIdx, newName );
         statusBar()->showMessage( QString("Keyboard profile renamed from '%1' to '%2'").arg( oldName, newName ) );
       } else {
+        qWarning() << "Rename keyboard profile failed:" << errMsg;
         if ( m_keyboardProfileCombo->currentData().toString() == keyboardProfileId )
           m_keyboardProfileCombo->setEditText( oldName );
-        statusBar()->showMessage( "Failed to rename keyboard profile", 3000 );
+        statusBar()->showMessage( errMsg.isEmpty() ? QStringLiteral( "Failed to rename keyboard profile" ) : QStringLiteral( "Failed to rename keyboard profile: %1" ).arg( errMsg ), 3000 );
       }
     } );
 }
@@ -4800,7 +4803,7 @@ void MainWindow::onRemoveFanProfileClicked()
     const quint64 fanMutGen = m_fanMutationOp.begin();
     updateButtonStates();
     m_profileManager->deleteFanProfileAsync( fanProfileId, this,
-      [this, fanProfileId, currentProfile, fanMutGen]( bool ok, const QString & ) {
+      [this, fanProfileId, currentProfile, fanMutGen]( bool ok, const QString &errMsg ) {
         if ( m_closing || !m_fanMutationOp.isCurrent( fanMutGen ) ) return;
         m_fanMutationOp.finish( fanMutGen );
         updateButtonStates();
@@ -4823,7 +4826,8 @@ void MainWindow::onRemoveFanProfileClicked()
           }
           statusBar()->showMessage( QString("Fan profile '%1' removed").arg(currentProfile) );
         } else {
-          QMessageBox::warning(this, "Remove Failed", "Failed to remove custom fan profile.");
+          qWarning() << "Delete fan profile failed:" << errMsg;
+          QMessageBox::warning(this, "Remove Failed", errMsg.isEmpty() ? QStringLiteral("Failed to remove custom fan profile.") : QStringLiteral("Failed to remove custom fan profile: %1").arg(errMsg));
         }
       } );
   }
@@ -5195,7 +5199,7 @@ void MainWindow::onCopyFanProfileClicked()
     // Save it under the new name with a new ID
     QString newId = QUuid::createUuid().toString( QUuid::WithoutBraces );
     m_profileManager->setFanProfileAsync( newId, profileName, trimmed, this,
-      [this, newId, profileName, fanMutGen]( bool ok, const QString & ) {
+      [this, newId, profileName, fanMutGen]( bool ok, const QString &errMsg ) {
       if ( m_closing || !m_fanMutationOp.isCurrent( fanMutGen ) ) return;
       m_fanMutationOp.finish( fanMutGen );
       updateButtonStates();
@@ -5211,7 +5215,8 @@ void MainWindow::onCopyFanProfileClicked()
           m_profileFanProfileCombo->addItem( profileName, newId );
         statusBar()->showMessage( QString("Copied fan profile to '%1'").arg(profileName) );
       } else {
-        QMessageBox::warning(this, "Error", "Failed to copy profile to new custom profile.");
+        qWarning() << "Copy fan profile failed:" << errMsg;
+        QMessageBox::warning(this, "Error", errMsg.isEmpty() ? QStringLiteral("Failed to copy profile to new custom profile.") : QStringLiteral("Failed to copy profile to new custom profile: %1").arg(errMsg));
       }
     } );
   };
@@ -5260,7 +5265,7 @@ void MainWindow::onApplyFanProfilesClicked()
   statusBar()->showMessage( "Applying fan profiles..." );
 
   m_pendingFanApplyWatcher = m_UccdClient->callBoolAsync( QStringLiteral( "ApplyFanProfiles" ), { json }, this,
-    [this, fanApplyGen]( bool ok, const QString & ) {
+    [this, fanApplyGen]( bool ok, const QString &errMsg ) {
       if ( m_closing || !m_fanApplyOp.isCurrent( fanApplyGen ) )
         return;
       m_pendingFanApplyWatcher.clear();
@@ -5277,8 +5282,9 @@ void MainWindow::onApplyFanProfilesClicked()
       }
       else
       {
+        qWarning() << "ApplyFanProfiles failed:" << errMsg;
         statusBar()->showMessage( "Failed to apply fan profiles", 4000 );
-        QMessageBox::warning( this, "Apply Failed", "Failed to apply fan profiles. Check service logs or connection." );
+        QMessageBox::warning( this, "Apply Failed", errMsg.isEmpty() ? QStringLiteral( "Failed to apply fan profiles. Check service logs or connection." ) : QStringLiteral( "Failed to apply fan profiles: %1" ).arg( errMsg ) );
       }
     } );
 }

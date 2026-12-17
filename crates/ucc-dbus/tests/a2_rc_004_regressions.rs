@@ -550,22 +550,36 @@ mod unix_dbus_regressions {
     }
 
     impl PrivateDbusDaemon {
-        fn spawn() -> Self {
-            let mut child = Command::new("dbus-daemon")
+        async fn spawn() -> Self {
+            let child = Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("dbus-daemon must be installed to run private D-Bus regression tests");
-            let stdout = child.stdout.take().expect("piped stdout");
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            reader
-                .read_line(&mut line)
-                .expect("failed reading dbus-daemon address");
+            let mut daemon = Self {
+                child,
+                address: String::new(),
+            };
+            let stdout = daemon.child.stdout.take().expect("piped stdout");
+            let line = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || {
+                    let mut reader = BufReader::new(stdout);
+                    let mut line = String::new();
+                    reader
+                        .read_line(&mut line)
+                        .expect("failed reading dbus-daemon address");
+                    line
+                }),
+            )
+            .await
+            .expect("timed out reading dbus-daemon address")
+            .expect("dbus-daemon address reader panicked");
             let address = line.trim().to_string();
             assert!(!address.is_empty(), "empty dbus-daemon address");
-            Self { child, address }
+            daemon.address = address;
+            daemon
         }
     }
 
@@ -597,7 +611,7 @@ mod unix_dbus_regressions {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn f38_dbus_execute_action_json_returns_auth_denied_before_parse_or_deadline() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let service = format!("org.test.uccd.f38_{}", std::process::id());
         let server = Builder::address(daemon.address.as_str())
             .unwrap()
@@ -676,7 +690,7 @@ mod unix_dbus_regressions {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn f18_dbus_set_water_cooler_led_color_enforces_mode_0_to_3() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let service = format!("org.test.uccd.f18_{}", std::process::id());
         let backend = Arc::new(RecordingLedBackend {
             calls: AtomicUsize::new(0),

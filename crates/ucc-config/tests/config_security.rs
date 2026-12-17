@@ -213,16 +213,15 @@ fn t_sec_02_resolve_read_path_checks_euid_before_user_config() {
         fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
         fs::write(&user_settings, "{}\n").unwrap();
 
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "t_sec_02_resolve_read_path_checks_euid_before_user_config",
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1")
-            .env("XDG_CONFIG_HOME", dir)
-            .output()
-            .unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "t_sec_02_resolve_read_path_checks_euid_before_user_config",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .env("XDG_CONFIG_HOME", dir);
+        let out = run_output_with_timeout(&mut cmd, std::time::Duration::from_secs(15)).unwrap();
 
         assert!(
             out.status.success(),
@@ -605,4 +604,108 @@ fn r2_2_legacy_settings_manager_write_settings_rejects_in_dir_symlink() {
         "{}\n",
         "symlink target file must remain unmodified"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_and_create_dir_all_no_reparse_enforce_ancestor_security() {
+    use std::os::unix::fs::symlink;
+    use ucc_config::{create_dir_all_no_reparse, verify_ancestors_no_reparse, ConfigError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_base = fs::canonicalize(dir.path()).unwrap();
+
+    // 1. Valid existing directory and missing leaf under valid ancestor pass verification.
+    let valid_existing = real_base.join("valid_dir");
+    fs::create_dir(&valid_existing).unwrap();
+    assert!(verify_ancestors_no_reparse(&valid_existing).is_ok());
+    assert!(verify_ancestors_no_reparse(&valid_existing.join("missing_leaf/sub")).is_ok());
+
+    // 2. ParentDir (`..`) component is rejected.
+    let parent_dir_path = valid_existing.join("..").join("escaped");
+    assert!(matches!(
+        verify_ancestors_no_reparse(&parent_dir_path),
+        Err(ConfigError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        create_dir_all_no_reparse(&parent_dir_path, 0o700),
+        Err(ConfigError::PermissionDenied(_))
+    ));
+
+    // 3. Symlinked ancestor is rejected by both verify and create_dir_all_no_reparse.
+    let symlink_ancestor = real_base.join("sym_dir");
+    symlink(&valid_existing, &symlink_ancestor).unwrap();
+    let under_symlink = symlink_ancestor.join("child/nested");
+    assert!(matches!(
+        verify_ancestors_no_reparse(&under_symlink),
+        Err(ConfigError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        create_dir_all_no_reparse(&under_symlink, 0o700),
+        Err(ConfigError::PermissionDenied(_))
+    ));
+
+    // 4. Regular-file ancestor is rejected.
+    let regular_file = real_base.join("regular_file");
+    fs::write(&regular_file, "not a dir").unwrap();
+    assert!(matches!(
+        verify_ancestors_no_reparse(&regular_file.join("child")),
+        Err(ConfigError::PermissionDenied(_))
+    ));
+
+    // 5. create_dir_all_no_reparse creates nested directories cleanly under real ancestor.
+    let nested_new = valid_existing.join("a/b/c");
+    create_dir_all_no_reparse(&nested_new, 0o700).unwrap();
+    assert!(nested_new.is_dir());
+}
+
+#[cfg(unix)]
+fn run_output_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "subprocess timed out",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }

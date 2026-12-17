@@ -43,6 +43,7 @@ fn r11_notification_parser_does_not_filter_prefix_colliding_bus_name() {
 #[test]
 fn r12_lid_handler_and_detector_handle_dsi_consistently_without_fake_edp1() {
     let mut handler = LidDisplayHandler::new(RefreshBackend::Hyprland);
+    handler.device_settings_changed(r#"{"lid":{"ac":"screen_off"}}"#);
     let monitors = vec!["DSI-1".to_string(), "HDMI-A-1".to_string()];
 
     // Initial seed produces no commands.
@@ -126,18 +127,27 @@ async fn r10_initial_dbus_monitor_spawn_failure_schedules_restart() {
     std::fs::create_dir_all(&drm_dir).unwrap();
     std::fs::create_dir_all(&bin_dir).unwrap();
 
-    let mut dbus = StdCommand::new("dbus-daemon")
-        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn private dbus-daemon");
-    let mut bus_addr = String::new();
-    BufReader::new(dbus.stdout.take().unwrap())
-        .read_line(&mut bus_addr)
-        .unwrap();
+    let mut dbus_guard = ChildGuard(
+        StdCommand::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn private dbus-daemon"),
+    );
+    let stdout = dbus_guard.0.stdout.take().unwrap();
+    let bus_addr = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let mut bus_addr = String::new();
+            BufReader::new(stdout).read_line(&mut bus_addr).unwrap();
+            bus_addr
+        }),
+    )
+    .await
+    .expect("timed out reading dbus-daemon address")
+    .expect("dbus-daemon address reader panicked");
     let bus_addr = bus_addr.trim().to_string();
-    let _dbus_guard = ChildGuard(dbus);
     let _monitor_guard = PidGuard(monitor_pid_file.clone());
 
     // Start agent with PATH pointing only to an empty directory so initial spawn_monitor() fails.
@@ -378,6 +388,7 @@ fn lid_handler_connector_matching_and_dpms_command_ordering() {
 
     // Hyprland backend: only internal connectors matched, preserving input slice ordering.
     let mut hypr = LidDisplayHandler::new(RefreshBackend::Hyprland);
+    hypr.device_settings_changed(r#"{"lid":{"ac":"screen_off"}}"#);
     assert!(!hypr.is_lid_closed());
     assert!(hypr.on_lid_state_changed(false, &monitors).is_empty());
 
@@ -456,6 +467,7 @@ fn lid_handler_connector_matching_and_dpms_command_ordering() {
 
     // KDE backend: kscreen-doctor disable/enable in matching connector order.
     let mut kde = LidDisplayHandler::new(RefreshBackend::Kde);
+    kde.device_settings_changed(r#"{"lid":{"ac":"screen_off"}}"#);
     assert!(kde.on_lid_state_changed(false, &monitors).is_empty());
     assert_eq!(
         kde.on_lid_state_changed(true, &monitors),

@@ -43,22 +43,36 @@ struct PrivateDbusDaemon {
 }
 
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
-        let mut child = Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("dbus-daemon must be installed to run GUI activation D-Bus tests");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("failed reading dbus-daemon address");
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().expect("piped stdout");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("failed reading dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 }
 
@@ -189,7 +203,7 @@ fn t_desk01_disconnected_daemon_disables_controls_and_shows_service_unavailable(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_m97_activate_gui_dbus_prefers_activate_with_token_and_uses_preview_bus_name() {
     let _env_lock = ENV_LOCK.lock().await;
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let preview_calls = Arc::new(Mutex::new(Vec::new()));
     let legacy_calls = Arc::new(Mutex::new(Vec::new()));
 
@@ -247,7 +261,7 @@ async fn t_m97_activate_gui_dbus_prefers_activate_with_token_and_uses_preview_bu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_m1_5_activate_with_token_reaches_main_gui_service() {
     let _env_lock = ENV_LOCK.lock().await;
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let gui_calls = Arc::new(Mutex::new(Vec::new()));
 
     let _gui_conn = Builder::address(daemon.address.as_str())
@@ -284,7 +298,7 @@ async fn t_m1_5_activate_with_token_reaches_main_gui_service() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_m9_8_tray_spawns_and_updates_without_status_notifier_watcher() {
     let _env_lock = ENV_LOCK.lock().await;
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let _bus_guard = EnvVarGuard::set("DBUS_SESSION_BUS_ADDRESS", &daemon.address);
 
     let (tx, _rx) = mpsc::channel(4);

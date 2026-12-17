@@ -8,6 +8,9 @@
 //! - Verifies JSON-RPC / Named Pipe access classification for `ExecuteActionJSON`
 //!   (`Read`/`Control`/`ManageHardware` fail-closed) and EOF disconnect propagation.
 
+#[cfg(unix)]
+mod common;
+
 use serde_json::json;
 #[cfg(unix)]
 use std::collections::BTreeSet;
@@ -47,8 +50,9 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
     use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdLegacyProxy, UccdProxy};
     use zbus::{connection::Builder, fdo::IntrospectableProxy};
 
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let name = format!("com.uniwill.uccd.m16_superset_{}", std::process::id());
-    let conn = Builder::session()
+    let conn = Builder::address(daemon.address.as_str())
         .unwrap()
         .name(name.as_str())
         .unwrap()
@@ -63,7 +67,7 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
     .await
     .unwrap();
 
-    let client = Builder::session().unwrap().build().await.unwrap();
+    let client = daemon.connect().await;
 
     for path in ["/com/uniwill/uccd", "/de/uniwill/uccd"] {
         let intro = IntrospectableProxy::builder(&client)
@@ -216,7 +220,7 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
 
     // Negative control: DenyAllAuthorizer rejects all 4 M16 methods on BOTH primary & legacy paths.
     let deny_name = format!("com.uniwill.uccd.m16_deny_{}", std::process::id());
-    let deny_conn = Builder::session()
+    let deny_conn = Builder::address(daemon.address.as_str())
         .unwrap()
         .name(deny_name.as_str())
         .unwrap()

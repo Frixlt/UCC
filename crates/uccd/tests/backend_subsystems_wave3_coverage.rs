@@ -258,6 +258,10 @@ impl FaultLightingTransport {
         self.fail_lightbar_write_on_call.lock().unwrap().clear();
     }
 
+    fn lightbar_write_count(&self) -> usize {
+        self.lightbar_write_count.load(Ordering::SeqCst)
+    }
+
     fn check_lightbar_fault(&self) -> Result<(), LightingError> {
         let n = self.lightbar_write_count.fetch_add(1, Ordering::SeqCst) + 1;
         if self.fail_lightbar_writes.load(Ordering::SeqCst)
@@ -318,6 +322,17 @@ impl LightingTransport for FaultLightingTransport {
         self.check_lightbar_fault()?;
         self.inner.write_lightbar_zones(zones)
     }
+    fn has_lid_logo(&self) -> Result<bool, LightingError> {
+        Ok(true)
+    }
+    fn write_lid_logo(
+        &self,
+        _enabled: bool,
+        _rgb: RgbColor,
+        _brightness: u8,
+    ) -> Result<(), LightingError> {
+        self.check_lightbar_fault()
+    }
 }
 
 /// Fault-injecting `Sysfs` wrapper around `MockSysfs`.
@@ -328,6 +343,7 @@ struct Wave3Sysfs {
     ebusy_write_suffixes: Mutex<Vec<String>>,
     fail_write_suffixes: Mutex<Vec<String>>,
     fail_write_once_suffixes: Mutex<Vec<String>>,
+    fail_write_after_n: Mutex<Vec<(String, usize, usize)>>,
     on_read_hook: Mutex<Option<(String, SysfsHook)>>,
 }
 
@@ -338,8 +354,16 @@ impl Wave3Sysfs {
             ebusy_write_suffixes: Mutex::new(Vec::new()),
             fail_write_suffixes: Mutex::new(Vec::new()),
             fail_write_once_suffixes: Mutex::new(Vec::new()),
+            fail_write_after_n: Mutex::new(Vec::new()),
             on_read_hook: Mutex::new(None),
         }
+    }
+
+    fn set_fail_write_after_n(&self, suffix: &str, allow_first: usize) {
+        self.fail_write_after_n
+            .lock()
+            .unwrap()
+            .push((suffix.to_string(), allow_first, 0));
     }
 
     fn set_ebusy_suffix(&self, suffix: &str) {
@@ -367,6 +391,7 @@ impl Wave3Sysfs {
         self.ebusy_write_suffixes.lock().unwrap().clear();
         self.fail_write_suffixes.lock().unwrap().clear();
         self.fail_write_once_suffixes.lock().unwrap().clear();
+        self.fail_write_after_n.lock().unwrap().clear();
         *self.on_read_hook.lock().unwrap() = None;
     }
 
@@ -395,6 +420,17 @@ impl Sysfs for Wave3Sysfs {
 
     fn write(&self, path: &Path, value: &str) -> io::Result<()> {
         let p_str = path.to_string_lossy();
+        {
+            let mut rules = self.fail_write_after_n.lock().unwrap();
+            for (suffix, allow_first, count) in rules.iter_mut() {
+                if p_str.ends_with(suffix.as_str()) {
+                    *count += 1;
+                    if *count > *allow_first {
+                        return Err(io::Error::other("injected write failure after N"));
+                    }
+                }
+            }
+        }
         if self
             .ebusy_write_suffixes
             .lock()
@@ -402,10 +438,7 @@ impl Sysfs for Wave3Sysfs {
             .iter()
             .any(|s| p_str.ends_with(s))
         {
-            #[cfg(unix)]
             return Err(io::Error::from_raw_os_error(nix::libc::EBUSY));
-            #[cfg(not(unix))]
-            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "EBUSY"));
         }
         {
             let mut once = self.fail_write_once_suffixes.lock().unwrap();
@@ -438,8 +471,6 @@ impl Sysfs for Wave3Sysfs {
 }
 
 /// Configurable `PlatformBackend` wrapper for MUX, cTGP, UWCC hooks, and barriers.
-type CtgpLimitsHook = Box<dyn Fn() + Send + Sync>;
-
 struct Wave3Platform {
     inner: Arc<MockPlatformBackend>,
     kind_override: Option<PlatformBackendKind>,
@@ -448,7 +479,6 @@ struct Wave3Platform {
     mux_boot_writes: Mutex<Vec<MuxBootMode>>,
     ctgp_limits: Mutex<Option<(i32, i32)>>,
     ctgp_watts: Mutex<Option<i32>>,
-    ctgp_limits_hook: Mutex<Option<CtgpLimitsHook>>,
     perf_profile_barrier: Mutex<Option<Arc<Barrier>>>,
 }
 
@@ -462,7 +492,6 @@ impl Wave3Platform {
             mux_boot_writes: Mutex::new(Vec::new()),
             ctgp_limits: Mutex::new(None),
             ctgp_watts: Mutex::new(None),
-            ctgp_limits_hook: Mutex::new(None),
             perf_profile_barrier: Mutex::new(None),
         }
     }
@@ -491,11 +520,6 @@ impl Wave3Platform {
 
     fn set_ctgp_watts(&self, watts: Option<i32>) {
         *self.ctgp_watts.lock().unwrap() = watts;
-    }
-
-    #[allow(dead_code)]
-    fn set_ctgp_limits_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
-        *self.ctgp_limits_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
     fn set_perf_profile_barrier(&self, barrier: Option<Arc<Barrier>>) {
@@ -590,9 +614,6 @@ impl PlatformBackend for Wave3Platform {
         Ok(())
     }
     fn read_ctgp_limits(&self) -> Option<(i32, i32)> {
-        if let Some(hook) = self.ctgp_limits_hook.lock().unwrap().take() {
-            hook();
-        }
         *self.ctgp_limits.lock().unwrap()
     }
     fn read_ctgp_watts(&self) -> Result<i32, PlatformError> {
@@ -692,7 +713,7 @@ fn lighting_power_keyboard_apply_failure_rolls_back_and_notifies_lightbar() {
     backend.mark_suspending_immediate();
     let mut prof = default_office_profile();
     prof.keyboard.keyboard_profile_data = initial.to_string();
-    let _ = backend.apply_profile(&serde_json::to_string(&prof).unwrap());
+    assert!(!backend.apply_profile(&serde_json::to_string(&prof).unwrap()));
 }
 
 #[test]
@@ -708,23 +729,58 @@ fn lighting_power_lid_initial_sync_and_transitions_handle_errors_and_gates() {
     let backend = build_backend_with(tmp.path(), platform, sysfs, fault_lighting.clone());
     backend.activate_hardware();
 
-    // Configure lightbar + lid logo so `set_lid_closed` exercises hardware writes.
+    // Configure lightbar + lid logo so `set_lid_closed` exercises real hardware writes (`W7-06`).
     let mut lb_cfg: Value = serde_json::from_str(&backend.get_lightbar_settings_json()).unwrap();
-    lb_cfg["enabled"] = json!(true);
-    if let Some(logo) = lb_cfg.get_mut("lid_logo").and_then(Value::as_object_mut) {
-        logo.insert("enabled".into(), json!(true));
-        logo.insert("brightness".into(), json!(200));
-    }
+    lb_cfg["managed"] = json!(true);
+    lb_cfg["lid_logo"] = json!({
+        "enabled": true,
+        "brightness": 200,
+        "color": [255, 255, 255]
+    });
     assert!(backend.set_lightbar_settings_json(&lb_cfg.to_string()));
 
     // Inject lightbar write failures for initial lid sync, lid close, and lid open.
+    fault_lighting.reset_lightbar_counter();
     fault_lighting.set_fail_lightbar(true);
     backend.seed_initial_lid_state(true);
     assert!(backend.is_lid_closed());
+    assert!(
+        fault_lighting.lightbar_write_count() >= 1,
+        "seed_initial_lid_state(true) must attempt a real lid-logo/lightbar hardware write"
+    );
+    let lb_status_seed: Value = serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        lb_status_seed["ok"].as_bool(),
+        Some(false),
+        "injected lid-logo transport fault on seed_initial_lid_state must record ok == false"
+    );
+    // Transition lid open -> closed with fault active to exercise on_lid_state_changed(true) fault.
     assert!(backend.on_lid_state_changed(false));
     assert!(!backend.is_lid_closed());
+    let calls_before_close = fault_lighting.lightbar_write_count();
     assert!(backend.on_lid_state_changed(true));
     assert!(backend.is_lid_closed());
+    assert!(
+        fault_lighting.lightbar_write_count() > calls_before_close,
+        "on_lid_state_changed(true) must attempt a real hardware write"
+    );
+    // Let lid close succeed so LightbarController records lid_closed == true, then fault lid open.
+    fault_lighting.set_fail_lightbar(false);
+    backend.seed_initial_lid_state(true);
+    fault_lighting.set_fail_lightbar(true);
+    let calls_before_open = fault_lighting.lightbar_write_count();
+    assert!(backend.on_lid_state_changed(false));
+    assert!(!backend.is_lid_closed());
+    assert!(
+        fault_lighting.lightbar_write_count() > calls_before_open,
+        "on_lid_state_changed(false) must attempt a real hardware write"
+    );
+    let lb_status_open: Value = serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        lb_status_open["ok"].as_bool(),
+        Some(false),
+        "injected lid-logo transport fault on lid open must record ok == false"
+    );
     fault_lighting.set_fail_lightbar(false);
 
     // Block mutation via journal durability unknown and verify lid open/close/seed gates.
@@ -750,19 +806,54 @@ fn lighting_power_lightbar_settings_shutdown_empty_merge_and_persistence_rollbac
     // Empty JSON object has neither front nor lid_logo fields -> rejected.
     assert!(!backend.set_lightbar_settings_json("{}"));
 
-    // Persistence failure with rollback hardware write failing.
+    // Persistence failure with rollback hardware write failing (`W5-02`/`W6-05`).
+    let prev_cfg = backend.get_lightbar_settings_json();
     poison_settings_path(tmp.path());
     fault_lighting.reset_lightbar_counter();
     // Initial configure succeeds on writes 1..=2, rollback fails on subsequent writes.
     fault_lighting.fail_lightbar_on_call(3);
     fault_lighting.fail_lightbar_on_call(4);
     let valid_cfg = json!({
-        "enabled": true,
-        "mode": "static",
-        "brightness": 150,
-        "color": [10, 20, 30]
+        "managed": true,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "mode": "Rainbow",
+                "brightness_val": 150,
+                "color_mode": [10, 20, 30]
+            }
+        }
     });
     assert!(!backend.set_lightbar_settings_json(&valid_cfg.to_string()));
+    assert_eq!(
+        backend.get_lightbar_settings_json(),
+        prev_cfg,
+        "persistence failure must restore previous lightbar settings"
+    );
+    assert!(
+        !backend.is_lightbar_animating(),
+        "failed lightbar rollback must clear lightbar_animating"
+    );
+    assert!(
+        fault_lighting.lightbar_write_count() >= 3,
+        "initial configure + failed rollback must invoke at least 3 lightbar writes (got {})",
+        fault_lighting.lightbar_write_count()
+    );
+    let rb_status: Value = serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        rb_status["ok"].as_bool(),
+        Some(false),
+        "failed lightbar rollback must preserve ok == false"
+    );
+    assert!(
+        backend
+            .facade()
+            .state_store()
+            .load()
+            .applied
+            .mode_reapply_pending,
+        "failed lightbar rollback must mark state_store.applied.mode_reapply_pending == true"
+    );
     restore_settings_path(tmp.path());
     fault_lighting.reset_lightbar_counter();
 
@@ -778,8 +869,14 @@ fn lighting_power_lightbar_settings_shutdown_empty_merge_and_persistence_rollbac
     let lighting2 = build_lighting();
     let backend2 = build_backend_with(tmp2.path(), platform2, sysfs, lighting2);
     backend2.activate_hardware();
+    let prev_cfg2 = backend2.get_lightbar_settings_json();
     poison_settings_path(tmp2.path());
     assert!(!backend2.set_lightbar_settings_json(&valid_cfg.to_string()));
+    assert_eq!(
+        backend2.get_lightbar_settings_json(),
+        prev_cfg2,
+        "passive persistence failure must restore previous lightbar settings"
+    );
     restore_settings_path(tmp2.path());
 }
 
@@ -1205,46 +1302,79 @@ fn cpu_validate_and_reapply_once_covers_gates_online_list_fallback_and_rollback(
     );
 
     // 4. Reapply fails AND rollback fails -> triggers `sync_active_profile_from_hw_readback()`.
-    mock_sysfs.set_file(
-        tmp.path()
-            .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-        "powersave",
-    );
-    mock_sysfs.set_file(
-        tmp.path()
-            .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq"),
-        "3000000",
-    );
+    let gov_path = tmp
+        .path()
+        .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+    let max_freq_path = tmp
+        .path()
+        .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq");
+    mock_sysfs.set_file(&gov_path, "powersave");
+    mock_sysfs.set_file(&max_freq_path, "3000000");
     fault_sysfs.set_fail_write_suffix("scaling_max_freq");
-    // Also fail rollback of `scaling_governor` so `rollback_cpu_writes` returns false.
-    let gov_writes = Arc::new(AtomicUsize::new(0));
-    let _ = gov_writes;
-    fault_sysfs.set_fail_write_suffix("scaling_governor");
+    // Allow forward write to `scaling_governor`, then fail its rollback write so
+    // `rollback_cpu_writes` returns false and triggers `sync_active_profile_from_hw_readback()`.
+    fault_sysfs.set_fail_write_after_n("scaling_governor", 1);
     backend.validate_and_reapply_cpu_once();
+    assert_eq!(
+        mock_sysfs.read(&gov_path).unwrap().trim(),
+        "performance",
+        "forward governor write should have succeeded while rollback write failed"
+    );
+    assert_eq!(
+        mock_sysfs.read(&max_freq_path).unwrap().trim(),
+        "3000000",
+        "injected scaling_max_freq failure should leave max_freq unchanged"
+    );
     fault_sysfs.clear_faults();
 
     // 5. Reapply fails while `cooler_suspending` flips true mid-apply -> hits lines 801-808.
+    // Re-apply profile first to reset `cpu_reapply_attempts` (exhausted by subcases 2-4)
+    // and ensure EPP is configured so the read hook fires deterministically mid-apply.
+    perf.cpu.energy_performance_preference = "performance".into();
+    assert!(backend.apply_profile(&serde_json::to_string(&perf).unwrap()));
+    mock_sysfs.set_file(&gov_path, "powersave");
     mock_sysfs.set_file(
         tmp.path()
-            .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
-        "powersave",
+            .join("sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"),
+        "balance_performance",
     );
+    let hook_fired = Arc::new(AtomicBool::new(false));
+    let hook_fired_c = hook_fired.clone();
     let backend_hook = backend.clone();
     fault_sysfs.set_on_read_hook("energy_performance_preference", move |_| {
+        hook_fired_c.store(true, Ordering::SeqCst);
         backend_hook.mark_suspending_immediate();
     });
     backend.validate_and_reapply_cpu_once();
+    assert!(
+        hook_fired.load(Ordering::SeqCst),
+        "EPP read hook must fire mid-reapply to trigger suspend abort"
+    );
+    assert!(
+        !backend.set_webcam(false),
+        "suspend fence triggered mid-apply must remain active"
+    );
 
     // 6. Gate checks when journal blocked or mutation disallowed.
     let tmp2 = tempfile::tempdir().unwrap();
     let sysfs2 = Arc::new(MockSysfs::new());
     seed_basic_sysfs(tmp2.path(), &sysfs2);
+    let gov_path2 = tmp2
+        .path()
+        .join("sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
     let platform2 = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
     seed_platform_defaults(&platform2);
-    let backend2 = build_backend_with(tmp2.path(), platform2, sysfs2, build_lighting());
+    let backend2 = build_backend_with(tmp2.path(), platform2, sysfs2.clone(), build_lighting());
     backend2.activate_hardware();
+    assert!(backend2.apply_profile(&serde_json::to_string(&perf).unwrap()));
+    sysfs2.set_file(&gov_path2, "powersave");
     backend2.facade().mark_journal_durability_unknown();
     backend2.validate_and_reapply_cpu_once();
+    assert_eq!(
+        sysfs2.read(&gov_path2).unwrap().trim(),
+        "powersave",
+        "drifted scaling_governor must not be rewritten while journal durability is unknown"
+    );
 }
 
 // ===========================================================================
@@ -1708,7 +1838,6 @@ fn display_mux_uniwill_oem_efi_var_written_unchanged_and_error_fallback() {
     assert!(platform.take_mux_boot_writes().is_empty());
 
     // 3. Read-only EFI var causes write Err -> logs warning and falls back to platform backend.
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&efivar_path, std::fs::Permissions::from_mode(0o444)).unwrap();

@@ -13,13 +13,10 @@
 
 mod common;
 
-#[cfg(unix)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::Command;
-#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -36,7 +33,6 @@ use ucc_hardware::{
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
 use uccd::backend::{LiveUccdBackend, UccdDependencies};
-#[cfg(unix)]
 use uccd::PidLock;
 use uccd::{
     prepare_sleep, prepare_sleep_with_ec_handoff, resume_sleep, DaemonRuntime, LidPolicyConfig,
@@ -276,6 +272,8 @@ fn build_harness(
     platform.inner.set_fan_temp(1, 49);
     platform.inner.set_fan_speed(0, 40);
     platform.inner.set_fan_speed(1, 35);
+    platform.inner.set_fan_rpm(0, 2400);
+    platform.inner.set_fan_rpm(1, 2100);
     platform.inner.set_tdp_limits(0, (15, 90));
     platform.inner.set_tdp_limits(1, (20, 120));
     platform.inner.set_tdp_limits(2, (25, 140));
@@ -345,14 +343,16 @@ async fn wait_for_bus_name_owned(conn: &zbus::Connection, name: &str, timeout: D
     false
 }
 
-#[cfg(unix)]
-fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -> Option<i32> {
+async fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Option<i32> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             return Some(status.code().unwrap_or(-1));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -363,17 +363,15 @@ fn wait_child_with_timeout(child: &mut std::process::Child, timeout: Duration) -
 // SECTION 1: `ucc-sleep` CLI, user-namespace root check & session D-Bus capture
 // ===========================================================================
 
-#[cfg(unix)]
 #[test]
 fn ucc_sleep_cli_preview_and_non_root_arg_validation() {
     let bin = env!("CARGO_BIN_EXE_ucc-sleep");
 
     for preview_val in ["1", "true"] {
         for args in [&["prepare"][..], &["resume"][..], &[][..]] {
-            let out = Command::new(bin)
-                .env("UCC_READ_ONLY_PREVIEW", preview_val)
-                .args(args)
-                .output()
+            let mut cmd = Command::new(bin);
+            cmd.env("UCC_READ_ONLY_PREVIEW", preview_val).args(args);
+            let out = common::run_output_with_timeout(cmd, Duration::from_secs(15))
                 .expect("spawn ucc-sleep in preview mode");
             assert!(!out.status.success());
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -394,12 +392,12 @@ fn ucc_sleep_cli_preview_and_non_root_arg_validation() {
         &["prepare", "extra"][..],
         &["resume", "extra"][..],
     ] {
-        let out = Command::new(bin)
-            .env_remove("UCC_READ_ONLY_PREVIEW")
+        let mut cmd = Command::new(bin);
+        cmd.env_remove("UCC_READ_ONLY_PREVIEW")
             .env("UCCD_DBUS_SESSION", "1")
             .env("UCCD_DBUS_SERVICE", "com.uniwill.uccd.Wave3Unused")
-            .args(args)
-            .output()
+            .args(args);
+        let out = common::run_output_with_timeout(cmd, Duration::from_secs(15))
             .expect("spawn ucc-sleep non-root");
         assert!(!out.status.success(), "expected failure for args {args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -413,18 +411,16 @@ fn ucc_sleep_cli_preview_and_non_root_arg_validation() {
 #[cfg(target_os = "linux")]
 #[test]
 fn ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot() {
-    let unshare_ok = Command::new("unshare")
-        .args([
-            "-r",
-            "-m",
-            "sh",
-            "-c",
-            "mount -t tmpfs tmpfs /run && ([ ! -d /sys/devices ] || mount -t tmpfs tmpfs /sys/devices)",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let mut unshare_probe = Command::new("unshare");
+    unshare_probe.args([
+        "-r",
+        "-m",
+        "sh",
+        "-c",
+        "mount -t tmpfs tmpfs /run && ([ ! -d /sys/devices ] || mount -t tmpfs tmpfs /sys/devices)",
+    ]);
+    let unshare_ok = common::run_output_with_timeout(unshare_probe, Duration::from_secs(10))
+        .is_ok_and(|o| o.status.success());
     if !unshare_ok {
         assert!(
             !common::require_userns_tests(),
@@ -445,13 +441,13 @@ fn ucc_sleep_root_namespace_cli_args_and_resume_no_snapshot() {
         &["bogus"][..],
         &["prepare", "extra"][..],
     ] {
-        let out = Command::new("unshare")
-            .arg("-r")
+        let mut cmd = Command::new("unshare");
+        cmd.arg("-r")
             .arg(bin)
             .args(args)
             .env("UCC_PLATFORM_BACKEND", "unsupported")
-            .env_remove("UCC_READ_ONLY_PREVIEW")
-            .output()
+            .env_remove("UCC_READ_ONLY_PREVIEW");
+        let out = common::run_output_with_timeout(cmd, Duration::from_secs(15))
             .expect("spawn ucc-sleep under unshare -r");
         assert!(!out.status.success(), "expected failure for {args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -472,12 +468,12 @@ if [ -d /sys/devices ]; then
 fi
 exec "$UCC_SLEEP_BIN" resume
 "#;
-    let out = Command::new("unshare")
-        .args(["-r", "-m", "sh", "-c", resume_script])
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-r", "-m", "sh", "-c", resume_script])
         .env("UCC_SLEEP_BIN", bin)
         .env("UCC_PLATFORM_BACKEND", "unsupported")
-        .env_remove("UCC_READ_ONLY_PREVIEW")
-        .output()
+        .env_remove("UCC_READ_ONLY_PREVIEW");
+    let out = common::run_output_with_timeout(cmd, Duration::from_secs(15))
         .expect("spawn ucc-sleep resume under unshare -r -m");
     assert!(
         out.status.success(),
@@ -486,29 +482,41 @@ exec "$UCC_SLEEP_BIN" resume
     );
 }
 
-#[cfg(unix)]
 struct PrivateDbusDaemon {
     child: std::process::Child,
     address: String,
 }
 
-#[cfg(unix)]
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
-        let mut child = std::process::Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("dbus-daemon must be installed to run private D-Bus daemon tests");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut reader = std::io::BufReader::new(stdout);
-        let mut line = String::new();
-        std::io::BufRead::read_line(&mut reader, &mut line)
-            .expect("failed reading dbus-daemon address");
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().expect("piped stdout");
+        let line = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = std::io::BufReader::new(stdout);
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut reader, &mut line)
+                    .expect("failed reading dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 
     async fn connect(&self) -> zbus::Connection {
@@ -520,7 +528,6 @@ impl PrivateDbusDaemon {
     }
 }
 
-#[cfg(unix)]
 impl Drop for PrivateDbusDaemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -594,10 +601,9 @@ impl SleepOperations for SessionDbusSleepOps {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let tmp = tempfile::tempdir().unwrap();
     let h = build_harness(tmp.path(), None, LidPolicyConfig::default());
     let bus_name = "com.uniwill.uccd.Wave3SleepCapture";
@@ -615,16 +621,12 @@ async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
 
     let state_dir = tmp.path().join("sleep-state");
     fs::create_dir_all(&state_dir).unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let state_path = state_dir.join("sleep-state.json");
-    #[cfg(unix)]
     let uid = nix::unistd::geteuid().as_raw();
-    #[cfg(not(unix))]
-    let uid = 0u32;
 
     // Run blocking D-Bus capture + SleepStateStore transitions on a blocking thread so the
     // tokio server serving `bus_name` stays responsive.
@@ -636,7 +638,6 @@ async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
 
         // 1. Corrupted JSON snapshot is tolerated and overwritten during prepare_sleep.
         fs::write(&state_path_clone, "{corrupted-json").unwrap();
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&state_path_clone, fs::Permissions::from_mode(0o600)).unwrap();
@@ -696,16 +697,15 @@ async fn ucc_sleep_mock_dbus_capture_and_state_store_roundtrip() {
 // SECTION 2: `uccd` CLI flags, PID lock, `--stop`, signals & bus-loss
 // ===========================================================================
 
-#[cfg(unix)]
 #[test]
 fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     let bin = env!("CARGO_BIN_EXE_uccd");
 
     for flag in ["-h", "--help"] {
-        let out = Command::new(bin)
-            .arg(flag)
-            .output()
-            .expect("run uccd --help");
+        let mut cmd = Command::new(bin);
+        cmd.arg(flag);
+        let out =
+            common::run_output_with_timeout(cmd, Duration::from_secs(15)).expect("run uccd --help");
         assert!(out.status.success());
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("Usage:"));
@@ -715,9 +715,9 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     }
 
     for flag in ["-v", "--version"] {
-        let out = Command::new(bin)
-            .arg(flag)
-            .output()
+        let mut cmd = Command::new(bin);
+        cmd.arg(flag);
+        let out = common::run_output_with_timeout(cmd, Duration::from_secs(15))
             .expect("run uccd --version");
         assert!(out.status.success());
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -725,9 +725,9 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
         assert!(stdout.contains(env!("CARGO_PKG_VERSION")));
     }
 
-    let out_bad = Command::new(bin)
-        .arg("--invalid-wave3-flag")
-        .output()
+    let mut cmd_bad = Command::new(bin);
+    cmd_bad.arg("--invalid-wave3-flag");
+    let out_bad = common::run_output_with_timeout(cmd_bad, Duration::from_secs(15))
         .expect("run uccd with invalid flag");
     assert!(!out_bad.status.success());
     let stderr_bad = String::from_utf8_lossy(&out_bad.stderr);
@@ -746,15 +746,15 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
         return;
     };
     let tmp_dbg = tempfile::tempdir().unwrap();
-    let out_dbg = cmd_dbg
+    cmd_dbg
         .args(["--debug", "--start"])
         .env("XDG_RUNTIME_DIR", tmp_dbg.path())
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",
             "unix:path=/nonexistent/uccd_wave3_dbg.sock",
         )
-        .env_remove("UCC_ALLOW_SESSION_BUS")
-        .output()
+        .env_remove("UCC_ALLOW_SESSION_BUS");
+    let out_dbg = common::run_output_with_timeout(cmd_dbg, Duration::from_secs(15))
         .expect("run uccd --debug --start");
     assert!(!out_dbg.status.success());
     let stderr_dbg = String::from_utf8_lossy(&out_dbg.stderr);
@@ -768,15 +768,15 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     let tmp_lock = tempfile::tempdir().unwrap();
     let pid_file = tmp_lock.path().join("uccd.pid");
     let _held = PidLock::acquire(&pid_file).expect("acquire test PidLock");
-    let out_lock = cmd_lock
+    cmd_lock
         .arg("--start")
         .env("XDG_RUNTIME_DIR", tmp_lock.path())
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",
             "unix:path=/nonexistent/uccd_wave3_lock.sock",
         )
-        .env_remove("UCC_ALLOW_SESSION_BUS")
-        .output()
+        .env_remove("UCC_ALLOW_SESSION_BUS");
+    let out_lock = common::run_output_with_timeout(cmd_lock, Duration::from_secs(15))
         .expect("run uccd while PID lock held");
     assert!(!out_lock.status.success());
     let combined_lock = format!(
@@ -795,7 +795,6 @@ fn uccd_cli_help_version_invalid_flags_debug_and_pid_lock_contention() {
     );
 }
 
-#[cfg(unix)]
 fn host_run_has_uccd_pid_or_is_writable() -> (bool, bool) {
     use nix::unistd::{access, geteuid, AccessFlags};
     let writable =
@@ -807,14 +806,13 @@ fn host_run_has_uccd_pid_or_is_writable() -> (bool, bool) {
     (writable, has_pid)
 }
 
-#[cfg(unix)]
 fn unshare_ro_run_supported() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
-        Command::new("unshare")
-            .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"])
-            .status()
-            .is_ok_and(|s| s.success())
+        let mut cmd = Command::new("unshare");
+        cmd.args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"]);
+        common::run_output_with_timeout(cmd, Duration::from_secs(10))
+            .is_ok_and(|o| o.status.success())
     })
 }
 
@@ -822,7 +820,6 @@ fn unshare_ro_run_supported() -> bool {
 /// `unshare -r -m` (for non-D-Bus CLI/PID tests), or directly when `/run` is already
 /// read-only and contains no host `uccd.pid`. Returns `None` if isolation is required but
 /// unavailable so tests never touch host `/run/uccd.pid` or signal a host `uccd`.
-#[cfg(unix)]
 fn uccd_cmd_isolated_run_no_dbus(bin: &str) -> Option<Command> {
     if unshare_ro_run_supported() {
         let mut cmd = Command::new("unshare");
@@ -849,15 +846,31 @@ fn uccd_cmd_isolated_run_no_dbus(bin: &str) -> Option<Command> {
 /// Uses direct execution when `/run` is non-writable (so `resolve_pid_file` uses
 /// `XDG_RUNTIME_DIR`), or `unshare -r -m` when running as root (`geteuid() == 0`, preserving
 /// UID 0 for D-Bus EXTERNAL auth) and the session bus socket is not under `/run/`.
-#[cfg(unix)]
-fn uccd_cmd_isolated_run_dbus(bin: &str, bus_addr: &str) -> Option<Command> {
+async fn unshare_ro_run_supported_async() -> bool {
+    static SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *SUPPORTED
+        .get_or_init(|| async {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::new("unshare")
+                    .args(["-r", "-m", "sh", "-c", "mount -t tmpfs -o ro tmpfs /run"])
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok_and(|s| s.success()))
+        })
+        .await
+}
+
+async fn uccd_cmd_isolated_run_dbus(bin: &str, bus_addr: &str) -> Option<Command> {
     use nix::unistd::geteuid;
     let (writable, _) = host_run_has_uccd_pid_or_is_writable();
     if !writable {
         return Some(Command::new(bin));
     }
     let bus_under_run = bus_addr.contains("=/run/");
-    if !bus_under_run && geteuid().is_root() && unshare_ro_run_supported() {
+    if !bus_under_run && geteuid().is_root() && unshare_ro_run_supported_async().await {
         let mut cmd = Command::new("unshare");
         cmd.args([
             "-r",
@@ -874,17 +887,14 @@ fn uccd_cmd_isolated_run_dbus(bin: &str, bus_addr: &str) -> Option<Command> {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
     let bin = env!("CARGO_BIN_EXE_uccd");
     let run_stop = |dir: &Path| -> Option<std::process::Output> {
         let mut cmd = uccd_cmd_isolated_run_no_dbus(bin)?;
+        cmd.arg("--stop").env("XDG_RUNTIME_DIR", dir);
         Some(
-            cmd.arg("--stop")
-                .env("XDG_RUNTIME_DIR", dir)
-                .output()
-                .expect("run uccd --stop"),
+            common::run_output_with_timeout(cmd, Duration::from_secs(15)).expect("run uccd --stop"),
         )
     };
     let tmp = tempfile::tempdir().unwrap();
@@ -975,13 +985,15 @@ fn uccd_stop_pid_file_validation_and_stale_inode_cleanup() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
     let _guard = dbus_name_lock().lock().await;
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let bin = env!("CARGO_BIN_EXE_uccd");
-    if uccd_cmd_isolated_run_dbus(bin, &daemon.address).is_none() {
+    if uccd_cmd_isolated_run_dbus(bin, &daemon.address)
+        .await
+        .is_none()
+    {
         assert!(
             !common::require_run_isolation(),
             "/run is writable and unshare isolation is unavailable under CI/GITHUB_ACTIONS or UCC_REQUIRE_NON_ROOT_TESTS"
@@ -1017,6 +1029,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
         let tmp = tempfile::tempdir().unwrap();
         let mut child = ChildGuard::new(
             uccd_cmd_isolated_run_dbus(bin, &daemon.address)
+                .await
                 .expect("isolated /run command")
                 .arg("--start")
                 .env("UCC_READ_ONLY_PREVIEW", "1")
@@ -1031,7 +1044,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
                 .env("XDG_CONFIG_HOME", tmp.path())
                 .env("HOME", tmp.path())
                 .stdout(Stdio::null())
-                .stderr(Stdio::piped())
+                .stderr(Stdio::null())
                 .spawn()
                 .expect("spawn uccd --start"),
         );
@@ -1041,12 +1054,20 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
             "uccd failed to acquire {DBUS_SERVICE} on session bus"
         );
 
-        let stop_out = uccd_cmd_isolated_run_dbus(bin, &daemon.address)
-            .expect("isolated /run command")
-            .arg("--stop")
-            .env("XDG_RUNTIME_DIR", tmp.path())
-            .output()
-            .expect("run uccd --stop");
+        let mut stop_cmd = uccd_cmd_isolated_run_dbus(bin, &daemon.address)
+            .await
+            .expect("isolated /run command");
+        stop_cmd.arg("--stop").env("XDG_RUNTIME_DIR", tmp.path());
+        let stop_out = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::task::spawn_blocking(move || {
+                common::run_output_with_timeout(stop_cmd, Duration::from_secs(14))
+            }),
+        )
+        .await
+        .expect("uccd --stop timed out")
+        .expect("join uccd --stop")
+        .expect("run uccd --stop");
         assert!(
             stop_out.status.success(),
             "uccd --stop failed: stdout={} stderr={}",
@@ -1054,7 +1075,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
             String::from_utf8_lossy(&stop_out.stderr)
         );
 
-        let code = wait_child_with_timeout(child.as_mut(), Duration::from_secs(5));
+        let code = wait_child_with_timeout(child.as_mut(), Duration::from_secs(5)).await;
         assert_eq!(code, Some(0), "uccd should exit 0 on SIGTERM from --stop");
         assert!(!tmp.path().join("uccd.pid").exists());
     }
@@ -1064,6 +1085,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
         let tmp = tempfile::tempdir().unwrap();
         let mut child = ChildGuard::new(
             uccd_cmd_isolated_run_dbus(bin, &daemon.address)
+                .await
                 .expect("isolated /run command")
                 .arg("--start")
                 .env("UCC_READ_ONLY_PREVIEW", "1")
@@ -1094,7 +1116,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
         )
         .expect("send SIGINT to uccd");
 
-        let code = wait_child_with_timeout(child.as_mut(), Duration::from_secs(5));
+        let code = wait_child_with_timeout(child.as_mut(), Duration::from_secs(5)).await;
         assert_eq!(code, Some(0), "uccd should exit 0 on SIGINT");
     }
 
@@ -1110,14 +1132,26 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
             use std::io::{BufRead, BufReader};
             let mut addr = String::new();
             if let Some(stdout) = bus_child.as_mut().stdout.take() {
-                let mut reader = BufReader::new(stdout);
-                let _ = reader.read_line(&mut addr);
+                if let Ok(Ok(line)) = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::task::spawn_blocking(move || {
+                        let mut reader = BufReader::new(stdout);
+                        let mut line = String::new();
+                        let _ = reader.read_line(&mut line);
+                        line
+                    }),
+                )
+                .await
+                {
+                    addr = line;
+                }
             }
             let addr = addr.trim().to_string();
             if !addr.is_empty() {
                 let tmp = tempfile::tempdir().unwrap();
                 let mut uccd_child = ChildGuard::new(
                     uccd_cmd_isolated_run_dbus(bin, &addr)
+                        .await
                         .expect("isolated /run command")
                         .arg("--start")
                         .env("UCC_READ_ONLY_PREVIEW", "1")
@@ -1132,7 +1166,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
                         .env("XDG_CONFIG_HOME", tmp.path())
                         .env("HOME", tmp.path())
                         .stdout(Stdio::null())
-                        .stderr(Stdio::piped())
+                        .stderr(Stdio::null())
                         .spawn()
                         .expect("spawn uccd against private dbus-daemon"),
                 );
@@ -1150,7 +1184,8 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
                 // Kill private dbus-daemon -> uccd observes NameLost stream close and exits non-zero.
                 drop(bus_child);
 
-                let code = wait_child_with_timeout(uccd_child.as_mut(), Duration::from_secs(5));
+                let code =
+                    wait_child_with_timeout(uccd_child.as_mut(), Duration::from_secs(5)).await;
                 assert!(
                     matches!(code, Some(c) if c != 0),
                     "uccd should exit non-zero when D-Bus connection is lost; got {code:?}"
@@ -1179,10 +1214,9 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
 //            power-source switching, water-cooler reconnect & login1 restart
 // ===========================================================================
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_name() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let _guard = dbus_name_lock().lock().await;
 
     // --- Subcase A: Cancel after acquiring DBUS_SERVICE + DBUS_SERVICE_ALT while waiting for
@@ -1298,10 +1332,9 @@ async fn orchestrator_startup_cancel_before_and_during_activate_releases_alt_nam
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let _guard = dbus_name_lock().lock().await;
 
     // 1. Predecessor panics during shutdown() -> records ShutdownOutcome::Failed.
@@ -1376,10 +1409,9 @@ async fn orchestrator_predecessor_panic_releases_alt_name_and_recovers() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let _bus_guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let h = build_harness(
@@ -1460,12 +1492,24 @@ async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() 
     // polling cycle and record a thermal sample, then disable to exercise 0 Hz parking.
     h.backend.set_sensor_data_collection_status(true).unwrap();
     let tel_deadline = Instant::now() + Duration::from_secs(3);
-    while h.backend.latest_fan_rpm(0).is_none() && Instant::now() < tel_deadline {
+    let has_verified_temp = || {
+        matches!(
+            h.backend.facade().state_store().load().observed.cpu_temp_c,
+            ucc_daemon_core::Observation::Verified { .. }
+        )
+    };
+    while (h.backend.latest_fan_rpm(0).is_none() || !has_verified_temp())
+        && Instant::now() < tel_deadline
+    {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        h.backend.latest_fan_rpm(0).is_some() || !h.backend.get_fan_data_cpu().is_empty(),
-        "telemetry worker must record a fan/thermal sample while sensor collection is enabled"
+        h.backend.latest_fan_rpm(0).is_some(),
+        "fan worker must record a tachometer RPM sample"
+    );
+    assert!(
+        has_verified_temp(),
+        "telemetry worker must record a verified thermal sample while sensor collection is enabled"
     );
     h.backend.set_sensor_data_collection_status(false).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1474,14 +1518,12 @@ async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() 
     assert!(h.backend.is_shutting_down());
 }
 
-#[cfg(unix)]
 struct Wave3MockLogin1 {
     lid_closed: AtomicBool,
     lid_closed_reads: Arc<AtomicUsize>,
     inhibit_calls: Arc<AtomicUsize>,
 }
 
-#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Wave3MockLogin1 {
     #[zbus(signal)]
@@ -1509,10 +1551,8 @@ impl Wave3MockLogin1 {
     }
 }
 
-#[cfg(unix)]
 struct Wave3MockUPower;
 
-#[cfg(unix)]
 #[zbus::interface(name = "org.freedesktop.UPower")]
 impl Wave3MockUPower {
     #[zbus(property)]
@@ -1521,11 +1561,9 @@ impl Wave3MockUPower {
     }
 }
 
-#[cfg(unix)]
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_login1_owner_restart_malformed_upower_and_suspend_resume() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let h = build_harness(tmp.path(), None, LidPolicyConfig::default());

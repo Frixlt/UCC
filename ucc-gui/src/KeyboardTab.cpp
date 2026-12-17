@@ -15,6 +15,7 @@
  */
 
 #include "MainWindow.hpp"
+#include <QDebug>
 #include "AsyncRead.hpp"
 #include "FluentTheme.hpp"
 #include "PreviewMode.hpp"
@@ -61,7 +62,7 @@ void MainWindow::syncKeyboardVisualizerLayout()
   if ( !savedState.isEmpty() )
   {
     const QSignalBlocker blocker( m_keyboardVisualizer );
-    m_keyboardVisualizer->updateFromJSON( savedState, -1 );
+    m_keyboardVisualizer->updateFromJSON( savedState );
   }
   if ( layoutIdx >= 0 )
     m_keyboardLightingLayout->insertWidget( layoutIdx, m_keyboardVisualizer );
@@ -120,9 +121,7 @@ void MainWindow::connectKeyboardBacklightPageWidgets()
            this, &MainWindow::onRemoveKeyboardProfileClicked );
 }
 
-void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs,
-                                             const QString &boardName,
-                                             const QString &laptopModel )
+void MainWindow::setupKeyboardBacklightPage()
 {
   auto *page=new QWidget();auto *pageLayout=new QVBoxLayout(page);pageLayout->setContentsMargins(0,0,0,0);
   auto *scroll=new QScrollArea(page);scroll->setWidgetResizable(true);pageLayout->addWidget(scroll);
@@ -165,10 +164,6 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs,
   auto *lightingTitle=new QLabel("Keyboard backlight");lightingTitle->setObjectName("cardTitle");lightingLayout->addWidget(lightingTitle);
   mainLayout->addWidget(lightingCard);
 
-  if ( !boardName.isEmpty() )
-    m_boardName = boardName;
-  if ( !laptopModel.isEmpty() )
-    m_laptopModel = laptopModel;
   m_keyboardWidget = keyboardWidget;
   m_keyboardLightingLayout = lightingLayout;
   m_keyboardStatusLabel = new QLabel( "Keyboard backlight not available." );
@@ -177,10 +172,7 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs,
   updateKeyboardProfileButtonStates();
 
   mainLayout->addStretch();
-  if ( targetTabs )
-    targetTabs->addTab( page, "Keyboard" );
-  else
-    m_tabs->addTab( page, "Keyboard and Hardware" );
+  m_lightingTabs->addTab( page, "Keyboard" );
 }
 
 void MainWindow::refreshKeyboardBacklightCapabilitiesAsync()
@@ -341,7 +333,7 @@ void MainWindow::updateKeyboardProfileButtonStates()
   m_removeKeyboardProfileButton->setEnabled( canRemove && canMutate && !m_keyboardMutationOp.busy );
 }
 
-void MainWindow::updateKeyboardAppearanceLabels( bool updateColor, const QJsonArray *states )
+void MainWindow::updateKeyboardAppearanceLabels( bool updateColor )
 {
   if (m_keyboardBrightnessSlider && m_keyboardBrightnessValueLabel) {
     const int value = m_keyboardBrightnessSlider->value();
@@ -355,7 +347,6 @@ void MainWindow::updateKeyboardAppearanceLabels( bool updateColor, const QJsonAr
   }
   if (!updateColor)
     return;
-  Q_UNUSED(states);
   if (m_keyboardVisualizer && m_keyboardColorLabel) {
     const auto uniform = m_keyboardVisualizer->uniformColor();
     const QString labelText = uniform
@@ -558,11 +549,11 @@ void MainWindow::onKeyboardVisualizerColorsChanged()
     return;
   }
 
-  // Get the color data from the visualizer once and reuse for labels + hardware write
-  const QJsonArray statesArray = m_keyboardVisualizer->getJSONState();
-  updateKeyboardAppearanceLabels( true, &statesArray );
+  updateKeyboardAppearanceLabels( true );
   if ( m_initializing || readOnlyPreview )
     return;
+
+  const QJsonArray statesArray = m_keyboardVisualizer->getJSONState();
 
   m_keyboardProfileDirty = true;
 
@@ -674,7 +665,7 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
   if ( visualizerUpdated )
   {
     const QSignalBlocker blocker( m_keyboardVisualizer );
-    m_keyboardVisualizer->updateFromJSON( statesArray, -1 );
+    m_keyboardVisualizer->updateFromJSON( statesArray );
   }
 
   // Send the states to hardware, wrapped with the keyboard profile ID

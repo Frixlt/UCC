@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(unix)]
+
+mod common;
+
 use std::sync::Arc;
 use ucc_contracts::{ActionPayload, ActionRequest, CoreCommand, CONTRACT_VERSION};
 use ucc_dbus::{
@@ -37,8 +40,9 @@ fn extract_names(block: &str, tag: &str) -> std::collections::BTreeSet<String> {
 
 #[tokio::test]
 async fn export_introspection() {
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let name = format!("com.uniwill.uccd.v4_audit_{}", std::process::id());
-    let conn = Builder::session()
+    let conn = Builder::address(daemon.address.as_str())
         .unwrap()
         .name(name.as_str())
         .unwrap()
@@ -52,7 +56,7 @@ async fn export_introspection() {
     )
     .await
     .unwrap();
-    let client = Builder::session().unwrap().build().await.unwrap();
+    let client = daemon.connect().await;
     let mut xmls = Vec::new();
     for path in ["/com/uniwill/uccd", "/de/uniwill/uccd"] {
         let proxy = IntrospectableProxy::builder(&client)
@@ -129,8 +133,9 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
     );
 
     // 2. Introspect live UccdInterface and verify every D-Bus method is covered in method_privilege.
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let name = format!("com.uniwill.uccd.rca_parity_{}", std::process::id());
-    let conn = Builder::session()
+    let conn = Builder::address(daemon.address.as_str())
         .unwrap()
         .name(name.as_str())
         .unwrap()
@@ -144,7 +149,7 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
     )
     .await
     .unwrap();
-    let client = Builder::session().unwrap().build().await.unwrap();
+    let client = daemon.connect().await;
     let proxy = IntrospectableProxy::builder(&client)
         .destination(name.as_str())
         .unwrap()

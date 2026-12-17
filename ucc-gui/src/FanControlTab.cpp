@@ -15,6 +15,7 @@
  */
 
 #include "FanControlTab.hpp"
+#include <QGridLayout>
 #include "PreviewMode.hpp"
 #include "FluentToggle.hpp"
 #include "FluentTheme.hpp"
@@ -27,7 +28,6 @@
 #include <QPointer>
 #include <QMainWindow>
 #include <QStatusBar>
-#include <QDebug>
 #include "AsyncRead.hpp"
 #include <QSignalBlocker>
 #include <QJsonDocument>
@@ -386,13 +386,6 @@ void FanControlTab::connectSignals()
            this, &FanControlTab::onFanProfileComboRenamed );
 
   // Curve editors -> signals
-  connect( m_cpuFanCurveEditor, &FanCurveEditorWidget::pointsChanged,
-           this, &FanControlTab::cpuPointsChanged );
-  connect( m_gpuFanCurveEditor, &FanCurveEditorWidget::pointsChanged,
-           this, &FanControlTab::gpuPointsChanged );
-
-  connect( m_waterCoolerFanCurveEditor, &FanCurveEditorWidget::pointsChanged,
-           this, &FanControlTab::wcFanPointsChanged );
   connect( m_pumpCurveEditor, &PumpCurveEditorWidget::pointsChanged,
            this, &FanControlTab::pumpPointsChanged );
 
@@ -619,7 +612,7 @@ void FanControlTab::onFanProfileComboRenamed()
   emit renameBusyChanged( true );
 
   m_profileManager->renameFanProfileAsync( fanProfileId, newName, this,
-    [this, fanProfileId, oldName, newName, gen]( bool ok, const QString & ) {
+    [this, fanProfileId, oldName, newName, gen]( bool ok, const QString &err ) {
       if ( !m_renameOp.isCurrent( gen ) ) return;
       m_renameOp.finish( gen );
       if ( !m_fanProfileCombo ) {
@@ -644,6 +637,16 @@ void FanControlTab::onFanProfileComboRenamed()
       } else {
         if ( m_fanProfileCombo->currentData().toString() == fanProfileId )
           m_fanProfileCombo->setEditText( oldName );
+        if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
+        {
+          if ( auto *sb = mw->statusBar() )
+          {
+            const QString msg = err.isEmpty()
+              ? QStringLiteral( "Failed to rename fan profile '%1'" ).arg( oldName )
+              : QStringLiteral( "Failed to rename fan profile '%1': %2" ).arg( oldName, err );
+            sb->showMessage( msg, 5000 );
+          }
+        }
       }
     } );
 }
@@ -918,7 +921,7 @@ void FanControlTab::onPumpVoltageChanged( int index )
   const quint64 gen = m_wcPumpOp.begin();
   updateManualControlState();
   m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerPumpVoltage" ), { voltage }, this,
-    [this, index, prevIndex, label, gen]( bool ok, const QString & ) {
+    [this, index, prevIndex, label, gen]( bool ok, const QString &err ) {
       if ( !m_wcPumpOp.isCurrent( gen ) ) return;
       m_wcPumpOp.finish( gen );
       updateManualControlState();
@@ -928,10 +931,23 @@ void FanControlTab::onPumpVoltageChanged( int index )
         m_lastAppliedPumpIndex = index;
         emit waterCoolerManualChanged( false, "Water cooler pump set to " + label );
       }
-      else if ( m_pumpVoltageCombo && prevIndex >= 0 && prevIndex < m_pumpVoltageCombo->count() )
+      else
       {
-        const QSignalBlocker blocked( m_pumpVoltageCombo );
-        m_pumpVoltageCombo->setCurrentIndex( prevIndex );
+        if ( m_pumpVoltageCombo && prevIndex >= 0 && prevIndex < m_pumpVoltageCombo->count() )
+        {
+          const QSignalBlocker blocked( m_pumpVoltageCombo );
+          m_pumpVoltageCombo->setCurrentIndex( prevIndex );
+        }
+        if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
+        {
+          if ( auto *sb = mw->statusBar() )
+          {
+            const QString msg = err.isEmpty()
+              ? tr( "Failed to set water cooler pump voltage" )
+              : tr( "Failed to set water cooler pump voltage: %1" ).arg( err );
+            sb->showMessage( msg, 5000 );
+          }
+        }
       }
     } );
 }
@@ -953,7 +969,7 @@ void FanControlTab::onFanSpeedChanged( int speed )
   const quint64 gen = m_wcFanOp.begin();
   updateManualControlState();
   m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerFanSpeed" ), { speed }, this,
-    [this, speed, prevSpeed, gen]( bool ok, const QString & ) {
+    [this, speed, prevSpeed, gen]( bool ok, const QString &err ) {
       if ( !m_wcFanOp.isCurrent( gen ) ) return;
       m_wcFanOp.finish( gen );
       updateManualControlState();
@@ -963,10 +979,23 @@ void FanControlTab::onFanSpeedChanged( int speed )
         m_lastAppliedFanSpeed = speed;
         emit waterCoolerManualChanged( false, QString( "Water cooler fan set to %1%" ).arg( speed ) );
       }
-      else if ( m_fanSpeedSlider )
+      else
       {
-        const QSignalBlocker blocked( m_fanSpeedSlider );
-        m_fanSpeedSlider->setValue( prevSpeed );
+        if ( m_fanSpeedSlider )
+        {
+          const QSignalBlocker blocked( m_fanSpeedSlider );
+          m_fanSpeedSlider->setValue( prevSpeed );
+        }
+        if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
+        {
+          if ( auto *sb = mw->statusBar() )
+          {
+            const QString msg = err.isEmpty()
+              ? tr( "Failed to set water cooler fan speed" )
+              : tr( "Failed to set water cooler fan speed: %1" ).arg( err );
+            sb->showMessage( msg, 5000 );
+          }
+        }
       }
     } );
 }
@@ -992,17 +1021,30 @@ void FanControlTab::onLEDOnOffChanged( bool enabled )
   const quint64 gen = m_wcLedOp.begin();
   updateColorButtonState();
 
-  auto onDone = [this, enabled, prevEnabled, gen]( bool ok, const QString & ) {
+  auto onDone = [this, enabled, prevEnabled, gen]( bool ok, const QString &err ) {
     if ( !m_wcLedOp.isCurrent( gen ) ) return;
     m_wcLedOp.finish( gen );
     if ( ok )
     {
       m_lastAppliedLedEnabled = enabled;
     }
-    else if ( m_ledOnOffCheckBox )
+    else
     {
-      const QSignalBlocker blocked( m_ledOnOffCheckBox );
-      m_ledOnOffCheckBox->setChecked( prevEnabled );
+      if ( m_ledOnOffCheckBox )
+      {
+        const QSignalBlocker blocked( m_ledOnOffCheckBox );
+        m_ledOnOffCheckBox->setChecked( prevEnabled );
+      }
+      if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
+      {
+        if ( auto *sb = mw->statusBar() )
+        {
+          const QString msg = err.isEmpty()
+            ? QStringLiteral( "Failed to update water cooler LED state" )
+            : QStringLiteral( "Failed to update water cooler LED state: %1" ).arg( err );
+          sb->showMessage( msg, 5000 );
+        }
+      }
     }
     updateColorButtonState();
   };
@@ -1051,17 +1093,30 @@ void FanControlTab::onLEDModeChanged( int index )
   RGBState mode = static_cast< RGBState >( m_ledModeCombo->currentData().toInt() );
   m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerLEDColor" ),
     { m_currentRed, m_currentGreen, m_currentBlue, dbusLedModeForState( mode ) }, this,
-    [this, index, prevIndex, gen]( bool ok, const QString & ) {
+    [this, index, prevIndex, gen]( bool ok, const QString &err ) {
       if ( !m_wcLedOp.isCurrent( gen ) ) return;
       m_wcLedOp.finish( gen );
       if ( ok )
       {
         m_lastAppliedLedModeIndex = index;
       }
-      else if ( m_ledModeCombo && prevIndex >= 0 && prevIndex < m_ledModeCombo->count() )
+      else
       {
-        const QSignalBlocker blocked( m_ledModeCombo );
-        m_ledModeCombo->setCurrentIndex( prevIndex );
+        if ( m_ledModeCombo && prevIndex >= 0 && prevIndex < m_ledModeCombo->count() )
+        {
+          const QSignalBlocker blocked( m_ledModeCombo );
+          m_ledModeCombo->setCurrentIndex( prevIndex );
+        }
+        if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
+        {
+          if ( auto *sb = mw->statusBar() )
+          {
+            const QString msg = err.isEmpty()
+              ? QStringLiteral( "Failed to update water cooler LED mode" )
+              : QStringLiteral( "Failed to update water cooler LED mode: %1" ).arg( err );
+            sb->showMessage( msg, 5000 );
+          }
+        }
       }
       updateColorButtonState();
     } );
@@ -1095,7 +1150,7 @@ void FanControlTab::onColorPickerClicked()
     updateColorButtonState();
     m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerLEDColor" ),
       { r, g, b, modeInt }, this,
-      [this, r, g, b, prevR, prevG, prevB, gen, applyButtonColor]( bool ok, const QString & ) {
+      [this, r, g, b, prevR, prevG, prevB, gen, applyButtonColor]( bool ok, const QString &err ) {
         if ( !m_wcLedOp.isCurrent( gen ) ) return;
         m_wcLedOp.finish( gen );
         if ( ok )
@@ -1111,6 +1166,16 @@ void FanControlTab::onColorPickerClicked()
           m_currentGreen = prevG;
           m_currentBlue = prevB;
           applyButtonColor( prevR, prevG, prevB );
+          if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
+          {
+            if ( auto *sb = mw->statusBar() )
+            {
+              const QString msg = err.isEmpty()
+                ? QStringLiteral( "Failed to update water cooler LED color" )
+                : QStringLiteral( "Failed to update water cooler LED color: %1" ).arg( err );
+              sb->showMessage( msg, 5000 );
+            }
+          }
         }
         updateColorButtonState();
       } );

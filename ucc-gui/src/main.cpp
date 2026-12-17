@@ -101,8 +101,9 @@ int main( int argc, char *argv[] )
   const auto arguments=app.arguments();
   const int importAt=arguments.indexOf("--import-preferences");
   if(importAt>=0) {
+    if(importAt+1>=arguments.size()) {QTextStream(stderr)<<"--import-preferences requires FILE"<<Qt::endl;return 1;}
     QString error;
-    if(importAt+1>=arguments.size() || !ucc::importDesktopPreferences(arguments.value(importAt+1),error)) {QTextStream(stderr)<<"Preference import failed: "<<error<<Qt::endl;return 1;}
+    if(!ucc::importDesktopPreferences(arguments.value(importAt+1),error)) {QTextStream(stderr)<<"Preference import failed: "<<error<<Qt::endl;return 1;}
     if(arguments.contains("--preferences-only")) return 0;
   } else if(arguments.contains("--preferences-only")) {QTextStream(stderr)<<"--preferences-only requires --import-preferences FILE"<<Qt::endl;return 1;}
 
@@ -170,7 +171,10 @@ int main( int argc, char *argv[] )
   ucc::MainWindow window;
   if (startMinimized) {
     auto *bus = QDBusConnection::sessionBus().interface();
-    if (bus && bus->isServiceRegistered("com.uniwill.UccDesktopTray").value()) {
+    const QString trayService = ucc::readOnlyPreview
+        ? QStringLiteral("com.uniwill.UccDesktopTrayPreview")
+        : QStringLiteral("com.uniwill.UccDesktopTray");
+    if (bus && bus->isServiceRegistered(trayService).value()) {
       window.show();
       app.processEvents();
       window.hide();

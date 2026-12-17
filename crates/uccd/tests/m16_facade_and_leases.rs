@@ -3383,8 +3383,18 @@ fn issue_70_delayed_profile_publication_cannot_overwrite_newer_committed_profile
     impl BarrierPlatform {
         fn wait_until_paused(&self) {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !g.0 {
-                g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "BarrierPlatform::wait_until_paused timed out"
+                );
+                let (next_g, _) = self
+                    .cv
+                    .wait_timeout(g, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                g = next_g;
             }
         }
 
@@ -3417,8 +3427,18 @@ fn issue_70_delayed_profile_publication_cannot_overwrite_newer_committed_profile
                 let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 g.0 = true;
                 self.cv.notify_all();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while !g.1 {
-                    g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(
+                        !rem.is_zero(),
+                        "BarrierPlatform::read_fan_rpm release timed out"
+                    );
+                    let (next_g, _) = self
+                        .cv
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = next_g;
                 }
             }
             res

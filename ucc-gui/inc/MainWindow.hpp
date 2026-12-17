@@ -104,7 +104,7 @@ namespace ucc
 
     // Dashboard page slots
     void onTabChanged( int index );
-    void updateKeyboardAppearanceLabels( bool updateColor = true, const QJsonArray *states = nullptr );
+    void updateKeyboardAppearanceLabels( bool updateColor = true );
     void onKeyboardBrightnessChanged( int value );
     void onKeyboardColorClicked();
     void onKeyboardVisualizerColorsChanged();
@@ -120,10 +120,8 @@ namespace ucc
   private:
     void setupUI();
     void setupProfilesPage();
-    void setupLightingPage( const QString &boardName = QString(), const QString &laptopModel = QString() );
-    void setupKeyboardBacklightPage( QTabWidget *targetTabs = nullptr,
-                                     const QString &boardName = QString(),
-                                     const QString &laptopModel = QString() );
+    void setupLightingPage();
+    void setupKeyboardBacklightPage();
     void refreshKeyboardBacklightCapabilitiesAsync();
     void applyKeyboardBacklightInfo( const QString &infoJson );
     void connectKeyboardHardwareSignals();
@@ -142,7 +140,7 @@ namespace ucc
     void onUccdConnectionChanged( bool connected );
     void resetAllAsyncOps( bool includePowerMode = true );
     void loadProfileDetails( const QString &profileId );
-    void updateKeyboardEditorFromProfile( const QString &keyboardProfileId, bool force = false );
+    void updateKeyboardEditorFromProfile( const QString &keyboardProfileId );
     void updateFanEditorFromProfile( const QString &fanProfileId );
     QString buildProfileJSON() const;
     void markChanged();
