@@ -245,10 +245,25 @@ fn lifecycle_resume_preconditions_and_safety_check_gates() {
 
     coord.begin_resume().expect("Suspended -> Resuming");
 
-    // 1. SafetyPending via set_resume_safety_check blocks mark_running
+    // 1. mark_running rejects Resuming directly (R4-P3-1); SafetyPending blocks mark_running_from_resume
     coord.set_resume_safety_check(ResumeSafetyCheck::SafetyPending);
     assert!(matches!(
         coord.mark_running(false),
+        Err(LifecycleError::InvalidTransition {
+            from: LifecycleState::Resuming,
+            to: LifecycleState::Running,
+        })
+    ));
+    assert!(matches!(
+        coord.mark_running_from_resume(
+            false,
+            ResumePreconditions {
+                safety_check: ResumeSafetyCheck::SafetyPending,
+                boot_leases_expired: true,
+                awake_now: AwakeInstant::from_nanos(1_500),
+                boot_now: boot_ts(7, 2_500),
+            }
+        ),
         Err(LifecycleError::ResumePreconditionFailed { .. })
     ));
 
@@ -290,6 +305,21 @@ fn lifecycle_resume_preconditions_and_safety_check_gates() {
     ));
     assert!(matches!(
         coord.mark_running(false),
+        Err(LifecycleError::InvalidTransition {
+            from: LifecycleState::Resuming,
+            to: LifecycleState::Running,
+        })
+    ));
+    assert!(matches!(
+        coord.mark_running_from_resume(
+            false,
+            ResumePreconditions {
+                safety_check: ResumeSafetyCheck::AutoVerified,
+                boot_leases_expired: true,
+                awake_now: AwakeInstant::from_nanos(1_500),
+                boot_now: boot_ts(7, 2_500),
+            }
+        ),
         Err(LifecycleError::ResumePreconditionFailed { reason }) if reason.contains("thermal_safety")
     ));
 
@@ -460,7 +490,17 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
 
         // Resume and stop workers before suspend to hit Err(WorkerStopped) in execute_p0_triad
         coord.begin_resume().expect("begin_resume");
-        coord.mark_running(false).expect("Running");
+        coord
+            .mark_running_from_resume(
+                false,
+                ResumePreconditions {
+                    safety_check: ResumeSafetyCheck::AutoVerified,
+                    boot_leases_expired: true,
+                    awake_now: AwakeInstant::from_nanos(1_500),
+                    boot_now: boot_ts(7, 2_500),
+                },
+            )
+            .expect("Running");
         arbiter.shutdown_workers();
         let rep2 = coord
             .suspend(Arc::new(ConfigurableP0Port::default()))
@@ -1336,7 +1376,7 @@ fn tx_engine_phase3_enospc_readback_and_finalize_paths() {
         let rep = eng.execute(make_tx_req(1, vec![Box::new(s0)]), || {
             PersistOutcome::Durable
         });
-        assert_eq!(rep.outcome, TxOutcome::Committed);
+        assert_eq!(rep.outcome, TxOutcome::Unknown);
         assert!(rep.durability_unknown);
     }
 
@@ -1416,13 +1456,10 @@ fn tx_engine_phase3_enospc_readback_and_finalize_paths() {
             j1.set_inject_enospc(true);
             PersistOutcome::Durable
         });
-        assert_eq!(rep.outcome, TxOutcome::Committed);
+        assert_eq!(rep.outcome, TxOutcome::Unknown);
         assert!(rep.durability_unknown);
         assert!(rep.mode_reapply_pending);
-        assert_eq!(
-            store.load().transition_status,
-            TransitionStatus::PartialDegraded
-        );
+        assert_eq!(store.load().transition_status, TransitionStatus::Unknown);
     }
 }
 

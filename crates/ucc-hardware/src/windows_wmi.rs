@@ -1130,9 +1130,9 @@ impl PlatformBackend for WindowsWmiEcBackend {
             legacy_reg
         };
         let raw = self.transport.read_ec_byte(reg)?;
-        // 0xFF is an unmapped-register / EC bus-fault sentinel (valid EC duty is 0..=200);
-        // never clamp it to Ok(100).
-        if raw == u8::MAX {
+        // Values 201..=255 (including 0xFF) are invalid / unmapped-register / EC bus-fault
+        // sentinels (valid EC duty is 0..=200); never clamp them to Ok(100).
+        if raw > 200 {
             return Err(PlatformError::Unavailable);
         }
         Ok(((u16::from(raw) * 100) / 200).min(100) as u8)
@@ -1957,8 +1957,14 @@ mod win32_wmi {
 
         fn to_u64(&self) -> Result<u64, PlatformError> {
             match self.0.vt {
-                VT_UI8 | VT_I8 => Ok(self.0.data[0]),
-                VT_UI4 | VT_I4 => Ok(u64::from(self.0.data[0] as u32)),
+                VT_UI8 => Ok(self.0.data[0]),
+                VT_I8 => {
+                    u64::try_from(self.0.data[0] as i64).map_err(|_| PlatformError::Unavailable)
+                }
+                VT_UI4 => Ok(u64::from(self.0.data[0] as u32)),
+                VT_I4 => {
+                    u64::try_from(self.0.data[0] as i32).map_err(|_| PlatformError::Unavailable)
+                }
                 VT_BSTR => (|| {
                     let units = self.bstr_u16_slice()?;
                     let is_ws = |&u: &u16| u <= 0x7F && (u as u8).is_ascii_whitespace();
@@ -2981,5 +2987,25 @@ mod tests {
             .expect("DB_TPP_TARGET == 0xFF is valid active state and must not fail");
         assert_eq!(transport.get_reg(ec_reg::DB_TPP_TARGET), Some(0x00));
         assert_eq!(transport.get_reg(ec_reg::DYNAMIC_BOOST_WATTS), Some(0));
+    }
+
+    #[test]
+    fn read_fan_speed_percent_rejects_raw_above_200() {
+        let transport = Arc::new(MockWmiEcTransport::new(true));
+        transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x00);
+        let backend =
+            WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+        transport.set_reg(ec_reg::CPU_FAN_DUTY, 200);
+        assert_eq!(backend.read_fan_speed_percent(0).unwrap(), 100);
+        for bad in [201u8, 250u8, u8::MAX] {
+            transport.set_reg(ec_reg::CPU_FAN_DUTY, bad);
+            assert!(
+                matches!(
+                    backend.read_fan_speed_percent(0),
+                    Err(PlatformError::Unavailable)
+                ),
+                "expected Unavailable for raw duty {bad}"
+            );
+        }
     }
 }

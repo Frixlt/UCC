@@ -7,17 +7,13 @@
 //! hardware mutations (`F-08`, `A1-RC-006`).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use ucc_contracts::{ActionError, ActionErrorCode, ActionOutcome};
 
 pub(crate) use crate::idempotency_hash::{canonical_request_digest, Sha256};
-
-use crate::journal_guard::{ensure_parent_dir_durable, read_regular_file_bounded};
 
 /// Bounded per-principal idempotency cache limit (`M16 §4.3`).
 pub const MAX_IDEMPOTENCY_PER_PRINCIPAL: usize = 64;
@@ -27,14 +23,6 @@ pub const MAX_IDEMPOTENCY_GLOBAL: usize = 512;
 /// silently re-dispatched as fresh mutations after FIFO retention eviction (`UCC-09`, `C06`).
 pub const MAX_EVICTED_IDEMPOTENCY_TOMBSTONES: usize = 4096;
 
-const SIDECAR_SCHEMA_VERSION: u32 = 1;
-const MAX_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
-
-#[cfg(unix)]
-const fn o_nofollow_flag() -> i32 {
-    libc::O_NOFOLLOW
-}
-
 /// Returns `true` if `outcome` represents an unresolved/ambiguous execution that MUST be
 /// pinned against FIFO eviction and persisted across restarts (`F-08`, `C05`, `C06`).
 #[inline]
@@ -43,25 +31,6 @@ pub(crate) fn is_unresolved_outcome(outcome: &ActionOutcome) -> bool {
         outcome,
         ActionOutcome::OutcomeUnknown { .. } | ActionOutcome::PartiallyApplied { .. }
     )
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedIdempotencyRecord {
-    principal: String,
-    key: String,
-    request_digest: [u8; 32],
-    #[serde(default)]
-    in_flight: bool,
-    #[serde(default)]
-    outcome: Option<ActionOutcome>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedIdempotencySidecar {
-    schema_version: u32,
-    entries: Vec<PersistedIdempotencyRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    evicted_tombstones: Vec<[u8; 16]>,
 }
 
 #[derive(Clone)]
@@ -78,21 +47,21 @@ pub(crate) enum IdempotencyEntry {
 #[derive(Default)]
 pub(crate) struct IdempotencyCache {
     next_seq: u64,
-    in_flight_global: usize,
-    pinned_global: usize,
+    pub(crate) in_flight_global: usize,
+    pub(crate) pinned_global: usize,
     waiters: usize,
-    in_flight_per_principal: HashMap<Arc<str>, usize>,
-    pinned_per_principal: HashMap<Arc<str>, usize>,
-    entries: HashMap<Arc<str>, HashMap<Arc<str>, IdempotencyEntry>>,
+    pub(crate) in_flight_per_principal: HashMap<Arc<str>, usize>,
+    pub(crate) pinned_per_principal: HashMap<Arc<str>, usize>,
+    pub(crate) entries: HashMap<Arc<str>, HashMap<Arc<str>, IdempotencyEntry>>,
     /// FIFO eviction queue for resolved (non-pinned) entries only.
     global_order: BTreeMap<u64, (Arc<str>, Arc<str>)>,
     /// Per-principal FIFO eviction queue for resolved (non-pinned) entries only.
     per_principal_order: HashMap<Arc<str>, BTreeMap<u64, Arc<str>>>,
     /// Bounded FIFO ring of evicted `(principal, key)` digests (`UCC-09`).
-    evicted_tombstones_order: VecDeque<[u8; 16]>,
-    evicted_tombstones_set: HashSet<[u8; 16]>,
-    sidecar_path: Option<PathBuf>,
-    tmp_counter: u64,
+    pub(crate) evicted_tombstones_order: VecDeque<[u8; 16]>,
+    pub(crate) evicted_tombstones_set: HashSet<[u8; 16]>,
+    pub(crate) sidecar_path: Option<PathBuf>,
+    pub(crate) tmp_counter: u64,
 }
 
 impl IdempotencyCache {
@@ -124,12 +93,7 @@ impl IdempotencyCache {
         self.entries.get(principal)?.get(key)
     }
 
-    /// Attaches a durable sidecar path, loading any previously persisted unresolved
-    /// (`OutcomeUnknown` / `PartiallyApplied`) entries into pinned slots (`F-08`).
-    ///
-    /// Stages and validates all entries before mutating `self` so any capacity or I/O error
-    /// leaves the cache untouched (`W1-07`).
-    fn evicted_key_digest(principal: &str, key: &str) -> [u8; 16] {
+    pub(crate) fn evicted_key_digest(principal: &str, key: &str) -> [u8; 16] {
         let mut hasher = Sha256::new();
         hasher.update(b"ucc.idempotency.evicted.v1\0");
         hasher.update(&(principal.len() as u64).to_be_bytes());
@@ -147,7 +111,7 @@ impl IdempotencyCache {
         self.record_evicted_digest(digest);
     }
 
-    fn record_evicted_digest(&mut self, digest: [u8; 16]) {
+    pub(crate) fn record_evicted_digest(&mut self, digest: [u8; 16]) {
         if self.evicted_tombstones_set.insert(digest) {
             self.evicted_tombstones_order.push_back(digest);
             while self.evicted_tombstones_order.len() > MAX_EVICTED_IDEMPOTENCY_TOMBSTONES {
@@ -162,283 +126,6 @@ impl IdempotencyCache {
     pub(crate) fn is_evicted(&self, principal: &str, key: &str) -> bool {
         let digest = Self::evicted_key_digest(principal, key);
         self.evicted_tombstones_set.contains(&digest)
-    }
-
-    pub(crate) fn attach_sidecar(&mut self, path: PathBuf) -> io::Result<usize> {
-        let (loaded, loaded_evicted) = match Self::read_sidecar(&path) {
-            Ok(parsed) => (parsed.entries, parsed.evicted_tombstones),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
-            Err(err) => return Err(err),
-        };
-        let mut staged_entries: HashMap<Arc<str>, HashMap<Arc<str>, IdempotencyEntry>> =
-            HashMap::new();
-        let mut staged_pinned_per_principal: HashMap<Arc<str>, usize> = HashMap::new();
-        let mut staged_pinned_global = 0usize;
-        let mut restored = 0usize;
-        for rec in loaded {
-            // UCC-09: Any `InFlight` reservation persisted before a crash is recovered as a
-            // pinned `OutcomeUnknown` so retries can never re-execute an unconfirmed effect.
-            let outcome = if rec.in_flight || rec.outcome.is_none() {
-                let mut corr_bytes = [0u8; 8];
-                corr_bytes.copy_from_slice(&rec.request_digest[..8]);
-                ActionOutcome::OutcomeUnknown {
-                    correlation_id: u64::from_le_bytes(corr_bytes),
-                }
-            } else {
-                let Some(out) = rec.outcome else {
-                    continue;
-                };
-                if !is_unresolved_outcome(&out) {
-                    continue;
-                }
-                out
-            };
-            if self
-                .entries
-                .get(rec.principal.as_str())
-                .is_some_and(|m| m.contains_key(rec.key.as_str()))
-                || staged_entries
-                    .get(rec.principal.as_str())
-                    .is_some_and(|m| m.contains_key(rec.key.as_str()))
-            {
-                continue;
-            }
-            let existing_p_in_flight = self
-                .in_flight_per_principal
-                .get(rec.principal.as_str())
-                .copied()
-                .unwrap_or(0);
-            let existing_p_pinned = self
-                .pinned_per_principal
-                .get(rec.principal.as_str())
-                .copied()
-                .unwrap_or(0);
-            let staged_p_pinned = staged_pinned_per_principal
-                .get(rec.principal.as_str())
-                .copied()
-                .unwrap_or(0);
-            if self.in_flight_global + self.pinned_global + staged_pinned_global
-                >= MAX_IDEMPOTENCY_GLOBAL
-                || existing_p_in_flight + existing_p_pinned + staged_p_pinned
-                    >= MAX_IDEMPOTENCY_PER_PRINCIPAL
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "persisted unresolved idempotency sidecar exceeds bounded capacity",
-                ));
-            }
-            let principal_arc: Arc<str> = self
-                .entries
-                .get_key_value(rec.principal.as_str())
-                .map(|(k, _)| Arc::clone(k))
-                .or_else(|| {
-                    staged_entries
-                        .get_key_value(rec.principal.as_str())
-                        .map(|(k, _)| Arc::clone(k))
-                })
-                .unwrap_or_else(|| Arc::from(rec.principal.as_str()));
-            let key_arc: Arc<str> = Arc::from(rec.key.as_str());
-            staged_entries
-                .entry(Arc::clone(&principal_arc))
-                .or_default()
-                .insert(
-                    key_arc,
-                    IdempotencyEntry::Completed {
-                        request_digest: rec.request_digest,
-                        outcome,
-                    },
-                );
-            staged_pinned_global += 1;
-            *staged_pinned_per_principal
-                .entry(principal_arc)
-                .or_insert(0) += 1;
-            restored += 1;
-        }
-
-        // All entries validated: commit staged state atomically (infallible).
-        for (principal_arc, keys) in staged_entries {
-            self.entries.entry(principal_arc).or_default().extend(keys);
-        }
-        self.pinned_global += staged_pinned_global;
-        for (principal_arc, count) in staged_pinned_per_principal {
-            *self.pinned_per_principal.entry(principal_arc).or_insert(0) += count;
-        }
-        for digest in loaded_evicted {
-            self.record_evicted_digest(digest);
-        }
-        self.sidecar_path = Some(path);
-        Ok(restored)
-    }
-
-    fn read_sidecar(path: &Path) -> io::Result<PersistedIdempotencySidecar> {
-        let buf = read_regular_file_bounded(path, MAX_SIDECAR_BYTES, "idempotency sidecar")?;
-        let parsed: PersistedIdempotencySidecar = serde_json::from_slice(&buf)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if parsed.schema_version != SIDECAR_SCHEMA_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "unsupported idempotency sidecar schema_version {}",
-                    parsed.schema_version
-                ),
-            ));
-        }
-        Ok(parsed)
-    }
-
-    fn persist_sidecar_excluding(&mut self, exclude: Option<(&str, &str)>) -> io::Result<()> {
-        self.persist_sidecar_excluding_inner(exclude)
-            .map_err(|(err, _)| err)
-    }
-
-    /// Returns `Err((err, true))` specifically when serialized payload exceeds `MAX_SIDECAR_BYTES`
-    /// (as opposed to real OS I/O errors such as `ENOSPC`, which return `Err((err, false))`) (`W10-01`).
-    fn persist_sidecar_excluding_inner(
-        &mut self,
-        exclude: Option<(&str, &str)>,
-    ) -> Result<(), (io::Error, bool)> {
-        let Some(ref target) = self.sidecar_path else {
-            return Ok(());
-        };
-        #[derive(Serialize)]
-        struct PersistedIdempotencyRecordRef<'a> {
-            principal: &'a str,
-            key: &'a str,
-            request_digest: [u8; 32],
-            in_flight: bool,
-            outcome: Option<&'a ActionOutcome>,
-        }
-        #[derive(Serialize)]
-        struct PersistedIdempotencySidecarRef<'a> {
-            schema_version: u32,
-            entries: Vec<PersistedIdempotencyRecordRef<'a>>,
-            #[serde(skip_serializing_if = "VecDeque::is_empty")]
-            evicted_tombstones: &'a VecDeque<[u8; 16]>,
-        }
-        let persist_count = self.pinned_global + self.in_flight_global;
-        let mut records = Vec::with_capacity(persist_count);
-        if persist_count > 0 {
-            for (principal, map) in &self.entries {
-                for (key, entry) in map {
-                    if exclude == Some((principal.as_ref(), key.as_ref())) {
-                        continue;
-                    }
-                    match entry {
-                        IdempotencyEntry::InFlight { request_digest } => {
-                            records.push(PersistedIdempotencyRecordRef {
-                                principal: principal.as_ref(),
-                                key: key.as_ref(),
-                                request_digest: *request_digest,
-                                in_flight: true,
-                                outcome: None,
-                            });
-                        }
-                        IdempotencyEntry::Completed {
-                            request_digest,
-                            outcome,
-                        } if is_unresolved_outcome(outcome) => {
-                            records.push(PersistedIdempotencyRecordRef {
-                                principal: principal.as_ref(),
-                                key: key.as_ref(),
-                                request_digest: *request_digest,
-                                in_flight: false,
-                                outcome: Some(outcome),
-                            });
-                        }
-                        IdempotencyEntry::Completed { .. } => {}
-                    }
-                }
-            }
-            records.sort_by(|a, b| a.principal.cmp(b.principal).then_with(|| a.key.cmp(b.key)));
-        }
-        let payload = serde_json::to_vec(&PersistedIdempotencySidecarRef {
-            schema_version: SIDECAR_SCHEMA_VERSION,
-            entries: records,
-            evicted_tombstones: &self.evicted_tombstones_order,
-        })
-        .map_err(|e| (io::Error::new(io::ErrorKind::InvalidData, e), false))?;
-        if (payload.len() as u64) > MAX_SIDECAR_BYTES {
-            return Err((
-                io::Error::new(
-                    io::ErrorKind::StorageFull,
-                    format!(
-                        "idempotency sidecar payload {} exceeds limit {MAX_SIDECAR_BYTES}",
-                        payload.len()
-                    ),
-                ),
-                true,
-            ));
-        }
-
-        let parent = match target.parent() {
-            Some(p) if !p.as_os_str().is_empty() => {
-                std::fs::create_dir_all(p).map_err(|e| (e, false))?;
-                p
-            }
-            _ => Path::new("."),
-        };
-        let file_name = target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("idempotency.json");
-
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(o_nofollow_flag());
-        }
-        let mut created: Option<(PathBuf, File)> = None;
-        let mut last_err: Option<io::Error> = None;
-        for _ in 0..16 {
-            self.tmp_counter = self.tmp_counter.wrapping_add(1);
-            let candidate = parent.join(format!(
-                ".{file_name}.tmp.{}.{}",
-                std::process::id(),
-                self.tmp_counter
-            ));
-            match opts.open(&candidate) {
-                Ok(file) => {
-                    created = Some((candidate, file));
-                    break;
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    last_err = Some(err);
-                }
-                Err(err) => return Err((err, false)),
-            }
-        }
-        let (tmp_path, mut tmp_file) = match created {
-            Some(pair) => pair,
-            None => {
-                return Err((
-                    last_err.unwrap_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            "exhausted temporary sidecar filename retries",
-                        )
-                    }),
-                    false,
-                ));
-            }
-        };
-        let write_res = (|| -> io::Result<()> {
-            tmp_file.write_all(&payload)?;
-            tmp_file.sync_all()?;
-            Ok(())
-        })();
-        drop(tmp_file);
-        if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err((err, false));
-        }
-        if let Err(err) = std::fs::rename(&tmp_path, target) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err((err, false));
-        }
-        ensure_parent_dir_durable(target).map_err(|e| (e, false))?;
-        Ok(())
     }
 
     /// Explicitly removes a pinned unresolved (`OutcomeUnknown` / `PartiallyApplied`) entry
@@ -527,61 +214,31 @@ impl IdempotencyCache {
                 "per-principal idempotency cache saturated by in-flight or unresolved entries",
             ));
         }
-        while p_in_flight
-            + p_pinned
-            + self
-                .per_principal_order
-                .get(principal)
-                .map_or(0, BTreeMap::len)
-            >= MAX_IDEMPOTENCY_PER_PRINCIPAL
-        {
-            let Some(p_order) = self.per_principal_order.get_mut(principal) else {
-                break;
-            };
-            let Some((old_seq, old_key)) = p_order.pop_first() else {
-                break;
-            };
-            if p_order.is_empty() {
-                self.per_principal_order.remove(principal);
+        let mut planned_p_evictions: Vec<(u64, Arc<str>)> = Vec::new();
+        if let Some(p_order) = self.per_principal_order.get(principal) {
+            let excess = (p_in_flight + p_pinned + p_order.len())
+                .saturating_sub(MAX_IDEMPOTENCY_PER_PRINCIPAL.saturating_sub(1));
+            for (&old_seq, old_key) in p_order.iter().take(excess) {
+                planned_p_evictions.push((old_seq, Arc::clone(old_key)));
             }
-            self.global_order.remove(&old_seq);
-            let prune_p = if let Some(map) = self.entries.get_mut(principal) {
-                map.remove(old_key.as_ref());
-                map.is_empty()
-            } else {
-                false
-            };
-            if prune_p {
-                self.entries.remove(principal);
-            }
-            self.record_evicted(principal, old_key.as_ref());
         }
-        while self.in_flight_global + self.pinned_global + self.global_order.len()
-            >= MAX_IDEMPOTENCY_GLOBAL
-        {
-            let Some((old_seq, (old_principal, old_key))) = self.global_order.pop_first() else {
-                break;
-            };
-            let prune_entries = if let Some(map) = self.entries.get_mut(old_principal.as_ref()) {
-                map.remove(old_key.as_ref());
-                map.is_empty()
-            } else {
-                false
-            };
-            if prune_entries {
-                self.entries.remove(old_principal.as_ref());
+        let remaining_global = self
+            .global_order
+            .len()
+            .saturating_sub(planned_p_evictions.len());
+        let g_excess = (self.in_flight_global + self.pinned_global + remaining_global)
+            .saturating_sub(MAX_IDEMPOTENCY_GLOBAL.saturating_sub(1));
+        let mut planned_g_evictions: Vec<(u64, Arc<str>, Arc<str>)> = Vec::new();
+        if g_excess > 0 {
+            for (&old_seq, (old_p, old_k)) in &self.global_order {
+                if planned_p_evictions.iter().any(|(s, _)| *s == old_seq) {
+                    continue;
+                }
+                planned_g_evictions.push((old_seq, Arc::clone(old_p), Arc::clone(old_k)));
+                if planned_g_evictions.len() >= g_excess {
+                    break;
+                }
             }
-            let prune_order =
-                if let Some(p_order) = self.per_principal_order.get_mut(old_principal.as_ref()) {
-                    p_order.remove(&old_seq);
-                    p_order.is_empty()
-                } else {
-                    false
-                };
-            if prune_order {
-                self.per_principal_order.remove(old_principal.as_ref());
-            }
-            self.record_evicted(old_principal.as_ref(), old_key.as_ref());
         }
         let principal_arc = self
             .entries
@@ -603,8 +260,18 @@ impl IdempotencyCache {
             );
         // UCC-09: Durably persist the in-flight reservation BEFORE dispatch so a crash
         // between hardware mutation and outcome commit recovers as pinned OutcomeUnknown.
+        // Mirror commit_completed's transactional pattern: do not mutate FIFO queues,
+        // resolved entries, or tombstones until sidecar persistence succeeds.
         if self.sidecar_path.is_some() {
-            if let Err(err) = self.persist_sidecar_excluding(None) {
+            let mut extra_evicted: Vec<(Arc<str>, Arc<str>)> =
+                Vec::with_capacity(planned_p_evictions.len() + planned_g_evictions.len());
+            for (_, old_k) in &planned_p_evictions {
+                extra_evicted.push((Arc::clone(&principal_arc), Arc::clone(old_k)));
+            }
+            for (_, old_p, old_k) in &planned_g_evictions {
+                extra_evicted.push((Arc::clone(old_p), Arc::clone(old_k)));
+            }
+            if let Err(err) = self.persist_sidecar_excluding_with_evicted(None, &extra_evicted) {
                 self.abort_in_flight_in_memory(principal_arc.as_ref(), key_arc.as_ref());
                 return Err(ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
@@ -612,95 +279,30 @@ impl IdempotencyCache {
                 ));
             }
         }
-        Ok((principal_arc, key_arc))
-    }
-
-    fn dec_in_flight(&mut self, principal: &str) {
-        self.in_flight_global = self.in_flight_global.saturating_sub(1);
-        let remove_p = if let Some(cnt) = self.in_flight_per_principal.get_mut(principal) {
-            *cnt = cnt.saturating_sub(1);
-            *cnt == 0
-        } else {
-            false
-        };
-        if remove_p {
-            self.in_flight_per_principal.remove(principal);
-        }
-    }
-
-    fn abort_in_flight_in_memory(&mut self, principal: &str, key: &str) -> bool {
-        let mut removed_in_flight = false;
-        let should_prune = if let Some(map) = self.entries.get_mut(principal) {
-            if matches!(map.get(key), Some(IdempotencyEntry::InFlight { .. })) {
-                map.remove(key);
-                removed_in_flight = true;
-            }
-            map.is_empty()
-        } else {
-            false
-        };
-        if removed_in_flight {
-            self.dec_in_flight(principal);
-        }
-        if should_prune {
-            self.entries.remove(principal);
-        }
-        removed_in_flight
-    }
-
-    pub(crate) fn abort_in_flight(&mut self, principal: &str, key: &str) -> io::Result<()> {
-        let removed_in_flight = self.abort_in_flight_in_memory(principal, key);
-        if removed_in_flight && self.sidecar_path.is_some() {
-            self.persist_sidecar_excluding(None)?;
-        }
-        Ok(())
-    }
-
-    /// Commits a completed outcome with strict O(log N) per-principal & global FIFO eviction
-    /// for resolved outcomes, while pinning and durably persisting unresolved outcomes
-    /// (`OutcomeUnknown` / `PartiallyApplied`) so they are never silently evicted (`F-08`).
-    pub(crate) fn commit_completed(
-        &mut self,
-        principal: Arc<str>,
-        key: Arc<str>,
-        outcome: ActionOutcome,
-    ) -> io::Result<()> {
-        if !matches!(
-            self.entries
-                .get(principal.as_ref())
-                .and_then(|map| map.get(key.as_ref())),
-            Some(IdempotencyEntry::InFlight { .. })
-        ) {
-            return Ok(());
-        }
-        self.dec_in_flight(principal.as_ref());
-
-        let pinned = is_unresolved_outcome(&outcome);
-        let p_pinned = self
-            .pinned_per_principal
-            .get(principal.as_ref())
-            .copied()
-            .unwrap_or(0);
-
-        let mut evicted_keys: Vec<(Arc<str>, Arc<str>)> = Vec::new();
-        if let Some(p_order) = self.per_principal_order.get_mut(principal.as_ref()) {
-            while p_pinned + p_order.len() >= MAX_IDEMPOTENCY_PER_PRINCIPAL {
-                if let Some((old_seq, old_key)) = p_order.pop_first() {
-                    self.global_order.remove(&old_seq);
-                    if let Some(map) = self.entries.get_mut(principal.as_ref()) {
-                        map.remove(old_key.as_ref());
-                    }
-                    evicted_keys.push((Arc::clone(&principal), old_key));
-                } else {
-                    break;
-                }
-            }
-        }
-
-        while self.pinned_global + self.global_order.len() >= MAX_IDEMPOTENCY_GLOBAL {
-            let Some((old_seq, (old_principal, old_key))) = self.global_order.pop_first() else {
-                break;
+        for (old_seq, old_key) in planned_p_evictions {
+            let prune_order = if let Some(p_order) = self.per_principal_order.get_mut(principal) {
+                p_order.remove(&old_seq);
+                p_order.is_empty()
+            } else {
+                false
             };
+            if prune_order {
+                self.per_principal_order.remove(principal);
+            }
+            self.global_order.remove(&old_seq);
+            let prune_p = if let Some(map) = self.entries.get_mut(principal) {
+                map.remove(old_key.as_ref());
+                map.is_empty()
+            } else {
+                false
+            };
+            if prune_p {
+                self.entries.remove(principal);
+            }
+            self.record_evicted(principal, old_key.as_ref());
+        }
+        for (old_seq, old_principal, old_key) in planned_g_evictions {
+            self.global_order.remove(&old_seq);
             let prune_entries = if let Some(map) = self.entries.get_mut(old_principal.as_ref()) {
                 map.remove(old_key.as_ref());
                 map.is_empty()
@@ -720,82 +322,398 @@ impl IdempotencyCache {
             if prune_order {
                 self.per_principal_order.remove(old_principal.as_ref());
             }
-            evicted_keys.push((old_principal, old_key));
+            self.record_evicted(old_principal.as_ref(), old_key.as_ref());
         }
-        for (ev_p, ev_k) in evicted_keys {
-            self.record_evicted(ev_p.as_ref(), ev_k.as_ref());
-        }
+        Ok((principal_arc, key_arc))
+    }
 
-        let Some(slot) = self
+    fn dec_in_flight(&mut self, principal: &str) {
+        self.in_flight_global = self.in_flight_global.saturating_sub(1);
+        let remove_p = if let Some(cnt) = self.in_flight_per_principal.get_mut(principal) {
+            *cnt = cnt.saturating_sub(1);
+            *cnt == 0
+        } else {
+            false
+        };
+        if remove_p {
+            self.in_flight_per_principal.remove(principal);
+        }
+    }
+
+    pub(crate) fn abort_in_flight_in_memory(&mut self, principal: &str, key: &str) -> bool {
+        let mut removed_in_flight = false;
+        let should_prune = if let Some(map) = self.entries.get_mut(principal) {
+            if matches!(map.get(key), Some(IdempotencyEntry::InFlight { .. })) {
+                map.remove(key);
+                removed_in_flight = true;
+            }
+            map.is_empty()
+        } else {
+            false
+        };
+        if removed_in_flight {
+            self.dec_in_flight(principal);
+        }
+        if should_prune {
+            self.entries.remove(principal);
+        }
+        removed_in_flight
+    }
+
+    /// Transitions an `InFlight` entry in memory to a pinned `Completed { OutcomeUnknown }`
+    /// entry, decrementing `in_flight_*` and incrementing `pinned_*`. No-op if the entry is
+    /// no longer `InFlight` (for example, already compacted into a `PartiallyApplied` tombstone
+    /// on `payload_too_large`).
+    pub(crate) fn promote_in_flight_to_pinned_unknown(
+        &mut self,
+        principal: &str,
+        key: &str,
+        correlation_id: u64,
+    ) -> bool {
+        let mut promoted = false;
+        if let Some(slot) = self
             .entries
-            .get_mut(principal.as_ref())
-            .and_then(|map| map.get_mut(key.as_ref()))
-        else {
-            return Ok(());
-        };
-        let request_digest = match slot {
-            IdempotencyEntry::InFlight { request_digest } => *request_digest,
-            IdempotencyEntry::Completed { .. } => return Ok(()),
-        };
-        *slot = IdempotencyEntry::Completed {
-            request_digest,
-            outcome,
-        };
-
-        if pinned {
+            .get_mut(principal)
+            .and_then(|map| map.get_mut(key))
+        {
+            if let IdempotencyEntry::InFlight { request_digest } = *slot {
+                *slot = IdempotencyEntry::Completed {
+                    request_digest,
+                    outcome: ActionOutcome::OutcomeUnknown { correlation_id },
+                };
+                promoted = true;
+            }
+        }
+        if promoted {
+            self.dec_in_flight(principal);
             self.pinned_global += 1;
             *self
                 .pinned_per_principal
-                .entry(Arc::clone(&principal))
+                .entry(Arc::from(principal))
                 .or_insert(0) += 1;
-            if let Err((err, payload_too_large)) = self.persist_sidecar_excluding_inner(None) {
-                // W10-01: NEVER delete an unresolved key from live memory on persist failure
-                // (including real OS ENOSPC / StorageFull), so live retries cannot replay
-                // ambiguous hardware mutations. Only when `MAX_SIDECAR_BYTES` was exceeded by an
-                // oversized `PartiallyApplied` payload do we compact its in-memory details to a
-                // bounded tombstone so subsequent sidecar persists/reconciles can succeed.
-                if payload_too_large {
-                    if let Some(IdempotencyEntry::Completed {
-                        outcome: out @ ActionOutcome::PartiallyApplied { .. },
-                        ..
-                    }) = self
-                        .entries
-                        .get_mut(principal.as_ref())
-                        .and_then(|map| map.get_mut(key.as_ref()))
-                    {
-                        *out = ActionOutcome::PartiallyApplied {
-                            details: serde_json::json!({
-                                "truncated": true,
-                                "reason": "sidecar_limit_exceeded",
-                            }),
-                        };
+        }
+        promoted
+    }
+
+    pub(crate) fn abort_in_flight(&mut self, principal: &str, key: &str) -> io::Result<()> {
+        let is_in_flight = self
+            .entries
+            .get(principal)
+            .and_then(|map| map.get(key))
+            .is_some_and(|entry| matches!(entry, IdempotencyEntry::InFlight { .. }));
+        if !is_in_flight {
+            return Ok(());
+        }
+        if self.sidecar_path.is_some() {
+            self.persist_sidecar_excluding(Some((principal, key)))?;
+        }
+        self.abort_in_flight_in_memory(principal, key);
+        Ok(())
+    }
+
+    /// Commits a completed outcome with strict O(log N) per-principal & global FIFO eviction
+    /// for resolved outcomes, while pinning and durably persisting unresolved outcomes
+    /// (`OutcomeUnknown` / `PartiallyApplied`) so they are never silently evicted (`F-08`).
+    pub(crate) fn commit_completed(
+        &mut self,
+        principal: Arc<str>,
+        key: Arc<str>,
+        outcome: ActionOutcome,
+    ) -> io::Result<()> {
+        let Some(IdempotencyEntry::InFlight { request_digest }) = self
+            .entries
+            .get(principal.as_ref())
+            .and_then(|map| map.get(key.as_ref()))
+        else {
+            return Ok(());
+        };
+        let request_digest = *request_digest;
+
+        let pinned = is_unresolved_outcome(&outcome);
+        let p_pinned = self
+            .pinned_per_principal
+            .get(principal.as_ref())
+            .copied()
+            .unwrap_or(0);
+        let other_p_in_flight = self
+            .in_flight_per_principal
+            .get(principal.as_ref())
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        let other_g_in_flight = self.in_flight_global.saturating_sub(1);
+
+        if !pinned {
+            // R7-P2/P3: Persist to disk BEFORE mutating the in-memory completed map,
+            // in-flight counters, or FIFO eviction queues so memory and disk cannot diverge
+            // if sidecar persistence fails.
+            let mut planned_p_evictions: Vec<(u64, Arc<str>)> = Vec::new();
+            if let Some(p_order) = self.per_principal_order.get(principal.as_ref()) {
+                let excess = (other_p_in_flight + p_pinned + p_order.len())
+                    .saturating_sub(MAX_IDEMPOTENCY_PER_PRINCIPAL.saturating_sub(1));
+                for (&old_seq, old_key) in p_order.iter().take(excess) {
+                    planned_p_evictions.push((old_seq, Arc::clone(old_key)));
+                }
+            }
+            let remaining_global = self
+                .global_order
+                .len()
+                .saturating_sub(planned_p_evictions.len());
+            let g_excess = (other_g_in_flight + self.pinned_global + remaining_global)
+                .saturating_sub(MAX_IDEMPOTENCY_GLOBAL.saturating_sub(1));
+            let mut planned_g_evictions: Vec<(u64, Arc<str>, Arc<str>)> = Vec::new();
+            if g_excess > 0 {
+                for (&old_seq, (old_p, old_k)) in &self.global_order {
+                    if planned_p_evictions.iter().any(|(s, _)| *s == old_seq) {
+                        continue;
+                    }
+                    planned_g_evictions.push((old_seq, Arc::clone(old_p), Arc::clone(old_k)));
+                    if planned_g_evictions.len() >= g_excess {
+                        break;
                     }
                 }
-                return Err(err);
             }
-        } else {
-            let seq = self.next_seq;
-            self.next_seq = self.next_seq.saturating_add(1);
+
+            if self.sidecar_path.is_some() {
+                let mut extra_evicted: Vec<(Arc<str>, Arc<str>)> =
+                    Vec::with_capacity(planned_p_evictions.len() + planned_g_evictions.len());
+                for (_, old_k) in &planned_p_evictions {
+                    extra_evicted.push((Arc::clone(&principal), Arc::clone(old_k)));
+                }
+                for (_, old_p, old_k) in &planned_g_evictions {
+                    extra_evicted.push((Arc::clone(old_p), Arc::clone(old_k)));
+                }
+                self.persist_sidecar_excluding_with_evicted(
+                    Some((principal.as_ref(), key.as_ref())),
+                    &extra_evicted,
+                )?;
+            }
+
+            self.dec_in_flight(principal.as_ref());
+            for (old_seq, old_key) in planned_p_evictions {
+                if let Some(p_order) = self.per_principal_order.get_mut(principal.as_ref()) {
+                    p_order.remove(&old_seq);
+                }
+                self.global_order.remove(&old_seq);
+                if let Some(map) = self.entries.get_mut(principal.as_ref()) {
+                    map.remove(old_key.as_ref());
+                }
+                self.record_evicted(principal.as_ref(), old_key.as_ref());
+            }
+            for (old_seq, old_principal, old_key) in planned_g_evictions {
+                self.global_order.remove(&old_seq);
+                let prune_entries = if let Some(map) = self.entries.get_mut(old_principal.as_ref())
+                {
+                    map.remove(old_key.as_ref());
+                    map.is_empty()
+                } else {
+                    false
+                };
+                if prune_entries {
+                    self.entries.remove(old_principal.as_ref());
+                }
+                let prune_order = if let Some(p_order) =
+                    self.per_principal_order.get_mut(old_principal.as_ref())
+                {
+                    p_order.remove(&old_seq);
+                    p_order.is_empty()
+                } else {
+                    false
+                };
+                if prune_order {
+                    self.per_principal_order.remove(old_principal.as_ref());
+                }
+                self.record_evicted(old_principal.as_ref(), old_key.as_ref());
+            }
+
+            if let Some(slot) = self
+                .entries
+                .get_mut(principal.as_ref())
+                .and_then(|map| map.get_mut(key.as_ref()))
+            {
+                *slot = IdempotencyEntry::Completed {
+                    request_digest,
+                    outcome,
+                };
+            }
+            let seq = match self.next_seq.checked_add(1) {
+                Some(next) => {
+                    let s = self.next_seq;
+                    self.next_seq = next;
+                    s
+                }
+                None => {
+                    let old_global = std::mem::take(&mut self.global_order);
+                    self.per_principal_order.clear();
+                    let mut next = 0u64;
+                    for (_, (old_p, old_k)) in old_global {
+                        let s = next;
+                        next += 1;
+                        self.global_order
+                            .insert(s, (Arc::clone(&old_p), Arc::clone(&old_k)));
+                        self.per_principal_order
+                            .entry(old_p)
+                            .or_default()
+                            .insert(s, old_k);
+                    }
+                    self.next_seq = next + 1;
+                    next
+                }
+            };
             self.global_order
                 .insert(seq, (Arc::clone(&principal), Arc::clone(&key)));
             self.per_principal_order
                 .entry(principal)
                 .or_default()
                 .insert(seq, key);
-            if self.sidecar_path.is_some() {
-                self.persist_sidecar_excluding(None)?;
+            return Ok(());
+        }
+
+        let mut planned_p_evictions: Vec<(u64, Arc<str>)> = Vec::new();
+        if let Some(p_order) = self.per_principal_order.get(principal.as_ref()) {
+            let excess = (other_p_in_flight + p_pinned + p_order.len())
+                .saturating_sub(MAX_IDEMPOTENCY_PER_PRINCIPAL.saturating_sub(1));
+            for (&old_seq, old_key) in p_order.iter().take(excess) {
+                planned_p_evictions.push((old_seq, Arc::clone(old_key)));
             }
         }
+        let remaining_global = self
+            .global_order
+            .len()
+            .saturating_sub(planned_p_evictions.len());
+        let g_excess = (other_g_in_flight + self.pinned_global + remaining_global)
+            .saturating_sub(MAX_IDEMPOTENCY_GLOBAL.saturating_sub(1));
+        let mut planned_g_evictions: Vec<(u64, Arc<str>, Arc<str>)> = Vec::new();
+        if g_excess > 0 {
+            for (&old_seq, (old_p, old_k)) in &self.global_order {
+                if planned_p_evictions.iter().any(|(s, _)| *s == old_seq) {
+                    continue;
+                }
+                planned_g_evictions.push((old_seq, Arc::clone(old_p), Arc::clone(old_k)));
+                if planned_g_evictions.len() >= g_excess {
+                    break;
+                }
+            }
+        }
+        let mut extra_evicted: Vec<(Arc<str>, Arc<str>)> =
+            Vec::with_capacity(planned_p_evictions.len() + planned_g_evictions.len());
+        for (_, old_k) in &planned_p_evictions {
+            extra_evicted.push((Arc::clone(&principal), Arc::clone(old_k)));
+        }
+        for (_, old_p, old_k) in &planned_g_evictions {
+            extra_evicted.push((Arc::clone(old_p), Arc::clone(old_k)));
+        }
+
+        if let Some(slot) = self
+            .entries
+            .get_mut(principal.as_ref())
+            .and_then(|map| map.get_mut(key.as_ref()))
+        {
+            *slot = IdempotencyEntry::Completed {
+                request_digest,
+                outcome,
+            };
+        }
+
+        let persist_res = self.persist_sidecar_excluding_inner(None, &extra_evicted);
+        if let Err((err, payload_too_large)) = persist_res {
+            if !payload_too_large {
+                // Non-payload_too_large persistence failure: roll back the temporary entry
+                // update so in-memory state, eviction queues, and tombstones stay consistent
+                // with disk.
+                if let Some(slot) = self
+                    .entries
+                    .get_mut(principal.as_ref())
+                    .and_then(|map| map.get_mut(key.as_ref()))
+                {
+                    *slot = IdempotencyEntry::InFlight { request_digest };
+                }
+                return Err(err);
+            }
+            // W10-01: On `payload_too_large`, leave the prior sidecar untouched so disk state
+            // is never overwritten/corrupted, and NEVER delete an unresolved key from live
+            // memory. Keep `planned_p_evictions` / `planned_g_evictions` unapplied in memory
+            // until a persist actually succeeds so evicted keys never diverge from
+            // `evicted_tombstones` on disk. Retain the compacted `PartiallyApplied` marker so
+            // live retries cannot replay ambiguous hardware mutations.
+            if let Some(IdempotencyEntry::Completed {
+                outcome: out @ ActionOutcome::PartiallyApplied { .. },
+                ..
+            }) = self
+                .entries
+                .get_mut(principal.as_ref())
+                .and_then(|map| map.get_mut(key.as_ref()))
+            {
+                *out = ActionOutcome::PartiallyApplied {
+                    details: serde_json::json!({
+                        "truncated": true,
+                        "reason": "sidecar_limit_exceeded",
+                    }),
+                };
+            }
+            self.dec_in_flight(principal.as_ref());
+            self.pinned_global += 1;
+            *self
+                .pinned_per_principal
+                .entry(Arc::clone(&principal))
+                .or_insert(0) += 1;
+            return Err(err);
+        }
+
+        self.dec_in_flight(principal.as_ref());
+        for (old_seq, old_key) in planned_p_evictions {
+            let prune_order =
+                if let Some(p_order) = self.per_principal_order.get_mut(principal.as_ref()) {
+                    p_order.remove(&old_seq);
+                    p_order.is_empty()
+                } else {
+                    false
+                };
+            if prune_order {
+                self.per_principal_order.remove(principal.as_ref());
+            }
+            self.global_order.remove(&old_seq);
+            if let Some(map) = self.entries.get_mut(principal.as_ref()) {
+                map.remove(old_key.as_ref());
+            }
+            self.record_evicted(principal.as_ref(), old_key.as_ref());
+        }
+        for (old_seq, old_principal, old_key) in planned_g_evictions {
+            self.global_order.remove(&old_seq);
+            let prune_entries = if let Some(map) = self.entries.get_mut(old_principal.as_ref()) {
+                map.remove(old_key.as_ref());
+                map.is_empty()
+            } else {
+                false
+            };
+            if prune_entries {
+                self.entries.remove(old_principal.as_ref());
+            }
+            let prune_order =
+                if let Some(p_order) = self.per_principal_order.get_mut(old_principal.as_ref()) {
+                    p_order.remove(&old_seq);
+                    p_order.is_empty()
+                } else {
+                    false
+                };
+            if prune_order {
+                self.per_principal_order.remove(old_principal.as_ref());
+            }
+            self.record_evicted(old_principal.as_ref(), old_key.as_ref());
+        }
+        self.pinned_global += 1;
+        *self
+            .pinned_per_principal
+            .entry(Arc::clone(&principal))
+            .or_insert(0) += 1;
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        IdempotencyCache, IdempotencyEntry, Sha256, MAX_IDEMPOTENCY_PER_PRINCIPAL,
-        MAX_SIDECAR_BYTES,
-    };
+    use super::{IdempotencyCache, IdempotencyEntry, Sha256, MAX_IDEMPOTENCY_PER_PRINCIPAL};
+    use crate::idempotency_sidecar::MAX_SIDECAR_BYTES;
     use ucc_contracts::{ActionErrorCode, ActionOutcome};
 
     #[test]
@@ -903,7 +821,7 @@ mod tests {
 
     #[test]
     fn w1_07_attach_sidecar_capacity_error_leaves_cache_unmodified() {
-        use super::{
+        use crate::idempotency_sidecar::{
             PersistedIdempotencyRecord, PersistedIdempotencySidecar, SIDECAR_SCHEMA_VERSION,
         };
 
@@ -1041,7 +959,8 @@ mod tests {
 
     #[test]
     fn idempotency_cache_eviction_abort_reconcile_and_sidecar_validation() {
-        use super::{MAX_IDEMPOTENCY_GLOBAL, MAX_SIDECAR_BYTES};
+        use super::MAX_IDEMPOTENCY_GLOBAL;
+        use crate::idempotency_sidecar::MAX_SIDECAR_BYTES;
         use std::sync::Arc;
 
         let tmp = tempfile::tempdir().expect("tempdir");

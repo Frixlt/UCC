@@ -295,16 +295,18 @@ pub mod uwcc_ec_reg {
     pub const OEM_BYTE5_WHISPER_REQ_BIT: u8 = 1 << 6;
 }
 
-/// Configured backend selection policy (`Auto`, `Uwcc`, or `TuxedoIo`).
+/// Configured backend selection policy (`Auto`, `Uwcc`, `TuxedoIo`, or `WindowsWmi`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PlatformBackendSelection {
-    /// Prefer `/dev/uwcc` when available, otherwise fall back to `/dev/tuxedo_io`.
+    /// Prefer `/dev/uwcc` when available, otherwise fall back to `/dev/tuxedo_io` (or Windows WMI on Windows).
     #[default]
     Auto,
     /// Force native `/dev/uwcc` backend.
     Uwcc,
     /// Force legacy `/dev/tuxedo_io` backend.
     TuxedoIo,
+    /// Force Windows driverless `wmiacpi.sys` backend.
+    WindowsWmi,
 }
 
 impl PlatformBackendSelection {
@@ -314,6 +316,7 @@ impl PlatformBackendSelection {
             Self::Auto => "auto",
             Self::Uwcc => "uwcc",
             Self::TuxedoIo => "tuxedo_io",
+            Self::WindowsWmi => "windows_wmi",
         }
     }
 }
@@ -324,15 +327,18 @@ impl fmt::Display for PlatformBackendSelection {
     }
 }
 
-/// Parses a user/config string (`"auto"`, `"uwcc"`, `"tuxedo_io"`, `"tuxedo-io"`) into
-/// [`PlatformBackendSelection`].
+/// Parses a user/config string (`"auto"`, `"uwcc"`, `"tuxedo_io"`, `"tuxedo-io"`,
+/// `"windows_wmi"`, `"wmi"`) into [`PlatformBackendSelection`].
 pub fn parse_backend_selection(raw: &str) -> Result<PlatformBackendSelection, PlatformError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(PlatformBackendSelection::Auto),
         "uwcc" => Ok(PlatformBackendSelection::Uwcc),
         "tuxedo_io" | "tuxedo-io" | "tuxedoio" => Ok(PlatformBackendSelection::TuxedoIo),
+        "windows_wmi" | "windows-wmi" | "windowswmi" | "wmi" => {
+            Ok(PlatformBackendSelection::WindowsWmi)
+        }
         _ => Err(PlatformError::InvalidArgument(
-            "Backend selection must be 'auto', 'uwcc', or 'tuxedo_io'",
+            "Backend selection must be 'auto', 'uwcc', 'tuxedo_io', or 'windows_wmi'",
         )),
     }
 }
@@ -534,6 +540,9 @@ pub struct UwccBackend {
     /// (`0x0743`, `0x0726`/`0x0727`/`0x0751`, `0x0767`, `0x07C5`/`0x07C6`).
     /// Lock ordering: `manual_fan_targets` -> `ramfan.state` -> `ec_rmw_lock`.
     ec_rmw_lock: Arc<Mutex<()>>,
+    /// Serializes `UWCC_HB_CLAIM` (`claim_fan_owner_with_retry`) outside `deadman_lease`
+    /// so concurrent `heartbeat_deadman*` calls never stall behind retry sleeps/ioctls.
+    deadman_claim_lock: Mutex<()>,
     /// Leaf lock tracking active kernel dead-man lease (`UWCC_IOC_HEARTBEAT`).
     deadman_lease: Mutex<DeadmanLeaseState>,
     /// Lock-free mirror of `deadman_lease.claimed` so read-only `is_deadman_lease_claimed()`
@@ -635,6 +644,7 @@ impl UwccBackend {
             ramfan_supported,
             manual_fan_targets: Mutex::new([None, None]),
             ec_rmw_lock,
+            deadman_claim_lock: Mutex::new(()),
             deadman_lease: Mutex::new(DeadmanLeaseState::default()),
             deadman_claimed: AtomicBool::new(false),
             explicit_fan_boost: AtomicBool::new(false),
@@ -796,15 +806,31 @@ impl UwccBackend {
             }
             return Ok(0);
         }
-        let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
-        if lease.claimed {
-            return Ok(lease.owner_generation);
+        {
+            let lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+            if lease.claimed {
+                return Ok(lease.owner_generation);
+            }
+        }
+        let _claim_guard = self
+            .deadman_claim_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+            if lease.claimed {
+                return Ok(lease.owner_generation);
+            }
         }
         let issued_gen = self.claim_fan_owner_with_retry()?;
         if issued_gen == 0 || issued_gen == u64::MAX {
             return Err(PlatformError::InvalidArgument(
                 "kernel returned invalid dead-man owner_generation",
             ));
+        }
+        let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+        if lease.claimed {
+            return Ok(lease.owner_generation);
         }
         lease.claimed = true;
         lease.owner_generation = issued_gen;
@@ -1021,7 +1047,10 @@ impl UwccBackend {
     pub fn read_lid_logo_ec(&self) -> Result<(bool, u8, u8, u8, u8), PlatformError> {
         self.require_ec()?;
         let ab = self.transport.ec_read(uwcc_ec_reg::LOGO_BRIGHTNESS)?;
-        if ab == u8::MAX || (ab & uwcc_ec_reg::LOGO_EXISTS_BIT) == 0 {
+        if ab == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        if (ab & uwcc_ec_reg::LOGO_EXISTS_BIT) == 0 {
             return Err(PlatformError::Unsupported(
                 "Lid logo EC hardware not present",
             ));
@@ -1425,9 +1454,11 @@ impl UwccBackend {
     ///   post-F-14 kernels (where `0x0786` is decoupled from manual fan control) never arm a
     ///   spurious 15 s dead-man timer.
     /// - Only if the kernel rejects the write with a dead-man lease error (`-EACCES` / `-ESTALE`
-    ///   / `-EPIPE`) and `UWCC_FLAG_HAS_DEADMAN_TOKEN` is advertised, acquires `self.deadman_lease`
-    ///   before invoking `claim_fan_owner(0)`, updates lease state under the lock, releases the
-    ///   lock, and retries `ec_write(0x0786, raw)`.
+    ///   / `-EPIPE`) and `UWCC_FLAG_HAS_DEADMAN_TOKEN` is advertised, serializes via
+    ///   `self.deadman_claim_lock`, updates/releases `self.deadman_lease` before invoking
+    ///   `claim_fan_owner_with_retry()` (so concurrent heartbeats never stall across retry sleeps),
+    ///   re-acquires `self.deadman_lease` to record the new generation, and retries
+    ///   `ec_write(0x0786, raw)`.
     fn write_tcc_reg_compat(&self, raw: u8) -> Result<(), PlatformError> {
         let prev_gen = self.current_deadman_gen();
         match self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw) {
@@ -1438,20 +1469,32 @@ impl UwccBackend {
             {
                 let initial_lease_lost = Self::is_deadman_lease_lost(&err);
                 let issued_gen = {
-                    let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut cleared_prev = false;
-                    if let Some(expected_gen) = prev_gen {
-                        if lease.claimed && lease.owner_generation == expected_gen {
-                            lease.claimed = false;
-                            self.deadman_claimed.store(false, Ordering::Release);
-                            cleared_prev = true;
+                    let _claim_guard = self
+                        .deadman_claim_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let (reused_gen, cleared_prev) = {
+                        let mut lease =
+                            self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut cleared_prev = false;
+                        if let Some(expected_gen) = prev_gen {
+                            if lease.claimed && lease.owner_generation == expected_gen {
+                                lease.claimed = false;
+                                self.deadman_claimed.store(false, Ordering::Release);
+                                cleared_prev = true;
+                            }
                         }
-                    }
-                    if lease.claimed {
-                        // A concurrent thread already re-claimed a fresh generation while our
-                        // first ec_write was in-flight; reuse it instead of issuing a duplicate
-                        // claim_fan_owner(0) that the kernel would reject with -EBUSY.
-                        lease.owner_generation
+                        if lease.claimed {
+                            // A concurrent thread already re-claimed a fresh generation while our
+                            // first ec_write was in-flight; reuse it instead of issuing a duplicate
+                            // claim_fan_owner(0) that the kernel would reject with -EBUSY.
+                            (Some(lease.owner_generation), cleared_prev)
+                        } else {
+                            (None, cleared_prev)
+                        }
+                    };
+                    if let Some(gen) = reused_gen {
+                        gen
                     } else {
                         match self.claim_fan_owner_with_retry() {
                             Ok(issued_gen) => {
@@ -1460,20 +1503,32 @@ impl UwccBackend {
                                         "kernel returned invalid dead-man owner_generation",
                                     ));
                                 }
-                                lease.claimed = true;
-                                lease.owner_generation = issued_gen;
-                                lease.next_seq = 1;
-                                lease.last_proof_cycle_seq = 0;
-                                self.deadman_claimed.store(true, Ordering::Release);
-                                issued_gen
+                                let mut lease =
+                                    self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+                                if lease.claimed {
+                                    lease.owner_generation
+                                } else {
+                                    lease.claimed = true;
+                                    lease.owner_generation = issued_gen;
+                                    lease.next_seq = 1;
+                                    lease.last_proof_cycle_seq = 0;
+                                    self.deadman_claimed.store(true, Ordering::Release);
+                                    issued_gen
+                                }
                             }
                             Err(claim_err) => {
                                 if cleared_prev
                                     && !initial_lease_lost
                                     && Self::is_deadman_claim_busy(&claim_err)
                                 {
-                                    lease.claimed = true;
-                                    self.deadman_claimed.store(true, Ordering::Release);
+                                    let mut lease = self
+                                        .deadman_lease
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if !lease.claimed && Some(lease.owner_generation) == prev_gen {
+                                        lease.claimed = true;
+                                        self.deadman_claimed.store(true, Ordering::Release);
+                                    }
                                 }
                                 return Err(claim_err);
                             }
@@ -1775,9 +1830,9 @@ impl PlatformBackend for UwccBackend {
             }
         };
         let raw = self.transport.ec_read(reg)?;
-        // 0xFF is an unmapped-register / EC bus-fault sentinel (valid EC duty is 0..=200);
-        // never clamp it to Ok(100), which would falsify UCC-02 dead-man readback verification.
-        if raw == u8::MAX {
+        // Valid EC duty is 0..=200; reject out-of-range raw values (201..=255) instead of
+        // clamping them to Ok(100), which would falsify UCC-02 dead-man readback verification.
+        if raw > 200 {
             return Err(PlatformError::Unavailable);
         }
         Ok(ec_duty_to_percent(raw))
@@ -1852,21 +1907,44 @@ impl PlatformBackend for UwccBackend {
         // preserving Custom mode (CUME + 0x0726 BIT(7) + UFME) and latching BOOST at >= 98%.
         if self.is_chassis_0x1a() && self.ramfan_supported {
             // With F-31 fixed (`duty[0]` encodes `points[0].duty_percent` rather than forcing 0x00),
-            // 0% target uses `(115°C, 0%) -> (115°C, 100%)` so slot 0 holds 0% below the thermal
-            // ceiling while slot 1..15 provide the fail-safe 100% emergency step.
-            let cpu_off = [
-                RamFanPoint::new(RAMFAN_MAX_TEMP_C, 0),
-                RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100),
-            ];
-            let cpu_on = [RamFanPoint::new(0, 0), RamFanPoint::new(1, cpu_target)];
-            let gpu_off = [
-                RamFanPoint::new(RAMFAN_MAX_TEMP_C, 0),
-                RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100),
-            ];
-            let gpu_on = [RamFanPoint::new(0, 0), RamFanPoint::new(1, gpu_target)];
-            let cpu_points: &[RamFanPoint] = if cpu_target == 0 { &cpu_off } else { &cpu_on };
-            let gpu_points: &[RamFanPoint] = if gpu_target == 0 { &gpu_off } else { &gpu_on };
-            let curve = RamFanCurve::from_points(cpu_points, gpu_points)?;
+            // 0% target uses `(79°C, 0%) -> (80°C, 30%) -> (RAMFAN_MAX_TEMP_C, 100%)` so slot 0
+            // holds 0% below 80°C while the upper points step to 30% and 100% as a thermal ramp.
+            let build_points = |target: u8| -> ([RamFanPoint; 4], usize) {
+                if target == 0 {
+                    (
+                        [
+                            RamFanPoint::new(79, 0),
+                            RamFanPoint::new(80, 30),
+                            RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100),
+                            RamFanPoint::default(),
+                        ],
+                        3,
+                    )
+                } else if target < 30 {
+                    (
+                        [
+                            RamFanPoint::new(0, 0),
+                            RamFanPoint::new(1, target),
+                            RamFanPoint::new(90, 30),
+                            RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100),
+                        ],
+                        4,
+                    )
+                } else {
+                    (
+                        [
+                            RamFanPoint::new(0, 0),
+                            RamFanPoint::new(1, target),
+                            RamFanPoint::default(),
+                            RamFanPoint::default(),
+                        ],
+                        2,
+                    )
+                }
+            };
+            let (cpu_points, cpu_len) = build_points(cpu_target);
+            let (gpu_points, gpu_len) = build_points(gpu_target);
+            let curve = RamFanCurve::from_points(&cpu_points[..cpu_len], &gpu_points[..gpu_len])?;
 
             // Hold locks continuously in strict order `manual_fan_targets -> ramfan.state -> ec_rmw_lock`
             // across mode setup, RamFan curve upload, and masked RMW rollback.
@@ -2330,8 +2408,9 @@ impl PlatformBackend for UwccBackend {
         let res = self.ramfan.restore_firmware_auto_clearing(clear_mask);
         self.explicit_fan_boost
             .store(self.ramfan.is_fan_boost_enabled(), Ordering::Release);
-        *targets_guard = [None, None];
-        if let Err(err) = &res {
+        if res.is_ok() {
+            *targets_guard = [None, None];
+        } else if let Err(err) = &res {
             if Self::is_deadman_lease_lost(err) {
                 if let Some(gen) = deadman_gen {
                     self.invalidate_deadman_lease_if_gen(gen);
@@ -2538,7 +2617,9 @@ impl PlatformBackend for UwccBackend {
                                         & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT
                                             | uwcc_ec_reg::FAN_MODE_BOOST_BIT);
                                     if next_fan_mode != prev_fan_mode {
-                                        deadman_gen = Some(self.ensure_deadman_claimed()?);
+                                        if deadman_gen.is_none() {
+                                            deadman_gen = Some(self.ensure_deadman_claimed()?);
+                                        }
                                         if let Err(err) = self
                                             .transport
                                             .ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next_fan_mode)
@@ -2918,7 +2999,10 @@ impl PlatformBackend for UwccBackend {
         self.require_ec()?;
         let ec_guard = self.lock_ec_rmw();
         let prev_ab = self.transport.ec_read(uwcc_ec_reg::LOGO_BRIGHTNESS)?;
-        if prev_ab == u8::MAX || (prev_ab & uwcc_ec_reg::LOGO_EXISTS_BIT) == 0 {
+        if prev_ab == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        if (prev_ab & uwcc_ec_reg::LOGO_EXISTS_BIT) == 0 {
             return Err(PlatformError::Unsupported(
                 "Lid logo EC hardware not present",
             ));
@@ -4151,15 +4235,15 @@ mod tests {
         assert_eq!(ramfan_backend.capabilities().device.fans_min_speed, 0);
         assert!(ramfan_backend.capabilities().device.fans_off_available);
 
-        // 0% and 10% fan speed writes on 0x1A + RamFan 1.5 encode cpu_off and duty=20.
+        // 0% and 10% fan speed writes on 0x1A + RamFan 1.5 encode SAFE-HW-003 compliant curves.
         ramfan_backend.set_fan_speed_percent(0, 0).unwrap();
         assert_eq!(
             ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_UP_BASE),
-            Some(115)
+            Some(79)
         );
         assert_eq!(
             ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_UP_BASE + 1),
-            Some(115)
+            Some(80)
         );
         assert_eq!(
             ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_DUTY_BASE),
@@ -4167,7 +4251,7 @@ mod tests {
         );
         assert_eq!(
             ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_DUTY_BASE + 1),
-            Some(200)
+            Some(60)
         );
         ramfan_backend.set_fan_speed_percent(0, 10).unwrap();
         assert_eq!(
@@ -4440,11 +4524,11 @@ mod tests {
         );
         assert!(matches!(
             b.read_lid_logo_ec(),
-            Err(PlatformError::Unsupported(_))
+            Err(PlatformError::Unavailable)
         ));
         assert!(matches!(
             b.set_lid_logo_ec(true, 255, 255, 255, 255),
-            Err(PlatformError::Unsupported(_))
+            Err(PlatformError::Unavailable)
         ));
         assert!(matches!(
             b.read_fan_speed_percent(0),

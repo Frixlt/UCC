@@ -1436,6 +1436,7 @@ impl CoolerController {
 
     /// Exposed for async BlueZ transport flushing without duplicating queue/state logic.
     #[cfg(feature = "bluez")]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn peek_ready_at(&mut self, now: Instant) -> Option<QueuedCoolerCommand> {
         if self.suspending || !self.state_machine.is_connected() {
             return None;
@@ -1444,6 +1445,7 @@ impl CoolerController {
     }
 
     #[cfg(feature = "bluez")]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn commit_sent_command_at(
         &mut self,
         expected: QueuedCoolerCommand,
@@ -1453,6 +1455,7 @@ impl CoolerController {
     }
 
     #[cfg(feature = "bluez")]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn record_write_attempt_at(&mut self, now: Instant) {
         self.queue.record_write_attempt_at(now);
     }

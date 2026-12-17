@@ -793,6 +793,9 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                     }
                 };
                 let info = self.hw.read_i32(req).map_err(map_ioctl_err)?;
+                if info < 0 {
+                    return Err(PlatformError::SensorUnavailable(fan_idx));
+                }
                 let temp = ((info >> 16) & 0xff) as i8 as i32;
                 if temp <= 1 {
                     return Err(PlatformError::SensorUnavailable(fan_idx));

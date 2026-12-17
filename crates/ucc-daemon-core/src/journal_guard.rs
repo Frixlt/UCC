@@ -23,7 +23,17 @@ use crate::journal::TxJournal;
 pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => {
-            std::fs::create_dir_all(p)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut b = std::fs::DirBuilder::new();
+                b.recursive(true).mode(0o700);
+                b.create(p)?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(p)?;
+            }
             p
         }
         _ => Path::new("."),
@@ -33,7 +43,7 @@ pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         let dir = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(parent)?;
         if !dir.metadata()?.is_dir() {
             return Err(io::Error::new(

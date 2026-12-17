@@ -36,7 +36,7 @@ pub use devices::{
 pub use bluez_cooler::{
     detect_lct_model, select_cooler, DiscoveredCooler, LctDeviceModel, SavedCoolerIdentity,
 };
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 pub use bluez_cooler::{BluezCoolerClient, BluezGattSession};
 pub use cooler::{
     BleTransport, BleWriteLimiter, CoolerCommand, CoolerCommandQueue, CoolerController,

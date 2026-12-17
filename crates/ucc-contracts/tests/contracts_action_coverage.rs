@@ -589,8 +589,9 @@ fn validate_safety_and_request_single_pass_helpers() {
     }
 
     // Fan profile pump safety depth & scalar
+    assert!(validate_fan_profile_pump_safety(&json!({}), MAX_ACTION_JSON_DEPTH - 1).is_ok());
     assert_eq!(
-        validate_fan_profile_pump_safety(&json!({}), MAX_ACTION_JSON_DEPTH + 1)
+        validate_fan_profile_pump_safety(&json!({}), MAX_ACTION_JSON_DEPTH)
             .unwrap_err()
             .code,
         ActionErrorCode::ValidationError

@@ -248,6 +248,130 @@ impl DmiInfo {
             bios_version: read_field("bios_version"),
         }
     }
+
+    /// Reads SMBIOS/DMI identification strings from the Windows registry
+    /// (`HKLM\HARDWARE\DESCRIPTION\System\BIOS`).
+    #[cfg(windows)]
+    pub fn read_from_windows() -> Self {
+        Self::read_from_windows_registry()
+    }
+
+    #[cfg(windows)]
+    fn read_from_windows_registry() -> Self {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+        const KEY_READ: u32 = 0x0002_0019;
+        const REG_SZ: u32 = 1;
+        const REG_EXPAND_SZ: u32 = 2;
+        const REG_MULTI_SZ: u32 = 7;
+        const ERROR_SUCCESS: u32 = 0;
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegOpenKeyExW(
+                hkey: isize,
+                sub_key: *const u16,
+                options: u32,
+                sam_desired: u32,
+                phk_result: *mut isize,
+            ) -> u32;
+            fn RegQueryValueExW(
+                hkey: isize,
+                value_name: *const u16,
+                reserved: *const u32,
+                lp_type: *mut u32,
+                lp_data: *mut u8,
+                lpcb_data: *mut u32,
+            ) -> u32;
+            fn RegCloseKey(hkey: isize) -> u32;
+        }
+
+        fn to_wide(s: &str) -> Vec<u16> {
+            OsStr::new(s).encode_wide().chain(Some(0)).collect()
+        }
+
+        fn query_reg_string(hkey: isize, name: &str) -> String {
+            let wide_name = to_wide(name);
+            let mut val_type: u32 = 0;
+            let mut byte_len: u32 = 0;
+            // SAFETY: Probing required buffer size with null output pointer.
+            let rc = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    wide_name.as_ptr(),
+                    ptr::null(),
+                    &mut val_type,
+                    ptr::null_mut(),
+                    &mut byte_len,
+                )
+            };
+            if rc != ERROR_SUCCESS
+                || byte_len == 0
+                || byte_len > 65_536
+                || (val_type != REG_SZ && val_type != REG_EXPAND_SZ && val_type != REG_MULTI_SZ)
+            {
+                return String::new();
+            }
+            let word_len = (byte_len as usize).div_ceil(2);
+            let mut buf = vec![0u16; word_len];
+            // SAFETY: `buf` holds at least `byte_len` bytes for `RegQueryValueExW`.
+            let rc = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    wide_name.as_ptr(),
+                    ptr::null(),
+                    &mut val_type,
+                    buf.as_mut_ptr().cast::<u8>(),
+                    &mut byte_len,
+                )
+            };
+            if rc != ERROR_SUCCESS
+                || (val_type != REG_SZ && val_type != REG_EXPAND_SZ && val_type != REG_MULTI_SZ)
+            {
+                return String::new();
+            }
+            let valid_words = (byte_len as usize / 2).min(buf.len());
+            let slice = &buf[..valid_words];
+            if val_type == REG_MULTI_SZ {
+                return slice
+                    .split(|&c| c == 0)
+                    .filter(|part| !part.is_empty())
+                    .map(|part| String::from_utf16_lossy(part).trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            String::from_utf16_lossy(&slice[..end]).trim().to_string()
+        }
+
+        let subkey = to_wide(r"HARDWARE\DESCRIPTION\System\BIOS");
+        let mut hkey: isize = 0;
+        // SAFETY: `subkey` is NUL-terminated UTF-16 and `hkey` is a valid out pointer.
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc != ERROR_SUCCESS || hkey == 0 {
+            return Self::default();
+        }
+
+        let info = Self {
+            sys_vendor: query_reg_string(hkey, "SystemManufacturer"),
+            board_vendor: query_reg_string(hkey, "BaseBoardManufacturer"),
+            product_name: query_reg_string(hkey, "SystemProductName"),
+            product_sku: query_reg_string(hkey, "SystemSKU"),
+            board_name: query_reg_string(hkey, "BaseBoardProduct"),
+            board_version: query_reg_string(hkey, "BaseBoardVersion"),
+            bios_version: query_reg_string(hkey, "BIOSVersion"),
+        };
+        // SAFETY: `hkey` was successfully opened by `RegOpenKeyExW`.
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        info
+    }
 }
 
 /// Exact tuple for DMI quirk gating.

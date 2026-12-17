@@ -54,6 +54,9 @@ impl CallerPrincipal {
     }
 
     /// Returns `true` when this principal represents POSIX root or Windows SYSTEM/Administrators.
+    ///
+    /// Named-pipe principals constructed without a resolved SID (e.g., `"{role}:pid:..."` or
+    /// `"{role}:conn:..."` when `query_token_user_sid` returns `None`) intentionally fail closed.
     #[must_use]
     pub fn is_privileged_admin(&self) -> bool {
         self.uid == Some(0)

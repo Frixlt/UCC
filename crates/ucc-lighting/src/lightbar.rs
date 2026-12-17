@@ -1027,8 +1027,8 @@ impl LightbarController {
             if self.config.managed && self.animating {
                 let front_br = self.current_profile().brightness_val;
                 if front_br > 0 {
-                    self.write_brightness_result(front_br)?;
-                    if let Some(front_rgb) = prev_front_color {
+                    if let Some(front_rgb) = prev_front_color.filter(|&c| c != RgbColor::BLACK) {
+                        self.write_brightness_result(front_br)?;
                         self.write_color_result(front_rgb)?;
                     }
                 }

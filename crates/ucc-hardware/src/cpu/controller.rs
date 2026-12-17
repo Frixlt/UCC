@@ -608,7 +608,7 @@ impl CpuController {
         scaling_min = scaling_min.min(core_max);
 
         let mut freq = match target_max {
-            None => core_max,
+            None | Some(-2) => core_max,
             Some(-1) => {
                 if acpi_fallback {
                     core_max
@@ -803,7 +803,7 @@ impl CpuController {
                         .and_then(|v| v.iter().copied().max())
                         .unwrap_or(max_frequency);
                     match set_max_frequency {
-                        None => true,
+                        None | Some(-2) => true,
                         Some(req) => req > maximum_available as i64,
                     }
                 } else {

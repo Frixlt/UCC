@@ -63,7 +63,12 @@ fn validate_windows_report_len(
             "HID device reports {len_field} == 0"
         )));
     }
-    let needed = report.len().saturating_add(1);
+    let needed = report.len().checked_add(1).ok_or_else(|| {
+        LightingError::InvalidConfig(format!(
+            "HID {kind} report {} (+1 Report ID) overflows usize",
+            report.len()
+        ))
+    })?;
     if needed > report_byte_length {
         return Err(LightingError::InvalidConfig(format!(
             "HID {kind} report {} (+1 Report ID) exceeds {len_field} {}",
@@ -573,6 +578,11 @@ pub(crate) fn validate_windows_hid_device_path(path: &str) -> Result<(), Lightin
             "Windows HID device path must start with {HID_PREFIX}: {path}"
         )));
     }
+    if path.split(['\\', '/']).any(|component| component == "..") {
+        return Err(LightingError::InvalidConfig(format!(
+            "Windows HID device path must not contain parent-directory traversal: {path}"
+        )));
+    }
     Ok(())
 }
 
@@ -946,6 +956,7 @@ mod win_hid_ffi {
     pub struct LiveWinHidSysApi {
         open_handles: HandleSlotCache<WinHandleGuard>,
         known_ids: std::sync::Mutex<std::collections::BTreeMap<String, (u16, u16)>>,
+        enumerate_lock: std::sync::Mutex<()>,
     }
 
     impl LiveWinHidSysApi {
@@ -1007,8 +1018,9 @@ mod win_hid_ffi {
                     ptr::null_mut(),
                 );
             }
+            const MAX_DETAIL_SIZE: u32 = 64 * 1024;
             let min_size = size_of::<u32>() as u32;
-            if required_size <= min_size {
+            if required_size <= min_size || required_size > MAX_DETAIL_SIZE {
                 return false;
             }
 
@@ -1095,6 +1107,11 @@ mod win_hid_ffi {
 
     impl WinHidSysApi for LiveWinHidSysApi {
         fn enumerate_hid_devices(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
+            // Serialize concurrent enumerations so a stale snapshot never overwrites newer `known_ids`.
+            let _enum_guard = self
+                .enumerate_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.open_handles.clear();
             let mut hid_guid = HidGuid::default();
             unsafe {
@@ -1279,6 +1296,8 @@ mod tests {
             "\\\\?\\hid#vid_048d\0extra",
             r"\\?\usb#vid_048d&pid_600b",
             r"\\?\hid",
+            r"\\?\hid#vid_048d\..\foo",
+            r"\\?\hid#vid_048d/../foo",
         ] {
             assert!(
                 matches!(
@@ -1445,7 +1464,7 @@ mod tests {
     fn open_verified_windows_hid_handle_prechecks_known_ids_before_opening() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let path = r"\?\hid#vid_048d&pid_600b&mi_01#7&1a2b3c4d&0&0000#{4d1e55b2}";
+        let path = r"\\?\hid#vid_048d&pid_600b&mi_01#7&1a2b3c4d&0&0000#{4d1e55b2}";
         let key = path.to_ascii_lowercase();
         let known_ids: Mutex<BTreeMap<String, (u16, u16)>> = Mutex::new(BTreeMap::new());
         let open_calls = AtomicUsize::new(0);

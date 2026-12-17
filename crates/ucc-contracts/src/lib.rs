@@ -397,6 +397,42 @@ mod tests {
     }
 
     #[test]
+    fn wave1_r3_profile_cpu_object_and_fan_curve_recursion() {
+        // Normal UccProfile with root "cpu": {"maxTempC": null} classifies as Control (not ManageHardware)
+        assert!(!profile_requires_manage_hardware(
+            r#"{"cpu":{"maxTempC":null}}"#
+        ));
+        assert!(!profile_requires_manage_hardware(
+            r#"{"name":"balanced","cpu":{"maxTempC":null},"fan":{"useControl":true}}"#
+        ));
+
+        // Top-level privileged keys still escalate to ManageHardware
+        assert!(profile_requires_manage_hardware(
+            r#"{"cpu":{"maxTempC":null},"manualPumpVoltage":1}"#
+        ));
+        assert!(profile_requires_manage_hardware(
+            r#"{"cpu":{"maxTempC":null},"tablePump":[{"temp":40,"speed":50}]}"#
+        ));
+        assert!(profile_requires_manage_hardware(
+            r#"{"cpu":{"maxTempC":null},"useControl":false}"#
+        ));
+
+        // Nested privileged keys inside fan-curve arrays escalate to ManageHardware
+        assert!(fan_profile_requires_manage_hardware(
+            r#"{"tableCPU":[{"temp":50,"speed":20,"useControl":false}]}"#
+        ));
+        assert!(fan_profile_requires_manage_hardware(
+            r#"{"tableGPU":[{"temp":50,"speed":20,"manualPumpVoltage":1}]}"#
+        ));
+        assert!(fan_profile_requires_manage_hardware(
+            r#"{"tableWaterCoolerFan":[{"temp":50,"speed":20,"autoControlWC":false}]}"#
+        ));
+        assert!(fan_profile_requires_manage_hardware(
+            r#"{"cpu":[{"temp":50,"speed":20,"useControl":false}]}"#
+        ));
+    }
+
+    #[test]
     fn pre_auth_and_privilege_boundaries_and_safety_checks() {
         let mk = |payload: ActionPayload,
                   idem: Option<&str>,

@@ -146,14 +146,21 @@ mod linux_ioctl {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 
+    #[allow(clippy::unnecessary_cast)]
     const DRM_IOCTL_MODE_GETRESOURCES: u64 =
-        nix::request_code_readwrite!(b'd', 0xA0, std::mem::size_of::<DrmModeCardRes>()) as u64;
+        nix::request_code_readwrite!(b'd', 0xA0, std::mem::size_of::<DrmModeCardRes>()) as u32
+            as u64;
+    #[allow(clippy::unnecessary_cast)]
     const DRM_IOCTL_MODE_GETCRTC: u64 =
-        nix::request_code_readwrite!(b'd', 0xA1, std::mem::size_of::<DrmModeCrtc>()) as u64;
+        nix::request_code_readwrite!(b'd', 0xA1, std::mem::size_of::<DrmModeCrtc>()) as u32 as u64;
+    #[allow(clippy::unnecessary_cast)]
     const DRM_IOCTL_MODE_GETENCODER: u64 =
-        nix::request_code_readwrite!(b'd', 0xA6, std::mem::size_of::<DrmModeGetEncoder>()) as u64;
+        nix::request_code_readwrite!(b'd', 0xA6, std::mem::size_of::<DrmModeGetEncoder>()) as u32
+            as u64;
+    #[allow(clippy::unnecessary_cast)]
     const DRM_IOCTL_MODE_GETCONNECTOR: u64 =
-        nix::request_code_readwrite!(b'd', 0xA7, std::mem::size_of::<DrmModeGetConnector>()) as u64;
+        nix::request_code_readwrite!(b'd', 0xA7, std::mem::size_of::<DrmModeGetConnector>()) as u32
+            as u64;
 
     const DRM_MODE_CONNECTED: u32 = 1;
     const INITIAL_MODES_CAP: usize = 64;
@@ -251,6 +258,7 @@ mod linux_ioctl {
 
     fn drm_ioctl<T>(file: &File, request: u64, arg: &mut T) -> Result<(), std::io::Error> {
         const MAX_EINTR_RETRIES: usize = 16;
+        let mut last_err = std::io::Error::from_raw_os_error(libc::EINTR);
         for attempt in 0..=MAX_EINTR_RETRIES {
             // SAFETY: `file` is a valid open DRM device descriptor and `arg` points to a
             // properly aligned `#[repr(C)]` struct matching the Linux DRM UAPI payload for `request`.
@@ -261,15 +269,19 @@ mod linux_ioctl {
             }
             let err = std::io::Error::last_os_error();
             match err.raw_os_error() {
-                Some(libc::EINTR) if attempt < MAX_EINTR_RETRIES => continue,
+                Some(libc::EINTR) if attempt < MAX_EINTR_RETRIES => {
+                    last_err = err;
+                    continue;
+                }
                 Some(libc::EAGAIN) if attempt < MAX_EINTR_RETRIES => {
-                    std::thread::yield_now();
+                    last_err = err;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                     continue;
                 }
                 _ => return Err(err),
             }
         }
-        Err(std::io::Error::from_raw_os_error(libc::EINTR))
+        Err(last_err)
     }
 
     fn mode_info_to_kms_mode(info: &DrmModeModeInfo) -> Option<DrmKmsMode> {
@@ -342,7 +354,10 @@ mod linux_ioctl {
             ..Default::default()
         };
         drm_ioctl(file, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn).ok()?;
-        let actual = (conn.count_modes as usize).min(MAX_MODES);
+        if (conn.count_modes as usize) > MAX_MODES {
+            return None;
+        }
+        let actual = conn.count_modes as usize;
         if actual > modes.len() {
             modes.resize_with(actual, DrmModeModeInfo::default);
             let mut grown = DrmModeGetConnector {
@@ -352,7 +367,10 @@ mod linux_ioctl {
                 ..Default::default()
             };
             drm_ioctl(file, DRM_IOCTL_MODE_GETCONNECTOR, &mut grown).ok()?;
-            let final_count = (grown.count_modes as usize).min(modes.len());
+            if (grown.count_modes as usize) > modes.len() {
+                return None;
+            }
+            let final_count = grown.count_modes as usize;
             modes.truncate(final_count);
             return Some((grown, modes));
         }
@@ -374,7 +392,10 @@ mod linux_ioctl {
 
         let mut res_counts = DrmModeCardRes::default();
         drm_ioctl(&file, DRM_IOCTL_MODE_GETRESOURCES, &mut res_counts).ok()?;
-        let conn_count = (res_counts.count_connectors as usize).min(MAX_RESOURCES);
+        if (res_counts.count_connectors as usize) > MAX_RESOURCES {
+            return None;
+        }
+        let conn_count = res_counts.count_connectors as usize;
         if conn_count == 0 {
             return None;
         }
@@ -386,8 +407,26 @@ mod linux_ioctl {
             ..Default::default()
         };
         drm_ioctl(&file, DRM_IOCTL_MODE_GETRESOURCES, &mut res).ok()?;
-        let populated = (res.count_connectors as usize).min(connector_ids.len());
-        connector_ids.truncate(populated);
+        if (res.count_connectors as usize) > MAX_RESOURCES {
+            return None;
+        }
+        let actual = (res.count_connectors as usize).min(MAX_RESOURCES);
+        if actual > connector_ids.len() {
+            connector_ids.resize(actual, 0);
+            let mut grown = DrmModeCardRes {
+                connector_id_ptr: connector_ids.as_mut_ptr() as u64,
+                count_connectors: actual as u32,
+                ..Default::default()
+            };
+            drm_ioctl(&file, DRM_IOCTL_MODE_GETRESOURCES, &mut grown).ok()?;
+            if (grown.count_connectors as usize) > connector_ids.len() {
+                return None;
+            }
+            let final_count = grown.count_connectors as usize;
+            connector_ids.truncate(final_count);
+        } else {
+            connector_ids.truncate(actual);
+        }
 
         for connector_id in connector_ids {
             let Some((conn, raw_modes)) = get_connector_non_probing(&file, connector_id) else {

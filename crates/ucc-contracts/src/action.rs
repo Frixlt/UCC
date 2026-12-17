@@ -551,10 +551,10 @@ impl ActionPayload {
                             raw,
                             "AcquireLease(TempFanCurves) payload.fan_profiles_json",
                         )?;
-                        if !matches!(raw.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
+                        if !matches!(raw.trim_start().as_bytes().first(), Some(b'{')) {
                             return Err(ActionError::non_retryable(
                                 ActionErrorCode::ValidationError,
-                                "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON object or array",
+                                "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON object",
                             ));
                         }
                     }
@@ -737,10 +737,10 @@ fn validate_temp_fan_curves_lease_and_parse(
         };
         let parsed =
             parse_nested_json_str(raw, "AcquireLease(TempFanCurves) payload.fan_profiles_json")?;
-        if !(parsed.is_object() || parsed.is_array()) {
+        if !parsed.is_object() {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::ValidationError,
-                "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON object or array",
+                "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON object",
             ));
         }
         Some(parsed)
@@ -897,24 +897,20 @@ fn validate_manual_pump_voltage_field(v: &Value) -> Result<(), ActionError> {
 
 /// Validates that a profile JSON object does not request forbidden PumpVoltage::V12.
 pub fn validate_profile_pump_safety(val: &Value) -> Result<(), ActionError> {
-    let Some(fan) = val.get("fan") else {
-        return Ok(());
-    };
-    if fan.is_null() {
-        return Ok(());
+    if let Some(fan) = val.get("fan") {
+        if !fan.is_null() && !fan.is_object() {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::SafetyRejected,
+                "profile fan section must be a JSON object or null",
+            ));
+        }
     }
-    if !fan.is_object() {
-        return Err(ActionError::non_retryable(
-            ActionErrorCode::SafetyRejected,
-            "profile fan section must be a JSON object or null",
-        ));
-    }
-    validate_fan_profile_pump_safety(fan, 0)
+    validate_fan_profile_pump_safety(val, 0)
 }
 
 /// Recursively validates fan profile JSON (including nested maps & aliases) against V12.
 pub fn validate_fan_profile_pump_safety(val: &Value, depth: usize) -> Result<(), ActionError> {
-    if depth > MAX_ACTION_JSON_DEPTH {
+    if depth >= MAX_ACTION_JSON_DEPTH {
         return Err(ActionError::non_retryable(
             ActionErrorCode::ValidationError,
             format!("fan profile JSON nesting exceeds {MAX_ACTION_JSON_DEPTH}"),
@@ -931,9 +927,7 @@ pub fn validate_fan_profile_pump_safety(val: &Value, depth: usize) -> Result<(),
                 }
             }
             for (k, v) in obj {
-                if !matches!(k.as_str(), "tablePump" | "pump" | "manualPumpVoltage")
-                    && (v.is_object() || v.is_array())
-                {
+                if k.as_str() != "manualPumpVoltage" && (v.is_object() || v.is_array()) {
                     validate_fan_profile_pump_safety(v, depth + 1)?;
                 }
             }
@@ -1392,13 +1386,7 @@ pub fn profile_value_requires_manage_hardware(val: &Value) -> bool {
         return true;
     }
 
-    let Some(fan_val) = root.get("fan") else {
-        return false;
-    };
-    if fan_val.is_null() {
-        return false;
-    }
-    fan_profile_value_requires_manage_hardware(fan_val, 0)
+    fan_profile_value_requires_manage_hardware_inner(val, 0, true)
 }
 
 fn manual_fan_speed_requires_manage_hardware(v: &Value) -> bool {
@@ -1407,6 +1395,8 @@ fn manual_fan_speed_requires_manage_hardware(v: &Value) -> bool {
         Value::Number(n) => {
             if let Some(s) = n.as_i64() {
                 s == 0 || s < -1
+            } else if n.is_u64() {
+                true
             } else if let Some(f) = n.as_f64() {
                 !f.is_finite() || (f < 1.0 && f != -1.0)
             } else {
@@ -1442,6 +1432,14 @@ fn bool_safety_switch_disabled(v: &Value) -> bool {
 /// Recursive fail-closed check on a parsed fan profile JSON value (handles aliases & nested maps).
 #[must_use]
 pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> bool {
+    fan_profile_value_requires_manage_hardware_inner(val, depth, false)
+}
+
+fn fan_profile_value_requires_manage_hardware_inner(
+    val: &Value,
+    depth: usize,
+    root_is_ucc_profile: bool,
+) -> bool {
     if depth >= MAX_ACTION_JSON_DEPTH {
         return true;
     }
@@ -1488,6 +1486,9 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
             // regardless of whether a water-cooler fan table is present or non-empty.
             for k in ["tableCPU", "cpu", "tableGPU", "gpu"] {
                 if let Some(v) = obj.get(k) {
+                    if root_is_ucc_profile && depth == 0 && k == "cpu" && v.is_object() {
+                        continue;
+                    }
                     if !v.is_null() && !v.is_array() {
                         return true;
                     }
@@ -1501,27 +1502,20 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
                     k.as_str(),
                     "tablePump"
                         | "pump"
-                        | "tableWaterCoolerFan"
-                        | "waterCoolerFan"
-                        | "water_cooler_fan"
-                        | "tableCPU"
-                        | "cpu"
-                        | "tableGPU"
-                        | "gpu"
                         | "manualPumpVoltage"
                         | "useControl"
                         | "autoControlWC"
                         | "enableWaterCooler"
                         | "manualFanSpeed"
                 ) && matches!(v, Value::Object(_) | Value::Array(_))
-                    && fan_profile_value_requires_manage_hardware(v, depth + 1)
+                    && fan_profile_value_requires_manage_hardware_inner(v, depth + 1, false)
             })
         }
         Value::Array(arr) => {
             depth == 0
                 || arr.iter().any(|item| match item {
                     Value::Object(_) | Value::Array(_) => {
-                        fan_profile_value_requires_manage_hardware(item, depth + 1)
+                        fan_profile_value_requires_manage_hardware_inner(item, depth + 1, false)
                     }
                     _ => false,
                 })

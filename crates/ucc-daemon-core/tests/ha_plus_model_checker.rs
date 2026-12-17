@@ -844,21 +844,18 @@ fn ha_plus_01_model5_two_step_tx_write_state_bfs() {
         let outcome = compute_tx_outcome(&entries);
 
         // INVARIANT (C05): `TxOutcome::RolledBack` is returned ONLY when every entry allows
-        // RolledBack (never on Dispatched, ConfirmedApplied, OutcomeUnknown, CompensationPending,
-        // CompensationUnknown, CompensationFailed, or CompensationConflict).
+        // RolledBack (never on Dispatched, ConfirmedApplied, OutcomeUnknown, Superseded,
+        // CompensationPending, CompensationUnknown, CompensationFailed, or CompensationConflict).
         let both_allow_rb = s0.allows_rolled_back_outcome() && s1.allows_rolled_back_outcome();
         let all_committed =
             s0 == WriteState::ConfirmedApplied && s1 == WriteState::ConfirmedApplied;
         let has_compensated = s0 == WriteState::Compensated || s1 == WriteState::Compensated;
         let has_confirmed_not_applied =
             s0 == WriteState::ConfirmedNotApplied || s1 == WriteState::ConfirmedNotApplied;
-        let has_superseded = s0 == WriteState::Superseded || s1 == WriteState::Superseded;
         if all_committed {
             assert_eq!(outcome, TxOutcome::Committed);
         } else if both_allow_rb {
-            let expected = if has_superseded && !has_compensated {
-                TxOutcome::PartiallyApplied
-            } else if !has_compensated && !has_confirmed_not_applied {
+            let expected = if !has_compensated && !has_confirmed_not_applied {
                 TxOutcome::Unknown
             } else {
                 TxOutcome::RolledBack

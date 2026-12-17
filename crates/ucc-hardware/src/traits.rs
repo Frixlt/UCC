@@ -1797,9 +1797,98 @@ impl RealClock {
             {
                 return id;
             }
+            #[cfg(windows)]
+            if let Some(id) = windows_boot_id() {
+                return id;
+            }
             fallback_incarnation_id()
         })
     }
+}
+
+/// Derives a stable 16-byte boot identifier on Windows from the OS kernel boot timestamp
+/// so daemon restarts within the same Windows boot share the same `boot_id`.
+#[cfg(windows)]
+fn windows_boot_id() -> Option<[u8; 16]> {
+    const SYSTEM_TIME_OF_DAY_INFORMATION: i32 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SystemTimeOfDayInfo {
+        boot_time: i64,
+        current_time: i64,
+        time_zone_bias: i64,
+        time_zone_id: u32,
+        reserved: u32,
+        boot_time_bias: u64,
+        sleep_time_bias: u64,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(
+            system_information_class: i32,
+            system_information: *mut std::ffi::c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+
+    let boot_key: u64 = {
+        let mut info = SystemTimeOfDayInfo {
+            boot_time: 0,
+            current_time: 0,
+            time_zone_bias: 0,
+            time_zone_id: 0,
+            reserved: 0,
+            boot_time_bias: 0,
+            sleep_time_bias: 0,
+        };
+        let mut ret_len: u32 = 0;
+        // SAFETY: `info` is properly sized and aligned for `SystemTimeOfDayInformation`.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_TIME_OF_DAY_INFORMATION,
+                (&mut info as *mut SystemTimeOfDayInfo).cast(),
+                std::mem::size_of::<SystemTimeOfDayInfo>() as u32,
+                &mut ret_len,
+            )
+        };
+        if status >= 0 && info.boot_time > 0 {
+            info.boot_time as u64
+        } else {
+            // Fallback: approximate Unix-epoch boot second from `SystemTime - GetTickCount64`.
+            let now_ms = RealClock::system_time_now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()?
+                .as_millis() as u64;
+            // SAFETY: `GetTickCount64` takes no arguments and always succeeds on Windows Vista+.
+            let uptime_ms = unsafe { GetTickCount64() };
+            now_ms.saturating_sub(uptime_ms) / 1000
+        }
+    };
+
+    // Deterministic SplitMix64 expansion into a non-zero 16-byte ID.
+    let mix = |mut x: u64| -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    let lo = mix(boot_key);
+    let hi = mix(lo ^ boot_key.rotate_left(19));
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&lo.to_le_bytes());
+    id[8..].copy_from_slice(&hi.to_le_bytes());
+    if id == [0u8; 16] {
+        id[0] = 1;
+    }
+    Some(id)
 }
 
 fn fallback_incarnation_id() -> [u8; 16] {

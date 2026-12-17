@@ -5,39 +5,39 @@
 //! over `zbus` (configurable bus name so both production `"org.bluez"` and isolated session-bus
 //! fake BlueZ test stands run through the exact same client entry points).
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 use crate::cooler::{
     CoolerController, CoolerError, CoolerPacketEncoder, GATT_CACHE_PURGE_FAILURE_THRESHOLD,
     NORDIC_UART_CHAR_RX, NORDIC_UART_CHAR_TX,
 };
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 use std::collections::HashMap;
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 use std::sync::{Arc, Mutex};
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 use std::time::{Duration, Instant};
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 use zbus::{Connection, Proxy};
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 const DEFAULT_GATT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 const BLUEZ_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 const GATT_POLL_INTERVAL: Duration = Duration::from_millis(25);
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 const GATT_POLL_MAX_INTERVAL: Duration = Duration::from_millis(250);
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 const RX_RESOLVE_GRACE_WINDOW: Duration = Duration::from_millis(250);
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 const BLUEZ_GATT_TIMEOUT: Duration = Duration::from_secs(3);
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 const STOP_NOTIFY_TIMEOUT: Duration = Duration::from_millis(500);
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 const MAX_DISCOVER_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Supported LCT liquid cooler hardware revisions.
@@ -127,10 +127,10 @@ pub fn select_cooler<'a>(
     )
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 type ManagedObjectsMap = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 #[derive(Default)]
 struct AdapterDiscoveryState {
     active_refs: usize,
@@ -140,7 +140,7 @@ struct AdapterDiscoveryState {
     stopping: bool,
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 impl AdapterDiscoveryState {
     fn acquire_public_ref(&mut self) -> u64 {
         if self.public_refs == 0 {
@@ -151,14 +151,14 @@ impl AdapterDiscoveryState {
     }
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 type AdapterLockMap = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<AdapterDiscoveryState>>>>>;
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 type DeviceLockMap = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 
 /// Production async BlueZ D-Bus GATT client (`org.bluez` by default).
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 #[derive(Clone)]
 pub struct BluezCoolerClient {
     conn: Connection,
@@ -167,13 +167,13 @@ pub struct BluezCoolerClient {
     device_locks: DeviceLockMap,
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 struct DiscoveryGuard {
     client: BluezCoolerClient,
     adapters: Vec<String>,
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 impl DiscoveryGuard {
     fn new(client: BluezCoolerClient) -> Self {
         Self {
@@ -201,7 +201,7 @@ impl DiscoveryGuard {
     }
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 impl Drop for DiscoveryGuard {
     fn drop(&mut self) {
         let adapters = std::mem::take(&mut self.adapters);
@@ -222,7 +222,7 @@ impl Drop for DiscoveryGuard {
 /// Ensures that if the connect future is dropped after `Device1.Connect` (and optionally
 /// `GattCharacteristic1.StartNotify`) succeeds, a bounded cleanup task stops notifications
 /// and disconnects the single-connection LCT cooler.
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 struct ConnectCleanupGuard {
     dev_proxy: Option<Proxy<'static>>,
     rx_proxy: Option<Proxy<'static>>,
@@ -230,7 +230,7 @@ struct ConnectCleanupGuard {
     armed: bool,
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 impl ConnectCleanupGuard {
     fn with_owned_lock(
         dev_proxy: Proxy<'static>,
@@ -264,7 +264,7 @@ impl ConnectCleanupGuard {
     }
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 impl Drop for ConnectCleanupGuard {
     fn drop(&mut self) {
         if !self.armed {
@@ -296,14 +296,14 @@ impl Drop for ConnectCleanupGuard {
 }
 
 /// Cancellation-safe guard for stopping BlueZ discovery across multiple adapters.
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 struct PendingStopGuard {
     client: BluezCoolerClient,
     remaining: Vec<(String, Option<u64>)>,
     public_only: bool,
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 impl Drop for PendingStopGuard {
     fn drop(&mut self) {
         if self.remaining.is_empty() {
@@ -325,7 +325,7 @@ impl Drop for PendingStopGuard {
     }
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 impl BluezCoolerClient {
     /// Creates a client targeting `"org.bluez"` on the provided system D-Bus connection.
     pub fn new_system(conn: Connection) -> Self {
@@ -342,11 +342,11 @@ impl BluezCoolerClient {
         }
     }
 
-    fn adapter_lock(&self, path: &str) -> Arc<tokio::sync::Mutex<AdapterDiscoveryState>> {
+    fn adapter_lock(&self, path: &str) -> Option<Arc<tokio::sync::Mutex<AdapterDiscoveryState>>> {
         const MAX_ADAPTER_LOCKS: usize = 16;
         let mut locks = self.adapter_locks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = locks.get(path) {
-            return Arc::clone(existing);
+            return Some(Arc::clone(existing));
         }
         if locks.len() >= MAX_ADAPTER_LOCKS {
             locks.retain(|_, v| {
@@ -356,27 +356,29 @@ impl BluezCoolerClient {
                     })
             });
         }
-        let lock = Arc::new(tokio::sync::Mutex::new(AdapterDiscoveryState::default()));
         if locks.len() < MAX_ADAPTER_LOCKS {
+            let lock = Arc::new(tokio::sync::Mutex::new(AdapterDiscoveryState::default()));
             locks.insert(path.to_string(), Arc::clone(&lock));
+            return Some(lock);
         }
-        lock
+        None
     }
 
-    fn device_lock(&self, path: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn device_lock(&self, path: &str) -> Result<Arc<tokio::sync::Mutex<()>>, CoolerError> {
         const MAX_DEVICE_LOCKS: usize = 64;
         let mut locks = self.device_locks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = locks.get(path) {
-            return Arc::clone(existing);
+            return Ok(Arc::clone(existing));
         }
         if locks.len() >= MAX_DEVICE_LOCKS {
             locks.retain(|_, v| Arc::strong_count(v) > 1);
         }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
         if locks.len() < MAX_DEVICE_LOCKS {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
             locks.insert(path.to_string(), Arc::clone(&lock));
+            return Ok(lock);
         }
-        lock
+        Err(CoolerError::NotConnected)
     }
 
     async fn build_uncached_proxy(
@@ -572,7 +574,7 @@ impl BluezCoolerClient {
     }
 
     /// Connects `org.bluez.Device1` FIRST, then resolves Nordic UART TX/RX GATT characteristics
-    /// up to [`DEFAULT_GATT_RESOLVE_TIMEOUT`] when BlueZ exposes GATT services post-connect (`W1-10`).
+    /// up to `DEFAULT_GATT_RESOLVE_TIMEOUT` when BlueZ exposes GATT services post-connect (`W1-10`).
     pub async fn connect_cooler(
         &self,
         cooler: &DiscoveredCooler,
@@ -607,7 +609,7 @@ impl BluezCoolerClient {
         if zbus::zvariant::ObjectPath::try_from(cooler.device_path.as_str()).is_err() {
             return Err(CoolerError::NotConnected);
         }
-        let device_lock = self.device_lock(&cooler.device_path);
+        let device_lock = self.device_lock(&cooler.device_path)?;
         let dev_guard = Arc::clone(&device_lock).lock_owned().await;
 
         let dev_proxy = self
@@ -820,7 +822,9 @@ impl BluezCoolerClient {
                     continue;
                 }
             }
-            let lock = self.adapter_lock(path);
+            let Some(lock) = self.adapter_lock(path) else {
+                continue;
+            };
             let mut state = lock.lock().await;
             if state.active_refs > 0 && state.discovering {
                 state.active_refs = state.active_refs.saturating_add(1);
@@ -926,7 +930,9 @@ impl BluezCoolerClient {
     }
 
     async fn release_discovery_adapter(&self, path: &str) {
-        let lock = self.adapter_lock(path);
+        let Some(lock) = self.adapter_lock(path) else {
+            return;
+        };
         let mut state = lock.lock().await;
         if state.active_refs == 0 {
             return;
@@ -953,7 +959,9 @@ impl BluezCoolerClient {
     }
 
     async fn release_public_discovery_adapter(&self, path: &str, expected_gen: Option<u64>) {
-        let lock = self.adapter_lock(path);
+        let Some(lock) = self.adapter_lock(path) else {
+            return;
+        };
         let mut state = lock.lock().await;
         if expected_gen.is_some_and(|g| g != state.public_gen) {
             return;
@@ -1073,19 +1081,20 @@ impl BluezCoolerClient {
             return;
         }
         if let Ok(dev_obj) = OwnedObjectPath::try_from(device_path) {
-            let device_lock = self.device_lock(device_path);
-            let _dev_guard = device_lock.lock().await;
-            let _ = tokio::time::timeout(
-                BLUEZ_GATT_TIMEOUT,
-                self.conn.call_method(
-                    Some(self.bus_name.as_str()),
-                    adapter_path,
-                    Some("org.bluez.Adapter1"),
-                    "RemoveDevice",
-                    &(dev_obj,),
-                ),
-            )
-            .await;
+            if let Ok(device_lock) = self.device_lock(device_path) {
+                let _dev_guard = device_lock.lock().await;
+                let _ = tokio::time::timeout(
+                    BLUEZ_GATT_TIMEOUT,
+                    self.conn.call_method(
+                        Some(self.bus_name.as_str()),
+                        adapter_path,
+                        Some("org.bluez.Adapter1"),
+                        "RemoveDevice",
+                        &(dev_obj,),
+                    ),
+                )
+                .await;
+            }
         }
         if adapter_paths.is_empty() {
             let _ = self.start_discovery_adapters(guard).await;
@@ -1190,7 +1199,7 @@ impl BluezCoolerClient {
 }
 
 /// Active BlueZ GATT NUS session connected to a single cooler device.
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 #[derive(Debug)]
 pub struct BluezGattSession {
     dev_proxy: Proxy<'static>,
@@ -1200,7 +1209,7 @@ pub struct BluezGattSession {
     disconnected: AtomicBool,
 }
 
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 impl BluezGattSession {
     pub async fn is_connected(&self) -> bool {
         if self.disconnected.load(Ordering::Acquire) {
@@ -2001,7 +2010,12 @@ mod tests {
         assert!(!discovering.load(Ordering::SeqCst));
         assert!(!guard1.is_active());
         assert_eq!(
-            client.adapter_lock(adapter_path).lock().await.active_refs,
+            client
+                .adapter_lock(adapter_path)
+                .unwrap()
+                .lock()
+                .await
+                .active_refs,
             0
         );
 
@@ -2021,7 +2035,12 @@ mod tests {
         assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 2);
         assert!(!discovering.load(Ordering::SeqCst));
         assert_eq!(
-            client.adapter_lock(adapter_path).lock().await.active_refs,
+            client
+                .adapter_lock(adapter_path)
+                .unwrap()
+                .lock()
+                .await
+                .active_refs,
             0
         );
     }
@@ -2084,7 +2103,12 @@ mod tests {
         assert_eq!(start_discovery_calls.load(Ordering::SeqCst), 1);
         assert!(discovering.load(Ordering::SeqCst));
         assert_eq!(
-            client.adapter_lock(adapter_path).lock().await.active_refs,
+            client
+                .adapter_lock(adapter_path)
+                .unwrap()
+                .lock()
+                .await
+                .active_refs,
             1
         );
 
@@ -2100,7 +2124,12 @@ mod tests {
         assert_eq!(start_discovery_calls.load(Ordering::SeqCst), 1);
         assert!(guard.is_active());
         assert_eq!(
-            client.adapter_lock(adapter_path).lock().await.active_refs,
+            client
+                .adapter_lock(adapter_path)
+                .unwrap()
+                .lock()
+                .await
+                .active_refs,
             2
         );
 
@@ -2110,7 +2139,12 @@ mod tests {
         assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 0);
         assert!(discovering.load(Ordering::SeqCst));
         assert_eq!(
-            client.adapter_lock(adapter_path).lock().await.active_refs,
+            client
+                .adapter_lock(adapter_path)
+                .unwrap()
+                .lock()
+                .await
+                .active_refs,
             1
         );
 
@@ -2118,20 +2152,36 @@ mod tests {
         client.start_discovery().await.unwrap();
         assert_eq!(start_discovery_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
-            client.adapter_lock(adapter_path).lock().await.active_refs,
+            client
+                .adapter_lock(adapter_path)
+                .unwrap()
+                .lock()
+                .await
+                .active_refs,
             2
         );
 
         // Dropping the guard transitions 2 -> 1 and keeps discovery active for the public caller.
         drop(guard);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while client.adapter_lock(adapter_path).lock().await.active_refs > 1
+        while client
+            .adapter_lock(adapter_path)
+            .unwrap()
+            .lock()
+            .await
+            .active_refs
+            > 1
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(
-            client.adapter_lock(adapter_path).lock().await.active_refs,
+            client
+                .adapter_lock(adapter_path)
+                .unwrap()
+                .lock()
+                .await
+                .active_refs,
             1
         );
         assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 0);
@@ -2140,7 +2190,12 @@ mod tests {
         // Final public stop_discovery transitions 1 -> 0 and calls StopDiscovery once.
         client.stop_discovery().await;
         assert_eq!(
-            client.adapter_lock(adapter_path).lock().await.active_refs,
+            client
+                .adapter_lock(adapter_path)
+                .unwrap()
+                .lock()
+                .await
+                .active_refs,
             0
         );
         assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 1);
@@ -2231,7 +2286,7 @@ mod tests {
             _ = stop_entered.notified() => {}
         }
         {
-            let lock = client.adapter_lock(adapter_path);
+            let lock = client.adapter_lock(adapter_path).unwrap();
             let state = lock.lock().await;
             assert_eq!(state.active_refs, 1);
             assert!(!state.discovering);
@@ -2251,7 +2306,7 @@ mod tests {
         assert!(discovering.load(Ordering::SeqCst));
         assert!(guard2.is_active());
         {
-            let lock = client.adapter_lock(adapter_path);
+            let lock = client.adapter_lock(adapter_path).unwrap();
             let state = lock.lock().await;
             assert_eq!(state.active_refs, 2);
             assert!(state.discovering);
@@ -2263,7 +2318,7 @@ mod tests {
         assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 1);
         assert!(discovering.load(Ordering::SeqCst));
         {
-            let lock = client.adapter_lock(adapter_path);
+            let lock = client.adapter_lock(adapter_path).unwrap();
             let state = lock.lock().await;
             assert_eq!(state.active_refs, 1);
             assert!(state.discovering);
@@ -2278,7 +2333,12 @@ mod tests {
         assert!(!discovering.load(Ordering::SeqCst));
         assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 2);
         assert_eq!(
-            client.adapter_lock(adapter_path).lock().await.active_refs,
+            client
+                .adapter_lock(adapter_path)
+                .unwrap()
+                .lock()
+                .await
+                .active_refs,
             0
         );
     }
@@ -2364,7 +2424,7 @@ mod tests {
         assert!(guard2.is_active());
         assert!(discovering.load(Ordering::SeqCst));
         {
-            let lock = client.adapter_lock(adapter_path);
+            let lock = client.adapter_lock(adapter_path).unwrap();
             let state = lock.lock().await;
             assert_eq!(state.active_refs, 1);
             assert!(state.discovering);
@@ -2378,7 +2438,12 @@ mod tests {
         }
         assert!(!discovering.load(Ordering::SeqCst));
         assert_eq!(
-            client.adapter_lock(adapter_path).lock().await.active_refs,
+            client
+                .adapter_lock(adapter_path)
+                .unwrap()
+                .lock()
+                .await
+                .active_refs,
             0
         );
     }
@@ -2469,8 +2534,14 @@ mod tests {
         client.start_discovery().await.unwrap();
         assert!(disc0.load(Ordering::SeqCst));
         assert!(disc1.load(Ordering::SeqCst));
-        assert_eq!(client.adapter_lock(hci0).lock().await.active_refs, 1);
-        assert_eq!(client.adapter_lock(hci1).lock().await.active_refs, 1);
+        assert_eq!(
+            client.adapter_lock(hci0).unwrap().lock().await.active_refs,
+            1
+        );
+        assert_eq!(
+            client.adapter_lock(hci1).unwrap().lock().await.active_refs,
+            1
+        );
 
         fail_calls.store(true, Ordering::SeqCst);
         client.stop_discovery().await;
@@ -2478,8 +2549,14 @@ mod tests {
         assert!(!disc1.load(Ordering::SeqCst));
         assert_eq!(stop0.load(Ordering::SeqCst), 1);
         assert_eq!(stop1.load(Ordering::SeqCst), 1);
-        assert_eq!(client.adapter_lock(hci0).lock().await.active_refs, 0);
-        assert_eq!(client.adapter_lock(hci1).lock().await.active_refs, 0);
+        assert_eq!(
+            client.adapter_lock(hci0).unwrap().lock().await.active_refs,
+            0
+        );
+        assert_eq!(
+            client.adapter_lock(hci1).unwrap().lock().await.active_refs,
+            0
+        );
         // Consume the stored permit emitted during part 1 so part 2 only cancels after StopDiscovery starts.
         stop_entered.notified().await;
 
@@ -2498,14 +2575,20 @@ mod tests {
         }
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while (client.adapter_lock(hci0).lock().await.active_refs > 0
-            || client.adapter_lock(hci1).lock().await.active_refs > 0)
+        while (client.adapter_lock(hci0).unwrap().lock().await.active_refs > 0
+            || client.adapter_lock(hci1).unwrap().lock().await.active_refs > 0)
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(client.adapter_lock(hci0).lock().await.active_refs, 0);
-        assert_eq!(client.adapter_lock(hci1).lock().await.active_refs, 0);
+        assert_eq!(
+            client.adapter_lock(hci0).unwrap().lock().await.active_refs,
+            0
+        );
+        assert_eq!(
+            client.adapter_lock(hci1).unwrap().lock().await.active_refs,
+            0
+        );
         assert!(!disc0.load(Ordering::SeqCst));
         assert!(!disc1.load(Ordering::SeqCst));
         assert!(stop0.load(Ordering::SeqCst) >= 2);
@@ -2897,7 +2980,13 @@ mod tests {
             .unwrap();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while client.adapter_lock(adapter_path).lock().await.active_refs > 0
+        while client
+            .adapter_lock(adapter_path)
+            .unwrap()
+            .lock()
+            .await
+            .active_refs
+            > 0
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2908,7 +2997,12 @@ mod tests {
         assert_eq!(connect_calls.load(Ordering::SeqCst), 2);
         assert_eq!(disconnect_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
-            client.adapter_lock(adapter_path).lock().await.active_refs,
+            client
+                .adapter_lock(adapter_path)
+                .unwrap()
+                .lock()
+                .await
+                .active_refs,
             0
         );
         assert_eq!(
@@ -2971,7 +3065,7 @@ mod tests {
             adapters
         );
         {
-            let lock = client.adapter_lock(adapter_path);
+            let lock = client.adapter_lock(adapter_path).unwrap();
             let state = lock.lock().await;
             assert_eq!(state.active_refs, 1);
             assert_eq!(state.public_refs, 0);
@@ -2984,7 +3078,7 @@ mod tests {
         assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
         assert!(discovering.load(Ordering::SeqCst));
         {
-            let lock = client.adapter_lock(adapter_path);
+            let lock = client.adapter_lock(adapter_path).unwrap();
             let state = lock.lock().await;
             assert_eq!(state.active_refs, 1);
             assert_eq!(state.public_refs, 0);
@@ -2993,7 +3087,7 @@ mod tests {
         // 2. Public start_discovery adds 1 public_ref (active_refs == 2, public_refs == 1).
         client.start_discovery().await.unwrap();
         {
-            let lock = client.adapter_lock(adapter_path);
+            let lock = client.adapter_lock(adapter_path).unwrap();
             let state = lock.lock().await;
             assert_eq!(state.active_refs, 2);
             assert_eq!(state.public_refs, 1);
@@ -3006,7 +3100,7 @@ mod tests {
         assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
         assert!(discovering.load(Ordering::SeqCst));
         {
-            let lock = client.adapter_lock(adapter_path);
+            let lock = client.adapter_lock(adapter_path).unwrap();
             let state = lock.lock().await;
             assert_eq!(state.active_refs, 1);
             assert_eq!(state.public_refs, 0);
@@ -3015,14 +3109,20 @@ mod tests {
         // 3. Dropping the DiscoveryGuard releases the remaining ref and stops discovery.
         drop(guard);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        while client.adapter_lock(adapter_path).lock().await.active_refs > 0
+        while client
+            .adapter_lock(adapter_path)
+            .unwrap()
+            .lock()
+            .await
+            .active_refs
+            > 0
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
         assert!(!discovering.load(Ordering::SeqCst));
-        let lock = client.adapter_lock(adapter_path);
+        let lock = client.adapter_lock(adapter_path).unwrap();
         let state = lock.lock().await;
         assert_eq!(state.active_refs, 0);
         assert_eq!(state.public_refs, 0);
@@ -3159,7 +3259,7 @@ mod tests {
             "cancelled start_discovery cleanup must not stop the next public session"
         );
         let gen_after_s1 = {
-            let lock = client.adapter_lock(adapter_path);
+            let lock = client.adapter_lock(adapter_path).unwrap();
             let state = lock.lock().await;
             assert_eq!(state.active_refs, 1);
             assert_eq!(state.public_refs, 1);
@@ -3196,7 +3296,7 @@ mod tests {
             "cancelled stop_discovery cleanup must not stop the next public session"
         );
         {
-            let lock = client.adapter_lock(adapter_path);
+            let lock = client.adapter_lock(adapter_path).unwrap();
             let state = lock.lock().await;
             assert_eq!(state.active_refs, 1);
             assert_eq!(state.public_refs, 1);
@@ -3207,14 +3307,14 @@ mod tests {
         // Clean shutdown of the active public session.
         client.stop_discovery().await;
         assert!(!discovering.load(Ordering::SeqCst));
-        let lock = client.adapter_lock(adapter_path);
+        let lock = client.adapter_lock(adapter_path).unwrap();
         let state = lock.lock().await;
         assert_eq!(state.active_refs, 0);
         assert_eq!(state.public_refs, 0);
         assert!(!state.discovering);
     }
 
-    #[cfg(feature = "bluez")]
+    #[cfg(all(unix, feature = "bluez"))]
     #[tokio::test]
     async fn w8_05_in_progress_during_stopping_does_not_adopt_session() {
         struct InProgressAdapter;
@@ -3242,7 +3342,7 @@ mod tests {
 
         let client = BluezCoolerClient::with_bus_name(client_conn, bus_name);
         {
-            let lock = client.adapter_lock(adapter_path);
+            let lock = client.adapter_lock(adapter_path).unwrap();
             let mut state = lock.lock().await;
             state.active_refs = 1;
             state.discovering = false;
@@ -3261,7 +3361,7 @@ mod tests {
             "InProgress while stopping == true must not report adapter as started"
         );
         {
-            let lock = client.adapter_lock(adapter_path);
+            let lock = client.adapter_lock(adapter_path).unwrap();
             let state = lock.lock().await;
             assert_eq!(state.active_refs, 1, "caller ref must be rolled back");
             assert_eq!(state.public_refs, 0, "public_refs must not be incremented");
@@ -3273,7 +3373,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "bluez")]
+    #[cfg(all(unix, feature = "bluez"))]
     #[tokio::test]
     async fn w8_06_stop_discovery_cancel_during_lock_collection_releases_collected() {
         struct SimpleAdapter {
@@ -3322,7 +3422,7 @@ mod tests {
         let mut bg_released = false;
         for blocked_path in [path_b, path_a] {
             for p in [path_a, path_b] {
-                let lock = client.adapter_lock(p);
+                let lock = client.adapter_lock(p).unwrap();
                 let mut st = lock.lock().await;
                 st.active_refs = 1;
                 st.discovering = true;
@@ -3331,7 +3431,7 @@ mod tests {
                 let _ = st.acquire_public_ref();
             }
             let before = stop_calls_a.load(Ordering::SeqCst) + stop_calls_b.load(Ordering::SeqCst);
-            let lock_blocked = client.adapter_lock(blocked_path);
+            let lock_blocked = client.adapter_lock(blocked_path).unwrap();
             let guard = lock_blocked.lock().await;
             let _ = tokio::time::timeout(Duration::from_millis(40), client.stop_discovery()).await;
             drop(guard);
@@ -3348,7 +3448,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "bluez")]
+    #[cfg(all(unix, feature = "bluez"))]
     #[tokio::test]
     async fn w9_08_device_lock_rejects_invalid_path_and_bounds_idle_entries() {
         let bus_name = "org.test.bluez.w9_08_bounds";
@@ -3382,7 +3482,9 @@ mod tests {
 
         // Creating 100 transient idle device_locks must stay bounded (<= 64).
         for i in 0..100 {
-            let _lock = client.device_lock(&format!("/org/bluez/hci0/dev_00_00_00_00_00_{i:02X}"));
+            let _lock = client
+                .device_lock(&format!("/org/bluez/hci0/dev_00_00_00_00_00_{i:02X}"))
+                .unwrap();
         }
         assert!(
             client
@@ -3392,6 +3494,97 @@ mod tests {
                 .len()
                 <= 64,
             "device_locks map must prune idle entries and stay bounded"
+        );
+    }
+
+    #[cfg(all(unix, feature = "bluez"))]
+    #[tokio::test]
+    async fn r6_adapter_and_device_locks_fail_closed_at_capacity() {
+        let bus_name = "org.test.bluez.r6_fail_closed";
+        let (_daemon, _server_conn, client_conn) = test_bus_pair(bus_name).await;
+        let client = BluezCoolerClient::with_bus_name(client_conn, bus_name);
+
+        let mut held_adapters: Vec<_> = (0..16)
+            .map(|i| client.adapter_lock(&format!("/org/bluez/hci{i}")).unwrap())
+            .collect();
+        let overflow_adapter = "/org/bluez/hci99";
+        assert!(
+            client.adapter_lock(overflow_adapter).is_none(),
+            "adapter_lock must fail closed when all 16 slots are active"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &client.adapter_lock("/org/bluez/hci0").unwrap(),
+                &held_adapters[0]
+            ),
+            "existing active adapter_lock must remain mapped without split-brain"
+        );
+        assert_eq!(
+            client
+                .adapter_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            16
+        );
+        held_adapters.pop();
+        assert!(
+            client.adapter_lock(overflow_adapter).is_some(),
+            "adapter_lock must admit a new adapter once an idle slot is pruned"
+        );
+        assert_eq!(
+            client
+                .adapter_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            16
+        );
+
+        let mut held_devices: Vec<_> = (0..64)
+            .map(|i| {
+                client
+                    .device_lock(&format!("/org/bluez/hci0/dev_00_00_00_00_00_{i:02X}"))
+                    .unwrap()
+            })
+            .collect();
+        let overflow_device = "/org/bluez/hci0/dev_FF_FF_FF_FF_FF_FF";
+        assert!(
+            matches!(
+                client.device_lock(overflow_device),
+                Err(CoolerError::NotConnected)
+            ),
+            "device_lock must fail closed when all 64 slots are active"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &client
+                    .device_lock("/org/bluez/hci0/dev_00_00_00_00_00_00")
+                    .unwrap(),
+                &held_devices[0]
+            ),
+            "existing active device_lock must remain mapped without split-brain"
+        );
+        assert_eq!(
+            client
+                .device_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            64
+        );
+        held_devices.pop();
+        assert!(
+            client.device_lock(overflow_device).is_ok(),
+            "device_lock must admit a new device once an idle slot is pruned"
+        );
+        assert_eq!(
+            client
+                .device_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            64
         );
     }
 }

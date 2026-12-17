@@ -676,25 +676,26 @@ impl RamFanController {
                 "RamFan 1.5 ROM profile ID must be 1..=7",
             ));
         }
-        let prev_m0 = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC0).ok();
-        let prev_m1 = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC1).ok();
-        let prev_prof = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_PROFILE).ok();
+        let read_pre_handshake = |addr: u16| -> Result<u8, PlatformError> {
+            let val = transport.ec_read(addr)?;
+            if val == u8::MAX {
+                return Err(PlatformError::Unavailable);
+            }
+            Ok(val)
+        };
+        let prev_m0 = read_pre_handshake(RAMFAN_HANDSHAKE_ADDR_MAGIC0)?;
+        let prev_m1 = read_pre_handshake(RAMFAN_HANDSHAKE_ADDR_MAGIC1)?;
+        let prev_prof = read_pre_handshake(RAMFAN_HANDSHAKE_ADDR_PROFILE)?;
 
         let restore_prev = |wrote_m0: bool, wrote_m1: bool, wrote_prof: bool| {
             if wrote_prof {
-                if let Some(v) = prev_prof {
-                    let _ = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_PROFILE, v);
-                }
+                let _ = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_PROFILE, prev_prof);
             }
             if wrote_m1 {
-                if let Some(v) = prev_m1 {
-                    let _ = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC1, v);
-                }
+                let _ = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC1, prev_m1);
             }
             if wrote_m0 {
-                if let Some(v) = prev_m0 {
-                    let _ = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC0, v);
-                }
+                let _ = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC0, prev_m0);
             }
         };
 
@@ -1153,6 +1154,81 @@ mod tests {
                 0,
                 "AP_OEM_6 BIT(2) must not be latched when readback at 0x{fault_addr:04X} returns 0xFF"
             );
+        }
+    }
+
+    #[test]
+    fn reset_to_rom_table_fails_closed_on_pre_read_error_or_0xff() {
+        struct PreReadFaultTransport {
+            inner: MockUwccTransport,
+            fault_addr: u16,
+            return_err: bool,
+        }
+        impl UwccTransport for PreReadFaultTransport {
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn get_info(&self) -> Result<crate::uwcc::uapi::UwccInfo, PlatformError> {
+                self.inner.get_info()
+            }
+            fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+                if addr == self.fault_addr {
+                    return if self.return_err {
+                        Err(PlatformError::Io {
+                            context: "simulated pre-write EC read error",
+                            source: std::io::Error::other("read failed"),
+                        })
+                    } else {
+                        Ok(u8::MAX)
+                    };
+                }
+                self.inner.ec_read(addr)
+            }
+            fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+                self.inner.ec_write(addr, val)
+            }
+            fn smrw(
+                &self,
+                req: crate::uwcc::uapi::UwccSmrw,
+            ) -> Result<crate::uwcc::uapi::UwccSmrw, PlatformError> {
+                self.inner.smrw(req)
+            }
+            fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+                self.inner.pwup(enable, level)
+            }
+            fn poll_event(&self) -> Result<Option<crate::uwcc::uapi::UwccWmiEvent>, PlatformError> {
+                self.inner.poll_event()
+            }
+        }
+
+        for addr in [
+            RAMFAN_HANDSHAKE_ADDR_MAGIC0,
+            RAMFAN_HANDSHAKE_ADDR_MAGIC1,
+            RAMFAN_HANDSHAKE_ADDR_PROFILE,
+        ] {
+            for return_err in [true, false] {
+                let transport = PreReadFaultTransport {
+                    inner: MockUwccTransport::new(),
+                    fault_addr: addr,
+                    return_err,
+                };
+                let res = RamFanController::reset_to_rom_table(&transport, 2);
+                if return_err {
+                    assert!(
+                        matches!(res, Err(PlatformError::Io { .. })),
+                        "pre-write read Err at 0x{addr:04X} must return Io error, got {res:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(res, Err(PlatformError::Unavailable)),
+                        "pre-write read 0xFF at 0x{addr:04X} must return Unavailable, got {res:?}"
+                    );
+                }
+                assert!(
+                    transport.inner.journal().is_empty(),
+                    "pre-write failure at 0x{addr:04X} (err={return_err}) must not write handshake bytes"
+                );
+            }
         }
     }
 }

@@ -427,7 +427,7 @@ fn ucc_09_durable_pre_dispatch_in_flight_recovery_and_evicted_key_rejection() {
 // ============================================================================
 #[test]
 fn ucc_12_per_resource_degradation_prevents_premature_converged_both_orders() {
-    const VALID_FAN_CURVE: &str = r#"[{"name":"c1","tableCPU":[{"temp":40,"speed":30},{"temp":80,"speed":90}],"tableGPU":[{"temp":40,"speed":30},{"temp":80,"speed":90}]}]"#;
+    const VALID_FAN_CURVE: &str = r#"{"name":"c1","tableCPU":[{"temp":40,"speed":30},{"temp":80,"speed":90}],"tableGPU":[{"temp":40,"speed":30},{"temp":80,"speed":90}]}"#;
 
     struct DualResourcePort {
         fail_fan_revert: AtomicBool,
@@ -784,15 +784,16 @@ fn r2_f3_idempotency_persist_failure_notifies_stream_with_unknown_revision() {
     .with_idempotency_store(&sidecar_path)
     .expect("attach idempotency sidecar");
 
+    let initial_rev = store.load().published_revision;
     let res = exec.execute(make_env(
         101,
         ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 55 }),
         Some("idem-r2-f3-persist-fail"),
     ));
-    let applied_gen = match res.outcome {
-        ActionOutcome::Applied { generation, .. } => generation,
-        other => panic!("expected Applied outcome, got {other:?}"),
-    };
+    match res.outcome {
+        ActionOutcome::OutcomeUnknown { correlation_id } => assert_eq!(correlation_id, 101),
+        other => panic!("expected OutcomeUnknown outcome, got {other:?}"),
+    }
     let snap = store.load();
     assert!(
         snap.applied.durability_unknown,
@@ -800,14 +801,14 @@ fn r2_f3_idempotency_persist_failure_notifies_stream_with_unknown_revision() {
     );
     assert_eq!(snap.transition_status, TransitionStatus::Unknown);
     assert!(
-        snap.published_revision > applied_gen,
-        "commit_transition must advance published_revision past Applied generation {applied_gen}, got {}",
+        snap.published_revision > initial_rev,
+        "commit_transition must advance published_revision past initial revision {initial_rev}, got {}",
         snap.published_revision
     );
     assert_eq!(
         *stream_rx.borrow(),
         snap.published_revision,
-        "EventBus stream must be notified with post-transition published_revision (not stale Applied generation {applied_gen})"
+        "EventBus stream must be notified with post-transition published_revision"
     );
 
     arbiter.shutdown_workers();

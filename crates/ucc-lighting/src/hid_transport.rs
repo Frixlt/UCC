@@ -1539,6 +1539,7 @@ impl UniwillHidTransport {
                 let lb_level = Self::scale_lightbar_7001_brightness(u32::from(brightness));
                 let set_col = [0x14, 0x03, 0x01, rgb.r, rgb.g, rgb.b, 0x00, 0x00];
                 let apply = [0x08, 0x23, 0x01, 0x01, lb_level, 0x01, 0x00, 0x00];
+                let was_z3_powered = state.lightbar_7001_zone3_powered;
                 let res = self
                     .ensure_7001_zone3_power_on(state, dev)
                     .and_then(|()| self.hid.send_feature_report(&dev.path, &set_col))
@@ -1550,10 +1551,11 @@ impl UniwillHidTransport {
                         Ok(())
                     });
                 if let Err(err) = res {
+                    state.lightbar_7001_zone3_powered &= was_z3_powered;
                     if turned_on_ec
                         && !(state.lid_logo_active || saved_lid_logo_active)
                         && !(state.lightbar_7001_powered || saved_z2_powered)
-                        && state.cached_brightness.or(saved_brightness).unwrap_or(0) == 0
+                        && !(state.lightbar_7001_zone2_active || saved_z2_active)
                     {
                         let _ = self.set_lightbar_ec_power_locked(state, false);
                     }
@@ -1583,10 +1585,32 @@ impl UniwillHidTransport {
                 state.lightbar_7001_zone3_powered = false;
                 self.hid.send_feature_report(&dev.path, &clear_z3)?;
                 self.hid.send_feature_report(&dev.path, &pwr_off)?;
-                if let Some(ref hook) = self.ec_lid_logo_hook {
-                    hook(false, RgbColor::BLACK, 0)?;
-                }
                 state.lid_logo_active = false;
+                let hook_err = self
+                    .ec_lid_logo_hook
+                    .as_ref()
+                    .and_then(|hook| hook(false, RgbColor::BLACK, 0).err());
+                let attach_hook_err = |err: LightingError, h_err: LightingError| match err {
+                    LightingError::Io(io_err) if io_err.raw_os_error().is_some() => {
+                        eprintln!(
+                            "ucc-lighting: ec_lid_logo_hook error during recovery ({io_err}): {h_err}"
+                        );
+                        LightingError::Io(io_err)
+                    }
+                    LightingError::Io(io_err) => LightingError::Io(std::io::Error::new(
+                        io_err.kind(),
+                        format!("{io_err}; ec_lid_logo_hook error: {h_err}"),
+                    )),
+                    LightingError::WriteFailed(msg) => {
+                        LightingError::WriteFailed(format!("{msg}; ec_lid_logo_hook error: {h_err}"))
+                    }
+                    other => {
+                        eprintln!(
+                            "ucc-lighting: ec_lid_logo_hook error during recovery ({other}): {h_err}"
+                        );
+                        other
+                    }
+                };
                 let mut restored_z2 = false;
                 if eff_brightness.is_none_or(|b| b > 0) && was_z2_powered {
                     if let Some(z2_colors) = z2_colors_opt {
@@ -1595,7 +1619,12 @@ impl UniwillHidTransport {
                                 .map(Self::scale_lightbar_7001_brightness)
                                 .unwrap_or(100);
                             if lb_level > 0 {
-                                self.ensure_lightbar_ec_power_on(state)?;
+                                if let Err(err) = self.ensure_lightbar_ec_power_on(state) {
+                                    return Err(match hook_err {
+                                        Some(h_err) => attach_hook_err(err, h_err),
+                                        None => err,
+                                    });
+                                }
                                 let z2_res = (|| -> Result<(), LightingError> {
                                     self.ensure_7001_zone2_power_on(state, dev)?;
                                     for (idx, c) in z2_colors.iter().enumerate() {
@@ -1609,8 +1638,12 @@ impl UniwillHidTransport {
                                     Ok(())
                                 })();
                                 if let Err(err) = z2_res {
+                                    state.lightbar_7001_powered = false;
                                     let _ = self.set_lightbar_ec_power_locked(state, false);
-                                    return Err(err);
+                                    return Err(match hook_err {
+                                        Some(h_err) => attach_hook_err(err, h_err),
+                                        None => err,
+                                    });
                                 }
                                 state.lightbar_7001_zone2_active = true;
                                 state.cached_7001_zone2_colors = Some(z2_colors);
@@ -1623,7 +1656,15 @@ impl UniwillHidTransport {
                     }
                 }
                 if !restored_z2 {
-                    self.set_lightbar_ec_power_locked(state, false)?;
+                    if let Err(err) = self.set_lightbar_ec_power_locked(state, false) {
+                        return Err(match hook_err {
+                            Some(h_err) => attach_hook_err(err, h_err),
+                            None => err,
+                        });
+                    }
+                }
+                if let Some(err) = hook_err {
+                    return Err(err);
                 }
             }
             Ok(())
@@ -1675,6 +1716,7 @@ impl UniwillHidTransport {
                     Ok(())
                 })();
                 if let Err(err) = io_res {
+                    state.lightbar_7001_powered &= was_7001_powered;
                     if turned_on_ec
                         && !(state.lid_logo_active || saved_lid_logo_active)
                         && !(was_7001_powered || saved_7001_powered)
@@ -2091,6 +2133,7 @@ impl LightingTransport for UniwillHidTransport {
                         self.hid.send_feature_report(&dev.path, &apply)
                     });
                     if let Err(err) = res {
+                        state.lightbar_7001_powered &= was_7001_powered;
                         if turned_on_ec
                             && !(state.lid_logo_active || saved_lid_logo_active)
                             && !(was_7001_powered || saved_7001_powered)
@@ -2343,6 +2386,7 @@ impl LightingTransport for UniwillHidTransport {
                 Ok(())
             })();
             if let Err(err) = io_res {
+                state.lightbar_7001_powered &= was_7001_powered;
                 if turned_on_ec
                     && !(state.lid_logo_active || saved_lid_logo_active)
                     && !(was_7001_powered || saved_7001_powered)

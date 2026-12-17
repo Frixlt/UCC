@@ -256,10 +256,7 @@ fn ha01_p5_write_state_dag_exhaustive_and_journal_transition_soundness() {
     for st in ALL {
         let expected_rb = matches!(
             st,
-            WriteState::NotStarted
-                | WriteState::ConfirmedNotApplied
-                | WriteState::Compensated
-                | WriteState::Superseded
+            WriteState::NotStarted | WriteState::ConfirmedNotApplied | WriteState::Compensated
         );
         assert_eq!(st.allows_rolled_back_outcome(), expected_rb);
     }

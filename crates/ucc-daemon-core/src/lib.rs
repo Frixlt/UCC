@@ -18,6 +18,7 @@ mod executor_helpers;
 mod executor_reconcile;
 pub mod idempotency;
 mod idempotency_hash;
+mod idempotency_sidecar;
 pub mod journal;
 pub mod journal_guard;
 #[cfg(kani)]

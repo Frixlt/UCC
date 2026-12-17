@@ -780,9 +780,9 @@ mod win32 {
             let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
             let mut modes = Vec::new();
-            let mut mode = DevModeW::zeroed();
             let mut idx: u32 = 0;
             while idx < MAX_DISPLAY_MODES {
+                let mut mode = DevModeW::zeroed();
                 mode.dm_size = size_of::<DevModeW>() as u16;
                 mode.dm_driver_extra = 0;
                 // SAFETY: `dev_ptr` is null or NUL-terminated UTF-16, and `mode` is valid writable `DevModeW`.
@@ -806,10 +806,10 @@ mod win32 {
         ) -> Result<bool, WindowsDisplayError> {
             let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
-            let mut mode = DevModeW::zeroed();
             let mut saw_any = false;
             let mut idx: u32 = 0;
             while idx < MAX_DISPLAY_MODES {
+                let mut mode = DevModeW::zeroed();
                 mode.dm_size = size_of::<DevModeW>() as u16;
                 mode.dm_driver_extra = 0;
                 // SAFETY: `dev_ptr` is null or NUL-terminated UTF-16, and `mode` is valid writable `DevModeW`.

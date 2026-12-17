@@ -137,13 +137,13 @@ impl WriteState {
     /// transaction verdict.
     ///
     /// Per Master Plan §2.1, `RolledBack` is forbidden whenever any entry remains in
-    /// `Dispatched`, `ConfirmedApplied`, `OutcomeUnknown`, `CompensationPending`,
+    /// `Dispatched`, `ConfirmedApplied`, `OutcomeUnknown`, `Superseded`, `CompensationPending`,
     /// `CompensationUnknown`, `CompensationFailed`, or `CompensationConflict`.
     #[must_use]
     pub const fn allows_rolled_back_outcome(&self) -> bool {
         matches!(
             self,
-            Self::NotStarted | Self::ConfirmedNotApplied | Self::Superseded | Self::Compensated
+            Self::NotStarted | Self::ConfirmedNotApplied | Self::Compensated
         )
     }
 }
@@ -193,9 +193,9 @@ pub enum TxOutcome {
 /// - Never returns `TxOutcome::RolledBack` if any entry is in `OutcomeUnknown`,
 ///   `CompensationUnknown`, `CompensationFailed`, `CompensationConflict`, `Dispatched`,
 ///   `ConfirmedApplied`, or `CompensationPending`.
-/// - Never falsely returns `TxOutcome::RolledBack` when `Superseded` appears without any
-///   `Compensated` entry (returns `TxOutcome::PartiallyApplied`), or when every entry is still
-///   `NotStarted` (returns `TxOutcome::Unknown`).
+/// - Never falsely returns `TxOutcome::RolledBack` when any entry is `Superseded`
+///   (returns `TxOutcome::PartiallyApplied`), or when every entry is still `NotStarted`
+///   (returns `TxOutcome::Unknown`).
 #[must_use]
 pub fn compute_tx_outcome(entries: &[JournalEntry]) -> TxOutcome {
     if entries.is_empty() {
@@ -246,7 +246,7 @@ pub fn compute_tx_outcome(entries: &[JournalEntry]) -> TxOutcome {
     }
 
     if all_allow_rolled_back {
-        if has_superseded && !has_compensated {
+        if has_superseded {
             return TxOutcome::PartiallyApplied;
         }
         if !has_compensated && !has_confirmed_not_applied {
@@ -477,9 +477,21 @@ mod tests {
             make_entry(1, WriteState::Compensated),
             make_entry(2, WriteState::ConfirmedNotApplied),
             make_entry(3, WriteState::NotStarted),
-            make_entry(4, WriteState::Superseded),
         ];
         assert_eq!(compute_tx_outcome(&clean_rollback), TxOutcome::RolledBack);
+
+        // Mixed Compensated + Superseded means a concurrent winner overwrote a step, so
+        // the final hardware state may not match the rollback target.
+        let mixed_superseded_rollback = vec![
+            make_entry(1, WriteState::Compensated),
+            make_entry(2, WriteState::ConfirmedNotApplied),
+            make_entry(3, WriteState::NotStarted),
+            make_entry(4, WriteState::Superseded),
+        ];
+        assert_eq!(
+            compute_tx_outcome(&mixed_superseded_rollback),
+            TxOutcome::PartiallyApplied
+        );
 
         // Cancelled before any mutation (ConfirmedNotApplied + NotStarted) is a clean rollback.
         let cancelled_before_start = vec![

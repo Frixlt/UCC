@@ -687,6 +687,7 @@ impl ActionExecutor {
             exec: &'a ActionExecutor,
             principal: Arc<str>,
             key: Arc<str>,
+            correlation_id: u64,
             armed: bool,
         }
         impl Drop for IdemGuard<'_> {
@@ -699,7 +700,15 @@ impl ActionExecutor {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         let res = cache.abort_in_flight(&self.principal, &self.key);
-                        (res.is_err(), cache.has_waiters())
+                        let is_err = res.is_err();
+                        if is_err {
+                            cache.promote_in_flight_to_pinned_unknown(
+                                &self.principal,
+                                &self.key,
+                                self.correlation_id,
+                            );
+                        }
+                        (is_err, cache.has_waiters())
                     };
                     if notify {
                         self.exec.idempotency_cv.notify_all();
@@ -796,6 +805,7 @@ impl ActionExecutor {
                             exec: self,
                             principal: principal_arc,
                             key: key_arc,
+                            correlation_id: env.correlation_id,
                             armed: true,
                         });
                     }
@@ -818,6 +828,7 @@ impl ActionExecutor {
         }
         drop(cur_snap);
 
+        let correlation_id = env.correlation_id;
         let outcome = self.dispatch_command(env, deadline_awake_ns);
         let mut persist_err_rev: Option<u64> = None;
 
@@ -835,8 +846,19 @@ impl ActionExecutor {
                         Arc::clone(&guard.key),
                         outcome.clone(),
                     );
+                    let is_err = res.is_err();
+                    if is_err {
+                        // Promote still-InFlight entry to pinned OutcomeUnknown so waiters fail
+                        // fast, the InFlight slot is released, and live retries cannot replay a
+                        // possibly-applied mutation. No-op if already compacted to a tombstone.
+                        cache.promote_in_flight_to_pinned_unknown(
+                            &guard.principal,
+                            &guard.key,
+                            correlation_id,
+                        );
+                    }
                     guard.armed = false;
-                    (res.is_err(), cache.has_waiters())
+                    (is_err, cache.has_waiters())
                 };
                 if notify {
                     self.idempotency_cv.notify_all();
@@ -855,14 +877,22 @@ impl ActionExecutor {
             }
         }
 
+        let outcome =
+            if persist_err_rev.is_some() && matches!(outcome, ActionOutcome::Applied { .. }) {
+                ActionOutcome::OutcomeUnknown { correlation_id }
+            } else {
+                outcome
+            };
+
         match &outcome {
             ActionOutcome::Applied { generation, .. } => {
                 self.event_bus
                     .notify_stream(persist_err_rev.unwrap_or(*generation));
             }
             ActionOutcome::PartiallyApplied { .. } | ActionOutcome::OutcomeUnknown { .. } => {
-                self.event_bus
-                    .notify_stream(self.state_store.load().published_revision);
+                self.event_bus.notify_stream(
+                    persist_err_rev.unwrap_or_else(|| self.state_store.load().published_revision),
+                );
             }
             _ => {}
         }

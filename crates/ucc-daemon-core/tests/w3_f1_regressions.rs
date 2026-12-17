@@ -143,7 +143,7 @@ fn w3_01a_preexisting_durability_unknown_does_not_false_promote_non_profile_comm
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::ExplicitOrProfileBound,
             ttl_ms: Some(30_000),
-            payload: json!({ "fan_profiles_json": "[]" }),
+            payload: json!({ "fan_profiles_json": "{}" }),
         }),
         Some("w3-01a-fan"),
         None,

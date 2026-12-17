@@ -13,6 +13,8 @@ use ucc_contracts::{
     AuthContext, CallerPrincipal, LeasePriority, LeaseRequest, LeaseResource, LeaseScope,
     LifecycleState, OwnershipState, PrivilegeLevel, SessionIdentity, TrustZone,
 };
+use ucc_core::clock::{AwakeInstant, BootTimestamp};
+use ucc_daemon_core::lifecycle::{ResumePreconditions, ResumeSafetyCheck};
 use ucc_daemon_core::{
     ArbiterError, ArbiterLimits, ArbiterPriority, DomainMask, HardwareArbiter, HardwareDomain,
     HardwareHealth, LeaseError, LeaseManager, LeaseQuotas, LifecycleCoordinator, LifecycleError,
@@ -511,10 +513,26 @@ fn wedged_ec_poisoned_blocks_mark_running_and_no_second_writer() {
         HardwareHealth::Poisoned
     );
 
-    // Resuming -> mark_running must fail with EcPoisoned (never clear P0 fence!).
+    // Resuming -> mark_running is rejected directly (R4-P3-1), and mark_running_from_resume
+    // must fail with EcPoisoned (never clear P0 fence!).
     lifecycle.begin_resume().expect("Resuming");
     assert_eq!(
         lifecycle.mark_running(false),
+        Err(LifecycleError::InvalidTransition {
+            from: LifecycleState::Resuming,
+            to: LifecycleState::Running,
+        })
+    );
+    assert_eq!(
+        lifecycle.mark_running_from_resume(
+            false,
+            ResumePreconditions {
+                safety_check: ResumeSafetyCheck::AutoVerified,
+                boot_leases_expired: true,
+                awake_now: AwakeInstant::from_nanos(1_000),
+                boot_now: BootTimestamp::new([0x11; 16], 1_000),
+            }
+        ),
         Err(LifecycleError::EcPoisoned)
     );
 

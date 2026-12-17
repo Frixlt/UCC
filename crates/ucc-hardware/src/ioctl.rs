@@ -610,6 +610,9 @@ pub fn set_clevo_fan_speed(
                 _ => unreachable!(),
             };
             let info = hw.read_i32(req)?;
+            if info < 0 {
+                return Err(IoctlError::DeviceUnavailable);
+            }
             *slot = info & 0xff;
         }
     }
@@ -638,6 +641,9 @@ pub fn read_clevo_fan_speed_percent(hw: &dyn HardwareIo, fan_idx: usize) -> Resu
         _ => unreachable!(),
     };
     let info = hw.read_i32(req)?;
+    if info < 0 {
+        return Err(IoctlError::DeviceUnavailable);
+    }
     let raw = info & 0xff;
     let pct = (raw as f64 * 100.0 / 255.0).round() as u8;
     Ok(pct.min(100))
@@ -690,9 +696,9 @@ pub fn read_uniwill_fan_speed_percent(
     fan_idx: usize,
 ) -> Result<u8, IoctlError> {
     let raw = read_uniwill_fan_speed(hw, fan_idx)?;
-    // Negative ioctl payloads and 0xFF (255) EC bus-fault sentinels must fail closed rather than
-    // clamping to Ok(0) or Ok(100) (valid Uniwill EC duty is 0..=200).
-    if raw < 0 || raw == 0xFF {
+    // Valid Uniwill EC duty is 0..=200; negative payloads and out-of-range values (201..=254,
+    // 0xFF bus-fault sentinel, >= 256) must fail closed rather than clamping to Ok(0) or Ok(100).
+    if !(0..=200).contains(&raw) {
         return Err(IoctlError::DeviceUnavailable);
     }
     if raw == 0 {
@@ -908,7 +914,21 @@ mod tests {
             read_uniwill_fan_speed_percent(&stub, 0),
             Err(IoctlError::DeviceUnavailable)
         ));
+        for bad in [201, 254, 256, 1024] {
+            stub.0.store(bad, std::sync::atomic::Ordering::Release);
+            assert!(
+                matches!(
+                    read_uniwill_fan_speed_percent(&stub, 0),
+                    Err(IoctlError::DeviceUnavailable)
+                ),
+                "expected DeviceUnavailable for raw={bad}"
+            );
+        }
+        stub.0.store(0, std::sync::atomic::Ordering::Release);
+        assert_eq!(read_uniwill_fan_speed_percent(&stub, 0).unwrap(), 0);
         stub.0.store(100, std::sync::atomic::Ordering::Release);
         assert_eq!(read_uniwill_fan_speed_percent(&stub, 0).unwrap(), 50);
+        stub.0.store(200, std::sync::atomic::Ordering::Release);
+        assert_eq!(read_uniwill_fan_speed_percent(&stub, 0).unwrap(), 100);
     }
 }

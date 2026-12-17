@@ -536,15 +536,23 @@ impl ProfileTxEngine {
                     self.clear_resolved_resources(&entries);
                 }
                 let (pending, dur_unknown) =
-                    self.commit_persist_state(req, any_hw_applied, degraded, false);
+                    self.commit_persist_state(req, any_hw_applied, degraded, degraded);
                 TxExecutionReport {
                     tx_id,
-                    outcome: TxOutcome::Committed,
+                    outcome: if degraded {
+                        TxOutcome::Unknown
+                    } else {
+                        TxOutcome::Committed
+                    },
                     superseded: false,
                     durability_unknown: dur_unknown,
                     mode_reapply_pending: pending,
                     entries,
-                    detail: "committed and durable".to_string(),
+                    detail: if degraded {
+                        "committed with degraded journal durability".to_string()
+                    } else {
+                        "committed and durable".to_string()
+                    },
                 }
             }
             PersistOutcome::AppliedButDurabilityUnknown { reason } => {

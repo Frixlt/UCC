@@ -251,8 +251,13 @@ impl ProfileTxEngine {
                 )
             });
         let has_superseded = entries.iter().any(|e| e.state == WriteState::Superseded);
-        let has_uncompensated_superseded =
-            has_superseded && !entries.iter().any(|e| e.state == WriteState::Compensated);
+        // Treat every `WriteState::Superseded` entry conservatively as needing reapply rather
+        // than relying on a tx-wide `any(Compensated)` check, which masks mixed multi-step
+        // transactions where Step 0 is `Compensated` and Step 1 is `Superseded`.
+        // Invariant: a Phase-4 `Superseded` barrier alone does not mark a tx unresolved on
+        // replay unless preceded by a journaled mutation record (`Dispatched |
+        // ConfirmedApplied | OutcomeUnknown`); see `journal.rs`.
+        let has_uncompensated_superseded = has_superseded;
         let any_direct_mutated = entries.iter().any(|e| {
             matches!(
                 e.state,
@@ -285,9 +290,7 @@ impl ProfileTxEngine {
         if !journal_write_degraded {
             if !entries.is_empty() {
                 let barrier_state = match pre_outcome {
-                    TxOutcome::RolledBack | TxOutcome::PartiallyApplied
-                        if has_superseded && !any_direct_mutated =>
-                    {
+                    TxOutcome::PartiallyApplied if has_superseded && !any_direct_mutated => {
                         WriteState::Superseded
                     }
                     TxOutcome::RolledBack => WriteState::ConfirmedNotApplied,
@@ -397,8 +400,13 @@ impl ProfileTxEngine {
     ) -> TxExecutionReport {
         let winner_gen = self.latest_profile_gen.load(Ordering::Acquire);
         let prior_superseded = entries.iter().any(|e| e.state == WriteState::Superseded);
-        let prior_uncompensated_superseded =
-            prior_superseded && !entries.iter().any(|e| e.state == WriteState::Compensated);
+        // Treat every `WriteState::Superseded` entry conservatively as needing reapply rather
+        // than relying on a tx-wide `any(Compensated)` check, which masks mixed multi-step
+        // transactions where Step 0 is `Compensated` and Step 1 is `Superseded`.
+        // Invariant: a Phase-4 `Superseded` barrier alone does not mark a tx unresolved on
+        // replay unless preceded by a journaled mutation record (`Dispatched |
+        // ConfirmedApplied | OutcomeUnknown`); see `journal.rs`.
+        let prior_uncompensated_superseded = prior_superseded;
         let mut repair_failed = false;
         let mut failed_domains: Vec<HardwareDomain> = Vec::new();
         let mut reconcile_indices: Vec<usize> = Vec::new();
@@ -476,9 +484,6 @@ impl ProfileTxEngine {
         };
         if !entries.is_empty() && !journal_blocked {
             let barrier_state = match outcome {
-                TxOutcome::RolledBack if prior_superseded && !prior_comp_failure => {
-                    WriteState::Superseded
-                }
                 TxOutcome::RolledBack => WriteState::ConfirmedNotApplied,
                 TxOutcome::Unknown => WriteState::OutcomeUnknown,
                 _ => WriteState::Superseded,
@@ -572,5 +577,77 @@ impl ProfileTxEngine {
             entries,
             detail: format!("superseded by profile generation {winner_gen}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ucc_contracts::{LifecycleState, ResourceKey, ResourceValue};
+
+    fn mixed_entries() -> Vec<JournalEntry> {
+        vec![
+            JournalEntry {
+                op_id: OpId(1),
+                resource: ResourceKey::new("ec.step0_compensated"),
+                expected_resource_rev: 1,
+                baseline_value: ResourceValue::U64(1),
+                target_value: ResourceValue::U64(2),
+                state: WriteState::Compensated,
+            },
+            JournalEntry {
+                op_id: OpId(2),
+                resource: ResourceKey::new("ec.step1_superseded"),
+                expected_resource_rev: 1,
+                baseline_value: ResourceValue::U64(10),
+                target_value: ResourceValue::U64(20),
+                state: WriteState::Superseded,
+            },
+        ]
+    }
+
+    fn running_converged_store() -> Arc<StateStore> {
+        let store = Arc::new(StateStore::new(crate::state::StateSnapshot::default()));
+        store.commit_transition(|st| {
+            st.observed.lifecycle = LifecycleState::Running;
+            *st.transition_status = TransitionStatus::Converged;
+        });
+        store
+    }
+
+    #[test]
+    fn mixed_compensated_and_superseded_reconcile_cancelled_stays_partial_degraded() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let jpath = dir.path().join("mixed_cancel.jsonl");
+        let store = running_converged_store();
+        let journal = Arc::new(TxJournal::new(&jpath));
+        let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+
+        let rep = engine.reconcile_cancelled(1, mixed_entries(), false, &[], &[]);
+        assert_eq!(rep.outcome, TxOutcome::PartiallyApplied);
+        assert!(rep.superseded);
+        assert!(rep.mode_reapply_pending);
+
+        let snap = store.load();
+        assert!(snap.applied.mode_reapply_pending);
+        assert_eq!(snap.transition_status, TransitionStatus::PartialDegraded);
+    }
+
+    #[test]
+    fn mixed_compensated_and_superseded_reconcile_superseded_stays_partial_degraded() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let jpath = dir.path().join("mixed_sup.jsonl");
+        let store = running_converged_store();
+        let journal = Arc::new(TxJournal::new(&jpath));
+        let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::clone(&journal));
+
+        let rep = engine.reconcile_superseded(1, &[], mixed_entries(), false, false, &[], &[]);
+        assert_eq!(rep.outcome, TxOutcome::PartiallyApplied);
+        assert!(rep.superseded);
+        assert!(rep.mode_reapply_pending);
+
+        let snap = store.load();
+        assert!(snap.applied.mode_reapply_pending);
+        assert_eq!(snap.transition_status, TransitionStatus::PartialDegraded);
     }
 }

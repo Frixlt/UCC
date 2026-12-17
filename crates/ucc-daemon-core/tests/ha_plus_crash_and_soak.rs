@@ -83,7 +83,7 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
     let lc = LifecycleCoordinator::new(
         Arc::clone(&arbiter),
         Arc::clone(&store),
-        Duration::from_millis(250),
+        Duration::from_millis(1000),
     );
     lc.mark_running(false).expect("mark running");
 

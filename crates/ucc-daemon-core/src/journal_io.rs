@@ -313,11 +313,90 @@ pub(super) fn check_incompatible_schema_value(line_str: &str) -> io::Result<()> 
     Ok(())
 }
 
+fn find_top_level_json_key_ends(s: &str, target_key: &str) -> Vec<usize> {
+    let mut matches = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return matches;
+    }
+    i += 1;
+    let mut stack: Vec<u8> = vec![b'}'];
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut expecting_key = true;
+    let mut key_start: Option<usize> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+                if let Some(start) = key_start.take() {
+                    let raw = &s[start..i];
+                    let key_matches = if raw.as_bytes().contains(&b'\\') {
+                        serde_json::from_str::<String>(&s[start - 1..=i])
+                            .ok()
+                            .as_deref()
+                            == Some(target_key)
+                    } else {
+                        raw == target_key
+                    };
+                    if key_matches {
+                        matches.push(i + 1);
+                    }
+                }
+            }
+        } else {
+            match b {
+                b'{' => {
+                    stack.push(b'}');
+                    expecting_key = false;
+                }
+                b'[' => {
+                    stack.push(b']');
+                    expecting_key = false;
+                }
+                b'}' | b']' => {
+                    if stack.pop() != Some(b) || stack.is_empty() {
+                        return matches;
+                    }
+                }
+                b',' => {
+                    if stack.len() == 1 {
+                        expecting_key = true;
+                    }
+                }
+                b':' => {
+                    if stack.len() == 1 {
+                        expecting_key = false;
+                    }
+                }
+                b'"' => {
+                    in_string = true;
+                    if stack.len() == 1 && expecting_key {
+                        key_start = Some(i + 1);
+                        expecting_key = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    matches
+}
+
 pub(super) fn check_incompatible_schema_prefix(line_str: &str) -> io::Result<()> {
     check_incompatible_schema_value(line_str)?;
-    const KEY: &str = "\"schema_version\"";
-    if let Some(pos) = line_str.find(KEY) {
-        let rest = line_str[pos + KEY.len()..].trim_start();
+    for after_key in find_top_level_json_key_ends(line_str, "schema_version") {
+        let rest = line_str[after_key..].trim_start();
         if let Some(after_colon) = rest.strip_prefix(':') {
             let val_part = after_colon.trim_start();
             if !val_part.is_empty() {
@@ -329,7 +408,9 @@ pub(super) fn check_incompatible_schema_prefix(line_str: &str) -> io::Result<()>
                     ));
                 }
                 let digits: String = val_part.chars().take_while(char::is_ascii_digit).collect();
-                if digits.parse::<u16>().ok() != Some(TX_JOURNAL_SCHEMA_VERSION) {
+                if (digits.len() > 1 && digits.starts_with('0'))
+                    || digits.parse::<u16>().ok() != Some(TX_JOURNAL_SCHEMA_VERSION)
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("unsupported TxJournal schema_version {digits}"),
@@ -388,4 +469,26 @@ pub(super) fn write_state_reachable(from: WriteState, target: WriteState) -> boo
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_top_level_json_key_ends_decodes_escaped_keys() {
+        let escaped = r#"{"\u0073chema_version": 999}"#;
+        let ends = find_top_level_json_key_ends(escaped, "schema_version");
+        assert_eq!(ends.len(), 1);
+        assert!(escaped[ends[0]..].starts_with(':'));
+        assert!(check_incompatible_schema_prefix(escaped).is_err());
+    }
+
+    #[test]
+    fn check_incompatible_schema_prefix_rejects_leading_zeros() {
+        let leading_zero = format!(r#"{{"schema_version": 0{TX_JOURNAL_SCHEMA_VERSION}}}"#);
+        assert!(check_incompatible_schema_prefix(&leading_zero).is_err());
+        let valid = format!(r#"{{"schema_version": {TX_JOURNAL_SCHEMA_VERSION}}}"#);
+        assert!(check_incompatible_schema_prefix(&valid).is_ok());
+    }
 }

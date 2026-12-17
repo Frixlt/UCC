@@ -261,6 +261,7 @@ impl TxJournal {
         let mut reader = BufReader::new(std::io::Read::take(file, MAX_JOURNAL_BYTES as u64 + 1));
         let mut valid_entries = Vec::new();
         let mut tx_boot_ids: BTreeMap<u64, [u8; 16]> = BTreeMap::new();
+        let mut seen_boot_ids: BTreeMap<u64, Option<[u8; 16]>> = BTreeMap::new();
         let mut max_tx_id: u64 = 0;
         let mut valid_end_offset: u64 = 0;
         let mut current_offset: u64 = 0;
@@ -338,18 +339,16 @@ impl TxJournal {
                             format!("corrupt TxJournal checksum at line {line_num}"),
                         ));
                     }
-                    if let Some(bid) = rec.boot_id {
-                        if let Some(&prev_bid) = tx_boot_ids.get(&rec.tx_id) {
-                            if prev_bid != bid {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!(
-                                        "inconsistent boot_id within TxJournal tx={}",
-                                        rec.tx_id
-                                    ),
-                                ));
-                            }
-                        } else {
+                    if let Some(&prev_bid) = seen_boot_ids.get(&rec.tx_id) {
+                        if prev_bid != rec.boot_id {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("inconsistent boot_id within TxJournal tx={}", rec.tx_id),
+                            ));
+                        }
+                    } else {
+                        seen_boot_ids.insert(rec.tx_id, rec.boot_id);
+                        if let Some(bid) = rec.boot_id {
                             tx_boot_ids.insert(rec.tx_id, bid);
                         }
                     }
@@ -728,7 +727,12 @@ impl TxJournal {
             }
             if let Some((b_tx_id, b_entry)) = extra_barrier {
                 line_buf.clear();
-                let b_boot = report.tx_boot_ids.get(&b_tx_id).or(self.boot_id.as_ref());
+                let b_boot = if retain_applied_only_tx == Some(b_tx_id) || retain.contains(&b_tx_id)
+                {
+                    report.tx_boot_ids.get(&b_tx_id)
+                } else {
+                    report.tx_boot_ids.get(&b_tx_id).or(self.boot_id.as_ref())
+                };
                 journal_io::encode_record_line(
                     b_tx_id,
                     b_boot,
@@ -761,5 +765,49 @@ impl TxJournal {
             return Err(err);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod legacy_boot_id_tests {
+    use super::*;
+    use ucc_core::execution::{OpId, ResourceKey, ResourceValue};
+
+    #[test]
+    fn compact_locked_preserves_legacy_none_boot_id_on_extra_barrier() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy_boot_id.jsonl");
+        let legacy = TxJournal::new(path.clone());
+        let entry = JournalEntry {
+            op_id: OpId(1),
+            resource: ResourceKey::new("fan:0"),
+            expected_resource_rev: 0,
+            baseline_value: ResourceValue::U64(10),
+            target_value: ResourceValue::U64(20),
+            state: WriteState::ConfirmedApplied,
+        };
+        legacy
+            .append_durable_batch(1, std::slice::from_ref(&entry))
+            .expect("append legacy record");
+
+        let report = legacy.replay_and_recover().expect("initial replay");
+        assert_eq!(report.tx_boot_ids.get(&1), None);
+
+        let barrier = JournalEntry {
+            op_id: OpId(u64::MAX),
+            resource: ResourceKey::new("__tx_persisted__"),
+            expected_resource_rev: 0,
+            baseline_value: ResourceValue::Text("0".into()),
+            target_value: ResourceValue::Text("1".into()),
+            state: WriteState::ConfirmedApplied,
+        };
+        let current = TxJournal::new(path).with_boot_id([7u8; 16]);
+        let retain = BTreeSet::new();
+        current
+            .compact_locked(&report, &retain, Some(1), Some((1, &barrier)))
+            .expect("compact legacy tx with barrier");
+
+        let replayed = current.replay_and_recover().expect("replay after compact");
+        assert_eq!(replayed.tx_boot_ids.get(&1), None);
     }
 }
