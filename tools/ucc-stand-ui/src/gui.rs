@@ -131,41 +131,41 @@ pub(crate) fn svg_polyline(points: &[(f64, f64)], max_y: f64, width: f64, height
 
 /// Renders a self-contained, CPU-only graphical HTML5/SVG dashboard for the Stand session.
 pub fn render_gui_html(session: &StandSession) -> String {
-    let v = session.inspector_view();
+    let frame = session.current_frame();
     let frames = session.active_frames();
-    let short_sha = &v.snapshot_sha256[..16.min(v.snapshot_sha256.len())];
+    let short_sha = &frame.snapshot_sha256[..16.min(frame.snapshot_sha256.len())];
 
     let mut out = String::with_capacity(2048_usize.saturating_add(frames.len().saturating_mul(36)));
     out.push_str(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>UCC Simulation Stand — ",
     );
-    escape_html_into(&mut out, &v.scenario_name);
+    escape_html_into(&mut out, session.scenario_name());
     out.push_str(
         "</title>\n<style>\n  body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 24px; }\n  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }\n  .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px; }\n  .label { font-size: 12px; color: #94a3b8; text-transform: uppercase; }\n  .val { font-size: 22px; font-weight: 700; margin-top: 4px; }\n  svg { background: #0b1220; border: 1px solid #334155; border-radius: 8px; width: 100%; max-width: 600px; height: 180px; }\n</style>\n</head>\n<body>\n  <h1>UCC Simulation Stand GUI</h1>\n  <p>Scenario: <strong>",
     );
-    escape_html_into(&mut out, &v.scenario_name);
+    escape_html_into(&mut out, session.scenario_name());
     out.push_str("</strong> | Branch: <strong>");
-    escape_html_into(&mut out, &v.active_branch);
+    escape_html_into(&mut out, session.active_branch_name());
     let _ = write!(
         out,
         "</strong> | Step: <strong>{}/{}</strong> | Verdict: <strong>",
-        v.current_step,
-        v.total_steps.saturating_sub(1),
+        session.current_step(),
+        frames.len().saturating_sub(1),
     );
-    let _ = write!(HtmlEscaped(&mut out), "{:?}", v.verdict);
+    let _ = write!(HtmlEscaped(&mut out), "{:?}", frame.verdict);
     out.push_str("</strong> | Snapshot: <code>");
     escape_html_into(&mut out, short_sha);
     let _ = write!(
         out,
         "...</code></p>\n  <p>Clocks: awake=<code>{}</code> ns ({:.3} s) | boot=<code>{}</code> ns ({:.3} s)</p>\n  <div class=\"grid\">\n    <div class=\"card\"><div class=\"label\">CPU Temp</div><div class=\"val\">{:.1} °C</div></div>\n    <div class=\"card\"><div class=\"label\">GPU Temp</div><div class=\"val\">{:.1} °C</div></div>\n    <div class=\"card\"><div class=\"label\">Heatsink</div><div class=\"val\">{:.1} °C</div></div>\n    <div class=\"card\"><div class=\"label\">Fan Duty</div><div class=\"val\">{:.1} %</div></div>\n  </div>\n  <h2>Thermal &amp; Fan Timeline</h2>\n  <svg viewBox=\"0 0 580 180\" role=\"img\" aria-label=\"Thermal and fan timeline\">\n    <g transform=\"translate(10,10)\">\n      <polyline fill=\"none\" stroke=\"#f97316\" stroke-width=\"2.5\" points=\"",
-        v.awake_ns,
-        v.awake_ns as f64 / 1e9,
-        v.boot_ns,
-        v.boot_ns as f64 / 1e9,
-        v.cpu_temp_c,
-        v.gpu_temp_c,
-        v.heatsink_temp_c,
-        v.fan_duty_pct,
+        frame.awake_ns,
+        frame.awake_ns as f64 / 1e9,
+        frame.boot_ns,
+        frame.boot_ns as f64 / 1e9,
+        frame.cpu_temp_c,
+        frame.gpu_temp_c,
+        frame.heatsink_temp_c,
+        frame.fan_duty_pct,
     );
     write_svg_polyline(
         &mut out,
@@ -201,7 +201,7 @@ pub fn render_gui_html(session: &StandSession) -> String {
         160.0,
     );
     out.push_str("\" />\n    </g>\n  </svg>\n  <p>Branches: ");
-    for (idx, branch) in v.branch_names.iter().enumerate() {
+    for (idx, branch) in session.sorted_branch_names().enumerate() {
         if idx > 0 {
             out.push_str(", ");
         }
@@ -210,12 +210,12 @@ pub fn render_gui_html(session: &StandSession) -> String {
     let _ = write!(
         out,
         " | Fired faults: {} | Pending faults: {} | Profiles: ",
-        v.fired_faults, v.pending_faults,
+        frame.fired_faults, frame.pending_faults,
     );
-    if v.active_profiles.is_empty() {
+    if frame.active_profiles.is_empty() {
         out.push_str("nominal");
     } else {
-        for (idx, profile) in v.active_profiles.iter().enumerate() {
+        for (idx, profile) in frame.active_profiles.iter().enumerate() {
             if idx > 0 {
                 out.push_str(", ");
             }

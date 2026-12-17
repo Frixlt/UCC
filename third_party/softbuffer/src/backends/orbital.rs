@@ -1,3 +1,4 @@
+// Modified by Uniwill Control Center (Apache-2.0 §4(b)): see ../../UCC.md.
 use crate::error::InitError;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, OrbitalWindowHandle, RawWindowHandle};
 use std::{cmp, marker::PhantomData, num::NonZeroU32, slice, str};
@@ -14,9 +15,17 @@ struct OrbitalMap {
 
 impl OrbitalMap {
     unsafe fn new(fd: usize, size_unaligned: usize) -> syscall::Result<Self> {
+        if size_unaligned == 0 {
+            return Err(syscall::Error::new(syscall::EINVAL));
+        }
         // Page align size
-        let pages = (size_unaligned + syscall::PAGE_SIZE - 1) / syscall::PAGE_SIZE;
-        let size = pages * syscall::PAGE_SIZE;
+        let pages = size_unaligned
+            .checked_add(syscall::PAGE_SIZE - 1)
+            .ok_or_else(|| syscall::Error::new(syscall::ENOMEM))?
+            / syscall::PAGE_SIZE;
+        let size = pages
+            .checked_mul(syscall::PAGE_SIZE)
+            .ok_or_else(|| syscall::Error::new(syscall::ENOMEM))?;
 
         // Map window buffer
         let address = unsafe {
@@ -99,12 +108,20 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> OrbitalImpl<D, W> {
     fn set_buffer(&self, buffer: &[u32], width_u32: u32, height_u32: u32) {
         // Read the current width and size
         let (window_width, window_height) = self.window_size();
+        if window_width == 0 || window_height == 0 {
+            return;
+        }
+        let Some(map_bytes) = window_width
+            .checked_mul(window_height)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return;
+        };
 
         {
             // Map window buffer
-            let mut window_map =
-                unsafe { OrbitalMap::new(self.window_fd(), window_width * window_height * 4) }
-                    .expect("failed to map orbital window");
+            let mut window_map = unsafe { OrbitalMap::new(self.window_fd(), map_bytes) }
+                .expect("failed to map orbital window");
 
             // Window buffer is u32 color data in 0xAABBGGRR format
             let window_data = unsafe { window_map.data_mut() };

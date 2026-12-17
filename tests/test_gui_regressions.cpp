@@ -100,6 +100,7 @@ class ReproAuditDaemon : public QDBusVirtualObject {
   int m_readDelayMs = 0;
   int m_currentConcurrentReads = 0;
   int m_maxConcurrentReads = 0;
+  quint64 m_resetGen = 0;
   bool m_failGovEpp = false;
   QString m_lightbarSettingsJson;
   QString m_lightbarStatusJson;
@@ -130,6 +131,7 @@ public:
 
     // Test control helpers
     if (method == QStringLiteral("TestReset")) {
+      ++m_resetGen;
       m_writes = QJsonArray();
       m_customProfiles.clear();
       m_defaultProfiles.clear();
@@ -324,8 +326,9 @@ public:
         if (m_currentConcurrentReads > m_maxConcurrentReads)
           m_maxConcurrentReads = m_currentConcurrentReads;
         msg.setDelayedReply(true);
-        QTimer::singleShot(m_readDelayMs, this, [this, bus, msg, payload]() {
-          if (m_currentConcurrentReads > 0)
+        const quint64 gen = m_resetGen;
+        QTimer::singleShot(m_readDelayMs, this, [this, bus, msg, payload, gen]() {
+          if (m_resetGen == gen && m_currentConcurrentReads > 0)
             --m_currentConcurrentReads;
           bus.send(msg.createReply(payload));
         });

@@ -44,6 +44,7 @@ SPDX_SOURCE_EXTS = {
     ".cjs",
     ".nix",
     ".cmake",
+    ".slint",
 }
 SPDX_EXCLUDED_PREFIXES = ("uccd/3rdparty/", "third_party/", "target/", "docs/")
 

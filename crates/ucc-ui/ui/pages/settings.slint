@@ -106,6 +106,9 @@ export component SettingsPage inherits VerticalLayout {
                         background: lang.active ? Style.p.accent.with-alpha(0.08) : Style.p.solid;
                         border-width: 1px;
                         border-color: lang.active ? Style.p.accent : l-area.has-hover ? Style.p.accent : Style.p.line;
+                        accessible-role: button;
+                        accessible-label: lang.native + " " + lang.other;
+                        accessible-action-default => { root.action(lang.cmd); }
 
                         HorizontalLayout {
                             padding-left: 12px;
@@ -180,6 +183,7 @@ export component SettingsPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.motion-battery-save; font-size: 13px; color: Style.p.sub; vertical-alignment: center; horizontal-stretch: 1; }
                         ToggleSwitch {
+                            label: root.t.motion-battery-save;
                             checked: root.motion-battery-save;
                             on-text: root.t.on;
                             off-text: root.t.off;
@@ -210,7 +214,7 @@ export component SettingsPage inherits VerticalLayout {
                         icon-d: Icons.search;
                         clicked => { root.action("record"); }
                     }
-                    if root.shortcut != "Ctrl+Space": ActionButton {
+                    if root.shortcut != "Ctrl+K": ActionButton {
                         text: root.t.reset;
                         compact: true;
                         clicked => { root.action("default-key"); }
@@ -284,6 +288,7 @@ export component SettingsPage inherits VerticalLayout {
                         HorizontalLayout {
                             Text { text: root.t.window; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                             RangeSlider {
+                                label: root.t.window;
                                 low: 60;
                                 high: 100;
                                 value: root.opaque ? 100 : root.window-level;
@@ -295,6 +300,7 @@ export component SettingsPage inherits VerticalLayout {
                         HorizontalLayout {
                             Text { text: root.t.sidebar; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                             RangeSlider {
+                                label: root.t.sidebar;
                                 low: 55;
                                 high: 100;
                                 value: root.opaque ? 100 : root.side-level;
@@ -306,6 +312,7 @@ export component SettingsPage inherits VerticalLayout {
                         HorizontalLayout {
                             Text { text: root.t.link-to-window; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
                             ToggleSwitch {
+                                label: root.t.link-to-window;
                                 checked: root.linked-side;
                                 on-text: root.t.on;
                                 off-text: root.t.off;
@@ -362,6 +369,7 @@ export component SettingsPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.window; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         RangeSlider {
+                            label: root.t.window;
                             low: 60;
                             high: 100;
                             value: root.opaque ? 100 : root.window-level;
@@ -373,6 +381,7 @@ export component SettingsPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.sidebar; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         RangeSlider {
+                            label: root.t.sidebar;
                             low: 55;
                             high: 100;
                             value: root.opaque ? 100 : root.side-level;
@@ -384,6 +393,7 @@ export component SettingsPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.link-to-window; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
                         ToggleSwitch {
+                            label: root.t.link-to-window;
                             checked: root.linked-side;
                             on-text: root.t.on;
                             off-text: root.t.off;
@@ -461,6 +471,7 @@ export component SettingsPage inherits VerticalLayout {
                 HorizontalLayout {
                     Text { text: root.t.render-battery-eco; font-size: 13px; color: Style.p.sub; vertical-alignment: center; horizontal-stretch: 1; }
                     ToggleSwitch {
+                        label: root.t.render-battery-eco;
                         checked: root.renderer-battery-eco;
                         on-text: root.t.on;
                         off-text: root.t.off;
@@ -483,7 +494,7 @@ export component SettingsPage inherits VerticalLayout {
                 padding: 14px;
                 spacing: 10px;
                 Text { text: "MUX · " + root.mux-confirm-mode; font-size: 13px; font-weight: 600; color: Style.p.warn; horizontal-stretch: 1; vertical-alignment: center; }
-                ActionButton { text: root.t.apply; primary: true; compact: true; clicked => { root.action("confirm"); } }
+                ActionButton { text: root.t.apply; primary: true; compact: true; disabled: !root.online; clicked => { root.action("confirm"); } }
                 ActionButton { text: root.t.back; compact: true; clicked => { root.action("cancel"); } }
             }
         }
@@ -494,9 +505,10 @@ export component SettingsPage inherits VerticalLayout {
                 padding: 18px;
                 spacing: 10px;
                 HorizontalLayout {
-                    Text { text: "Display MUX"; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    Text { text: root.t.display-mux; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                     if !root.mux-writable: Badge { text: "BIOS / EC"; tone: 3; }
                     if root.mux-writable && root.mux-choices.length > 0: SegmentedControl {
+                        disabled: !root.online;
                         items: root.mux-choices;
                         selected(id) => { root.action(id); }
                     }
@@ -524,6 +536,7 @@ export component SettingsPage inherits VerticalLayout {
                     DropdownPicker {
                         width: 260px;
                         horizontal-stretch: 0;
+                        label: hk.label;
                         value: hk.val-ac;
                         options: hk.opts-ac;
                         disabled: !root.online;

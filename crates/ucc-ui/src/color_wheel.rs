@@ -46,33 +46,6 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
     ]
 }
 
-pub fn wheel_image(val: f32) -> Image {
-    let val = val.clamp(0.15, 1.0);
-    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(SIZE, SIZE);
-    let center = (SIZE as f32 - 1.0) * 0.5;
-    let pixels = buffer.make_mut_slice();
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = dx.hypot(dy);
-            let dst = &mut pixels[(y * SIZE + x) as usize];
-            if dist > RADIUS + 1.0 {
-                *dst = Rgba8Pixel::new(0, 0, 0, 0);
-                continue;
-            }
-            let sat = (dist / RADIUS).min(1.0);
-            let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
-            let [r, g, b] = hsv_to_rgb(hue, sat, val);
-            let alpha = ((RADIUS + 1.0 - dist).clamp(0.0, 1.5) / 1.5 * 255.0)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            *dst = Rgba8Pixel::new(r, g, b, alpha);
-        }
-    }
-    Image::from_rgba8(buffer)
-}
-
 pub fn pick_at(nx: f32, ny: f32, val: f32) -> Option<[u8; 3]> {
     if !nx.is_finite() || !ny.is_finite() || !val.is_finite() {
         return None;
@@ -83,16 +56,6 @@ pub fn pick_at(nx: f32, ny: f32, val: f32) -> Option<[u8; 3]> {
     let sat = dx.hypot(dy).clamp(0.0, 1.0);
     let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
     Some(hsv_to_rgb(hue, sat, val.clamp(0.05, 1.0)))
-}
-
-pub fn marker_pos(r: u8, g: u8, b: u8) -> (f32, f32) {
-    let (h, s, _) = rgb_to_hsv(r, g, b);
-    let rad = h.to_radians();
-    let frac = RADIUS / SIZE as f32;
-    (
-        (0.5 + s * frac * rad.cos()).clamp(0.0, 1.0),
-        (0.5 + s * frac * rad.sin()).clamp(0.0, 1.0),
-    )
 }
 
 pub fn sv_square_image(hue: f32) -> Image {

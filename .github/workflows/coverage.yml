@@ -38,10 +38,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install D-Bus runtime
+      - name: Install D-Bus runtime and fontconfig development headers
         run: |
-          if ! command -v dbus-run-session >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+          pkgs=()
+          command -v dbus-run-session >/dev/null 2>&1 || pkgs+=(dbus)
+          command -v pkg-config >/dev/null 2>&1 || pkgs+=(pkg-config)
+          pkg-config --exists fontconfig >/dev/null 2>&1 || pkgs+=(libfontconfig1-dev)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi
 
       - name: Install Rust toolchain with llvm-tools-preview
@@ -60,12 +64,16 @@ jobs:
           shared-key: rust-coverage-1.99.1
           workspaces: |
             . -> target/llvm-cov-target
+            crates/ucc-ui -> crates/ucc-ui/target/llvm-cov-target
+            crates/ucc-i18n -> crates/ucc-i18n/target/llvm-cov-target
 
       - name: Generate LCOV coverage report
         run: |
           set -euo pipefail
           cargo fetch --manifest-path tools/Cargo.toml --locked
           dbus-run-session -- cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+          cargo llvm-cov --manifest-path crates/ucc-ui/Cargo.toml --locked --lcov --output-path lcov-ui.info
+          cargo llvm-cov --manifest-path crates/ucc-i18n/Cargo.toml --lcov --output-path lcov-i18n.info
           printf '{"check":"coverage","status":"SCENARIO_TESTED","kind":"line_function_lcov","mcdc_status":"BLOCKED","reason":"llvm_mcdc_counters_not_enabled"}\n' > coverage-status.json
 
       - name: Record failed coverage assurance status
@@ -88,6 +96,6 @@ jobs:
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5
         with:
-          files: ./lcov.info
+          files: ./lcov.info,./lcov-ui.info,./lcov-i18n.info
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false

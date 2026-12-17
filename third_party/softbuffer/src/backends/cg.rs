@@ -1,3 +1,4 @@
+// Modified by Uniwill Control Center (see third_party/softbuffer/UCC.md per Apache-2.0 §4(b)).
 //! Softbuffer implementation using CoreGraphics.
 use crate::backend_interface::*;
 use crate::error::InitError;
@@ -121,6 +122,7 @@ impl<D, W> Drop for CGImpl<D, W> {
             self.root_layer
                 .removeObserver_forKeyPath(&self.observer, ns_string!("bounds"));
         }
+        self.layer.removeFromSuperlayer();
     }
 }
 

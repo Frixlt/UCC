@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Phase 3 CI gates (`phase3-check`), wiring verification (`wiring-check`), and tools checks.
 use crate::arch_check::{
-    self as ac, check_no_sim_deps_in_prod_lock, collect_cfg_test_only_files, has_cfg_test_attr,
-    load_workspace_inventory, path_segs, preprocess_rust_source, run_semantic_clippy_check,
-    unraw_ident, FORBIDDEN_SIM_CRATES,
+    self as ac, check_no_sim_deps_in_prod_lock, has_cfg_test_attr, load_workspace_inventory,
+    parse_prod_rs_files, path_segs, preprocess_rust_source, run_semantic_clippy_check, unraw_ident,
+    FORBIDDEN_SIM_CRATES,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use toml_edit::{Item as TItem, TableLike, Value as TVal};
@@ -17,70 +17,52 @@ pub const REQUIREMENTS_TRACEABILITY_REL_PATH: &str =
 fn gate(rule: &str, n: usize, violations: Vec<String>) -> Value {
     json!({ "rule": rule, "passed": violations.is_empty(), "items_checked": n, "violations": violations })
 }
-fn prod_rs(root: &Path, sub: &str) -> (Vec<PathBuf>, Vec<String>) {
-    let dir = root.join(sub);
-    match ac::collect_rs_files_sorted(&dir) {
-        Ok(f) => {
-            let t = collect_cfg_test_only_files(&dir, &f);
-            (f.into_iter().filter(|p| !t.contains(p)).collect(), vec![])
-        }
+fn prod_rs(root: &Path, sub: &str) -> (Vec<ac::rust_ast::ParsedRs>, Vec<String>) {
+    match ac::collect_rs_files_sorted(&root.join(sub)) {
+        Ok(f) => (parse_prod_rs_files(&f), vec![]),
         Err(e) => (vec![], vec![e]),
     }
 }
-pub fn count_non_test_loc(source: &str) -> Result<usize, String> {
-    let clean = preprocess_rust_source(source);
-    let file = syn::parse_file(&clean).map_err(|e| format!("AST parse error: {e}"))?;
-    let skip: Vec<_> = file
-        .items
-        .iter()
-        .filter(|i| ac::item_is_cfg_test(i))
-        .map(|i| i.span().start().line..=i.span().end().line)
-        .collect();
-    let ok = |(i, l): (usize, &str)| {
+#[rustfmt::skip]
+fn count_non_test_loc_parsed(clean: &str, file: &syn::File) -> usize {
+    let skip: Vec<_> = file.items.iter().filter(|i| ac::item_is_cfg_test(i))
+        .map(|i| i.span().start().line..=i.span().end().line).collect();
+    clean.lines().enumerate().filter(|(i, l)| {
         let t = l.trim();
         !t.is_empty() && !t.starts_with("//") && !skip.iter().any(|r| r.contains(&(i + 1)))
-    };
-    Ok(clean.lines().enumerate().filter(|x| ok(*x)).count())
+    }).count()
 }
-pub fn check_uccd_facade_struct(rel_path: &str, source: &str) -> Option<Vec<String>> {
-    let Ok(file) = syn::parse_file(&preprocess_rust_source(source)) else {
-        return Some(vec![format!("{rel_path}: AST parse error")]);
-    };
+pub fn count_non_test_loc(source: &str) -> Result<usize, String> {
+    let clean = preprocess_rust_source(source);
+    syn::parse_file(&clean)
+        .map(|f| count_non_test_loc_parsed(&clean, &f))
+        .map_err(|e| format!("AST parse error: {e}"))
+}
+#[rustfmt::skip]
+fn check_uccd_facade_struct_parsed(rel_path: &str, file: &syn::File) -> Option<Vec<String>> {
     let (mut found, mut v) = (false, Vec::new());
     for item in &file.items {
         let syn::Item::Struct(s) = item else { continue };
-        if has_cfg_test_attr(&s.attrs) || unraw_ident(&s.ident.to_string()) != "UccdFacade" {
-            continue;
-        }
+        if has_cfg_test_attr(&s.attrs) || unraw_ident(&s.ident.to_string()) != "UccdFacade" { continue; }
         found = true;
-        let fs: Vec<_> = s
-            .fields
-            .iter()
-            .filter(|f| !has_cfg_test_attr(&f.attrs))
-            .collect();
-        if fs.len() > 12 {
-            v.push(format!(
-                "{rel_path}: UccdFacade has {} fields (max 12)",
-                fs.len()
-            ));
-        }
+        let fs: Vec<_> = s.fields.iter().filter(|f| !has_cfg_test_attr(&f.attrs)).collect();
+        if fs.len() > 12 { v.push(format!("{rel_path}: UccdFacade has {} fields (max 12)", fs.len())); }
         for f in fs {
-            let fty = &f.ty;
-            let ty = quote::quote!(#fty).to_string();
-            if ty.contains("Mutex") || ty.contains("RwLock") {
-                v.push(format!("{rel_path}: UccdFacade contains direct lock field"));
-            }
+            let fty = &f.ty; let ty = quote::quote!(#fty).to_string();
+            if ty.contains("Mutex") || ty.contains("RwLock") { v.push(format!("{rel_path}: UccdFacade contains direct lock field")); }
         }
     }
     found.then_some(v)
 }
+pub fn check_uccd_facade_struct(rel_path: &str, source: &str) -> Option<Vec<String>> {
+    syn::parse_file(&preprocess_rust_source(source)).map_or_else(
+        |_| Some(vec![format!("{rel_path}: AST parse error")]),
+        |f| check_uccd_facade_struct_parsed(rel_path, &f),
+    )
+}
 struct WiringV(bool, [usize; 4]);
 impl<'ast> Visit<'ast> for WiringV {
-    fn visit_item(&mut self, i: &'ast syn::Item) {
-        if !ac::item_is_cfg_test(i) {
-            visit::visit_item(self, i);
-        }
-    }
+    crate::arch_check::rust_ast::skip_cfg_test_visits!();
     fn visit_path(&mut self, p: &'ast syn::Path) {
         let s = path_segs(p);
         self.1[0] += usize::from(s.windows(2).any(|w| w == ["ProfileTxEngine", "execute"]));
@@ -100,10 +82,14 @@ impl<'ast> Visit<'ast> for WiringV {
         visit::visit_path(self, p);
     }
     fn visit_expr_method_call(&mut self, c: &'ast syn::ExprMethodCall) {
-        let (ms, recv) = (c.method.to_string(), &c.receiver);
-        let (m, rx) = (unraw_ident(&ms), quote::quote!(#recv).to_string());
-        self.1[0] += usize::from(m == "execute" && rx.contains("tx_engine"));
-        self.1[2] += usize::from(m == "execute_sync" && rx.contains("arbiter"));
+        let ms = c.method.to_string();
+        let m = unraw_ident(&ms);
+        if matches!(m, "execute" | "execute_sync") {
+            let recv = &c.receiver;
+            let rx = quote::quote!(#recv).to_string();
+            self.1[0] += usize::from(m == "execute" && rx.contains("tx_engine"));
+            self.1[2] += usize::from(m == "execute_sync" && rx.contains("arbiter"));
+        }
         visit::visit_expr_method_call(self, c);
     }
 }
@@ -151,15 +137,14 @@ fn scan_traceability(root: &Path) -> Result<(usize, usize, usize, usize, Vec<Str
 pub fn run_wiring_check(repo_root: &Path) -> Value {
     let (files, mut blockers) = prod_rs(repo_root, "crates/uccd/src");
     let (mut counts, mut callers): ([usize; 4], [BTreeSet<String>; 4]) = Default::default();
-    for p in &files {
+    for (p, res) in &files {
         let rel = ac::to_repo_rel(repo_root, p);
-        let src = crate::read_regular_to_string_nofollow(p).ok();
-        let Some(ast) = src.and_then(|s| syn::parse_file(&preprocess_rust_source(&s)).ok()) else {
+        let Ok((_, ast)) = res else {
             blockers.push(format!("{rel}: read/parse"));
             continue;
         };
         let mut w = WiringV(rel == "crates/uccd/src/main.rs", [0; 4]);
-        w.visit_file(&ast);
+        w.visit_file(ast);
         for i in 0..4 {
             if w.1[i] > 0 {
                 (counts[i], _) = (counts[i] + w.1[i], callers[i].insert(rel.clone()));
@@ -220,23 +205,31 @@ pub fn run_phase3_check(repo_root: &Path) -> Value {
     let n1 = lock["packages_scanned"].as_u64().unwrap_or(0) as usize;
     let g1 = gate("PROD_LOCK_NO_SIM_OR_UI_DEPS", n1, lv);
     let (dc_files, mut v2) = prod_rs(repo_root, "crates/ucc-daemon-core/src");
-    for p in &dc_files {
+    for (p, res) in &dc_files {
         let rel = ac::to_repo_rel(repo_root, p);
-        let s = crate::read_regular_to_string_nofollow(p).map_err(|e| e.to_string());
-        match s.and_then(|s| count_non_test_loc(&s)) {
-            Ok(n) if n > 800 => v2.push(format!("{rel}: {n} non-test LOC > 800")),
-            Err(e) => v2.push(format!("{rel}: {e}")),
+        match res {
+            Ok((c, f)) if count_non_test_loc_parsed(c, f) > 800 => v2.push(format!(
+                "{rel}: {} non-test LOC > 800",
+                count_non_test_loc_parsed(c, f)
+            )),
+            Err((true, e)) => v2.push(format!("{rel}: {e}")),
+            Err((false, e)) => v2.push(format!("{rel}: AST parse error: {e}")),
             _ => {}
         }
     }
     let g2 = gate("DAEMON_CORE_FILE_LOC_LIMIT", dc_files.len(), v2);
     let (u_files, mut v3) = prod_rs(repo_root, "crates/uccd/src");
     let mut n3 = 0;
-    for p in &u_files {
+    for (p, res) in &u_files {
         let rel = ac::to_repo_rel(repo_root, p);
-        let s = crate::read_regular_to_string_nofollow(p).ok();
-        if let Some(fv) = s.and_then(|s| check_uccd_facade_struct(&rel, &s)) {
-            (n3, _) = (n3 + 1, v3.extend(fv));
+        match res {
+            Ok((_, f)) => {
+                if let Some(fv) = check_uccd_facade_struct_parsed(&rel, f) {
+                    (n3, _) = (n3 + 1, v3.extend(fv));
+                }
+            }
+            Err((true, e)) => v3.push(format!("{rel}: {e}")),
+            Err((false, _)) => (n3, _) = (n3 + 1, v3.push(format!("{rel}: AST parse error"))),
         }
     }
     if n3 == 0 {
@@ -256,25 +249,23 @@ pub fn run_phase3_check(repo_root: &Path) -> Value {
         "uccd_facade_complexity": g3, "tools_workspace_hygiene": g4, "requirements_traceability_present": g5,
     })
 }
+#[rustfmt::skip]
+fn has_forbid_unsafe(attrs: &[syn::Attribute]) -> bool {
+    let parse = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+    attrs.iter().any(|a| matches!(&a.meta, syn::Meta::List(l) if l.path.is_ident("forbid")
+        && l.parse_args_with(parse).is_ok_and(|p| p.iter().any(|m| matches!(m, syn::Meta::Path(x) if x.is_ident("unsafe_code"))))))
+}
 fn check_tools_hygiene(repo_root: &Path) -> Value {
     let tools = repo_root.join("tools");
     let (files, mut v) = match ac::collect_rs_files_sorted(&tools) {
         Ok(f) => (f, vec![]),
         Err(e) => (vec![], vec![e]),
     };
+    #[rustfmt::skip]
     let cargo_ok = crate::load_toml(&tools.join("Cargo.toml")).is_ok_and(|d| {
-        let c = d
-            .get("workspace")
-            .and_then(|i| i.get("lints"))
-            .and_then(|l| l.get("clippy"));
-        let it = c.and_then(|c| {
-            c.get("disallowed_types")
-                .or_else(|| c.get("disallowed-types"))
-        });
-        matches!(
-            it.and_then(|x| x.as_str().or_else(|| x.get("level")?.as_str())),
-            Some("deny" | "forbid")
-        )
+        let c = d.get("workspace").and_then(|i| i.get("lints")).and_then(|l| l.get("clippy"));
+        let it = c.and_then(|c| c.get("disallowed_types").or_else(|| c.get("disallowed-types")));
+        matches!(it.and_then(|x| x.as_str().or_else(|| x.get("level")?.as_str())), Some("deny" | "forbid"))
     });
     if !cargo_ok {
         v.push("tools/Cargo.toml: missing disallowed_types".into());
@@ -292,16 +283,18 @@ fn check_tools_hygiene(repo_root: &Path) -> Value {
     if !clippy_ok {
         v.push("tools/clippy.toml: must disallow HashMap/HashSet".into());
     }
-    for mdir in crate::resolve_workspace_member_dirs(&tools).unwrap_or_default() {
-        let ok = crate::load_toml(&mdir.join("Cargo.toml"))
-            .ok()
-            .and_then(|d| d.get("lints")?.get("workspace")?.as_bool())
-            == Some(true);
-        if !ok {
-            v.push(format!(
-                "{}/Cargo.toml: missing lints.workspace = true",
-                ac::to_repo_rel(repo_root, &mdir)
-            ));
+    match crate::resolve_workspace_member_dirs(&tools) {
+        Err(e) => v.push(e),
+        Ok(dirs) => {
+            for mdir in dirs {
+                let ok = crate::load_toml(&mdir.join("Cargo.toml"))
+                    .ok()
+                    .and_then(|d| d.get("lints")?.get("workspace")?.as_bool());
+                if ok != Some(true) {
+                    let r = ac::to_repo_rel(repo_root, &mdir);
+                    v.push(format!("{r}/Cargo.toml: missing lints.workspace = true"));
+                }
+            }
         }
     }
     for f in &files {
@@ -312,15 +305,17 @@ fn check_tools_hygiene(repo_root: &Path) -> Value {
                 if c.lines().next() != Some("// SPDX-License-Identifier: GPL-3.0-or-later") {
                     v.push(format!("{rel}: missing SPDX"));
                 }
-                if matches!(
-                    f.file_name().and_then(|n| n.to_str()),
-                    Some("lib.rs" | "main.rs")
-                ) && !c.contains("#![forbid(unsafe_code)]")
-                {
-                    v.push(format!("{rel}: missing #![forbid(unsafe_code)]"));
-                }
-                if syn::parse_file(&c).is_err() {
-                    v.push(format!("{rel}: parse failed"));
+                let nm = f.file_name().and_then(|n| n.to_str());
+                let is_root = matches!(nm, Some("lib.rs" | "main.rs"))
+                    || rel
+                        .rsplit_once("/src/bin/")
+                        .is_some_and(|(_, t)| !t.contains('/'));
+                match syn::parse_file(&preprocess_rust_source(&c)) {
+                    Err(_) => v.push(format!("{rel}: parse failed")),
+                    Ok(ast) if is_root && !has_forbid_unsafe(&ast.attrs) => {
+                        v.push(format!("{rel}: missing #![forbid(unsafe_code)]"));
+                    }
+                    Ok(_) => {}
                 }
             }
         }

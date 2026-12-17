@@ -1,3 +1,4 @@
+// Modified by Uniwill Control Center (see third_party/softbuffer/UCC.md per Apache-2.0 §4(b)).
 use crate::{
     backend_interface::*,
     error::{InitError, SwResultExt},
@@ -102,7 +103,27 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> WaylandImpl<D, W> {
             .unwrap_or_else(|x| x.into_inner())
             .dispatch_pending(&mut State);
 
-        if let Some((front, back)) = &mut self.buffers {
+        if self.buffers.is_some() {
+            let validated_damage = if self.surface().version() >= 4 {
+                let mut rects = Vec::with_capacity(damage.len());
+                for rect in damage {
+                    let coords = (|| {
+                        Some((
+                            i32::try_from(rect.x).ok()?,
+                            i32::try_from(rect.y).ok()?,
+                            i32::try_from(rect.width.get()).ok()?,
+                            i32::try_from(rect.height.get()).ok()?,
+                        ))
+                    })()
+                    .ok_or(SoftBufferError::DamageOutOfRange { rect: *rect })?;
+                    rects.push(coords);
+                }
+                Some(rects)
+            } else {
+                None
+            };
+
+            let (front, back) = self.buffers.as_mut().unwrap();
             // Swap front and back buffer
             std::mem::swap(front, back);
 
@@ -116,22 +137,12 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> WaylandImpl<D, W> {
             // Like Mesa's EGL/WSI implementation, we damage the whole buffer with `i32::MAX` if
             // the compositor doesn't support `damage_buffer`.
             // https://bugs.freedesktop.org/show_bug.cgi?id=78190
-            if self.surface().version() < 4 {
-                self.surface().damage(0, 0, i32::MAX, i32::MAX);
-            } else {
-                for rect in damage {
-                    // Introduced in version 4, it is an error to use this request in version 3 or lower.
-                    let (x, y, width, height) = (|| {
-                        Some((
-                            i32::try_from(rect.x).ok()?,
-                            i32::try_from(rect.y).ok()?,
-                            i32::try_from(rect.width.get()).ok()?,
-                            i32::try_from(rect.height.get()).ok()?,
-                        ))
-                    })()
-                    .ok_or(SoftBufferError::DamageOutOfRange { rect: *rect })?;
+            if let Some(rects) = validated_damage {
+                for (x, y, width, height) in rects {
                     self.surface().damage_buffer(x, y, width, height);
                 }
+            } else {
+                self.surface().damage(0, 0, i32::MAX, i32::MAX);
             }
 
             self.surface().commit();
@@ -223,7 +234,7 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W>
             }
 
             // Resize, if buffer isn't large enough
-            back.resize(width.get(), height.get());
+            back.resize(width.get(), height.get())?;
         } else {
             // Allocate front and back buffer
             self.buffers = Some((
@@ -232,13 +243,13 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W>
                     width.get(),
                     height.get(),
                     &self.display.qh,
-                ),
+                )?,
                 WaylandBuffer::new(
                     &self.display.shm,
                     width.get(),
                     height.get(),
                     &self.display.qh,
-                ),
+                )?,
             ));
         };
 
@@ -258,7 +269,8 @@ impl<D: HasDisplayHandle + ?Sized, W: HasWindowHandle> SurfaceInterface<D, W>
 
 impl<D: ?Sized, W: ?Sized> Drop for WaylandImpl<D, W> {
     fn drop(&mut self) {
-        // Make sure the surface is dropped first.
+        // Drop buffers and surface before `self.display` closes the Wayland connection.
+        self.buffers = None;
         self.surface = None;
     }
 }

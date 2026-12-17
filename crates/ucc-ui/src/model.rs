@@ -37,7 +37,7 @@ impl Feature {
 
     pub fn advertised(self, data: &Value) -> bool {
         let Ok(dto) =
-            serde_json::from_value::<ucc_contracts::GetCapabilitiesResponseDto>(data.clone())
+            <ucc_contracts::GetCapabilitiesResponseDto as serde::Deserialize>::deserialize(data)
         else {
             return false;
         };
@@ -82,7 +82,7 @@ pub fn groups(topology: &Value) -> Vec<(String, Vec<u32>)> {
             Some(cache) => format!("{kind} · L2 {cache}"),
             None => kind.to_string(),
         };
-        map.entry((rank, l2.unwrap_or(u64::from(id)), key))
+        map.entry((rank, l2.unwrap_or(u64::MAX), key))
             .or_default()
             .push(id);
     }
@@ -104,6 +104,7 @@ pub struct Draft {
     pub original_profile: Option<UccProfile>,
     pub original_fans: Option<FanProfile>,
     pub profile: Option<UccProfile>,
+    pub initial_keys_brightness: Option<u8>,
     pub fans: Option<FanProfile>,
     pub policy: Option<Value>,
     pub zones: BTreeSet<usize>,
@@ -125,18 +126,16 @@ impl Draft {
         self.fields.get(k).map(String::as_str).unwrap_or_default()
     }
 
-    pub fn load_profile(&mut self, p: UccProfile) {
+    pub fn load_profile_with(&mut self, p: UccProfile, custom_presets: &Value) {
         self.fields.remove("governor");
         self.fields.remove("epp");
         self.fields.insert("name".into(), p.name.clone());
         self.fields
             .insert("display".into(), p.display.brightness.to_string());
-        self.fields.insert(
-            "keys".into(),
-            profile_brightness(&p)
-                .map(|v| v.to_string())
-                .unwrap_or_default(),
-        );
+        let kb = profile_brightness_in(&p, custom_presets);
+        self.initial_keys_brightness = kb;
+        self.fields
+            .insert("keys".into(), kb.map(|v| v.to_string()).unwrap_or_default());
         for i in 0..3 {
             self.fields.insert(
                 format!("pl{i}"),
@@ -175,7 +174,11 @@ impl Draft {
         }
         if !self.value("keys").is_empty() {
             let level = self.value("keys").parse::<u8>().ok()?;
-            if profile_brightness(&p) != Some(level) {
+            if self
+                .initial_keys_brightness
+                .or_else(|| profile_brightness(&p))
+                != Some(level)
+            {
                 let mut data = if p.keyboard.keyboard_profile_data.is_empty() {
                     json!({})
                 } else {
@@ -194,6 +197,10 @@ impl Draft {
                     .insert("brightness".into(), json!(level));
                 p.keyboard.keyboard_profile_data = data.to_string();
             }
+        } else if profile_brightness(&p).is_some() || self.initial_keys_brightness.is_some() {
+            p.keyboard.keyboard_profile_data.clear();
+            p.keyboard.keyboard_profile_id.clear();
+            p.selected_keyboard_profile = None;
         }
         p.odm_power_limits.clear();
         for i in 0..3 {
@@ -219,13 +226,40 @@ impl Draft {
     }
 }
 
-pub fn profile_brightness(p: &UccProfile) -> Option<u8> {
-    let v: Value = serde_json::from_str(&p.keyboard.keyboard_profile_data).ok()?;
+fn brightness_in_json(v: &Value) -> Option<u8> {
+    if let Some(s) = v.as_str() {
+        let parsed: Value = serde_json::from_str(s).ok()?;
+        return brightness_in_json(&parsed);
+    }
     v["brightness"]
         .as_u64()
         .or_else(|| v["states"][0]["brightness"].as_u64())
         .or_else(|| v[0]["brightness"].as_u64())
         .and_then(|i| i.try_into().ok())
+}
+
+pub fn profile_brightness(p: &UccProfile) -> Option<u8> {
+    let v: Value = serde_json::from_str(&p.keyboard.keyboard_profile_data).ok()?;
+    brightness_in_json(&v)
+}
+
+pub fn profile_brightness_in(p: &UccProfile, custom_presets: &Value) -> Option<u8> {
+    let id = p
+        .selected_keyboard_profile
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .unwrap_or(&p.keyboard.keyboard_profile_id);
+    if !id.is_empty() {
+        if let Some(row) = array(custom_presets)
+            .iter()
+            .find(|row| row["id"] == id || row["name"] == id)
+        {
+            if let Some(level) = brightness_in_json(&row["json"]) {
+                return Some(level);
+            }
+        }
+    }
+    profile_brightness(p)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -267,6 +301,7 @@ pub struct Vm {
     pub about_tab: usize,
     pub has_unread: bool,
     pub fan_boost: bool,
+    pub(crate) fan_boost_pending: Option<bool>,
     pub message: Option<M>,
     pub failure: String,
     pub history: VecDeque<Value>,
@@ -336,6 +371,7 @@ impl Vm {
             about_tab: 0,
             has_unread: false,
             fan_boost: false,
+            fan_boost_pending: None,
             message: None,
             failure: String::new(),
             history: VecDeque::new(),
@@ -569,6 +605,9 @@ impl Vm {
         if self.draft.revision != revision {
             crate::changes::reconcile(self);
         }
+        if self.draft.dirty.is_empty() {
+            self.changes_open = false;
+        }
     }
 
     pub fn poll(&self, visible: bool) -> Option<u64> {
@@ -703,6 +742,8 @@ impl Vm {
             self.cpu_avg_load = None;
             self.cpu_load_time = 0;
             self.battery_history.clear();
+            self.fan_boost = false;
+            self.fan_boost_pending = None;
         }
         if let Some(load) = u.data.get("session").and_then(|s| s.get("cpuLoad")) {
             let avg = load["avg"].as_i64().map(|v| v.clamp(0, 100) as i32);
@@ -767,17 +808,36 @@ impl Vm {
                             "SetKeyboardBacklightStatesJSON" | "SetLightbarSettingsJSON" => 4,
                             _ => 0,
                         };
-                        if hub == 2 {
+                        let origin = u.origin_hub.unwrap_or(self.route.0);
+                        let preserve_profile_draft =
+                            hub == 1 && origin != 1 && self.draft.dirty.contains(&1);
+                        let preserve_fan_draft =
+                            hub == 2 && origin != 2 && self.draft.dirty.contains(&2);
+                        let preserve_light_draft =
+                            hub == 4 && origin != 4 && self.draft.dirty.contains(&4);
+                        if hub == 2 && !preserve_fan_draft {
                             self.draft.original_fans = self.draft.fans.clone();
                         }
-                        if let Some(profile) = u.saved_profile.take() {
-                            self.draft.load_profile(profile);
+                        if !preserve_profile_draft {
+                            if let Some(profile) = u.saved_profile.take() {
+                                let kb = u
+                                    .data
+                                    .get("GetCustomKeyboardProfilesJSON")
+                                    .or_else(|| self.data.get("GetCustomKeyboardProfilesJSON"))
+                                    .unwrap_or(&Value::Null);
+                                self.draft.load_profile_with(profile, kb);
+                            }
                         }
-                        if let Some(key) = u.light_form.take() {
-                            self.draft.fields.remove(&format!("rgb{key}"));
-                            self.draft.fields.remove(&format!("level{key}"));
+                        if !preserve_light_draft {
+                            if let Some(key) = u.light_form.take() {
+                                self.draft.fields.remove(&format!("rgb{key}"));
+                                self.draft.fields.remove(&format!("level{key}"));
+                            }
                         }
                         if hub != 0
+                            && !preserve_profile_draft
+                            && !preserve_fan_draft
+                            && !preserve_light_draft
                             && (hub != 4
                                 || !self
                                     .draft
@@ -786,6 +846,9 @@ impl Vm {
                                     .any(|k| k.starts_with("rgb") || k.starts_with("level")))
                         {
                             self.draft.dirty.remove(&hub);
+                            if self.draft.dirty.is_empty() {
+                                self.changes_open = false;
+                            }
                         }
                         if n == "DeleteCustomFanProfile" && !self.draft.dirty.contains(&2) {
                             if let Some(rows) = u
@@ -835,13 +898,18 @@ impl Vm {
                         }
                     }
                     if n == "ApplyFanProfiles" {
-                        // Sync fan_boost if triggered via home boost
+                        self.fan_boost_pending = None;
+                        self.data.insert("HasTemporaryFanCurves", Value::Bool(true));
                     } else if n == "RevertFanProfiles" {
                         self.fan_boost = false;
+                        self.fan_boost_pending = None;
                     }
                     self.events.push_front(n);
                 }
                 Err(e) => {
+                    if let Some(prev) = self.fan_boost_pending.take() {
+                        self.fan_boost = prev;
+                    }
                     self.failure = e.chars().take(100).collect();
                     self.message = Some(M::Failed);
                     self.events.push_front(self.failure.clone());
@@ -850,6 +918,9 @@ impl Vm {
             }
             self.events.truncate(50);
         }
+        let policy_updated = !u.connected
+            || u.data.contains_key("GetPowerDeviceSettingsJSON")
+            || u.failed.contains(&"GetPowerDeviceSettingsJSON");
         let cooling_sample = u.connected
             && matches!(self.route, Route(2, 0 | 2))
             && ["GetFanDataCPU", "GetFanDataGPU1", "GetWaterCoolerFanSpeed"]
@@ -866,10 +937,15 @@ impl Vm {
         }
         if let Some(Value::Array(rows)) = u.data.remove("GetMonitorDataSince") {
             if self.route != Route(0, 1) || !self.paused {
-                chart_changed = self.merge_history(rows, sleeping(&u.data));
+                chart_changed |= self.merge_history(rows, sleeping(&u.data));
             }
         }
+        let temp_curves_cleared = u.data.get("HasTemporaryFanCurves") == Some(&Value::Bool(false));
+        let kb_presets_loaded = u.data.contains_key("GetCustomKeyboardProfilesJSON");
         self.data.append(&mut u.data);
+        if temp_curves_cleared {
+            self.fan_boost = false;
+        }
         if let Some(item) = u.removed {
             self.after_removal(item);
         }
@@ -877,13 +953,24 @@ impl Vm {
             self.record_fans();
             chart_changed = true;
         }
-        if self.draft.profile.is_none() && !self.draft.dirty.contains(&1) {
-            self.restore(1)
+        if !self.draft.dirty.contains(&1) {
+            if self.draft.profile.is_none() {
+                self.restore(1);
+            } else if kb_presets_loaded {
+                if let Some(p) = self.draft.profile.clone() {
+                    self.draft.load_profile_with(
+                        p,
+                        self.data
+                            .get("GetCustomKeyboardProfilesJSON")
+                            .unwrap_or(&Value::Null),
+                    );
+                }
+            }
         }
         if self.draft.fans.is_none() && !self.draft.dirty.contains(&2) {
             self.restore(2)
         }
-        if !self.draft.dirty.contains(&3) {
+        if !self.draft.dirty.contains(&3) && (self.draft.policy.is_none() || policy_updated) {
             self.restore(3)
         }
         chart_changed
@@ -902,7 +989,12 @@ impl Vm {
         match hub {
             1 => {
                 if let Ok(p) = serde_json::from_value(self.get("GetActiveProfileJSON").clone()) {
-                    self.draft.load_profile(p)
+                    self.draft.load_profile_with(
+                        p,
+                        self.data
+                            .get("GetCustomKeyboardProfilesJSON")
+                            .unwrap_or(&Value::Null),
+                    )
                 }
             }
             2 => {
@@ -1276,8 +1368,11 @@ impl Vm {
                     if self.channel < 2 && self.fans_min_speed() > 0 && ls == 0 && rs > 0 {
                         0
                     } else {
-                        ls + ((f32::from(rs - ls) * (temp - lt) as f32) / (rt - lt) as f32).round()
-                            as u8
+                        (f32::from(ls)
+                            + (f32::from(rs) - f32::from(ls)) * (temp - lt) as f32
+                                / (rt - lt) as f32)
+                            .round()
+                            .clamp(0.0, 100.0) as u8
                     }
                 }
                 (Some((_, ls)), None) => ls,
@@ -1562,7 +1657,9 @@ impl Vm {
                     .collect()
             }
             _ => {
-                let group = if let Some(row) = lookup_group(&map, key) {
+                let group = if let Some(name) = key.strip_prefix("group:") {
+                    lookup_group(&map, name)?.clone()
+                } else if let Some(row) = lookup_group(&map, key) {
                     row.clone()
                 } else {
                     vec![key.parse().ok()?]

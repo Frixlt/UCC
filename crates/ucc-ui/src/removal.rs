@@ -175,7 +175,12 @@ impl Vm {
                 })
                 .find_map(|p| serde_json::from_value(p.clone()).ok());
             if let Some(next) = next {
-                self.draft.load_profile(next);
+                self.draft.load_profile_with(
+                    next,
+                    self.data
+                        .get("GetCustomKeyboardProfilesJSON")
+                        .unwrap_or(&serde_json::Value::Null),
+                );
             }
         }
         self.undo_removal = Some(item);

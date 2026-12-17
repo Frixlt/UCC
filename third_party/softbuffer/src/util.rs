@@ -1,3 +1,4 @@
+// Modified by Uniwill Control Center (see third_party/softbuffer/UCC.md per Apache-2.0 §4(b)).
 // Not needed on all platforms
 #![allow(dead_code)]
 
@@ -63,19 +64,19 @@ impl<'a, T: 'a + ?Sized, U: 'a + ?Sized + fmt::Debug> fmt::Debug for BorrowStack
 /// Calculates the smallest `Rect` necessary to represent all damaged `Rect`s.
 pub(crate) fn union_damage(damage: &[Rect]) -> Option<Rect> {
     struct Region {
-        left: u32,
-        top: u32,
-        bottom: u32,
-        right: u32,
+        left: u64,
+        top: u64,
+        bottom: u64,
+        right: u64,
     }
 
     let region = damage
         .iter()
         .map(|rect| Region {
-            left: rect.x,
-            top: rect.y,
-            right: rect.x + rect.width.get(),
-            bottom: rect.y + rect.height.get(),
+            left: u64::from(rect.x),
+            top: u64::from(rect.y),
+            right: u64::from(rect.x) + u64::from(rect.width.get()),
+            bottom: u64::from(rect.y) + u64::from(rect.height.get()),
         })
         .reduce(|mut prev, next| {
             prev.left = cmp::min(prev.left, next.left);
@@ -85,13 +86,13 @@ pub(crate) fn union_damage(damage: &[Rect]) -> Option<Rect> {
             prev
         })?;
 
+    let width = u32::try_from(region.right - region.left).ok()?;
+    let height = u32::try_from(region.bottom - region.top).ok()?;
     Some(Rect {
-        x: region.left,
-        y: region.top,
-        width: NonZeroU32::new(region.right - region.left)
-            .expect("`right` must always be bigger then `left`"),
-        height: NonZeroU32::new(region.bottom - region.top)
-            .expect("`bottom` must always be bigger then `top`"),
+        x: u32::try_from(region.left).ok()?,
+        y: u32::try_from(region.top).ok()?,
+        width: NonZeroU32::new(width)?,
+        height: NonZeroU32::new(height)?,
     })
 }
 

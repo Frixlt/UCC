@@ -372,7 +372,7 @@ pub fn export(dir: &Path) -> Result<()> {
         ("curves", 2, 1),
         ("pump", 2, 2),
         ("power", 3, 0),
-        ("processes", 3, 1),
+        ("processes", 3, 2),
         ("keyboard", 4, 0),
         ("changes", 4, 0),
         ("lightbar", 4, 1),
@@ -977,7 +977,7 @@ fn chart_interaction(s: &mut Studio, clicked: &std::cell::RefCell<String>) -> Re
     let drag = Rc::new(std::cell::RefCell::new(Vec::new()));
     let record = drag.clone();
     s.ui.on_plot(move |idx, horizontal, x, y| record.borrow_mut().push((idx, horizontal, x, y)));
-    for (y, horizontal) in [(498., false), (538., true)] {
+    for (y, horizontal) in [(506., false), (538., true)] {
         let position = LogicalPosition::new(738., y);
         let button = PointerEventButton::Left;
         drag.borrow_mut().clear();

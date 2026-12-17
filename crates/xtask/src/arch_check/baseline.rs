@@ -8,16 +8,12 @@ const METRICS: [&str; 8] = [
     "idle_cpu_pct", "rss_kib", "pss_kib", "wakeups_per_sec",
     "dbus_read_p50_us", "dbus_read_p99_us", "dbus_write_p50_us", "dbus_write_p99_us",
 ];
+#[rustfmt::skip]
 pub fn run_baseline_check(repo_root: &Path) -> Value {
     let mut errors = Vec::new();
-    let workspace_crates = match crate::resolve_workspace_member_dirs(repo_root) {
-        Ok(m) => m.len(),
-        Err(e) => {
-            errors.push(e);
-            0
-        }
-    };
-    if workspace_crates > 0 && workspace_crates < MIN_WORKSPACE_CRATES {
+    #[rustfmt::skip]
+    let workspace_crates = match crate::resolve_workspace_member_dirs(repo_root) { Ok(m) => m.len(), Err(e) => { errors.push(e); 0 } };
+    if workspace_crates < MIN_WORKSPACE_CRATES {
         errors.push(format!(
             "crates {workspace_crates} < {MIN_WORKSPACE_CRATES}"
         ));
@@ -45,7 +41,7 @@ pub fn run_baseline_check(repo_root: &Path) -> Value {
                 ("versioned_manifests", wc["versioned_manifests"].as_u64(), versioned_manifests as u64),
             ];
             for (k, g, e) in checks {
-                if e > 0 && g != Some(e) {
+                if g != Some(e) {
                     errs.push(format!("Baseline mismatch: {k} != {e}"));
                 }
             }

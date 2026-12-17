@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Version checking and release bumping across the 10 repository manifests.
+//! Version checking and release bumping across repository manifests.
 use crate::arch_check::VERSIONED_MANIFEST_REL_PATHS as MANIFESTS;
+const STANDALONE_CARGO: &[&str] = &["crates/ucc-ui/Cargo.toml", "crates/ucc-i18n/Cargo.toml"];
+fn all_manifests() -> impl Iterator<Item = &'static str> {
+    MANIFESTS.iter().chain(STANDALONE_CARGO).copied()
+}
+fn cargo_ver<'a>(doc: &'a toml_edit::DocumentMut, rel: &str) -> Option<&'a str> {
+    let pkg = if rel.starts_with("crates/") {
+        doc.get("package")
+    } else {
+        doc.get("workspace").and_then(|w| w.get("package"))
+    };
+    pkg?.get("version")?.as_str().filter(|s| !s.is_empty())
+}
 use std::fs::File;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -10,10 +22,9 @@ pub fn run_release_cli(root: &Path, args: &[String]) -> Result<String, String> {
     if kv.len() > 1 {
         return Err("Cannot specify both --tarball and --sha256".into());
     }
-    let ver = p
-        .first()
-        .filter(|_| p.len() == 1)
-        .ok_or("Usage: release <X.Y.Z[-pre]>")?;
+    let [ver] = p.as_slice() else {
+        return Err("Usage: release <X.Y.Z[-pre]>".into());
+    };
     let sha = if let Some(&t) = kv.get("--tarball") {
         let mut f = File::open(t).map_err(|e| format!("{t}: {e}"))?;
         let m = f.metadata().map_err(|e| format!("{t}: {e}"))?;
@@ -56,10 +67,8 @@ pub fn validate_bash_syntax(content: &str) -> Result<(), String> {
     let out = child
         .wait_with_output()
         .map_err(|e| format!("`bash -n`: {e}"))?;
-    out.status
-        .success()
-        .then_some(())
-        .ok_or_else(|| String::from_utf8_lossy(&out.stderr).trim().into())
+    let err = || String::from_utf8_lossy(&out.stderr).trim().into();
+    out.status.success().then_some(()).ok_or_else(err)
 }
 pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, String> {
     let sha = validate_sha256_hex(sha256)?;
@@ -69,28 +78,16 @@ pub fn rewrite_pkgbuild_sha256(content: &str, sha256: &str) -> Result<String, St
     ok.then(|| join_lines(&ls, content))
         .ok_or_else(|| "No sha256 in PKGBUILD".into())
 }
+#[rustfmt::skip]
 pub fn validate_semver(ver: &str) -> Result<(), String> {
-    let (core, pre) = ver
-        .split_once('-')
-        .map_or((ver, None), |(c, p)| (c, Some(p)));
-    let num = |s: &str| {
-        !s.is_empty()
-            && s.bytes().all(|b| b.is_ascii_digit())
-            && !(s.len() > 1 && s.starts_with('0'))
-    };
+    let (core, pre) = ver.split_once('-').map_or((ver, None), |(c, p)| (c, Some(p)));
+    let num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && !(s.len() > 1 && s.starts_with('0'));
     let parts: Vec<&str> = core.split('.').collect();
     let ok_core = !ver.starts_with('v') && parts.len() == 3 && parts.iter().all(|p| num(p));
-    let ok_pre = pre.is_none_or(|p| {
-        !p.is_empty()
-            && p.split('.').all(|s| {
-                !s.is_empty()
-                    && s.bytes().all(|b| b.is_ascii_alphanumeric())
-                    && (!s.bytes().all(|b| b.is_ascii_digit()) || num(s))
-            })
-    });
-    (ok_core && ok_pre)
-        .then_some(())
-        .ok_or_else(|| format!("Invalid SemVer '{ver}'"))
+    let ok_pre = pre.is_none_or(|p| !p.is_empty() && p.split('.').all(|s| {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()) && (!s.bytes().all(|b| b.is_ascii_digit()) || num(s))
+    }));
+    (ok_core && ok_pre).then_some(()).ok_or_else(|| format!("Invalid SemVer '{ver}'"))
 }
 #[rustfmt::skip]
 fn join_lines(ls: &[String], orig: &str) -> String { format!("{}{}", ls.join("\n"), if orig.ends_with('\n') { "\n" } else { "" }) }
@@ -118,13 +115,9 @@ fn set_q(ls: &mut [String], pred: impl Fn(&str) -> bool, v: &str) -> bool {
 fn read_manifest(rel: &str, text: &str) -> Result<String, String> {
     let e = |m: &str| format!("{rel}: {m}");
     match rel {
-        "Cargo.toml" | "tools/Cargo.toml" => {
+        r if r.ends_with("Cargo.toml") => {
             let doc: toml_edit::DocumentMut = text.parse().map_err(|x| e(&format!("{x}")))?;
-            doc.get("workspace")
-                .and_then(|w| w.get("package"))
-                .and_then(|p| p.get("version"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
+            cargo_ver(&doc, rel)
                 .map(str::to_string)
                 .ok_or_else(|| e("missing version"))
         }
@@ -181,8 +174,7 @@ fn read_manifest(rel: &str, text: &str) -> Result<String, String> {
         }
         "package.nix" => text
             .lines()
-            .find(|l| l.contains("version ? \""))
-            .and_then(quoted)
+            .find_map(|l| l.contains("version ? \"").then_some(l).and_then(quoted))
             .map(str::to_string)
             .ok_or_else(|| e("missing version")),
         "debian/changelog" => {
@@ -204,19 +196,20 @@ fn rewrite_manifest(rel: &str, text: &str, ver: &str) -> Result<String, String> 
     let (base, pre) = ver.split_once('-').map_or((ver, ""), |(b, p)| (b, p));
     let mut ls: Vec<String> = text.lines().map(str::to_string).collect();
     let ok = match rel {
-        "Cargo.toml" | "tools/Cargo.toml" => {
+        r if r.ends_with("Cargo.toml") => {
             let doc: toml_edit::DocumentMut = text.parse().map_err(|x| e(&format!("{x}")))?;
-            doc.get("workspace")
-                .and_then(|w| w.get("package"))
-                .and_then(|p| p.get("version"))
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| e("no ver"))?;
-            let (mut in_wp, mut hit) = (false, false);
+            cargo_ver(&doc, rel).ok_or_else(|| e("no ver"))?;
+            let hdr = if rel.starts_with("crates/") {
+                "[package]"
+            } else {
+                "[workspace.package]"
+            };
+            let (mut in_s, mut hit) = (false, false);
             for l in &mut ls {
                 let t = l.trim();
                 if t.starts_with('[') {
-                    in_wp = t == "[workspace.package]";
-                } else if in_wp && t.starts_with("version") && t.contains('=') {
+                    in_s = t == hdr;
+                } else if in_s && t.starts_with("version") && t.contains('=') {
                     (*l, hit) = (format!("version = \"{ver}\""), true);
                     break;
                 }
@@ -280,9 +273,8 @@ fn rewrite_manifest(rel: &str, text: &str, ver: &str) -> Result<String, String> 
     Ok(out)
 }
 pub fn read_versions_in_root(root: &Path) -> Result<Vec<(String, String)>, String> {
-    MANIFESTS
-        .iter()
-        .map(|&rel| {
+    all_manifests()
+        .map(|rel| {
             let s = crate::read_regular_to_string_nofollow(&root.join(rel))
                 .map_err(|e| format!("{rel}: {e}"))?;
             Ok((rel.into(), read_manifest(rel, &s)?))
@@ -296,25 +288,19 @@ pub fn check_versions_in_root(root: &Path) -> Result<Vec<(String, String)>, Stri
     }
     let exp = versions[0].1.clone();
     let base = exp.split_once('-').map_or(exp.as_str(), |(b, _)| b);
-    let bad: Vec<_> = versions
-        .iter()
+    #[rustfmt::skip]
+    let bad: Vec<_> = versions.iter()
         .filter(|(r, v)| v != &exp && !(r == "libucc-dbus/CMakeLists.txt" && v == base))
-        .map(|(r, v)| format!("{r}={v}"))
-        .collect();
-    bad.is_empty()
-        .then_some(versions)
-        .ok_or_else(|| format!("Version mismatch ({exp}): {}", bad.join(", ")))
+        .map(|(r, v)| format!("{r}={v}")).collect();
+    let err = || format!("Version mismatch ({exp}): {}", bad.join(", "));
+    bad.is_empty().then_some(versions).ok_or_else(err)
 }
-pub fn execute_release(
-    root: &Path,
-    version: &str,
-    dry_run: bool,
-    resolved_sha: Option<&str>,
-) -> Result<(Vec<PathBuf>, bool), String> {
+#[rustfmt::skip]
+pub fn execute_release(root: &Path, version: &str, dry_run: bool, resolved_sha: Option<&str>) -> Result<(Vec<PathBuf>, bool), String> {
     validate_semver(version)?;
     let sha = resolved_sha.map(validate_sha256_hex).transpose()?;
     let (mut planned, mut sha_updated) = (Vec::new(), false);
-    for &rel in MANIFESTS {
+    for rel in all_manifests() {
         let path = root.join(rel);
         let orig =
             crate::read_regular_to_string_nofollow(&path).map_err(|e| format!("{rel}: {e}"))?;
@@ -336,10 +322,8 @@ pub fn execute_release(
             crate::atomic_write_bytes(p, body.as_bytes(), None).map_err(|e| e.to_string())?;
         }
     }
-    Ok((
-        planned.into_iter().filter(|x| x.2).map(|x| x.0).collect(),
-        sha_updated,
-    ))
+    let changed = planned.into_iter().filter(|x| x.2).map(|x| x.0).collect();
+    Ok((changed, sha_updated))
 }
 
 #[cfg(test)]
@@ -373,9 +357,21 @@ mod tests {
             "libucc-dbus",
             "kernel/uwcc-rs/packaging/arch",
             "debian",
+            "crates/ucc-ui",
+            "crates/ucc-i18n",
         ] {
             fs::create_dir_all(r.join(d)).unwrap();
         }
+        fs::write(
+            r.join("crates/ucc-ui/Cargo.toml"),
+            "[package]\nname = \"ucc-ui\"\nversion = \"1.2.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            r.join("crates/ucc-i18n/Cargo.toml"),
+            "[package]\nname = \"ucc-i18n\"\nversion = \"1.2.0\"\n",
+        )
+        .unwrap();
         fs::write(
             r.join("Cargo.toml"),
             "[workspace.package]\nversion = \"1.2.0\"\n",
@@ -414,9 +410,9 @@ mod tests {
             "PACKAGE_VERSION=\"1.2.0\"\n",
         )
         .unwrap();
-        assert_eq!(check_versions_in_root(r).unwrap().len(), 10);
+        assert_eq!(check_versions_in_root(r).unwrap().len(), 12);
         let (changed, sha_updated) = execute_release(r, "1.3.0", false, Some(SHA_A)).unwrap();
-        assert_eq!(changed.len(), 10);
+        assert_eq!(changed.len(), 12);
         assert!(sha_updated);
         assert!(check_versions_in_root(r)
             .unwrap()

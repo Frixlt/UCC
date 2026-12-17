@@ -75,6 +75,7 @@ export component PowerPage inherits VerticalLayout {
                 Text { text: root.t.power-mode; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
                 SegmentedControl {
                     compact: true;
+                    disabled: !root.online;
                     items: root.mode-choices;
                     selected(id) => { root.action(id); }
                 }
@@ -111,6 +112,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.t.charge-to; font-size: 13px; color: Style.p.sub; }
                         RangeSlider {
                             horizontal-stretch: 1;
+                            label: root.t.charge-to;
                             low: root.charge-to-min;
                             high: root.charge-to-max;
                             value: root.charge-to-val;
@@ -120,6 +122,7 @@ export component PowerPage inherits VerticalLayout {
                         }
                         if root.charge-to-choices.length > 0: SegmentedControl {
                             compact: true;
+                            disabled: !root.online;
                             items: root.charge-to-choices;
                             selected(id) => { root.action(id); }
                         }
@@ -129,6 +132,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.t.charge-to; font-size: 13px; color: Style.p.sub; }
                         SegmentedControl {
                             compact: true;
+                            disabled: !root.online;
                             items: root.charge-to-choices;
                             selected(id) => { root.action(id); }
                         }
@@ -139,6 +143,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.t.charge-from; font-size: 13px; color: Style.p.sub; }
                         RangeSlider {
                             horizontal-stretch: 1;
+                            label: root.t.charge-from;
                             low: root.charge-from-min;
                             high: root.charge-from-max;
                             value: root.charge-from-val;
@@ -148,6 +153,7 @@ export component PowerPage inherits VerticalLayout {
                         }
                         if root.charge-from-choices.length > 0: SegmentedControl {
                             compact: true;
+                            disabled: !root.online;
                             items: root.charge-from-choices;
                             selected(id) => { root.action(id); }
                         }
@@ -157,6 +163,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.t.charge-from; font-size: 13px; color: Style.p.sub; }
                         SegmentedControl {
                             compact: true;
+                            disabled: !root.online;
                             items: root.charge-from-choices;
                             selected(id) => { root.action(id); }
                         }
@@ -173,6 +180,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.t.charging-profile; font-size: 13px; color: Style.p.sub; }
                         SegmentedControl {
                             compact: true;
+                            disabled: !root.online;
                             items: root.charging-profile-choices;
                             selected(id) => { root.action(id); }
                         }
@@ -189,6 +197,7 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: root.t.charging-priority; font-size: 13px; color: Style.p.sub; }
                         SegmentedControl {
                             compact: true;
+                            disabled: !root.online;
                             items: root.charging-priority-choices;
                             selected(id) => { root.action(id); }
                         }
@@ -214,6 +223,7 @@ export component PowerPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.power-policy-enabled; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; }
                         ToggleSwitch {
+                            label: root.t.power-policy-enabled;
                             checked: root.policy-enabled;
                             disabled: !root.online;
                             on-text: root.t.on;
@@ -225,6 +235,7 @@ export component PowerPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.wake-lid-kb; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; wrap: word-wrap; }
                         ToggleSwitch {
+                            label: root.t.wake-lid-kb;
                             checked: root.wake-only-lid-kb;
                             disabled: !root.online;
                             on-text: root.t.on;
@@ -271,14 +282,15 @@ export component PowerPage inherits VerticalLayout {
                     spacing: 8px;
                     Text { text: root.t.devices-list; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                     ActionButton { text: root.t.rescan; compact: true; disabled: !root.online; clicked => { root.action("scan"); } }
-                    if root.dirty: ActionButton { text: root.t.apply; primary: true; compact: true; clicked => { root.action("save-policy"); } }
+                    if root.dirty: ActionButton { text: root.t.discard; compact: true; clicked => { root.action("discard"); } }
+                    if root.dirty: ActionButton { text: root.t.apply; primary: true; compact: true; disabled: !root.online; clicked => { root.action("save-policy"); } }
                 }
                 HorizontalLayout {
                     spacing: 8px;
                     Text { text: ""; horizontal-stretch: 1; }
                     Text { text: "AC"; width: 132px; horizontal-stretch: 0; font-size: 12px; font-weight: 600; color: Style.p.sub; }
                     Text { text: "Type-C"; width: 132px; horizontal-stretch: 0; font-size: 12px; font-weight: 600; color: Style.p.sub; }
-                    Text { text: "BAT"; width: 132px; horizontal-stretch: 0; font-size: 12px; font-weight: 600; color: Style.p.sub; }
+                    Text { text: root.t.battery-word; width: 132px; horizontal-stretch: 0; font-size: 12px; font-weight: 600; color: Style.p.sub; }
                 }
                 Rectangle { height: 1px; background: Style.p.line; }
                 for dev in root.device-rows: HorizontalLayout {
@@ -289,9 +301,9 @@ export component PowerPage inherits VerticalLayout {
                         Text { text: dev.name; font-size: 13px; font-weight: 600; color: Style.p.ink; overflow: elide; }
                         Text { text: dev.sub; font-size: 11px; color: Style.p.mut-fg; overflow: elide; }
                     }
-                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: dev.ac-val; options: dev.opts-ac; disabled: !root.online; clicked => { root.action(dev.cmd-ac); } }
-                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: dev.tc-val; options: dev.opts-tc; disabled: !root.online; clicked => { root.action(dev.cmd-tc); } }
-                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: dev.bat-val; options: dev.opts-bat; disabled: !root.online; clicked => { root.action(dev.cmd-bat); } }
+                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; label: dev.name + " · AC"; value: dev.ac-val; options: dev.opts-ac; disabled: !root.online; clicked => { root.action(dev.cmd-ac); } }
+                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; label: dev.name + " · Type-C"; value: dev.tc-val; options: dev.opts-tc; disabled: !root.online; clicked => { root.action(dev.cmd-tc); } }
+                    DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; label: dev.name + " · " + root.t.battery-word; value: dev.bat-val; options: dev.opts-bat; disabled: !root.online; clicked => { root.action(dev.cmd-bat); } }
                 }
             }
         }
@@ -321,7 +333,7 @@ export component PowerPage inherits VerticalLayout {
                         vertical-alignment: center;
                     }
                     Badge {
-                        text: root.dgpu-sleeping ? "D3cold · " + root.t.asleep : "Active";
+                        text: root.dgpu-sleeping ? "D3cold · " + root.t.asleep : root.t.active-word;
                         tone: root.dgpu-sleeping ? 0 : 5;
                     }
                 }
@@ -341,7 +353,7 @@ export component PowerPage inherits VerticalLayout {
             HorizontalLayout {
                 padding: 14px;
                 spacing: 10px;
-                Text { text: "SIGTERM → 3 s → SIGKILL · " + root.confirm-stop-label; font-size: 13px; font-weight: 600; color: Style.p.warn; horizontal-stretch: 1; vertical-alignment: center; }
+                Text { text: root.t.stop-grace-label + " · " + root.confirm-stop-label; font-size: 13px; font-weight: 600; color: Style.p.warn; horizontal-stretch: 1; vertical-alignment: center; }
                 ActionButton { text: root.t.apply; primary: true; compact: true; clicked => { root.action("confirm"); } }
                 ActionButton { text: root.t.back; compact: true; clicked => { root.action("cancel"); } }
             }

@@ -48,11 +48,13 @@ jobs:
       - name: Verify Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Install D-Bus runtime and shellcheck
+      - name: Install D-Bus runtime, shellcheck, and fontconfig development headers
         run: |
           pkgs=()
           command -v dbus-run-session >/dev/null 2>&1 || pkgs+=(dbus)
           command -v shellcheck >/dev/null 2>&1 || pkgs+=(shellcheck)
+          command -v pkg-config >/dev/null 2>&1 || pkgs+=(pkg-config)
+          pkg-config --exists fontconfig >/dev/null 2>&1 || pkgs+=(libfontconfig1-dev)
           if [ "${#pkgs[@]}" -gt 0 ]; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi
@@ -69,6 +71,8 @@ jobs:
           workspaces: |
             . -> target
             tools -> tools/target
+            crates/ucc-ui -> crates/ucc-ui/target
+            crates/ucc-i18n -> crates/ucc-i18n/target
 
       - name: Verify version parity, architecture gates & Leak-Guard
         env:
@@ -99,12 +103,26 @@ jobs:
           cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast | tee /tmp/sim-mode-a-tests.log
 
+      - name: Run Slint UI & i18n crates (fmt, clippy, tests, release build & ldd gate)
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path crates/ucc-ui/Cargo.toml --all -- --check
+          cargo fmt --manifest-path crates/ucc-i18n/Cargo.toml -- --check
+          cargo clippy --manifest-path crates/ucc-ui/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path crates/ucc-ui/Cargo.toml --locked --no-fail-fast
+          cargo clippy --manifest-path crates/ucc-i18n/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path crates/ucc-i18n/Cargo.toml --no-fail-fast
+          cargo build --manifest-path crates/ucc-ui/Cargo.toml --release --locked
+          bash scripts/check_ui_ldd.sh crates/ucc-ui/target/release/ucc-ui
+
       - name: Run cargo audit & cargo deny check
         run: |
           cargo audit
           cargo audit --file tools/Cargo.lock
+          cargo audit --file crates/ucc-ui/Cargo.lock
           cargo deny --locked check
           cargo deny --config deny.toml --manifest-path tools/Cargo.toml --locked check
+          cargo deny --config crates/ucc-ui/deny.toml --manifest-path crates/ucc-ui/Cargo.toml --locked check
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -496,7 +514,7 @@ jobs:
               "features": ["default"],
               "toolchain": {
                   "rust": rust_version,
-                  "cmake_build_type": "Release",
+                  "cmake_build_type": "RelWithDebInfo",
               },
               "suite_report_path": suite_report_name,
               "artifacts": [
@@ -713,11 +731,13 @@ jobs:
         run: |
           cargo check --workspace --all-targets --locked
           cargo check --manifest-path tools/Cargo.toml --workspace --all-targets --locked
+          cargo check --manifest-path crates/ucc-i18n/Cargo.toml --all-targets
 
       - name: Clippy workspace (MSRV)
         run: |
           cargo clippy --workspace --locked -- -D clippy::correctness
           cargo clippy --manifest-path tools/Cargo.toml --workspace --locked -- -D clippy::correctness
+          cargo clippy --manifest-path crates/ucc-i18n/Cargo.toml -- -D clippy::correctness
 
   windows-msvc-check:
     name: Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)
@@ -747,6 +767,7 @@ jobs:
           workspaces: |
             . -> target
             tools -> tools/target
+            crates/ucc-ui -> crates/ucc-ui/target
 
       - name: Clippy & test portable crates and tools on Windows MSVC
         shell: bash
@@ -757,6 +778,8 @@ jobs:
           cargo test -p ucc-cli --lib --bins --test cli_tests --test cli_fan_payload_validation --test cli_v1_2_commands --locked --no-fail-fast
           cargo clippy --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --all-targets --locked -- -D warnings
           cargo test --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --locked --no-fail-fast
+          cargo clippy --manifest-path crates/ucc-ui/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path crates/ucc-ui/Cargo.toml --locked --no-fail-fast
 
   publish:
     name: Publish GitHub Release assets & sync PKGBUILD

@@ -1,3 +1,4 @@
+// Modified by Uniwill Control Center (see third_party/softbuffer/UCC.md per Apache-2.0 §4(b)).
 //! Implementation of software buffering for Windows.
 //!
 //! This module converts the input buffer into a bitmap and then stretches it to the window.
@@ -29,6 +30,7 @@ const ZERO_QUAD: Gdi::RGBQUAD = Gdi::RGBQUAD {
 struct Buffer {
     dc: Gdi::HDC,
     bitmap: Gdi::HBITMAP,
+    old_bitmap: Gdi::HGDIOBJ,
     pixels: NonNull<u32>,
     width: NonZeroI32,
     height: NonZeroI32,
@@ -40,6 +42,9 @@ unsafe impl Send for Buffer {}
 impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
+            if !self.old_bitmap.is_null() {
+                Gdi::SelectObject(self.dc, self.old_bitmap);
+            }
             Gdi::DeleteObject(self.bitmap);
         }
 
@@ -48,9 +53,18 @@ impl Drop for Buffer {
 }
 
 impl Buffer {
-    fn new(window_dc: Gdi::HDC, width: NonZeroI32, height: NonZeroI32) -> Self {
+    fn new(
+        window_dc: Gdi::HDC,
+        width: NonZeroI32,
+        height: NonZeroI32,
+    ) -> Result<Self, SoftBufferError> {
         let dc = Allocator::get().allocate(window_dc);
-        assert!(!dc.is_null());
+        if dc.is_null() {
+            return Err(SoftBufferError::PlatformError(
+                Some("CreateCompatibleDC failed".into()),
+                None,
+            ));
+        }
 
         // Create a new bitmap info struct.
         let bitmap_info = BitmapInfo {
@@ -97,21 +111,30 @@ impl Buffer {
                 0,
             )
         };
-        assert!(!bitmap.is_null());
-        let pixels = NonNull::new(pixels).unwrap();
+        let Some(pixels) = (!bitmap.is_null()).then(|| NonNull::new(pixels)).flatten() else {
+            if !bitmap.is_null() {
+                unsafe {
+                    Gdi::DeleteObject(bitmap);
+                }
+            }
+            Allocator::get().deallocate(dc);
+            return Err(SoftBufferError::PlatformError(
+                Some("CreateDIBSection failed".into()),
+                None,
+            ));
+        };
 
-        unsafe {
-            Gdi::SelectObject(dc, bitmap);
-        }
+        let old_bitmap = unsafe { Gdi::SelectObject(dc, bitmap) };
 
-        Self {
+        Ok(Self {
             dc,
             bitmap,
+            old_bitmap,
             width,
             height,
             pixels,
             presented: false,
-        }
+        })
     }
 
     #[inline]
@@ -264,7 +287,7 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for Win32Im
             }
         }
 
-        self.buffer = Some(Buffer::new(self.dc.0, width, height));
+        self.buffer = Some(Buffer::new(self.dc.0, width, height)?);
 
         Ok(())
     }

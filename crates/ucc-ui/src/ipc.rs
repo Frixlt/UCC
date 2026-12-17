@@ -31,7 +31,9 @@ pub enum Call {
         json: String,
         keys: Option<Box<Call>>,
     },
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Session(bool),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Terminate(i64, u64),
     Catalog {
         item: Removal,
@@ -83,17 +85,27 @@ impl Call {
         if let Self::Int("SetWaterCoolerPumpVoltage", _, v) = self {
             ucc_core::SafePumpVoltage::from_discrete_code(*v).map_err(|e| e.to_string())?;
         }
-        let request = ucc_dbus::IpcRequest {
-            id: 1,
-            method: self.name().into(),
-            params: self.params(),
-        };
-        if ucc_dbus::encode_frame(&request)
-            .map_err(|e| e.to_string())?
-            .len()
-            > MAX
-        {
-            return Err("IPC payload".into());
+        if matches!(
+            self,
+            Self::Fan(_)
+                | Self::Text(..)
+                | Self::Pair(..)
+                | Self::SaveFan(..)
+                | Self::SaveKeys(..)
+                | Self::Profile { .. }
+        ) {
+            let request = ucc_dbus::IpcRequest {
+                id: 1,
+                method: self.name().into(),
+                params: self.params(),
+            };
+            if ucc_dbus::encode_frame(&request)
+                .map_err(|e| e.to_string())?
+                .len()
+                > MAX
+            {
+                return Err("IPC payload".into());
+            }
         }
         if let Self::Profile { method, json, keys } = self {
             ucc_dbus::validate_profile_json(json).map_err(|e| e.to_string())?;
@@ -118,7 +130,7 @@ impl Call {
             if s.len() > MAX {
                 return Err("IPC payload".into());
             }
-            if self.name().ends_with("JSON")
+            if (matches!(self, Self::Read(_)) && self.name().ends_with("JSON"))
                 || matches!(
                     self,
                     Self::Fan(_)
@@ -136,10 +148,26 @@ impl Call {
                 return serde_json::from_str(s).map_err(|e| e.to_string());
             }
         } else if !matches!(self, Self::History(_))
-            && serde_json::to_vec(&v).map_err(|e| e.to_string())?.len() > MAX
+            && matches!(v, Value::Array(_) | Value::Object(_))
         {
             // History is checked on the actual binary frame in decode(), before JSON expansion.
-            return Err("IPC payload".into());
+            struct Limit(usize);
+            impl std::io::Write for Limit {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0 = self.0.saturating_add(buf.len());
+                    if self.0 > MAX {
+                        Err(std::io::Error::other("IPC payload"))
+                    } else {
+                        Ok(buf.len())
+                    }
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            if serde_json::to_writer(Limit(0), &v).is_err() {
+                return Err("IPC payload".into());
+            }
         }
         if matches!(
             self,
@@ -170,6 +198,7 @@ pub struct Work {
 }
 #[derive(Default)]
 pub struct Update {
+    pub origin_hub: Option<usize>,
     pub data: Data,
     pub light_form: Option<String>,
     pub removed: Option<Removal>,
@@ -183,18 +212,21 @@ pub struct Update {
 pub fn collect(client: &mut impl Client, w: Work) -> Update {
     use Call::Read;
     let mut out = Update {
+        origin_hub: Some(w.route.0),
         version: w.version,
         ..Default::default()
     };
     if let Some(req) = w.write {
         out.result = Some(req.checked(client).map(|v| {
-            if matches!(
-                req,
-                Call::Text(
-                    "SetKeyboardBacklightStatesJSON" | "SetLightbarSettingsJSON",
-                    ..
+            if w.route.0 == 4
+                && matches!(
+                    req,
+                    Call::Text(
+                        "SetKeyboardBacklightStatesJSON" | "SetLightbarSettingsJSON",
+                        ..
+                    )
                 )
-            ) {
+            {
                 out.light_form = Some(format!("{}-{}", w.route.1, w.light_mode));
             }
             if let Call::Catalog { item, restore } = &req {
@@ -233,6 +265,12 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetCpuTopologyJSON",
                 "GetFanProfileNames",
                 "GetCustomFanProfilesJSON",
+                "GetDisplayBrightness",
+                "GetKeyboardBacklightCapabilitiesJSON",
+                "GetKeyboardBacklightStatesJSON",
+                "GetChargeStartThreshold",
+                "GetChargeEndThreshold",
+                "GetChargeEndAvailableThresholds",
             ]),
             1 => gets.extend([
                 "GetProfilesJSON",
@@ -254,6 +292,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetAvailableEPPs",
             ]),
             2 => gets.extend([
+                "GetSystemInfoJSON",
                 "GetProfilesJSON",
                 "GetFanProfileNames",
                 "GetCustomFanProfilesJSON",
@@ -362,12 +401,14 @@ pub fn sleeping(data: &Data) -> bool {
         Some("suspended" | "D3cold")
     )
 }
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, Default)]
 pub struct CpuStatSnapshot {
     pub total: Option<(u64, u64)>,
     pub cores: BTreeMap<usize, (u64, u64)>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
     let mut total = None;
     let mut cores = BTreeMap::new();
@@ -379,12 +420,19 @@ pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
         if !tag.starts_with("cpu") {
             continue;
         }
-        let nums: Vec<u64> = parts.filter_map(|p| p.parse::<u64>().ok()).collect();
-        if nums.len() < 4 {
+        let mut count = 0usize;
+        let mut sum = 0u64;
+        let mut idle = 0u64;
+        for n in parts.filter_map(|p| p.parse::<u64>().ok()) {
+            sum = sum.saturating_add(n);
+            if count == 3 || count == 4 {
+                idle = idle.saturating_add(n);
+            }
+            count += 1;
+        }
+        if count < 4 {
             continue;
         }
-        let sum: u64 = nums.iter().copied().sum();
-        let idle = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
         let busy = sum.saturating_sub(idle);
         let suffix = &tag[3..];
         if suffix.is_empty() {
@@ -396,20 +444,26 @@ pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
     CpuStatSnapshot { total, cores }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn cpu_load_percent(prev: Option<(u64, u64)>, cur: (u64, u64)) -> i32 {
     let pct = match prev {
         Some((pb, pt)) if cur.1 > pt => {
-            let db = cur.0.saturating_sub(pb);
-            let dt = cur.1 - pt;
+            let db = u128::from(cur.0.saturating_sub(pb));
+            let dt = u128::from(cur.1 - pt);
             ((db * 100 + dt / 2) / dt).min(100)
         }
         Some(_) => 0,
-        None if cur.1 > 0 => ((cur.0 * 100 + cur.1 / 2) / cur.1).min(100),
+        None if cur.1 > 0 => {
+            let busy = u128::from(cur.0);
+            let total = u128::from(cur.1);
+            ((busy * 100 + total / 2) / total).min(100)
+        }
         None => 0,
     };
     pct as i32
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn compute_cpu_load_json(
     prev: Option<&CpuStatSnapshot>,
     text: &str,
@@ -449,6 +503,9 @@ pub struct Live {
 }
 #[cfg(target_os = "linux")]
 impl Live {
+    pub fn new() -> Self {
+        Self::default()
+    }
     fn query(&self, q: &Call) -> Reply {
         use ucc_dbus::*;
         let (service, path, interface) = if self.alt {
@@ -458,11 +515,13 @@ impl Live {
         };
         let bus = self.bus.as_ref().ok_or("bus")?;
         let run = || -> zbus::Result<Value> {
-            let p = zbus::blocking::Proxy::new(bus, service, path, interface)?;
             let n = q.name();
             macro_rules! invoke {
                 ($t:ty,$args:expr) => {{
-                    let value: $t = p.call(n, &$args)?;
+                    let value: $t = bus
+                        .call_method(Some(service), path, Some(interface), n, &$args)?
+                        .body()
+                        .deserialize()?;
                     json!(value)
                 }};
             }
@@ -470,6 +529,7 @@ impl Live {
                 Call::Read(
                     "GetChargeStartThreshold"
                     | "GetChargeEndThreshold"
+                    | "GetDisplayBrightness"
                     | "GetCpuFrequencyMHz"
                     | "GetWaterCoolerPumpLevel"
                     | "GetWaterCoolerFanSpeed"
@@ -488,8 +548,10 @@ impl Live {
                     | "RevertFanProfiles",
                 ) => invoke!(bool, ()),
                 Call::Read("GetFanDataCPU" | "GetFanDataGPU1" | "GetFanDataGPU2") => {
-                    let fields: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
-                        p.call(n, &())?;
+                    let fields: std::collections::HashMap<String, zbus::zvariant::OwnedValue> = bus
+                        .call_method(Some(service), path, Some(interface), n, &())?
+                        .body()
+                        .deserialize()?;
                     let mut sample = json!({});
                     for (key, value) in fields {
                         if let Ok(data) = i32::try_from(&value) {
@@ -516,7 +578,10 @@ impl Live {
                 Call::Pair(_, a, b) => invoke!(bool, (a, b)),
                 Call::SaveFan(a, b, c) | Call::SaveKeys(a, b, c) => invoke!(bool, (a, b, c)),
                 Call::History(since) => {
-                    let bytes: Vec<u8> = p.call(n, &(since,))?;
+                    let bytes: Vec<u8> = bus
+                        .call_method(Some(service), path, Some(interface), n, &(since,))?
+                        .body()
+                        .deserialize()?;
                     if bytes.len() > MAX {
                         return Err(zbus::Error::Failure("IPC payload".into()));
                     }
@@ -528,13 +593,21 @@ impl Live {
         run().map_err(|e| e.to_string())
     }
     pub fn fallback(&self) -> Option<bool> {
-        let p = zbus::blocking::Proxy::new(
-            &zbus::blocking::Connection::system().ok()?,
-            "org.freedesktop.UPower",
-            "/org/freedesktop/UPower",
-            "org.freedesktop.UPower",
-        )
-        .ok()?;
+        let conn = zbus::blocking::connection::Builder::system()
+            .ok()?
+            .method_timeout(std::time::Duration::from_secs(3))
+            .build()
+            .ok()?;
+        let p = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'static>>::new(&conn)
+            .destination("org.freedesktop.UPower")
+            .ok()?
+            .path("/org/freedesktop/UPower")
+            .ok()?
+            .interface("org.freedesktop.UPower")
+            .ok()?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .ok()?;
         p.get_property("OnBattery").ok()
     }
 }
@@ -602,6 +675,9 @@ impl Client for Live {
 pub struct Live;
 #[cfg(windows)]
 impl Live {
+    pub fn new() -> Self {
+        Self
+    }
     pub fn fallback(&self) -> Option<bool> {
         use windows::System::Power::{PowerManager, PowerSupplyStatus};
         Some(PowerManager::PowerSupplyStatus().ok()? != PowerSupplyStatus::Adequate)
@@ -649,8 +725,9 @@ pub fn decode(mut bytes: &[u8]) -> Reply {
     if bytes.len() > MAX {
         return Err("IPC payload".into());
     }
+    const KEYS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
     let mut seen = [false; 10];
-    let mut data = BTreeMap::<i64, Value>::new();
+    let mut data = BTreeMap::<i64, serde_json::Map<String, Value>>::new();
     while !bytes.is_empty() {
         let id = take::<1>(&mut bytes)?[0];
         let found = seen.get_mut(usize::from(id)).ok_or("unknown metric")?;
@@ -662,19 +739,26 @@ pub fn decode(mut bytes: &[u8]) -> Reply {
         if n > bytes.len() / 16 {
             return Err("truncated".into());
         }
+        let key = KEYS[usize::from(id)];
         for _ in 0..n {
             let time = i64::from_ne_bytes(take(&mut bytes)?);
             let v = f64::from_ne_bytes(take(&mut bytes)?);
-            if !v.is_finite() {
+            let Some(num) = serde_json::Number::from_f64(v) else {
                 return Err("non-finite sample".into());
-            }
+            };
             if v >= 0.0 {
-                let row = data.entry(time).or_insert_with(|| json!({"t":time}));
-                row[id.to_string()] = json!(v);
+                let row = data.entry(time).or_insert_with(|| {
+                    let mut m = serde_json::Map::new();
+                    m.insert("t".to_owned(), Value::from(time));
+                    m
+                });
+                row.insert(key.to_owned(), Value::Number(num));
             }
         }
     }
-    Ok(Value::Array(data.into_values().collect()))
+    Ok(Value::Array(
+        data.into_values().map(Value::Object).collect(),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -691,7 +775,14 @@ pub fn watch_power(wake: slint::Weak<ucc_ui::Shell>) {
                 let Ok(bus) = zbus::blocking::Connection::system() else {
                     return;
                 };
-                let Ok(proxy) = zbus::blocking::Proxy::new(&bus, service, path, interface) else {
+                let Ok(proxy) =
+                    zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'static>>::new(&bus)
+                        .destination(service)
+                        .and_then(|b| b.path(path))
+                        .and_then(|b| b.interface(interface))
+                        .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
+                        .and_then(|b| b.build())
+                else {
                     return;
                 };
                 let Ok(signals) = proxy.receive_signal("PowerPolicyChanged") else {

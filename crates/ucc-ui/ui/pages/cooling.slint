@@ -93,8 +93,10 @@ export component CoolingPage inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 10px;
                 DropdownPicker {
-                    width: 240px;
-                    horizontal-stretch: 0;
+                    min-width: 140px;
+                    max-width: 240px;
+                    horizontal-stretch: 1;
+                    label: root.t.cooling-preset;
                     value: root.current-fan-name + (root.dirty ? " *" : "");
                     options: root.preset-choices;
                     disabled: !root.online;
@@ -160,6 +162,7 @@ export component CoolingPage inherits VerticalLayout {
             can-redo: root.can-redo;
             undo-label: root.t.undo-word;
             redo-label: root.t.redo-word;
+            off-label: root.t.off;
             hint-text: root.t.curve-hint-short;
             knots: root.knots;
             pending-kind: root.curve-pending-kind;
@@ -192,6 +195,7 @@ export component CoolingPage inherits VerticalLayout {
                 DropdownPicker {
                     width: 170px;
                     horizontal-stretch: 0;
+                    label: root.t.based-on;
                     value: root.fan-base-name;
                     options: root.fan-base-choices;
                     disabled: !root.online;
@@ -247,7 +251,11 @@ export component CoolingPage inherits VerticalLayout {
                     border-radius: 12px;
                     background: Style.p.solid;
                     border-width: root.presets[idx].selected ? 2px : 1px;
-                    border-color: root.presets[idx].selected ? Style.p.accent : p-area.has-hover ? Style.p.accent : Style.p.line;
+                    border-color: root.presets[idx].selected ? Style.p.accent : (root.online && p-area.has-hover) ? Style.p.accent : Style.p.line;
+                    accessible-role: button;
+                    accessible-label: root.presets[idx].name;
+                    accessible-enabled: root.online;
+                    accessible-action-default => { if root.online { root.action("fan:" + root.presets[idx].id); } }
                     VerticalLayout {
                         padding: 14px;
                         spacing: 7px;
@@ -281,7 +289,8 @@ export component CoolingPage inherits VerticalLayout {
                         }
                     }
                     p-area := TouchArea {
-                        mouse-cursor: pointer;
+                        enabled: root.online;
+                        mouse-cursor: root.online ? pointer : default;
                         clicked => { root.action("fan:" + root.presets[idx].id); }
                     }
                     del-btn := Rectangle {
@@ -293,6 +302,10 @@ export component CoolingPage inherits VerticalLayout {
                         background: del-area.has-hover ? Style.p.bad.with-alpha(0.16) : transparent;
                         border-width: del-area.has-hover ? 1px : 0px;
                         border-color: Style.p.bad;
+                        accessible-role: button;
+                        accessible-label: root.t.delete-word + " " + root.presets[idx].name;
+                        accessible-enabled: root.online;
+                        accessible-action-default => { if root.online { root.action("delete-fan:" + root.presets[idx].id); } }
                         Icon {
                             x: 5px;
                             y: 5px;
@@ -331,7 +344,7 @@ export component CoolingPage inherits VerticalLayout {
             dense: true;
             HorizontalLayout {
                 padding: 18px;
-                Text { text: "Watercool BLE"; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                Text { text: root.t.water-ble; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
                 Badge { text: root.t.unsupported; tone: 3; }
             }
         }
@@ -356,7 +369,7 @@ export component CoolingPage inherits VerticalLayout {
                                 tint: Style.p.accent;
                             }
                         }
-                        Text { text: "Watercool BLE"; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                        Text { text: root.t.water-ble; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         Badge {
                             text: root.wc-connected ? root.t.connected : root.t.offline;
                             tone: root.wc-connected ? 2 : 3;
@@ -365,6 +378,7 @@ export component CoolingPage inherits VerticalLayout {
                     HorizontalLayout {
                         spacing: 10px;
                         ToggleSwitch {
+                            label: root.t.water-ble;
                             checked: root.wc-enabled;
                             on-text: root.t.on;
                             off-text: root.t.off;
@@ -409,6 +423,7 @@ export component CoolingPage inherits VerticalLayout {
                 can-redo: root.can-redo;
                 undo-label: root.t.undo-word;
                 redo-label: root.t.redo-word;
+                off-label: root.t.off;
                 hint-text: root.t.pump-curve-note;
                 pump-choices: root.wc-pump-choices;
                 knots: root.knots;
@@ -429,6 +444,7 @@ export component CoolingPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.pump-word; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         SegmentedControl {
+                            disabled: !root.online;
                             items: root.wc-pump-choices;
                             selected(id) => { root.action(id); }
                         }
@@ -436,6 +452,7 @@ export component CoolingPage inherits VerticalLayout {
                     HorizontalLayout {
                         Text { text: root.t.fan-word; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                         RangeSlider {
+                            label: root.t.fan-word;
                             low: 0;
                             high: 100;
                             value: root.wc-fan-val;

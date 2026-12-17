@@ -129,6 +129,7 @@ component DaemonStatusCard inherits Rectangle {
     in property <string> connection;
     in property <string> active-profile;
     in property <bool> about-active;
+    in property <string> about-label: "";
     in property <bool> compact: false;
     callback about-clicked();
     callback info-hovered(bool, length, length);
@@ -157,6 +158,9 @@ component DaemonStatusCard inherits Rectangle {
                 background: root.about-active ? Style.p.accent : transparent;
                 border-width: 1px;
                 border-color: root.about-active ? Style.p.accent : compact-info-area.has-hover ? Style.p.accent : Style.p.strong;
+                accessible-role: button;
+                accessible-label: root.about-label;
+                accessible-action-default => { root.about-clicked(); }
 
                 Icon {
                     x: 6px;
@@ -249,6 +253,9 @@ component DaemonStatusCard inherits Rectangle {
                 background: root.about-active ? Style.p.accent : transparent;
                 border-width: 1px;
                 border-color: root.about-active ? Style.p.accent : info-area.has-hover ? Style.p.accent : Style.p.strong;
+                accessible-role: button;
+                accessible-label: root.about-label;
+                accessible-action-default => { root.about-clicked(); }
 
                 Icon {
                     x: 6px;
@@ -294,7 +301,9 @@ export component Shell inherits Window {
     in property <string> power: "AC";
     in property <string> connection: "Connected";
     in property <string> active-profile-short: "";
-    in property <string> shortcut: "Ctrl+Space";
+    in property <string> shortcut: "Ctrl+K";
+    in property <string> ui-version;
+    in property <string> about-service-version;
     in property <string> search-label: "Search";
     in property <string> heading: "Overview";
     in property <[Choice]> tabs;
@@ -509,10 +518,6 @@ export component Shell inherits Window {
     in property <int> light-level;
     in property <int> light-max;
     in property <[ColorSwatchItem]> custom-swatches;
-    in property <bool> color-wheel-open;
-    in property <image> color-wheel-image;
-    in property <float> color-wheel-x;
-    in property <float> color-wheel-y;
     in property <image> sv-image;
     in property <image> hue-image;
     in property <float> sv-x;
@@ -572,7 +577,6 @@ export component Shell inherits Window {
     in property <int> sensor-temp: -1;
     callback plot(int, bool, float, float);
     callback received();
-    callback copy-steam();
     public function focus-search() { search-overlay.focus-box(); }
     public function clear-search() { search-overlay.clear-box(); }
     public function top() { scroller.content-y = 0px; }
@@ -596,9 +600,10 @@ export component Shell inherits Window {
     changed anim-active => { Picker.motion = root.anim-active; }
     changed height => { Picker.open = false; Picker.viewport = root.height; }
     changed width => { Picker.open = false; }
-    changed hub => { Picker.open = false; }
-    changed tab => { Picker.open = false; }
-    changed search => { Picker.open = false; }
+    changed hub => { Picker.open = false; root.tip-text = ""; }
+    changed tab => { Picker.open = false; root.tip-text = ""; }
+    changed search => { Picker.open = false; root.tip-text = ""; }
+    changed rail => { root.tip-text = ""; }
 
     property <length> side-w: root.rail ? 70px : 218px;
 
@@ -646,7 +651,7 @@ export component Shell inherits Window {
                             vertical-alignment: center;
                         }
                         if !root.rail: Text {
-                            text: "1.3 β";
+                            text: root.ui-version;
                             font-size: 10px;
                             color: Style.p.mut-fg;
                             vertical-alignment: center;
@@ -661,6 +666,9 @@ export component Shell inherits Window {
                     background: root.search ? Style.p.solid : s-area.has-hover ? Style.p.solid : Style.p.side-guard;
                     border-width: 1px;
                     border-color: root.search ? Style.p.accent : s-area.has-hover ? Style.p.accent : transparent;
+                    accessible-role: button;
+                    accessible-label: root.search-label;
+                    accessible-action-default => { root.action("search"); }
                     HorizontalLayout {
                         padding-left: root.rail ? 0px : 10px;
                         padding-right: root.rail ? 0px : 8px;
@@ -797,6 +805,7 @@ export component Shell inherits Window {
                         connection: root.connection;
                         active-profile: root.active-profile-short;
                         about-active: root.hub == 7 && root.tab == 1;
+                        about-label: root.t.about-ucc;
                         about-clicked => { root.action("about"); }
                         info-hovered(on, ax, ay) => {
                             if root.rail && on { root.tip-text = root.t.about-ucc; root.tip-anchor-x = ax; root.tip-anchor-y = ay; root.tip-below = false; }
@@ -843,6 +852,7 @@ export component Shell inherits Window {
                             alignment: center;
                             menu-btn := ActionButton {
                                 text: "";
+                                a11y-label: root.t.navigation;
                                 flat: true;
                                 compact: true;
                                 icon-d: Icons.menu;
@@ -891,6 +901,9 @@ export component Shell inherits Window {
                                         : changes-area.has-hover ? Style.p.card : Style.p.solid;
                                     border-width: 1px;
                                     border-color: Style.p.accent;
+                                    accessible-role: button;
+                                    accessible-label: root.t.view-changes;
+                                    accessible-action-default => { root.action("toggle-changes"); }
                                     HorizontalLayout {
                                         padding-left: 10px;
                                         padding-right: 9px;
@@ -974,6 +987,9 @@ export component Shell inherits Window {
                                 background: root.hub == 8 ? Style.p.accent : bell-area.has-hover ? Style.p.solid : transparent;
                                 border-width: 1px;
                                 border-color: root.hub == 8 ? Style.p.accent : bell-area.has-hover ? Style.p.line : transparent;
+                                accessible-role: button;
+                                accessible-label: root.t.messages-title;
+                                accessible-action-default => { root.action("hub:8"); }
                                 Icon {
                                     x: 8px;
                                     y: 8px;
@@ -1014,6 +1030,7 @@ export component Shell inherits Window {
                             alignment: center;
                             sun-btn := ActionButton {
                                 text: "";
+                                a11y-label: root.t.theme;
                                 flat: true;
                                 compact: true;
                                 icon-d: root.theme-auto ? Icons.sun-moon : (root.theme-idx == 0 || root.theme-idx == 2) ? Icons.moon : Icons.sun;
@@ -1078,6 +1095,7 @@ export component Shell inherits Window {
                             spacing: 12px;
                             if root.is-utility || root.search: ActionButton {
                                 text: "";
+                                a11y-label: root.t.back;
                                 flat: true;
                                 compact: true;
                                 icon-d: Icons.back;
@@ -1290,12 +1308,12 @@ export component Shell inherits Window {
                             gate-status: root.gate-status;
                             action(a) => { root.action(a); }
                             edit(k, v) => { root.edit(k, v); }
-                            hovered-tip(on, txt, ax, ay) => {
+                            hovered-tip(on, txt, ax, ay, below) => {
                                 if on {
                                     root.tip-text = txt;
                                     root.tip-anchor-x = ax;
                                     root.tip-anchor-y = ay;
-                                    root.tip-below = false;
+                                    root.tip-below = below;
                                 } else {
                                     root.tip-text = "";
                                 }
@@ -1417,10 +1435,6 @@ export component Shell inherits Window {
                             level-val: root.light-level;
                             max-level: root.light-max;
                             custom-swatches: root.custom-swatches;
-                            wheel-open: root.color-wheel-open;
-                            wheel-image: root.color-wheel-image;
-                            wheel-x: root.color-wheel-x;
-                            wheel-y: root.color-wheel-y;
                             sv-image: root.sv-image;
                             hue-image: root.hue-image;
                             sv-x: root.sv-x;
@@ -1481,6 +1495,8 @@ export component Shell inherits Window {
                             service-rows: root.service-rows;
                             leases: root.leases;
                             about-tab: root.about-tab;
+                            ui-version: root.ui-version;
+                            service-version-text: root.about-service-version;
                             build-commit: root.about-build-commit;
                             model-name: root.diag-model;
                             cpu-name: root.diag-cpu;
@@ -1540,22 +1556,35 @@ export component Shell inherits Window {
         }
     }
 
-    if root.remove-prompt != "": Rectangle {
+    if root.remove-prompt != "": FocusScope {
         z: 400;
         width: root.width;
         height: root.height;
-        background: #00000066;
-        TouchArea { clicked => { root.action("cancel"); } }
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.action("cancel");
+            }
+            return accept;
+        }
         Rectangle {
-            width: min(440px, parent.width - 40px);
-            height: confirm-layout.preferred-height;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            border-radius: 14px;
-            border-width: 1px;
-            border-color: Style.p.strong;
-            background: Style.p.solid.with-alpha(1.0);
-            TouchArea {}
+            width: 100%;
+            height: 100%;
+            background: #00000066;
+            TouchArea {
+                clicked => { root.action("cancel"); }
+                scroll-event(e) => { return accept; }
+            }
+            Rectangle {
+                width: min(440px, parent.width - 40px);
+                height: confirm-layout.preferred-height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: Style.p.strong;
+                background: Style.p.solid.with-alpha(1.0);
+                TouchArea { scroll-event(e) => { return accept; } }
             confirm-layout := VerticalLayout {
                 padding: 18px;
                 spacing: 18px;
@@ -1575,6 +1604,7 @@ export component Shell inherits Window {
                     ActionButton { text: root.remove-action; danger: true; clicked => { root.action("confirm"); } }
                 }
             }
+            }
         }
     }
 
@@ -1592,32 +1622,44 @@ export component Shell inherits Window {
         cancelled => { root.action("curve-prompt-cancel"); }
     }
 
-    if root.changes-open && root.pending-changes.length > 0: Rectangle {
+    if root.changes-open && root.pending-changes.length > 0: FocusScope {
         z: 250;
         width: root.width;
         height: root.height;
-        background: transparent;
-        TouchArea {
-            pointer-event(e) => {
-                if e.kind == PointerEventKind.down {
-                    root.action("toggle-changes");
-                }
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape || event.text == Key.Tab {
+                root.action("toggle-changes");
             }
+            return accept;
         }
         Rectangle {
-            width: min(560px, root.width - root.side-w - 24px);
-            height: min(changes-layout.preferred-height, root.height - 80px);
-            x: clamp(root.width - self.width - root.pad, root.side-w + 12px, root.width - self.width - 8px);
-            y: 58px;
-            border-radius: 12px;
-            background: Style.p.solid.with-alpha(1.0);
-            border-width: 1px;
-            border-color: Style.p.accent;
-            TouchArea {}
+            width: 100%;
+            height: 100%;
+            background: transparent;
+            TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        root.action("toggle-changes");
+                    }
+                }
+                scroll-event(e) => { return accept; }
+            }
+            Rectangle {
+                width: min(560px, root.width - root.side-w - 24px);
+                height: min(changes-header.preferred-height + changes-list-layout.preferred-height + 49px, root.height - 80px);
+                x: clamp(root.width - self.width - root.pad, root.side-w + 12px, root.width - self.width - 8px);
+                y: 58px;
+                border-radius: 12px;
+                background: Style.p.solid.with-alpha(1.0);
+                border-width: 1px;
+                border-color: Style.p.accent;
+                clip: true;
+                TouchArea { scroll-event(e) => { return accept; } }
             changes-layout := VerticalLayout {
                 padding: 14px;
                 spacing: 10px;
-                HorizontalLayout {
+                changes-header := HorizontalLayout {
                     spacing: 8px;
                     VerticalLayout {
                         alignment: center;
@@ -1643,6 +1685,7 @@ export component Shell inherits Window {
                     }
                     ActionButton {
                         text: "";
+                        a11y-label: root.t.close;
                         icon-d: Icons.close;
                         compact: true;
                         flat: true;
@@ -1650,34 +1693,46 @@ export component Shell inherits Window {
                     }
                 }
                 Rectangle { height: 1px; background: Style.p.line; }
-                for ch in root.pending-changes: HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: ch.section;
-                        font-size: 13px;
-                        font-weight: 600;
-                        color: Style.p.ink;
-                        vertical-alignment: center;
-                    }
-                    Text {
-                        text: ch.detail;
-                        font-size: 12px;
-                        color: Style.p.sub;
-                        horizontal-stretch: 1;
-                        vertical-alignment: center;
-                        wrap: word-wrap;
-                    }
-                    ActionButton {
-                        text: root.t.go-to;
-                        compact: true;
-                        clicked => { root.action(ch.jump-cmd); }
-                    }
-                    ActionButton {
-                        text: root.t.discard;
-                        compact: true;
-                        clicked => { root.action(ch.discard-cmd); }
+                changes-scroll := Flickable {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+                    content-height: changes-list-layout.preferred-height;
+                    changes-list-layout := VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: changes-scroll.width;
+                        spacing: 10px;
+                        for ch in root.pending-changes: HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: ch.section;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: Style.p.ink;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: ch.detail;
+                                font-size: 12px;
+                                color: Style.p.sub;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            ActionButton {
+                                text: root.t.go-to;
+                                compact: true;
+                                clicked => { root.action(ch.jump-cmd); }
+                            }
+                            ActionButton {
+                                text: root.t.discard;
+                                compact: true;
+                                clicked => { root.action(ch.discard-cmd); }
+                            }
+                        }
                     }
                 }
+            }
             }
         }
     }

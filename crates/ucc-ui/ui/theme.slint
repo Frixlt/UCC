@@ -434,7 +434,6 @@ export struct Labels {
     render-dgpu: string,
     render-battery-eco: string,
     render-battery-hint: string,
-    render-restart-label: string,
     pkg-search-hint: string,
     source-code: string,
     service-version: string,
@@ -477,8 +476,6 @@ export struct Labels {
     daemon-driver: string,
     leases: string,
     no-leases: string,
-    charging-profile-desc: string,
-    charging-priority-desc: string,
     more-below: string,
     color-wheel-title: string,
     save-color: string,
@@ -517,12 +514,26 @@ export struct Labels {
     thanks-nanomatters: string,
     thanks-tuxedo: string,
     extensions-20: string,
+    no-results: string,
+    live-state: string,
+    paused-state: string,
+    active-word: string,
+    water-ble: string,
+    basic-mode: string,
+    pro-mode: string,
+    display-mux: string,
+    input-ext: string,
+    automation-ext: string,
+    stop-grace-label: string,
+    build-word: string,
+    kernel-driver-label: string,
+    licenses-banner: string,
 }
 
 export global Style {
     pure callback curve-hit([CurveKnot], bool, float, float, float, float) -> int;
     pure callback curve-line-hit([CurveKnot], bool, bool, float, float, float, float) -> bool;
-    pure callback curve-readout([CurveKnot], bool, bool, int, bool, float) -> string;
+    pure callback curve-readout([CurveKnot], bool, bool, int, bool, float, string) -> string;
     pure callback sample-at([ChartSample], int) -> ChartSample;
     pure callback clock-at(int) -> string;
     pure callback tip-rows([TimeSeriesItem], int, string) -> [TipRow];

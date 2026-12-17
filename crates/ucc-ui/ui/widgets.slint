@@ -11,6 +11,7 @@ export component ActionButton inherits Rectangle {
     in property <string> icon-d: "";
     in property <bool> icon-right: false;
     in property <bool> compact: false;
+    in property <string> a11y-label: "";
     callback clicked();
     callback hovered(bool);
 
@@ -30,7 +31,7 @@ export component ActionButton inherits Rectangle {
         : Style.p.solid;
 
     accessible-role: button;
-    accessible-label: root.text;
+    accessible-label: root.a11y-label != "" ? root.a11y-label : root.text;
     accessible-enabled: !root.disabled;
     accessible-action-default => {
         if !root.disabled { root.clicked(); }
@@ -91,6 +92,7 @@ export component ActionButton inherits Rectangle {
 export component SegmentedControl inherits Rectangle {
     in property <[Choice]> items;
     in property <bool> compact: false;
+    in property <bool> disabled: false;
     callback selected(string);
 
     horizontal-stretch: 0;
@@ -106,19 +108,21 @@ export component SegmentedControl inherits Rectangle {
         for item in root.items: seg-chip := Rectangle {
             min-height: root.compact ? 26px : 28px;
             border-radius: 6px;
-            background: item.active ? (seg-area.has-hover && !item.disabled ? Style.p.accent-hover : Style.p.accent)
-                : seg-area.has-hover && !item.disabled ? Style.p.card
+            private property <bool> chip-disabled: root.disabled || item.disabled;
+            background: item.active && !self.chip-disabled
+                ? (seg-area.has-hover ? Style.p.accent-hover : Style.p.accent)
+                : seg-area.has-hover && !self.chip-disabled ? Style.p.card
                 : transparent;
-            border-width: item.active && item.disabled ? 1px : 0px;
+            border-width: item.active && self.chip-disabled ? 1px : 0px;
             border-color: Style.p.accent;
 
             accessible-role: button;
             accessible-label: item.title;
             accessible-checkable: true;
             accessible-checked: item.active;
-            accessible-enabled: !item.disabled;
+            accessible-enabled: !self.chip-disabled;
             accessible-action-default => {
-                if !item.disabled { root.selected(item.id); }
+                if !self.chip-disabled { root.selected(item.id); }
             }
 
             HorizontalLayout {
@@ -133,7 +137,7 @@ export component SegmentedControl inherits Rectangle {
                     font-weight: item.active ? 600 : 500;
                     vertical-alignment: center;
                     horizontal-alignment: center;
-                    color: item.disabled ? Style.p.mut-fg
+                    color: seg-chip.chip-disabled ? Style.p.mut-fg
                         : item.active ? Style.p.on
                         : seg-area.has-hover ? Style.p.accent
                         : Style.p.sub;
@@ -165,7 +169,7 @@ export component SegmentedControl inherits Rectangle {
             }
 
             seg-area := TouchArea {
-                enabled: !item.disabled;
+                enabled: !seg-chip.chip-disabled;
                 mouse-cursor: pointer;
                 clicked => { root.selected(item.id); }
             }
@@ -238,7 +242,7 @@ export component ToggleSwitch inherits Rectangle {
 export component RangeSlider inherits Rectangle {
     in property <int> low: 0;
     in property <int> high: 100;
-    in-out property <int> value: 50;
+    in property <int> value: 50;
     in property <string> suffix: "%";
     in property <bool> disabled: false;
     in property <length> bar-width: 126px;
@@ -255,6 +259,22 @@ export component RangeSlider inherits Rectangle {
     accessible-value-minimum: root.low;
     accessible-value-maximum: root.high;
     accessible-value: root.value;
+    accessible-enabled: !root.disabled;
+    accessible-action-increment => {
+        if !root.disabled && root.value < root.high {
+            root.changed(min(root.high, root.value + 1));
+        }
+    }
+    accessible-action-decrement => {
+        if !root.disabled && root.value > root.low {
+            root.changed(max(root.low, root.value - 1));
+        }
+    }
+    accessible-action-set-value(val) => {
+        if !root.disabled && val.is-float() {
+            root.changed(clamp(round(val.to-float()), root.low, root.high));
+        }
+    }
 
     HorizontalLayout {
         spacing: 10px;
@@ -297,7 +317,6 @@ export component RangeSlider inherits Rectangle {
                     let frac = clamp(self.mouse-x / max(1px, self.width), 0, 1);
                     let next = clamp(root.low + round(frac * (root.high - root.low)), root.low, root.high);
                     if next != root.value {
-                        root.value = next;
                         root.changed(next);
                     }
                 }
@@ -344,6 +363,7 @@ export component DropdownPicker inherits Rectangle {
     in property <string> value;
     in property <bool> disabled: false;
     in property <bool> dirty: false;
+    in property <string> label: "";
     in property <bool> compact: false;
     in property <[Choice]> options;
     callback clicked();
@@ -366,6 +386,7 @@ export component DropdownPicker inherits Rectangle {
         : Style.p.strong;
 
     accessible-role: combobox;
+    accessible-label: root.label;
     accessible-value: root.value;
     accessible-enabled: !root.disabled;
 
@@ -421,6 +442,7 @@ export component DropdownPicker inherits Rectangle {
         area := TouchArea {
             mouse-cursor: pointer;
             enabled: !root.disabled;
+            changed has-hover => { root.hovered(self.has-hover); }
             clicked => { control.focus(); root.open-list(); }
         }
     }
@@ -696,12 +718,17 @@ export component Card inherits Rectangle {
 }
 
 export component InputBox inherits Rectangle {
-    in-out property <string> value;
+    in property <string> value;
     in property <string> placeholder: "";
     in property <bool> search-icon: false;
     in property <bool> disabled: false;
     callback edited(string);
     callback submitted();
+    changed value => {
+        if edit.text != root.value {
+            edit.text = root.value;
+        }
+    }
 
     height: 38px;
     vertical-stretch: 0;
@@ -726,7 +753,7 @@ export component InputBox inherits Rectangle {
             horizontal-stretch: 1;
             clip: true;
             background: transparent;
-            if root.value == "" && root.placeholder != "": Text {
+            if edit.text == "" && root.placeholder != "": Text {
                 x: 0px;
                 width: parent.width;
                 height: parent.height;
@@ -740,7 +767,7 @@ export component InputBox inherits Rectangle {
                 x: 0px;
                 width: parent.width;
                 height: parent.height;
-                text <=> root.value;
+                text: root.value;
                 enabled: !root.disabled;
                 font-size: 13px;
                 color: root.disabled ? Style.p.mut-fg : Style.p.ink;
@@ -761,6 +788,7 @@ export component InputBox inherits Rectangle {
 export component ColorSwatchBar inherits VerticalLayout {
     in property <string> current-hex;
     in property <[ColorSwatchItem]> custom-swatches;
+    in property <string> save-label: "";
     in property <bool> disabled: false;
     callback picked(string);
     callback save-current();
@@ -784,6 +812,10 @@ export component ColorSwatchBar inherits VerticalLayout {
             background: hex-color.c;
             border-width: root.current-hex == hex-color.label ? 2px : 1px;
             border-color: root.current-hex == hex-color.label ? Style.p.accent : Style.p.strong;
+            accessible-role: button;
+            accessible-label: hex-color.label;
+            accessible-enabled: !root.disabled;
+            accessible-action-default => { if !root.disabled { root.picked(hex-color.label); } }
             TouchArea {
                 enabled: !root.disabled;
                 mouse-cursor: pointer;
@@ -797,6 +829,10 @@ export component ColorSwatchBar inherits VerticalLayout {
             background: add-area.has-hover ? Style.p.card : Style.p.solid;
             border-width: 1px;
             border-color: add-area.has-hover ? Style.p.accent : Style.p.strong;
+            accessible-role: button;
+            accessible-label: root.save-label != "" ? root.save-label : "+";
+            accessible-enabled: !root.disabled;
+            accessible-action-default => { if !root.disabled { root.save-current(); } }
             Text {
                 text: "+";
                 font-size: 16px;
@@ -822,6 +858,10 @@ export component ColorSwatchBar inherits VerticalLayout {
             background: sw.c;
             border-width: root.current-hex == sw.hex ? 2px : 1px;
             border-color: root.current-hex == sw.hex ? Style.p.accent : Style.p.strong;
+            accessible-role: button;
+            accessible-label: sw.hex;
+            accessible-enabled: !root.disabled;
+            accessible-action-default => { if !root.disabled { root.picked(sw.hex); } }
             TouchArea {
                 enabled: !root.disabled;
                 mouse-cursor: pointer;
@@ -836,6 +876,10 @@ export component ColorSwatchBar inherits VerticalLayout {
                 background: Style.p.solid;
                 border-width: 1px;
                 border-color: Style.p.strong;
+                accessible-role: button;
+                accessible-label: "× " + sw.hex;
+                accessible-enabled: !root.disabled;
+                accessible-action-default => { if !root.disabled { root.remove-custom(sw.hex); } }
                 Text {
                     text: "×";
                     font-size: 9px;

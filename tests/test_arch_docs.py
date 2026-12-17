@@ -747,7 +747,7 @@ BLOCKED
                 self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
 
             # 11. Real Git fixture: HEAD ancestor passes, nonexistent commit fails
-            clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            clean_git_env = check_arch_docs._clean_git_env()
             subprocess.run(["git", "init", "-q"], cwd=tmp_root, env=clean_git_env, check=True)
             subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_root, env=clean_git_env, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_root, env=clean_git_env, check=True)
@@ -808,7 +808,7 @@ BLOCKED
         )
 
     def _init_git_fixture(self, root: Path, files: dict[str, bytes]) -> None:
-        clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        clean_git_env = check_arch_docs._clean_git_env()
         subprocess.run(["git", "init", "-q", str(root)], env=clean_git_env, check=True)
         for rel, content in files.items():
             dst = root / rel
@@ -7567,7 +7567,7 @@ UNBLOCKED only here
             k: v for k, v in os.environ.items()
             if k not in ("UCC_MIN_TRUST_FLOOR_EPOCH", "UCC_TRUST_FLOOR_FILE")
         }
-        with mock.patch.dict(os.environ, clean_env, clear=True):
+        with self._cached_live_leak_guard(), mock.patch.dict(os.environ, clean_env, clear=True):
             # 1. check_repo_consistency in rc-gate with require_external_trust_floor=True and no floor MUST fail
             errs_req = check_arch_docs.check_repo_consistency(
                 REPO_ROOT, mode="rc-gate", require_external_trust_floor=True
@@ -8129,7 +8129,7 @@ UNBLOCKED only here
             (root / "src.txt").write_text("hello ucc 1.2.0\n", encoding="utf-8")
             (root / "evidence").mkdir()
             shutil.copy2(REPO_ROOT / "evidence" / "trust_anchors.json", root / "evidence" / "trust_anchors.json")
-            clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            clean_git_env = check_arch_docs._clean_git_env()
             subprocess.run(["git", "init", "-q"], cwd=root, env=clean_git_env, check=True)
             subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, env=clean_git_env, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=root, env=clean_git_env, check=True)

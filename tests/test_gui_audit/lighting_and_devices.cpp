@@ -3,7 +3,7 @@
 #include "PowerDevicesTab.hpp"
 
 void GuiAudit::standaloneTrayShowsModesAndHonorsCommandFailures() {
-    control("TestVisualFixture");QTemporaryDir root;ucc::SessionPaths paths{root.path()+"/sys",root.path()+"/pci",root.path()+"/proc",root.path()+"/nvidia"};ucc::DesktopTray tray(client.get(),paths);
+    control("TestVisualFixture");QTemporaryDir root;QVERIFY(root.isValid());ucc::SessionPaths paths{root.path()+"/sys",root.path()+"/pci",root.path()+"/proc",root.path()+"/nvidia"};ucc::DesktopTray tray(client.get(),paths);
     QAction *automatic=nullptr,*battery=nullptr;
     for(auto *action:tray.menu()->findChildren<QAction*>()) {if(action->data()==QString("auto")) automatic=action;if(action->data()==QString("bat")) battery=action;}
     QVERIFY(automatic);QVERIFY(battery);QTRY_VERIFY(automatic->isChecked());
@@ -193,10 +193,13 @@ void GuiAudit::sparseKeyboardZonesKeepSavedPhysicalIndices() {
     const auto buttons=keyboard.findChildren<QPushButton *>();
     int count=0;for(auto *button:buttons) count+=button->property("ledId").isValid();
     QCOMPARE(count,4);
+    bool found56=false;
     for(auto *button:buttons) if(button->property("ledId").toInt()==56) {
+      found56=true;
       QCOMPARE(button->property("zoneId").toInt(),2);
       QCOMPARE(button->text(),QString("Enter"));
     }
+    QVERIFY(found56);
   }
 void GuiAudit::deviceMatrixKeepsThreeIndependentModes() {
     control("TestVisualFixture");ucc::MainWindow window;window.resize(1280,900);window.show();

@@ -65,6 +65,9 @@ impl Vm {
         if self.draft.revision != revision {
             crate::changes::reconcile(self);
         }
+        if self.draft.dirty.is_empty() {
+            self.changes_open = false;
+        }
         call
     }
 
@@ -230,7 +233,7 @@ impl Vm {
                 let ids: Vec<usize> = array(self.get("GetCpuTopologyJSON"))
                     .iter()
                     .filter(|c| match group {
-                        0 => matches!(c["type"].as_str(), Some("P" | "E")),
+                        0 => true,
                         1 => c["type"].as_str() == Some("P"),
                         2 => c["type"].as_str() == Some("E"),
                         _ => false,
@@ -275,7 +278,12 @@ impl Vm {
                 self.pref.home_order = crate::settings::default_home_order();
             }
             "home-boost" => {
+                if self.pending {
+                    self.message = Some(Busy);
+                    return Some(());
+                }
                 if self.fan_boost {
+                    self.fan_boost_pending = Some(true);
                     self.fan_boost = false;
                     *call = Some(Call::Read("RevertFanProfiles"));
                 } else {
@@ -303,6 +311,7 @@ impl Vm {
                         "tablePump": f.table_pump,
                     })
                     .to_string();
+                    self.fan_boost_pending = Some(false);
                     self.fan_boost = true;
                     *call = Some(Call::Text("ApplyFanProfiles", "fanProfilesJson", json));
                 }
@@ -321,9 +330,19 @@ impl Vm {
                 .and_then(|v| v["brightness"].as_u64())
                 .unwrap_or(0)
                     > 0;
-                let target_level: u8 = if currently_on { 0 } else { 150 };
+                let caps = self.get("GetKeyboardBacklightCapabilitiesJSON");
+                let cap = |key: &str| caps[key].as_u64().map(|n| n.min(255) as u8).unwrap_or(255);
+                let max_b = cap("maxBrightness").max(1);
+                let target_level: u8 = if currently_on {
+                    0
+                } else {
+                    150u8.min(max_b).max(1)
+                };
+                let red = 102u8.min(cap("maxRed"));
+                let green = 238u8.min(cap("maxGreen"));
+                let blue = 209u8.min(cap("maxBlue"));
                 let states: Vec<_> = (0..zones)
-                    .map(|_| ucc_core::KeyboardBacklightState::new(target_level, 102, 238, 209))
+                    .map(|_| ucc_core::KeyboardBacklightState::new(target_level, red, green, blue))
                     .collect();
                 *call = Some(Call::Text(
                     "SetKeyboardBacklightStatesJSON",
@@ -333,17 +352,7 @@ impl Vm {
             }
             "display-slider" => {
                 let val = num()?.min(100) as i32;
-                let mut p: ucc_core::UccProfile =
-                    serde_json::from_value(self.get("GetActiveProfileJSON").clone()).ok()?;
-                p.display.use_brightness = true;
-                p.display.brightness = val;
-                let payload = serde_json::to_string(&p).ok()?;
-                ucc_dbus::validate_profile_json(&payload).ok()?;
-                *call = Some(Call::Profile {
-                    method: "SaveCustomProfile",
-                    json: payload,
-                    keys: None,
-                });
+                *call = Some(Call::Int("SetDisplayBrightness", "brightness", val));
             }
             "record" => self.recorder = !self.recorder,
             "default-key" => {
@@ -396,7 +405,12 @@ impl Vm {
                     }
                     self.draft.mark(1)
                 }
-                self.draft.load_profile(p);
+                self.draft.load_profile_with(
+                    p,
+                    self.data
+                        .get("GetCustomKeyboardProfilesJSON")
+                        .unwrap_or(&Value::Null),
+                );
             }
             "new-profile-toggle" => {
                 self.new_profile_open = !self.new_profile_open;
@@ -440,6 +454,10 @@ impl Vm {
                     .insert("new-profile-name".into(), format!("{base_name} +"));
             }
             "create-profile" => {
+                if self.pending {
+                    self.message = Some(Busy);
+                    return Some(());
+                }
                 if self.draft.dirty.contains(&1) {
                     self.message = Some(Protect);
                     return None;
@@ -469,7 +487,6 @@ impl Vm {
                 ucc_dbus::validate_profile_json(&s).ok()?;
                 self.new_profile_open = false;
                 self.draft.fields.remove("new-profile-name");
-                self.draft.load_profile(p);
                 *call = Some(Call::Profile {
                     method: "SaveCustomProfile",
                     json: s,
@@ -492,10 +509,13 @@ impl Vm {
             }
             "toggle-profile-kb" => {
                 if self.draft.value("keys").is_empty() {
-                    let cap = keyboard::max_brightness(self);
+                    let cap = self.get("GetKeyboardBacklightCapabilitiesJSON")["maxBrightness"]
+                        .as_i64()
+                        .unwrap_or(255)
+                        .clamp(1, 255) as i32;
                     self.draft
                         .fields
-                        .insert("keys".into(), ((cap * 50) / 100).to_string());
+                        .insert("keys".into(), ((cap * 50 + 50) / 100).max(1).to_string());
                 } else {
                     self.draft.fields.insert("keys".into(), String::new());
                 }
@@ -542,8 +562,8 @@ impl Vm {
             }
             "toggle-pl" => {
                 let hw = self.hw_power_limits();
-                let p = self.draft.profile.as_ref()?;
-                if p.odm_power_limits.is_empty() {
+                self.draft.profile.as_ref()?;
+                if self.draft.value("pl0").is_empty() {
                     let v0 = 45u32.min(hw[0]);
                     let v1 = 75u32.max(v0).min(hw[1]);
                     let v2 = 115u32.max(v1).min(hw[2]);
@@ -680,8 +700,11 @@ impl Vm {
                     p.name.push_str(" +");
                 }
                 let mut keys = None;
-                if let Some(level) = profile_brightness(&p).filter(|level| {
-                    self.draft.profile.as_ref().and_then(profile_brightness) != Some(*level)
+                if let Some(level) = self.draft.value("keys").parse::<u8>().ok().filter(|level| {
+                    self.draft
+                        .initial_keys_brightness
+                        .or_else(|| self.draft.profile.as_ref().and_then(profile_brightness))
+                        != Some(*level)
                 }) {
                     let data = keyboard::preset(self, &p, level)?;
                     p.keyboard.keyboard_profile_data = data.clone();
@@ -716,19 +739,21 @@ impl Vm {
             }
             "core" => self.select_cores(arg)?,
             "choose-fan" => {
-                let fans: Vec<_> = self
+                let entries: Vec<Value> = self
                     .fan_catalog()
-                    .filter_map(|f| f["name"].as_str().map(String::from))
+                    .filter(|f| f["name"].as_str().is_some())
+                    .cloned()
                     .collect();
-                if fans.is_empty() {
+                if entries.is_empty() {
                     return None;
                 }
-                let p = self.draft.profile.as_mut()?;
-                let i = fans
+                let cur = self.draft.profile.as_ref()?.fan.fan_profile.clone();
+                let i = entries
                     .iter()
-                    .position(|s| *s == p.fan.fan_profile)
-                    .map_or(0, |i| (i + 1) % fans.len());
-                p.fan.fan_profile = fans[i].clone();
+                    .position(|f| self.fan_same(f, &cur))
+                    .map_or(0, |i| (i + 1) % entries.len());
+                let next = entries[i]["name"].as_str()?.to_string();
+                self.draft.profile.as_mut()?.fan.fan_profile = next;
                 self.draft.mark(1);
             }
             "state" => {
@@ -761,29 +786,36 @@ impl Vm {
                     self.message = Some(Protect);
                     return None;
                 }
-                let names: Vec<String> = self
+                let entries: Vec<(&serde_json::Value, String)> = self
                     .fan_catalog()
                     .filter_map(|f| {
-                        f["id"]
+                        let key = f["id"]
                             .as_str()
-                            .or_else(|| f["name"].as_str())
-                            .map(String::from)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| f["name"].as_str().filter(|s| !s.is_empty()))?;
+                        Some((f, key.to_string()))
                     })
                     .collect();
-                if names.is_empty() {
+                if entries.is_empty() {
                     return None;
                 }
                 let cur = self
                     .draft
                     .fans
                     .as_ref()
-                    .map(|f| f.name.as_str())
+                    .map(|f| {
+                        if !f.id.is_empty() && f.id != "draft" {
+                            f.id.as_str()
+                        } else {
+                            f.name.as_str()
+                        }
+                    })
                     .unwrap_or_default();
-                let i = names
+                let i = entries
                     .iter()
-                    .position(|n| n == cur)
-                    .map_or(0, |i| (i + 1) % names.len());
-                *call = Some(Call::Fan(names[i].clone()));
+                    .position(|(entry, key)| key == cur || self.fan_same(entry, cur))
+                    .map_or(0, |i| (i + 1) % entries.len());
+                *call = Some(Call::Fan(entries[i].1.clone()));
             }
             "channel" => {
                 self.channel = num()?.min(2);
@@ -894,6 +926,14 @@ impl Vm {
             }
             "set-fan-base" => self.new_fan_base = arg.to_string(),
             "create-fan" => {
+                if self.pending {
+                    self.message = Some(Busy);
+                    return Some(());
+                }
+                if self.draft.dirty.contains(&2) {
+                    self.message = Some(Protect);
+                    return None;
+                }
                 let name = self.draft.value("fan-name").trim().to_string();
                 if name.is_empty() {
                     return None;
@@ -1280,11 +1320,11 @@ impl Vm {
             "keys-clear" => self.draft.zones.clear(),
             "keys-all" => self.draft.zones = (0..keyboard::count(self)).collect(),
             "swatch" => {
-                keyboard::parse_rgb(arg)?;
+                let [r, g, b] = keyboard::clamp_rgb(self, keyboard::parse_rgb(arg)?);
                 let suffix = keyboard::suffix(self);
                 self.draft
                     .fields
-                    .insert(format!("rgb{suffix}"), arg.to_ascii_uppercase());
+                    .insert(format!("rgb{suffix}"), format!("#{r:02X}{g:02X}{b:02X}"));
                 self.draft.mark(4);
             }
             "rgb-slider" => {
@@ -1299,10 +1339,10 @@ impl Vm {
                     "b" => rgb[2] = val,
                     _ => return None,
                 }
-                self.draft.fields.insert(
-                    format!("rgb{suffix}"),
-                    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
-                );
+                let [r, g, b] = keyboard::clamp_rgb(self, rgb);
+                self.draft
+                    .fields
+                    .insert(format!("rgb{suffix}"), format!("#{r:02X}{g:02X}{b:02X}"));
                 self.draft.mark(4);
             }
             "brightness-slider" => {
@@ -1322,7 +1362,7 @@ impl Vm {
                     keyboard::parse_rgb(&keyboard::current(self).0).unwrap_or([102, 238, 209]);
                 let (_, _, cur_v) = crate::color_wheel::rgb_to_hsv(cur[0], cur[1], cur[2]);
                 let v = if cur_v < 0.15 { 1.0 } else { cur_v };
-                let [r, g, b] = crate::color_wheel::pick_at(nx, ny, v)?;
+                let [r, g, b] = keyboard::clamp_rgb(self, crate::color_wheel::pick_at(nx, ny, v)?);
                 self.picker_hue = crate::color_wheel::rgb_to_hsv(r, g, b).0;
                 let suffix = keyboard::suffix(self);
                 self.draft
@@ -1333,7 +1373,16 @@ impl Vm {
             "sv-pick" => {
                 let (xs, ys) = idx()?;
                 let (nx, ny) = (xs.parse::<f32>().ok()?, ys.parse::<f32>().ok()?);
-                let [r, g, b] = crate::color_wheel::pick_sv(nx, ny, self.picker_hue)?;
+                if let Some([cr, cg, cb]) = keyboard::parse_rgb(&keyboard::current(self).0) {
+                    let (h, s, val) = crate::color_wheel::rgb_to_hsv(cr, cg, cb);
+                    if s > 0.01 && val > 0.01 {
+                        self.picker_hue = h;
+                    }
+                }
+                let [r, g, b] = keyboard::clamp_rgb(
+                    self,
+                    crate::color_wheel::pick_sv(nx, ny, self.picker_hue)?,
+                );
                 let suffix = keyboard::suffix(self);
                 self.draft
                     .fields
@@ -1347,7 +1396,8 @@ impl Vm {
                 let (_, s, v) = crate::color_wheel::rgb_to_hsv(cur[0], cur[1], cur[2]);
                 let sat = if s < 0.02 { 1.0 } else { s };
                 let val = if v < 0.02 { 1.0 } else { v };
-                let (hue, [r, g, b]) = crate::color_wheel::pick_hue(nx, sat, val)?;
+                let (hue, raw_rgb) = crate::color_wheel::pick_hue(nx, sat, val)?;
+                let [r, g, b] = keyboard::clamp_rgb(self, raw_rgb);
                 self.picker_hue = hue;
                 let suffix = keyboard::suffix(self);
                 self.draft

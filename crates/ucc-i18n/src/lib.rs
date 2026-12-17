@@ -5,6 +5,7 @@
 use icu_locale_core::locale;
 use icu_plurals::PluralRules;
 pub use icu_plurals::{PluralCategory, PluralOperands};
+use std::cell::OnceCell;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
@@ -15,7 +16,7 @@ pub enum Language {
 
 impl Language {
     pub fn from_tag(tag: &str) -> Self {
-        match tag.split(['-', '_', '.']).next() {
+        match tag.trim().split(['-', '_', '.', '@']).next() {
             Some(s) if s.eq_ignore_ascii_case("ru") => Self::Ru,
             _ => Self::En,
         }
@@ -23,13 +24,20 @@ impl Language {
 
     /// ICU4X uses compiled CLDR data. Decimal strings retain visible zeros.
     pub fn cardinal(self, count: impl Into<PluralOperands>) -> PluralCategory {
-        let locale = match self {
-            Self::Ru => locale!("ru"),
-            Self::En => locale!("en"),
+        thread_local! {
+            static EN: OnceCell<Option<PluralRules>> = const { OnceCell::new() };
+            static RU: OnceCell<Option<PluralRules>> = const { OnceCell::new() };
+        }
+        let (cell, locale) = match self {
+            Self::Ru => (&RU, locale!("ru")),
+            Self::En => (&EN, locale!("en")),
         };
-        PluralRules::try_new_cardinal(locale.into())
-            .map(|r| r.category_for(count))
-            .unwrap_or(PluralCategory::Other)
+        cell.with(|c| {
+            c.get_or_init(|| PluralRules::try_new_cardinal(locale.into()).ok())
+                .as_ref()
+                .map(|r| r.category_for(count))
+                .unwrap_or(PluralCategory::Other)
+        })
     }
 }
 
@@ -62,7 +70,7 @@ catalog! {
     SearchHint: "Setting, page or profile", "Настройка, раздел или профиль";
     Shortcut: "Search shortcut", "Сочетание для поиска";
     Press: "Press a shortcut", "Нажмите сочетание";
-    ResetShortcut: "Reset to Ctrl+Space", "Сбросить на Ctrl+Space";
+    ResetShortcut: "Reset to Ctrl+K", "Сбросить на Ctrl+K";
     Lang: "Interface language", "Язык интерфейса";
     FindLang: "Find a language", "Найти язык";
     LangNotFound: "No matching languages", "Язык не найден";
@@ -75,7 +83,7 @@ catalog! {
     RefreshRate: "Refresh", "Обновление";
     Pause: "Pause", "Пауза";
     Resume: "Resume", "Продолжить";
-    LiveState: "● Live", "● Live";
+    LiveState: "● Live", "● В эфире";
     PausedState: "Paused", "Пауза";
     Fast: "250 ms when focused", "250 мс в фокусе";
     History: "History", "История";
@@ -384,12 +392,38 @@ catalog! {
     UccControl: "Managed by UCC", "Управление UCC";
     NoWarranty: "This program comes with ABSOLUTELY NO WARRANTY under GNU GPL v3+.", "Программа поставляется без каких-либо гарантий (GNU GPL v3+).";
     AuthorTitle: "Author & Maintainer", "Автор и разработчик";
-    AuthorDesc: "Full Rust rewrite, uwcc-rs kernel driver, power & device policies, calibrated per-key RGB, lightbar integration, and 1.3 β Slint UI.", "Полная переработка на Rust, драйвер ядра uwcc-rs, политики питания и устройств, калиброванный per-key RGB, световая панель и Slint UI 1.3 β.";
+    AuthorDesc: "Full Rust rewrite, uwcc-rs kernel driver, power & device policies, calibrated per-key RGB, lightbar integration, and Slint UI.", "Полная переработка на Rust, драйвер ядра uwcc-rs, политики питания и устройств, калиброванный per-key RGB, световая панель и интерфейс на Slint.";
     ThanksTitle: "Open-source Acknowledgements & Upstream Foundations", "Благодарности и исходные open-source проекты";
     ThanksNote: "Independent upstream projects referenced or derived from under their respective open-source licenses (not affiliated with or maintaining this fork):", "Независимые проекты, чьи идеи и исходный код использовались как отправная точка по их лицензиям (не являются участниками или мейнтейнерами данного форка):";
     ThanksNoteMaster: "Upstream UCC-Revorked fork and Mechrevo hardware research", "Исходный форк UCC-Revorked и исследование оборудования Mechrevo";
     ThanksNanomatters: "Original Uniwill Control Center project", "Первоначальный проект Uniwill Control Center";
     ThanksTuxedo: "Reference IO interface and driver UAPI (GPL)", "Референсный IO-интерфейс и драйвер UAPI (GPL)";
+    PowerWatts: "Power · W", "Мощность · W";
+    ClockMhz: "Clock · MHz", "Частота · MHz";
+    CpuFanPct: "CPU Fan %", "Вентилятор CPU %";
+    DgpuFanPct: "dGPU Fan %", "Вентилятор dGPU %";
+    BasicMode: "Basic", "Базовый";
+    ProMode: "Pro", "Профи";
+    DisplayMux: "Display MUX", "Мультиплексор дисплея (MUX)";
+    InputExt: "Input / PenSample", "Ввод / PenSample";
+    AutomationExt: "Automation / Dry-Run", "Автоматизация / Dry-Run";
+    WipBadge: "WIP", "В разработке";
+    StopGraceLabel: "SIGTERM → 3 s → SIGKILL", "SIGTERM → 3 с → SIGKILL";
+    BuildWord: "Build", "Сборка";
+    KernelDriverLabel: "Linux Kernel Driver", "Драйвер ядра Linux";
+    LicensesBanner: "UCC Userspace Suite · GNU GPL v3.0 or later  |  uwcc-rs · GNU GPL v2.0 only", "Пользовательский пакет UCC · GNU GPL v3.0+  |  uwcc-rs · GNU GPL v2.0";
+    DriverMissing: "missing", "отсутствует";
+    DocCopyingSummary: "Full GNU General Public License v3 text", "Полный текст GNU General Public License v3";
+    DocUwccSummary: "Kernel driver and UAPI licensing boundary", "Граница лицензий драйвера ядра и UAPI";
+    DocOriginsSummary: "Provenance, source snapshots and attribution", "Происхождение, исходные снимки и атрибуция";
+    DocThirdPartySummary: "Open-source acknowledgements and dependencies", "Благодарности open-source и зависимости";
+    LeaseResTempProfile: "Temporary profile", "Временный профиль";
+    LeaseResTempFanCurves: "Temporary fan curves", "Временные кривые вентиляторов";
+    LeaseResPowerInhibit: "Power inhibit", "Блокировка смены питания";
+    LeasePrioPlugin: "Plugin", "Плагин";
+    LeasePrioUser: "User", "Пользователь";
+    LeaseScopeSession: "Session", "Сессия";
+    LeaseScopeProfile: "Profile / explicit", "Профиль / явно";
 }
 
 #[cfg(test)]

@@ -4215,6 +4215,8 @@ def _list_tracked_files(repo_root: Path) -> list[str]:
         "build/",
         "target/",
         "tools/target/",
+        "crates/ucc-ui/target/",
+        "crates/ucc-i18n/target/",
         "dist/",
         "vendor/",
         "ci-interop/",

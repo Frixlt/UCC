@@ -1,3 +1,4 @@
+// Modified by Uniwill Control Center (see third_party/softbuffer/UCC.md per Apache-2.0 §4(b)).
 //! Implementation of software buffering for web targets.
 
 #![allow(clippy::uninlined_format_args)]
@@ -124,9 +125,23 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> WebImpl<D, W> {
     }
 
     fn present_with_damage(&mut self, damage: &[Rect]) -> Result<(), SoftBufferError> {
-        let (buffer_width, _buffer_height) = self
+        let (buffer_width, buffer_height) = self
             .size
             .expect("Must set size of surface before calling `present_with_damage()`");
+
+        for rect in damage {
+            let right_ok = rect
+                .x
+                .checked_add(rect.width.get())
+                .is_some_and(|r| r <= buffer_width.get());
+            let bottom_ok = rect
+                .y
+                .checked_add(rect.height.get())
+                .is_some_and(|b| b <= buffer_height.get());
+            if !right_ok || !bottom_ok {
+                return Err(SoftBufferError::DamageOutOfRange { rect: *rect });
+            }
+        }
 
         let union_damage = if let Some(rect) = util::union_damage(damage) {
             rect

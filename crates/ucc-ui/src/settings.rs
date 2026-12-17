@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use ucc_i18n::Message;
 use ucc_i18n::Message::*;
 
@@ -179,8 +184,27 @@ impl Preferences {
 
     pub fn load() -> Self {
         let mut v = Self::file()
-            .and_then(|p| fs::read(p).ok())
-            .and_then(|s| serde_json::from_slice::<Self>(&s).ok())
+            .and_then(|p| {
+                let meta = fs::symlink_metadata(&p).ok()?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return None;
+                }
+                let file = fs::OpenOptions::new().read(true).open(&p).ok()?;
+                let fd_meta = file.metadata().ok()?;
+                if !fd_meta.file_type().is_file() {
+                    return None;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if (meta.dev(), meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+                        return None;
+                    }
+                }
+                let mut buf = Vec::new();
+                file.take(64 * 1024).read_to_end(&mut buf).ok()?;
+                serde_json::from_slice::<Self>(&buf).ok()
+            })
             .unwrap_or_default();
         v.theme = v.theme.clamp(0, 3);
         v.renderer_mode = v.renderer_mode.clamp(0, 2);
@@ -196,16 +220,29 @@ impl Preferences {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         if let Some(p) = Self::file() {
             if let Some(dir) = p.parent() {
                 fs::create_dir_all(dir)?
             }
-            let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
-            use std::io::Write;
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = p.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+            let bytes = serde_json::to_vec_pretty(self)?;
             let mut file = fs::File::create_new(&tmp)?;
-            file.write_all(&serde_json::to_vec_pretty(self)?)?;
+            let write_res = (|| -> std::io::Result<()> {
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                Ok(())
+            })();
             drop(file);
-            fs::rename(tmp, p)?;
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            if let Err(err) = fs::rename(&tmp, &p) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -233,7 +270,8 @@ impl Preferences {
                     self.theme = ["dark", "light", "hcdark", "hclight"]
                         .iter()
                         .position(|v| *v == value)
-                        .unwrap_or_default() as i32
+                        .unwrap_or_default() as i32;
+                    self.theme_auto = false;
                 }
                 ("animations" | "animationsenabled", "true" | "false") => {
                     self.motion = if value == "false" { 0 } else { 2 }

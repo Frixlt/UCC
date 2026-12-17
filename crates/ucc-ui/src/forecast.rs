@@ -33,7 +33,7 @@ pub fn target(
     } else {
         level.max(f32::from(hw_fan_floor(
             temp.floor() as i32,
-            u8::from(level > 0.),
+            if level > 0. { min_speed } else { 0 },
             false,
             min_speed,
             off_available,
