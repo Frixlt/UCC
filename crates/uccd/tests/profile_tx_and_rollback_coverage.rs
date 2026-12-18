@@ -111,6 +111,7 @@ struct HookPlatform {
     odm_readback_override: Mutex<Option<i32>>,
     fail_set_perf_profile: AtomicBool,
     fail_set_tdp_channel: Mutex<Option<usize>>,
+    fail_set_tdp_unsupported: AtomicBool,
     tdp_readback_override: Mutex<HashMap<usize, i32>>,
     fail_set_tcc_offset: AtomicBool,
     fail_set_webcam: AtomicBool,
@@ -142,6 +143,7 @@ impl HookPlatform {
             odm_readback_override: Mutex::new(None),
             fail_set_perf_profile: AtomicBool::new(false),
             fail_set_tdp_channel: Mutex::new(None),
+            fail_set_tdp_unsupported: AtomicBool::new(false),
             tdp_readback_override: Mutex::new(HashMap::new()),
             fail_set_tcc_offset: AtomicBool::new(false),
             fail_set_webcam: AtomicBool::new(false),
@@ -169,6 +171,7 @@ impl HookPlatform {
         *self.odm_readback_override.lock().unwrap() = None;
         self.fail_set_perf_profile.store(false, Ordering::SeqCst);
         *self.fail_set_tdp_channel.lock().unwrap() = None;
+        self.fail_set_tdp_unsupported.store(false, Ordering::SeqCst);
         self.tdp_readback_override.lock().unwrap().clear();
         self.fail_set_tcc_offset.store(false, Ordering::SeqCst);
         self.fail_set_webcam.store(false, Ordering::SeqCst);
@@ -255,6 +258,11 @@ impl PlatformBackend for HookPlatform {
         let hook = self.on_set_tdp.lock().unwrap().take();
         if let Some(mut f) = hook {
             f(index, watts);
+        }
+        if self.fail_set_tdp_unsupported.load(Ordering::SeqCst) {
+            return Err(PlatformError::Unsupported(
+                "Loaded uwcc_rs kernel module uses legacy dead-man UAPI; upgrade/reload uwcc-rs DKMS for C03 token support (fail-closed)",
+            ));
         }
         {
             let mut slot = self.fail_set_tdp_channel.lock().unwrap();
@@ -2758,4 +2766,47 @@ fn ucc_05_and_ucc_23_journal_commit_waits_for_fan_device_and_blocks_confirmed_on
         );
         assert_eq!(rig.platform.read_tdp(0).ok(), Some(50));
     }
+}
+
+#[test]
+fn unsupported_tdp_write_does_not_attempt_zero_watt_rollback_or_latch_tx_journal() {
+    let rig = build_rig(true);
+    // Simulate firmware unapplied baseline returning 0W while legacy uwcc_rs rejects TDP writes
+    // fail-closed with PlatformError::Unsupported before issuing any hardware mutation.
+    rig.platform
+        .tdp_readback_override
+        .lock()
+        .unwrap()
+        .insert(0, 0);
+    rig.platform
+        .fail_set_tdp_unsupported
+        .store(true, Ordering::SeqCst);
+
+    let mut prof = default_office_profile();
+    prof.id = "legacy-uwcc-tdp".into();
+    prof.name = "Legacy UWCC TDP".into();
+    prof.odm_profile_name = None;
+    prof.odm_power_limits = vec![45];
+    assert!(rig
+        .backend
+        .save_custom_profile(&serde_json::to_string(&prof).unwrap()));
+
+    // Apply fails because set_tdp(0, 45) returns Unsupported, but since no hardware channel was
+    // written, rollback MUST NOT try to write 0W and MUST NOT leave unresolved TxJournal entries.
+    assert!(!rig.backend.set_active_profile(&prof.id));
+
+    let replay = rig
+        .backend
+        .tx_journal()
+        .replay_and_recover()
+        .expect("replay tx journal after Unsupported set_tdp");
+    assert!(
+        replay.unresolved_tx_ids.is_empty(),
+        "Unsupported set_tdp must not leave unresolved TxJournal entries: {:?}",
+        replay.unresolved_tx_ids
+    );
+    assert!(
+        !rig.backend.facade().is_profile_journal_blocked(),
+        "Unsupported set_tdp must not latch profile journal into fail-closed"
+    );
 }

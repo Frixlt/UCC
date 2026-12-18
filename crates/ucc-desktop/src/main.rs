@@ -157,6 +157,51 @@ enum SnapshotError {
     Unauthorized,
 }
 
+const TRAY_UPDATE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayUpdateOutcome {
+    Updated,
+    Closed,
+    TimedOut,
+    Shutdown,
+}
+
+async fn run_tray_update_future_bounded<F>(
+    shutdown_rx: &watch::Receiver<bool>,
+    timeout: Duration,
+    fut: F,
+) -> TrayUpdateOutcome
+where
+    F: Future<Output = Option<()>>,
+{
+    if *shutdown_rx.borrow() {
+        return TrayUpdateOutcome::Shutdown;
+    }
+    let mut stop_rx = shutdown_rx.clone();
+    tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|&stop| stop) => TrayUpdateOutcome::Shutdown,
+        res = tokio::time::timeout(timeout, fut) => match res {
+            Ok(Some(())) => TrayUpdateOutcome::Updated,
+            Ok(None) => TrayUpdateOutcome::Closed,
+            Err(_) => TrayUpdateOutcome::TimedOut,
+        }
+    }
+}
+
+async fn update_tray_bounded<T, F>(
+    handle: &ksni::Handle<T>,
+    shutdown_rx: &watch::Receiver<bool>,
+    f: F,
+) -> TrayUpdateOutcome
+where
+    T: ksni::Tray,
+    F: FnOnce(&mut T) + Send + 'static,
+{
+    run_tray_update_future_bounded(shutdown_rx, TRAY_UPDATE_TIMEOUT, handle.update(f)).await
+}
+
 async fn run_rpc_raw_with_timeout_or_shutdown<F, T>(
     shutdown_rx: &watch::Receiver<bool>,
     timeout: Duration,
@@ -1709,16 +1754,23 @@ async fn main() {
         connected && profile_stream.is_some() && wc_stream.is_some() && owner_stream.is_some();
     let mut refresh = make_refresh_interval(slow_refresh);
     let mut fan_auto = state.fan_auto.unwrap_or(true);
-    if connected
-        && !fan_auto
-        && handle
-            .update(|tray| {
-                tray.set_fan_auto(false);
-            })
-            .await
-            .is_none()
-    {
-        warn!("Tray handle closed while applying initial live fan_auto state");
+    if connected && !fan_auto {
+        match update_tray_bounded(&handle, &shutdown_rx, |tray| {
+            tray.set_fan_auto(false);
+        })
+        .await
+        {
+            TrayUpdateOutcome::Updated => {}
+            TrayUpdateOutcome::Closed => {
+                warn!("Tray handle closed while applying initial live fan_auto state");
+            }
+            TrayUpdateOutcome::TimedOut => {
+                warn!("Timed out applying initial live fan_auto state to tray");
+            }
+            TrayUpdateOutcome::Shutdown => {
+                // Main loop checks *shutdown_rx.borrow() immediately on entry.
+            }
+        }
     }
     let mut write_tasks = WriteTaskTracker::new();
     let mut open_gui_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -1728,15 +1780,22 @@ async fn main() {
             if connected {
                 connected = false;
                 fan_auto = true;
-                if handle
-                    .update(|tray| {
-                        tray.set_daemon_connected(false);
-                        tray.set_fan_auto(true);
-                    })
-                    .await
-                    .is_none()
+                match update_tray_bounded(&handle, &shutdown_rx, |tray| {
+                    tray.set_daemon_connected(false);
+                    tray.set_fan_auto(true);
+                })
+                .await
                 {
-                    warn!("Tray handle closed while marking uccd service absent");
+                    TrayUpdateOutcome::Updated => {}
+                    TrayUpdateOutcome::Closed => {
+                        warn!("Tray handle closed while marking uccd service absent");
+                    }
+                    TrayUpdateOutcome::TimedOut => {
+                        warn!("Timed out marking uccd service absent in tray");
+                    }
+                    TrayUpdateOutcome::Shutdown => {
+                        break;
+                    }
                 }
                 warn!(
                     "uccd service unavailable ({}); keeping D-Bus watcher active",
@@ -1813,34 +1872,41 @@ async fn main() {
                             let next_wc_supported = next.wc_supported.unwrap_or(false);
                             let next_wc_enabled = next.wc_enabled.unwrap_or(false);
                             let next_wc_connected = next.wc_connected.unwrap_or(false);
-                            if handle
-                                .update(move |tray| {
-                                    if reconnected {
-                                        tray.set_daemon_connected(true);
-                                    }
-                                    if let Some((profile_ids, profiles)) = next_profiles {
-                                        tray.set_profiles_with_ids(
-                                            profile_ids,
-                                            profiles,
-                                            next_active_idx,
-                                            next_active_name,
-                                        );
-                                    } else if active_changed {
-                                        tray.set_active_profile(next_active_idx, next_active_name);
-                                    }
-                                    if reconnected || fan_auto_changed {
-                                        tray.set_fan_auto(next_fan_auto);
-                                    }
-                                    if wc_changed {
-                                        tray.set_water_cooler_supported(next_wc_supported);
-                                        tray.set_water_cooler_enabled(next_wc_enabled);
-                                        tray.set_water_cooler_connected(next_wc_connected);
-                                    }
-                                })
-                                .await
-                                .is_none()
+                            match update_tray_bounded(&handle, &shutdown_rx, move |tray| {
+                                if reconnected {
+                                    tray.set_daemon_connected(true);
+                                }
+                                if let Some((profile_ids, profiles)) = next_profiles {
+                                    tray.set_profiles_with_ids(
+                                        profile_ids,
+                                        profiles,
+                                        next_active_idx,
+                                        next_active_name,
+                                    );
+                                } else if active_changed {
+                                    tray.set_active_profile(next_active_idx, next_active_name);
+                                }
+                                if reconnected || fan_auto_changed {
+                                    tray.set_fan_auto(next_fan_auto);
+                                }
+                                if wc_changed {
+                                    tray.set_water_cooler_supported(next_wc_supported);
+                                    tray.set_water_cooler_enabled(next_wc_enabled);
+                                    tray.set_water_cooler_connected(next_wc_connected);
+                                }
+                            })
+                            .await
                             {
-                                warn!("Tray handle closed during atomic snapshot update");
+                                TrayUpdateOutcome::Updated => {}
+                                TrayUpdateOutcome::Closed => {
+                                    warn!("Tray handle closed during atomic snapshot update");
+                                }
+                                TrayUpdateOutcome::TimedOut => {
+                                    warn!("Timed out during atomic snapshot tray update");
+                                }
+                                TrayUpdateOutcome::Shutdown => {
+                                    break;
+                                }
                             }
                         }
                         state = next;
@@ -1986,18 +2052,29 @@ async fn main() {
                                         state.active_name = resolved_name.clone();
                                         state.active_idx = Some(resolved_idx);
                                         fan_auto = true;
-                                        if handle
-                                            .update(move |tray| {
+                                        match update_tray_bounded(
+                                            &handle,
+                                            &shutdown_rx,
+                                            move |tray| {
                                                 tray.set_active_profile(
                                                     Some(resolved_idx),
                                                     resolved_name,
                                                 );
                                                 tray.set_fan_auto(true);
-                                            })
-                                            .await
-                                            .is_none()
+                                            },
+                                        )
+                                        .await
                                         {
-                                            warn!("Tray handle closed after SelectProfile");
+                                            TrayUpdateOutcome::Updated => {}
+                                            TrayUpdateOutcome::Closed => {
+                                                warn!("Tray handle closed after SelectProfile");
+                                            }
+                                            TrayUpdateOutcome::TimedOut => {
+                                                warn!("Timed out updating tray after SelectProfile");
+                                            }
+                                            TrayUpdateOutcome::Shutdown => {
+                                                break;
+                                            }
                                         }
                                     } else {
                                         warn!(
@@ -2010,16 +2087,25 @@ async fn main() {
                                     warn!("Daemon rejected profile switch to {id}");
                                     let current_idx = state.active_idx;
                                     let current_name = state.active_name.clone();
-                                    if handle
-                                        .update(move |tray| {
-                                            tray.set_active_profile(current_idx, current_name);
-                                        })
-                                        .await
-                                        .is_none()
+                                    match update_tray_bounded(&handle, &shutdown_rx, move |tray| {
+                                        tray.set_active_profile(current_idx, current_name);
+                                    })
+                                    .await
                                     {
-                                        warn!(
-                                            "Tray handle closed while resyncing profile after rejection"
-                                        );
+                                        TrayUpdateOutcome::Updated => {}
+                                        TrayUpdateOutcome::Closed => {
+                                            warn!(
+                                                "Tray handle closed while resyncing profile after rejection"
+                                            );
+                                        }
+                                        TrayUpdateOutcome::TimedOut => {
+                                            warn!(
+                                                "Timed out resyncing tray profile after rejection"
+                                            );
+                                        }
+                                        TrayUpdateOutcome::Shutdown => {
+                                            break;
+                                        }
                                     }
                                 }
                                 Some(Err(err)) => {
@@ -2031,16 +2117,29 @@ async fn main() {
                                     } else {
                                         let current_idx = state.active_idx;
                                         let current_name = state.active_name.clone();
-                                        if handle
-                                            .update(move |tray| {
+                                        match update_tray_bounded(
+                                            &handle,
+                                            &shutdown_rx,
+                                            move |tray| {
                                                 tray.set_active_profile(current_idx, current_name);
-                                            })
-                                            .await
-                                            .is_none()
+                                            },
+                                        )
+                                        .await
                                         {
-                                            warn!(
-                                                "Tray handle closed while resyncing profile after error"
-                                            );
+                                            TrayUpdateOutcome::Updated => {}
+                                            TrayUpdateOutcome::Closed => {
+                                                warn!(
+                                                    "Tray handle closed while resyncing profile after error"
+                                                );
+                                            }
+                                            TrayUpdateOutcome::TimedOut => {
+                                                warn!(
+                                                    "Timed out resyncing tray profile after error"
+                                                );
+                                            }
+                                            TrayUpdateOutcome::Shutdown => {
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -3444,5 +3543,33 @@ mod tests {
             matches!(err, super::SnapshotError::Transient(_)),
             "expected SnapshotError::Transient, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn update_tray_bounded_respects_timeout_and_shutdown() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // 1. Stalled ksni::Handle::update future times out instead of hanging forever.
+        let outcome = super::run_tray_update_future_bounded(
+            &shutdown_rx,
+            Duration::from_millis(25),
+            std::future::pending::<Option<()>>(),
+        )
+        .await;
+        assert_eq!(outcome, super::TrayUpdateOutcome::TimedOut);
+
+        // 2. Shutdown signal cancels a stalled update immediately.
+        let shutdown_rx_clone = shutdown_rx.clone();
+        let waiter = tokio::spawn(async move {
+            super::run_tray_update_future_bounded(
+                &shutdown_rx_clone,
+                Duration::from_secs(60),
+                std::future::pending::<Option<()>>(),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let _ = shutdown_tx.send(true);
+        assert_eq!(waiter.await.unwrap(), super::TrayUpdateOutcome::Shutdown);
     }
 }

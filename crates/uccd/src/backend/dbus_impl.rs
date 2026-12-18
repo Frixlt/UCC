@@ -3664,35 +3664,57 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
         let pct = percent as u8;
-        let (persisted_opt, durability_unknown) = self.update_settings_with_commit_deferred(
-            |s| {
-                if !self.allows_runtime_mutation() || self.cooler_suspending.load(Ordering::SeqCst)
-                {
-                    return None;
-                }
-                s.experimental.lightbar_power_limit_percent = pct;
-                Some(())
-            },
-            || {},
-        );
-        if durability_unknown {
-            self.facade.mark_journal_durability_unknown();
-        }
-        if persisted_opt.is_none() || self.is_tx_journal_blocked() {
-            return false;
-        }
-        let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-        if let Err(err) = lb.set_power_limit_percent(pct) {
-            tracing::warn!(
-                percent = pct,
-                error = %err,
-                "set_lightbar_power_limit_percent: live lightbar re-apply failed"
+        {
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return false;
+            };
+            let (persisted_opt, durability_unknown) = self.update_settings_with_commit_deferred(
+                |s| {
+                    if !self.allows_runtime_mutation()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        return None;
+                    }
+                    s.experimental.lightbar_power_limit_percent = pct;
+                    Some(())
+                },
+                || {},
             );
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
+            }
+            if persisted_opt.is_none() || self.is_tx_journal_blocked() {
+                return false;
+            }
         }
+        let _ = self.run_arbited_write(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return;
+                };
+                if self.is_vendor_unsupported() {
+                    return;
+                }
+                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                if self
+                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .is_err()
+                    || self.is_hid_lighting_poisoned()
+                {
+                    return;
+                }
+                if let Err(err) = lb.set_power_limit_percent(pct) {
+                    tracing::warn!(
+                        percent = pct,
+                        error = %err,
+                        "set_lightbar_power_limit_percent: live lightbar re-apply failed"
+                    );
+                }
+            },
+        );
         true
     }
 

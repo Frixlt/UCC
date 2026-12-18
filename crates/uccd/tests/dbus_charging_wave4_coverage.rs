@@ -1129,17 +1129,25 @@ fn wait_tid_blocked(tid: &std::sync::atomic::AtomicI32) {
     };
     let stat_path = format!("/proc/self/task/{raw_tid}/stat");
     while std::time::Instant::now() < deadline {
-        if let Ok(stat) = std::fs::read_to_string(&stat_path) {
-            if let Some(rparen) = stat.rfind(") ") {
-                if let Some(&state_byte) = stat.as_bytes().get(rparen + 2) {
-                    if state_byte == b'S' || state_byte == b'D' {
-                        return;
+        match std::fs::read_to_string(&stat_path) {
+            Ok(stat) => {
+                if let Some(rparen) = stat.rfind(") ") {
+                    if let Some(&state_byte) = stat.as_bytes().get(rparen + 2) {
+                        if state_byte == b'S' || state_byte == b'D' {
+                            return;
+                        }
                     }
                 }
             }
-        } else {
-            std::thread::sleep(Duration::from_millis(20));
-            return;
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                panic!(
+                    "thread {raw_tid} exited before entering blocked state ({stat_path}: {err})"
+                );
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(20));
+                return;
+            }
         }
         std::thread::sleep(Duration::from_millis(1));
     }

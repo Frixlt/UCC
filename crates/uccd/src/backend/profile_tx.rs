@@ -1480,7 +1480,13 @@ impl LiveUccdBackend {
                 let set_res = self.platform.set_tdp(idx, w);
                 let set_ok = set_res.is_ok();
                 self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
-                undo.tdps_written = idx + 1;
+                if !matches!(
+                    set_res,
+                    Err(ucc_hardware::PlatformError::Unsupported(_)
+                        | ucc_hardware::PlatformError::InvalidArgument(_))
+                ) {
+                    undo.tdps_written = idx + 1;
+                }
                 if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
                     return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
@@ -1693,7 +1699,13 @@ impl LiveUccdBackend {
                     let set_ok = set_res.is_ok();
                     self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
                     own_post_odm_tdp_writes = own_post_odm_tdp_writes.wrapping_add(1);
-                    if !undo.wrote_odm {
+                    if !undo.wrote_odm
+                        && !matches!(
+                            set_res,
+                            Err(ucc_hardware::PlatformError::Unsupported(_)
+                                | ucc_hardware::PlatformError::InvalidArgument(_))
+                        )
+                    {
                         undo.tdps_written = idx + 1;
                     }
                     if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {

@@ -426,6 +426,12 @@ impl LiveUccdBackend {
         if self.nvidia_ctgp_sysfs_path().is_some() {
             return true;
         }
+        if self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
+        {
+            return false;
+        }
         if self.platform.read_ctgp_limits().is_some() {
             return !self.is_ec_poisoned();
         }
@@ -702,6 +708,9 @@ impl LiveUccdBackend {
         }
 
         if allow_ec {
+            if self.is_ec_poisoned() {
+                return NvmlApplyOutcome::Failed;
+            }
             if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
                 if self.is_ec_poisoned() {
                     return NvmlApplyOutcome::Failed;
@@ -949,21 +958,26 @@ impl LiveUccdBackend {
                 .ok()
                 .and_then(|raw| raw.trim().parse::<i32>().ok());
         }
-        if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
-            if !self.is_ec_poisoned()
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.write_aborted_by_shutdown()
-                && min_w <= max_w
-            {
-                if let Ok(cur_w) = self.platform.read_ctgp_watts() {
-                    return Some(
-                        cur_w
-                            .saturating_sub(min_w)
-                            .clamp(0, max_w.saturating_sub(min_w)),
-                    );
+        if !self.is_ec_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.write_aborted_by_shutdown()
+        {
+            if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
+                if !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.write_aborted_by_shutdown()
+                    && min_w <= max_w
+                {
+                    if let Ok(cur_w) = self.platform.read_ctgp_watts() {
+                        return Some(
+                            cur_w
+                                .saturating_sub(min_w)
+                                .clamp(0, max_w.saturating_sub(min_w)),
+                        );
+                    }
                 }
+                return self.lock_mutex(&self.nvml_power_cache).power_offset;
             }
-            return self.lock_mutex(&self.nvml_power_cache).power_offset;
         }
         if !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::Nvml)
             && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)

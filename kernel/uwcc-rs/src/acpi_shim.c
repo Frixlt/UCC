@@ -171,11 +171,13 @@ struct uwcc_deadman_state {
 	bool shutting_down;
 	bool restore_pending;
 	bool restore_only_if_idle;
+	bool legacy_pwm_active;
 	u8 backoff_step;
 };
 
 /* Protected by uwcc_deadman_lock (never held across sleeping calls or uwcc_ec_lock) */
 static struct uwcc_deadman_state uwcc_deadman;
+static u8 uwcc_project_id;
 static void uwcc_deadman_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(uwcc_deadman_work, uwcc_deadman_work_fn);
 
@@ -279,14 +281,18 @@ static bool uwcc_ec_reg_affects_fan_cache(u16 addr)
 }
 
 /*
- * F-14: On 0x0751 only BIT(6) (FAN_MODE_BOOST, mask 0x40) is gated by the
- * dead-man switch; BIT(7,5,4) performance-profile writes stay outside the
- * manual-fan dead-man domain.
+ * F-14 / Zone 3 P0: On 0x1A chassis, 0x0751 BIT(6) (FAN_MODE_BOOST, mask 0x40)
+ * is gated by the dead-man switch while BIT(7,5,4) performance-profile writes
+ * stay outside manual fan control. On non-0x1A legacy Uniwill chassis,
+ * 0x0751 BIT(7) (FAN_MODE_USER_BIT, mask 0x80) enables manual PWM fan control
+ * and must also require an active dead-man lease (mask 0xC0).
  */
 static bool uwcc_ec_write_is_manual_fan(u16 addr, u8 val)
 {
-	if (addr == 0x0751U)
-		return (val & 0x40U) != 0U;
+	if (addr == 0x0751U) {
+		u8 mask = (uwcc_project_id != 0x1AU) ? 0xC0U : 0x40U;
+		return (val & mask) != 0U;
+	}
 	return addr == 0x0787U || addr == 0x07C6U ||
 	       (addr >= 0x0F00U && addr <= 0x0F5FU) ||
 	       addr == 0x1804U || addr == 0x1809U;
@@ -393,6 +399,11 @@ static int uwcc_ec_write_locked(const struct uwcc_ec_write_fence *fence,
 			return ret;
 
 		dispatched_any = true;
+		if (addr == 0x1804U || addr == 0x1809U) {
+			spin_lock(&uwcc_deadman_lock);
+			uwcc_deadman.legacy_pwm_active = true;
+			spin_unlock(&uwcc_deadman_lock);
+		}
 		status = acpi_evaluate_object(uwcc_ecrw_handle, NULL, &params, NULL);
 		if (ACPI_SUCCESS(status)) {
 			if (uwcc_ec_reg_affects_fan_cache(addr))
@@ -627,17 +638,26 @@ int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
 static int uwcc_ec_restore_fan_auto_locked(void)
 {
 	int ret1, ret2;
+	bool clear_legacy_bit7;
+	u8 reg751_mask;
 
 	if (!uwcc_acpi_handle || !uwcc_ecrr_handle || !uwcc_ecrw_handle)
 		return -ENODEV;
 
 	/*
-	 * Clear 0x07C6 BIT(2..0) (mask 0x07) and 0x0751 BIT(6) (FAN_MODE_BOOST,
-	 * mask 0x40) via RMW to hand fan control back to EC firmware automatic
-	 * mode without clobbering non-manual performance-mode bits on 0x0751 (F-14).
+	 * Clear 0x07C6 BIT(2..0) (mask 0x07) and 0x0751 manual/boost bits via RMW.
+	 * On 0x1A with pure RamFan 1.5 (legacy_pwm_active == false), clear only
+	 * BIT(6) (0x40) to preserve performance-mode bits (F-14). On non-0x1A
+	 * legacy chassis or whenever legacy PWM (0x1804/0x1809) was written,
+	 * clear BIT(7) | BIT(6) (0xC0) so fans cannot remain stuck at 0% PWM.
 	 */
+	spin_lock(&uwcc_deadman_lock);
+	clear_legacy_bit7 = (uwcc_project_id != 0x1AU) || uwcc_deadman.legacy_pwm_active;
+	spin_unlock(&uwcc_deadman_lock);
+	reg751_mask = clear_legacy_bit7 ? 0xC0U : 0x40U;
+
 	ret1 = uwcc_ec_rmw_locked(NULL, 0x07C6U, 0x07U, 0x07U, 0x00U);
-	ret2 = uwcc_ec_rmw_locked(NULL, 0x0751U, 0x40U, 0x40U, 0x00U);
+	ret2 = uwcc_ec_rmw_locked(NULL, 0x0751U, reg751_mask, reg751_mask, 0x00U);
 
 	uwcc_invalidate_fan_cache_locked();
 
@@ -647,6 +667,7 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 		spin_lock(&uwcc_deadman_lock);
 		cleared = uwcc_deadman.unknown_outcome_writes;
 		uwcc_deadman.unknown_outcome_writes = 0;
+		uwcc_deadman.legacy_pwm_active = false;
 		spin_unlock(&uwcc_deadman_lock);
 		if (cleared > 0)
 			pr_info_ratelimited("uwcc_rs: retired %llu unknown-outcome EC write(s) after fan auto restore\n",
@@ -2749,8 +2770,10 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 #endif
 	}
 
-	if (uwcc_ec_read_locked(UWCC_EC_REG_PROJECT_ID, &proj) == 0)
+	if (uwcc_ec_read_locked(UWCC_EC_REG_PROJECT_ID, &proj) == 0) {
 		out_caps->project_id = proj;
+		uwcc_project_id = proj;
+	}
 	if (uwcc_ec_read_locked(UWCC_EC_REG_EC_VER_HI, &ver_hi) == 0 &&
 	    uwcc_ec_read_locked(UWCC_EC_REG_EC_VER_LO, &ver_lo) == 0)
 		out_caps->ec_version = ((u32)ver_hi << 8) | (u32)ver_lo;

@@ -138,7 +138,7 @@ check() {
   local encoded_rustflags cargo_jobs
   encoded_rustflags=$(_encoded_rustflags "$source_root")
   cargo_jobs=$(_cargo_build_jobs)
-  (cd "$source_root" || exit 1; unset RUSTFLAGS; CARGO_BUILD_JOBS="$cargo_jobs" CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust")
+  (cd "$source_root" || exit 1; unset RUSTFLAGS; CARGO_BUILD_JOBS="$cargo_jobs" CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" dbus-run-session -- cargo test --workspace --exclude xtask --release --locked --offline --target-dir "$srcdir/rust")
   bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"
 }
 

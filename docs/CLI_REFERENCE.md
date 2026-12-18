@@ -39,6 +39,7 @@ ucc-cli [GLOBAL_FLAGS] <COMMAND> [ARGS...]
 |---|---|
 | `UCCD_DBUS_SERVICE` | Переопределяет D-Bus имя сервиса (по умолчанию `com.uniwill.uccd`; пустые/пробельные значения игнорируются). Если `UCCD_DBUS_SESSION` не задана явно, установка `UCCD_DBUS_SERVICE` по умолчанию переключает подключение на `session` bus. |
 | `UCCD_DBUS_SESSION` | Явный булев переключатель шины: `1`/`true`/`yes`/`on` — `session` bus, `0`/`false`/`no`/`off` — `system` bus (без учёта регистра; пустые или нераспознанные значения игнорируются). Имеет приоритет над автоматическим выбором `session` bus при заданном `UCCD_DBUS_SERVICE`. |
+| `UCCD_PIPE_PATH` | На Windows переопределяет путь Named Pipe для подключения к `uccd` (по умолчанию `\\.\pipe\ucc-rusted`). |
 | `UCC_READ_ONLY_PREVIEW` | При активации (`1`/`true`) блокирует все записывающие подкоманды (включая `cpu governor <NAME>`, `cpu epp <PREFERENCE>`, `cpu frequency <MIN> <MAX>`) до обращения к D-Bus с кодом выхода `1`. |
 
 - **Таймауты и параллелизм D-Bus RPC**:

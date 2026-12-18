@@ -49,12 +49,16 @@ QJsonArray SessionProcessesWidget::selected() const {
 void SessionProcessesWidget::updateActions() {m_selected->setEnabled(!readOnlyPreview && !m_job->isRunning() && !selected().isEmpty());m_all->setEnabled(!readOnlyPreview && !m_job->isRunning() && m_table->rowCount()>0);}
 void SessionProcessesWidget::confirmTermination(const QJsonArray &processes) {
   if(readOnlyPreview || m_job->isRunning() || processes.isEmpty()) return;
-  QMessageBox box(QMessageBox::Warning,"Terminate GPU processes",QString("Terminate %1 selected process(es)?").arg(processes.size()),QMessageBox::Yes|QMessageBox::No,this);
-  QStringList names;for(const auto &value:processes) {const auto p=value.toObject();names<<QString("%1 (PID %2)").arg(p["name"].toString()).arg(p["pid"].toInteger());}
-  box.setTextFormat(Qt::PlainText);
-  box.setInformativeText(names.join("\n")+"\n\nSIGTERM first; SIGKILL after 3 seconds if still running.");box.setDefaultButton(QMessageBox::No);
-  if(box.exec()!=QMessageBox::Yes) return;
-  if(m_job->start(processes)) {m_status->setText("Waiting for selected processes to exit…");m_table->setEnabled(false);updateActions();}
+  auto *box=new QMessageBox(QMessageBox::Warning,QStringLiteral("Terminate GPU processes"),QStringLiteral("Terminate %1 selected process(es)?").arg(processes.size()),QMessageBox::Yes|QMessageBox::No,this);
+  box->setAttribute(Qt::WA_DeleteOnClose);
+  QStringList names;for(const auto &value:processes) {const auto p=value.toObject();names<<QStringLiteral("%1 (PID %2)").arg(p[QStringLiteral("name")].toString()).arg(p[QStringLiteral("pid")].toInteger());}
+  box->setTextFormat(Qt::PlainText);
+  box->setInformativeText(names.join(QStringLiteral("\n"))+QStringLiteral("\n\nSIGTERM first; SIGKILL after 3 seconds if still running."));box->setDefaultButton(QMessageBox::No);
+  connect(box,&QDialog::finished,this,[this,processes](int result){
+    if(result!=QMessageBox::Yes || readOnlyPreview || m_job->isRunning()) return;
+    if(m_job->start(processes)) {m_status->setText(QStringLiteral("Waiting for selected processes to exit…"));m_table->setEnabled(false);updateActions();}
+  });
+  box->open();
 }
 void SessionProcessesWidget::showEvent(QShowEvent *event) {QWidget::showEvent(event);if(m_ownsMonitor) m_monitor->setActive(true);emit activityChanged(true);}
 void SessionProcessesWidget::hideEvent(QHideEvent *event) {QWidget::hideEvent(event);if(m_ownsMonitor) m_monitor->setActive(false);emit activityChanged(false);}

@@ -288,9 +288,15 @@ fn m15_9_linux_eventfd_unblocks_poll_immediately() {
             .expect("create eventfd"),
     );
     let ready = Arc::new(Barrier::new(2));
+    let bg_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
     let efd_bg = Arc::clone(&efd);
     let ready_bg = Arc::clone(&ready);
+    let bg_tid_c = Arc::clone(&bg_tid);
     let handle = thread::spawn(move || {
+        bg_tid_c.store(
+            nix::unistd::gettid().as_raw(),
+            std::sync::atomic::Ordering::Release,
+        );
         let mut pfds = [PollFd::new(efd_bg.as_fd(), PollFlags::POLLIN)];
         ready_bg.wait();
         poll(&mut pfds, PollTimeout::NONE).expect("poll should succeed");
@@ -300,9 +306,35 @@ fn m15_9_linux_eventfd_unblocks_poll_immediately() {
     });
 
     ready.wait();
-    // Give the background thread a brief moment to enter poll(2) before signaling.
-    thread::yield_now();
-    thread::sleep(Duration::from_millis(15));
+    // Wait deterministically for the background thread to sleep inside poll(2) before signaling.
+    let raw_tid = bg_tid.load(std::sync::atomic::Ordering::Acquire);
+    let stat_path = format!("/proc/self/task/{raw_tid}/stat");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut sleeping = false;
+    while Instant::now() < deadline {
+        match std::fs::read_to_string(&stat_path) {
+            Ok(stat) => {
+                if let Some(rparen) = stat.rfind(") ") {
+                    if matches!(stat.as_bytes().get(rparen + 2), Some(b'S' | b'D')) {
+                        sleeping = true;
+                        break;
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                panic!("poll thread {raw_tid} exited before entering poll(2) ({stat_path})");
+            }
+            Err(_) => {
+                sleeping = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        sleeping,
+        "timed out waiting for poll thread {raw_tid} to enter poll(2)"
+    );
     let started = Instant::now();
     efd.write(1).expect("eventfd write");
     let woken = handle.join().expect("poll thread join");

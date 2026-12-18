@@ -243,7 +243,7 @@ impl PlatformBackend for Wave4Platform {
 
 struct Wave4Sysfs {
     inner: Arc<MockSysfs>,
-    power_read_delay_ms: AtomicUsize,
+    power_read_release: Mutex<Option<ReleaseGate>>,
     on_power_read_notify: Mutex<Option<Arc<Notify>>>,
     panic_on_power_read_once: AtomicBool,
     power_read_panicked: AtomicBool,
@@ -256,7 +256,7 @@ impl Wave4Sysfs {
     fn new(inner: Arc<MockSysfs>) -> Self {
         Self {
             inner,
-            power_read_delay_ms: AtomicUsize::new(0),
+            power_read_release: Mutex::new(None),
             on_power_read_notify: Mutex::new(None),
             panic_on_power_read_once: AtomicBool::new(false),
             power_read_panicked: AtomicBool::new(false),
@@ -281,9 +281,20 @@ impl Sysfs for Wave4Sysfs {
             if let Some(n) = self.on_power_read_notify.lock().unwrap().clone() {
                 n.notify_one();
             }
-            let delay = self.power_read_delay_ms.load(Ordering::SeqCst);
-            if delay > 0 {
-                std::thread::sleep(Duration::from_millis(delay as u64));
+            if let Some(gate) = self.power_read_release.lock().unwrap().take() {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut released = gate.0.lock().unwrap();
+                while !*released {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (guard, timeout) = gate.1.wait_timeout(released, remaining).unwrap();
+                    released = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
             }
             if self.panic_on_power_read_once.swap(false, Ordering::SeqCst) {
                 self.power_read_panicked.store(true, Ordering::SeqCst);
@@ -926,21 +937,26 @@ async fn orchestrator_worker_panic_isolation_power_coalescing_and_disconnect_sto
     );
     h.backend.set_sensor_data_collection_status(false).unwrap();
 
-    // 2. Power worker coalescing (`*guard != last_seq` branch): delay power_supply read so
-    // extra notify_power_event() calls arrive while the worker is mid-reconcile.
+    // 2. Power worker coalescing (`*guard != last_seq` branch): hold power_supply read on a
+    // deterministic release gate so extra notify_power_event() calls arrive mid-reconcile.
     let pow_read_notify = Arc::new(Notify::new());
+    let pow_read_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     *h.sysfs.on_power_read_notify.lock().unwrap() = Some(pow_read_notify.clone());
-    h.sysfs.power_read_delay_ms.store(120, Ordering::SeqCst);
+    *h.sysfs.power_read_release.lock().unwrap() = Some(Arc::clone(&pow_read_release));
     h.backend.notify_power_event();
     tokio::time::timeout(Duration::from_secs(2), pow_read_notify.notified())
         .await
         .expect("timed out waiting for power read notification");
-    // Queue another power event while the worker is still inside the 120ms read.
+    // Queue two more power events while the worker is deterministically held inside the read.
     let reads_during_coalesce = h.sysfs.power_read_count.load(Ordering::SeqCst);
     h.backend.notify_power_event();
     h.backend.notify_power_event();
-    h.sysfs.power_read_delay_ms.store(0, Ordering::SeqCst);
     *h.sysfs.on_power_read_notify.lock().unwrap() = None;
+    {
+        let mut released = pow_read_release.0.lock().unwrap();
+        *released = true;
+        pow_read_release.1.notify_all();
+    }
     let coal_deadline = Instant::now() + Duration::from_secs(2);
     while h.sysfs.power_read_count.load(Ordering::SeqCst) <= reads_during_coalesce
         && Instant::now() < coal_deadline

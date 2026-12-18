@@ -1731,3 +1731,122 @@ fn backend_sync_fan_wmi_gates_activate_aborts_and_suspend_resume_paths() {
         backend.reconcile_expired_temp_profile_leases();
     }
 }
+
+/// Zone 1 P1/P2 regressions:
+/// 1. `set_lightbar_power_limit_percent` must route through `HardwareDomain::HidLighting` and
+///    skip HID hardware writes when `HidLighting` is poisoned or the daemon is suspending.
+/// 2. `nvml_cache` (`has_ctgp_controller`, `read_ctgp_baseline`) must not touch
+///    `platform.read_ctgp_limits()` when `HardwareDomain::Ec` is poisoned.
+#[test]
+fn zone1_lightbar_power_limit_and_nvml_ctgp_respect_domain_poison_and_suspend() {
+    struct CountingCtgpPlatform {
+        inner: Arc<MockPlatformBackend>,
+        ctgp_limit_reads: Arc<AtomicUsize>,
+    }
+    impl PlatformBackend for CountingCtgpPlatform {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn read_perf_profile(&self) -> Result<i32, PlatformError> {
+            self.inner.read_perf_profile()
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn read_ctgp_limits(&self) -> Option<(i32, i32)> {
+            self.ctgp_limit_reads.fetch_add(1, Ordering::SeqCst);
+            Some((115, 175))
+        }
+        fn read_ctgp_watts(&self) -> Result<i32, PlatformError> {
+            Ok(130)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &sysfs);
+    let inner_platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+    seed_platform_defaults(&inner_platform);
+    let ctgp_reads = Arc::new(AtomicUsize::new(0));
+    let platform: Arc<dyn PlatformBackend> = Arc::new(CountingCtgpPlatform {
+        inner: inner_platform,
+        ctgp_limit_reads: Arc::clone(&ctgp_reads),
+    });
+
+    let lighting = build_lighting();
+    let backend = build_backend_with(
+        tmp.path(),
+        tmp.path().to_path_buf(),
+        platform,
+        sysfs,
+        lighting.clone(),
+        None,
+    );
+    backend.activate_hardware();
+
+    // 1. Poison HidLighting -> set_lightbar_power_limit_percent must not perform any HID write.
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(HardwareDomain::HidLighting);
+    let before_ops = lighting.ops().len();
+    assert!(backend.set_lightbar_power_limit_percent(50));
+    assert_eq!(
+        lighting.ops().len(),
+        before_ops,
+        "poisoned HidLighting must block HID writes from set_lightbar_power_limit_percent"
+    );
+
+    // 2. Suspend -> set_lightbar_power_limit_percent must be rejected with 0 HID writes.
+    backend.on_system_suspend();
+    assert!(!backend.set_lightbar_power_limit_percent(60));
+    assert_eq!(lighting.ops().len(), before_ops);
+
+    // 3. Poison EC -> NVML cTGP queries must not call platform.read_ctgp_limits().
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(HardwareDomain::Ec);
+    let reads_before = ctgp_reads.load(Ordering::SeqCst);
+    let _ = backend.get_nvidia_power_ctrl_available();
+    let _ = backend.get_nvidia_power_ctrl_default_power_limit();
+    let _ = backend.get_nvidia_power_ctrl_max_power_limit();
+    assert_eq!(
+        ctgp_reads.load(Ordering::SeqCst),
+        reads_before,
+        "poisoned EC must prevent nvml_cache from calling platform.read_ctgp_limits()"
+    );
+}

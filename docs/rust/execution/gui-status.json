@@ -1,5 +1,6 @@
 {
   "schema_version": 2,
+  "archived_phase": "m13",
   "total_sections": 10,
   "reference_gallery": {
     "total_images": 22,
@@ -13,7 +14,7 @@
       "subtitle": "Your system at a glance",
       "widget_class": "ucc::DashboardTab",
       "sidebar_row": 0,
-      "light_image": "artifacts/rust-migration/gallery-reference/light/overview.png",
+      "light_image": "screenshots/current/light/overview.png",
       "dark_image": "artifacts/rust-migration/gallery-reference/dark/overview.png",
       "controls": {
         "driverHealthBanner": {

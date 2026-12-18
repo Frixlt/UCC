@@ -77,7 +77,7 @@ int methodTimeoutMs( const QString &method )
   // Polkit-gated Control and ManageHardware setters can wait up to 30 s for an
   // interactive authentication dialog; give them a 45 s D-Bus timeout so they
   // do not time out prematurely. Kept sorted for O(log N) binary_search.
-  static constexpr std::array< QLatin1String, 53 > kPolkitMethods = {
+  static constexpr std::array< QLatin1String, 54 > kPolkitMethods = {
     QLatin1String( "AddCustomProfile" ),
     QLatin1String( "ApplyFanProfiles" ),
     QLatin1String( "ApplyProfile" ),
@@ -109,6 +109,7 @@ int methodTimeoutMs( const QString &method )
     QLatin1String( "SetFnLockStatus" ),
     QLatin1String( "SetHotkeyAction" ),
     QLatin1String( "SetKeyboardBacklightStatesJSON" ),
+    QLatin1String( "SetLightbarPowerLimitPercent" ),
     QLatin1String( "SetLightbarSettingsJSON" ),
     QLatin1String( "SetManualPowerMode" ),
     QLatin1String( "SetModeButtonAction" ),
@@ -1069,14 +1070,13 @@ QDBusPendingCallWatcher *UccdClient::getLightbarPowerLimitPercentAsync(
         cb( std::nullopt, QStringLiteral( "Empty reply for %1" ).arg( method ) );
         return;
       }
-      bool ok = false;
-      const int val = replyArgs.front().toInt( &ok );
-      if ( !ok )
+      const QVariant &front = replyArgs.front();
+      if ( front.metaType().id() != QMetaType::Int )
       {
         cb( std::nullopt, QStringLiteral( "Unexpected non-integer reply for %1" ).arg( method ) );
         return;
       }
-      cb( val, QString() );
+      cb( front.toInt(), QString() );
     } );
   return watcher;
 }

@@ -959,17 +959,23 @@ fn facade_temp_lease_target_epoch_races_status_only_and_ec_poisoned() {
             };
             let stat_path = format!("/proc/self/task/{raw_tid}/stat");
             while std::time::Instant::now() < deadline {
-                if let Ok(stat) = std::fs::read_to_string(&stat_path) {
-                    if let Some(rparen) = stat.rfind(") ") {
-                        if let Some(&state_byte) = stat.as_bytes().get(rparen + 2) {
-                            if state_byte == b'S' || state_byte == b'D' {
-                                return;
+                match std::fs::read_to_string(&stat_path) {
+                    Ok(stat) => {
+                        if let Some(rparen) = stat.rfind(") ") {
+                            if let Some(&state_byte) = stat.as_bytes().get(rparen + 2) {
+                                if state_byte == b'S' || state_byte == b'D' {
+                                    return;
+                                }
                             }
                         }
                     }
-                } else {
-                    std::thread::sleep(Duration::from_millis(20));
-                    return;
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        panic!("thread {raw_tid} exited before entering blocked state ({stat_path}: {err})");
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(20));
+                        return;
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -2430,17 +2436,23 @@ fn phase3_lock_contention_dirty_reverify_and_abort_checkpoints() {
             let stat_path = format!("/proc/self/task/{raw_b_tid}/stat");
             let mut blocked = false;
             while std::time::Instant::now() < deadline_b {
-                if let Ok(stat) = std::fs::read_to_string(&stat_path) {
-                    if let Some(rparen) = stat.rfind(") ") {
-                        if matches!(stat.as_bytes().get(rparen + 2), Some(b'S' | b'D')) {
-                            blocked = true;
-                            break;
+                match std::fs::read_to_string(&stat_path) {
+                    Ok(stat) => {
+                        if let Some(rparen) = stat.rfind(") ") {
+                            if matches!(stat.as_bytes().get(rparen + 2), Some(b'S' | b'D')) {
+                                blocked = true;
+                                break;
+                            }
                         }
                     }
-                } else {
-                    std::thread::sleep(Duration::from_millis(20));
-                    blocked = true;
-                    break;
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        panic!("thread {raw_b_tid} exited before parking on hw_reconcile_lock ({stat_path})");
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(20));
+                        blocked = true;
+                        break;
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }

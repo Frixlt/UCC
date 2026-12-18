@@ -242,7 +242,7 @@
 | `Police Strobe` | `1440 ms` | Шаг `60 ms`: фаза `0` = `(255,0,0)`, фаза `2` = `(0,0,255)`, фазы `1,3` = `BLACK` |
 | `Disco` | `1350 ms` | Шаг `90 ms`: `0..60 ms` цвет `hue((step*137 + 41) % 360)`, `60..90 ms` = `BLACK` |
 
-Настройки `LightbarSettings` хранят независимые профили (`enabled`, `brightness_val`, `mode`, `color_mode = Auto | Fixed(RGB)`) для режимов `ac` (default brightness `255`), `type_c` (`150`) и `bat`, а также флаги `managed`, `silent_mode`, `welcome_anim`.
+Настройки `LightbarSettings` хранят независимые профили (`enabled`, `brightness_val`, `mode`, `color_mode = Auto | Fixed(RGB)`) для режимов `ac` (default brightness `255`), `type_c` (`150`) и `bat`, а также флаги `managed`, `silent_mode`, `welcome_anim`. Дополнительно в `experimental.lightbar_power_limit_percent` (по умолчанию `39%`, управляется D-Bus методами `GetLightbarPowerLimitPercent`/`SetLightbarPowerLimitPercent`) задаётся программный лимит мощности для HID-пакетов яркости `UniwillHidTransport` (`048D:7001`), рассчитываемый с учётом суммарной нагрузки по всем 4 зонам передней полосы.
 
 ---
 

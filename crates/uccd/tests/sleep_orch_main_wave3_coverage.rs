@@ -1122,7 +1122,7 @@ async fn uccd_session_bus_lifecycle_stop_sigterm_sigint_and_bus_loss() {
 
     // --- Subcase C: private dbus-daemon killed while uccd is running (covers NameLost / bus loss) ---
     match Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address=1"])
+        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -1512,7 +1512,10 @@ async fn orchestrator_telemetry_power_switching_wmi_win_lock_and_water_cooler() 
         "telemetry worker must record a verified thermal sample while sensor collection is enabled"
     );
     h.backend.set_sensor_data_collection_status(false).unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !h.backend.get_sensor_data_collection_status(),
+        "sensor data collection status must reflect disabled state"
+    );
 
     runtime.shutdown(Duration::from_secs(3)).await;
     assert!(h.backend.is_shutting_down());

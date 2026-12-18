@@ -312,7 +312,7 @@ pub fn prepare_deployment_cli(
     r: &dyn CommandRunner,
     dry: bool,
 ) -> Res<Value> {
-    let fl = "--build --data --tcc-dir --tcc-archive --normal-tests --preview-tests --sysfs-leds --capabilities";
+    let fl = "--build --data --tcc-dir --tcc-archive --normal-tests --preview-tests --sysfs-leds --capabilities --package";
     let (kv, bs, p) = crate::parse_kv(args, fl, "--allow-gui-audit-failure")?;
     let out = PathBuf::from(
         p.first()
@@ -386,7 +386,20 @@ pub fn prepare_deployment_cli(
     )?;
     let pkg_name = format!("{PACKAGE_NAME}.pkg.tar.zst");
     let pkg = bundle.join(&pkg_name);
-    if !dry {
+    if let Some(prebuilt) = kv.get("--package") {
+        let src = Path::new(prebuilt);
+        if !dry {
+            let entries = run_ok(r, "bsdtar", &["-tf", &src.to_string_lossy()], &[])?;
+            if !entries.lines().any(|line| line.trim() == ".PKGINFO") {
+                return Err(format!(
+                    "prebuilt package missing .PKGINFO: {}",
+                    src.display()
+                ));
+            }
+        }
+        copy_p(src, &pkg)?;
+    } else if !dry {
+        write_arch_pkginfo(&stage, root)?;
         run_ok(
             r,
             "bsdtar",
@@ -690,6 +703,50 @@ pub fn run_parser_check(repo_root: &Path, versions_matched: usize, sbom_json: &s
     Ok(json!({"versions_matched": versions_matched, "json_files_checked": json_files.len(), "sbom_components": sbom_components, "importer_self_test": true}))
 }
 
+fn write_arch_pkginfo(stage: &Path, repo_root: &Path) -> Res<()> {
+    let cargo_toml = fs::read_to_string(repo_root.join("Cargo.toml")).map_err(err)?;
+    let pkgver = cargo_toml
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .strip_prefix("version = \"")
+                .and_then(|rest| rest.strip_suffix('"'))
+        })
+        .unwrap_or("1.2.0");
+    let arch = std::env::consts::ARCH;
+    let builddate = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut size: u64 = 0;
+    let mut stack = vec![stage.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(err)? {
+            let entry = entry.map_err(err)?;
+            let meta = entry.metadata().map_err(err)?;
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                size = size.saturating_add(meta.len());
+            }
+        }
+    }
+    let pkginfo = format!(
+        "pkgname = {PACKAGE_NAME}\n\
+         pkgbase = {PACKAGE_NAME}\n\
+         pkgver = {pkgver}-1\n\
+         pkgdesc = Uniwill Control Center (Rust daemon, CLI, Qt GUI, and desktop tray)\n\
+         url = https://github.com/Frixlt/UCC\n\
+         builddate = {builddate}\n\
+         packager = ucc-xtask <noreply@localhost>\n\
+         size = {size}\n\
+         arch = {arch}\n\
+         license = GPL-3.0-or-later\n"
+    );
+    crate::atomic_write_bytes(&stage.join(".PKGINFO"), pkginfo.as_bytes(), Some(0o644)).map_err(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +759,28 @@ mod tests {
         assert!(verify_junit_report(&p, "t", false).is_err());
         assert_eq!(verify_junit_report(&p, "t", true).unwrap(), 2);
         assert_eq!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"purl":"pkg:cargo/a@1"}]}"#).unwrap(), 1);
+    }
+
+    #[test]
+    fn write_arch_pkginfo_emits_required_pacman_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(stage.join("usr/bin")).unwrap();
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"1.2.0\"\n",
+        )
+        .unwrap();
+        fs::write(stage.join("usr/bin/uccd"), b"binary-payload").unwrap();
+
+        write_arch_pkginfo(&stage, &repo).unwrap();
+        let pkginfo = fs::read_to_string(stage.join(".PKGINFO")).unwrap();
+        assert!(pkginfo.contains(&format!("pkgname = {PACKAGE_NAME}\n")));
+        assert!(pkginfo.contains("pkgver = 1.2.0-1\n"));
+        assert!(pkginfo.contains("size = 14\n"));
+        assert!(pkginfo.contains("arch = "));
+        assert!(pkginfo.contains("builddate = "));
     }
 }

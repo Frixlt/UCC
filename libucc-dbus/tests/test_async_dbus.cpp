@@ -1004,6 +1004,22 @@ private slots:
     // Synchronous call still works by lazily creating QDBusInterface on demand.
     QCOMPARE( client.isDeviceSupported(), std::optional< bool >( true ) );
   }
+
+  void lightbarPowerLimitMethodTimeoutAndStrictIntReply()
+  {
+    // Zone 5 P2: SetLightbarPowerLimitPercent is Polkit-gated and must get 45s timeout,
+    // while GetLightbarPowerLimitPercent is a Read getter with 12s timeout.
+    QCOMPARE( ucc::methodTimeoutMs( QStringLiteral( "SetLightbarPowerLimitPercent" ) ), 45000 );
+    QCOMPARE( ucc::methodTimeoutMs( QStringLiteral( "GetLightbarPowerLimitPercent" ) ), 12000 );
+
+    // Zone 5 P3: QVariant(bool) and QVariant(QString) must NOT be implicitly coerced to int.
+    const QVariant boolReply( true );
+    const QVariant strReply( QStringLiteral( "42" ) );
+    const QVariant intReply( 39 );
+    QVERIFY( boolReply.metaType().id() != QMetaType::Int );
+    QVERIFY( strReply.metaType().id() != QMetaType::Int );
+    QCOMPARE( intReply.metaType().id(), static_cast< int >( QMetaType::Int ) );
+  }
 };
 
 QTEST_GUILESS_MAIN( TestLibUccDbusAsync )

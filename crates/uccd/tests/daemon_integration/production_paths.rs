@@ -42,7 +42,7 @@ use zbus::zvariant::OwnedValue;
 struct ProdAuditPlatform {
     inner: Arc<MockPlatformBackend>,
     startup_gate: std::sync::Mutex<Option<RecheckStartupGate>>,
-    slow_auto: bool,
+    auto_gate: std::sync::Mutex<Option<RecheckStartupGate>>,
     auto_done: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
     tdp_gate: std::sync::Mutex<Option<RecheckStartupGate>>,
 }
@@ -52,7 +52,7 @@ impl ProdAuditPlatform {
         Self {
             inner,
             startup_gate: std::sync::Mutex::new(None),
-            slow_auto: false,
+            auto_gate: std::sync::Mutex::new(None),
             auto_done: std::sync::Mutex::new(None),
             tdp_gate: std::sync::Mutex::new(None),
         }
@@ -83,8 +83,9 @@ impl PlatformBackend for ProdAuditPlatform {
         self.inner.set_fan_speed_percent(fan_idx, percent)
     }
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
-        if self.slow_auto {
-            std::thread::sleep(Duration::from_millis(320));
+        if let Some((started, release)) = self.auto_gate.lock().unwrap().take() {
+            let _ = started.send(());
+            let _ = release.recv_timeout(Duration::from_secs(5));
         }
         let result = self.inner.set_fans_auto();
         if let Some(done) = self.auto_done.lock().unwrap().take() {
@@ -291,23 +292,32 @@ async fn m8_prod_startup_exclusive_name_blocks_rival_and_loser_never_writes_fans
 async fn m8_prod_restarted_daemon_is_not_overwritten_by_timed_out_predecessor_cleanup() {
     let root = tempfile::tempdir().unwrap();
     let name = unique_bus_name("org.test.uccd.production.restart");
+    let (auto_started_tx, auto_started_rx) = std::sync::mpsc::channel();
+    let (auto_release_tx, auto_release_rx) = std::sync::mpsc::channel();
     let (auto_done_tx, auto_done_rx) = std::sync::mpsc::channel();
     let (old, platform, _, _) = build_custom_backend(
         root.path(),
         true,
         |_| {},
         |p| {
-            let mut wrapper = ProdAuditPlatform::new(p);
-            wrapper.slow_auto = true;
+            let wrapper = ProdAuditPlatform::new(p);
+            *wrapper.auto_gate.lock().unwrap() = Some((auto_started_tx, auto_release_rx));
             *wrapper.auto_done.lock().unwrap() = Some(auto_done_tx);
             Arc::new(wrapper)
         },
     );
     let old = start_runtime(old, name, false).await;
     old.shutdown(Duration::from_millis(25)).await;
+    tokio::task::spawn_blocking(move || auto_started_rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("timed-out predecessor cleanup should enter set_fans_auto");
     let (replacement, _, _, _) =
         build_custom_backend(root.path(), true, |_| {}, |_| platform.clone());
-    let replacement = start_runtime(replacement, name, false).await;
+    let replacement_task = tokio::spawn(start_runtime(replacement, name, false));
+    // Release predecessor cleanup after replacement has started racing for bus/hardware handoff.
+    let _ = auto_release_tx.send(());
+    let replacement = replacement_task.await.unwrap();
     platform.clear_journal();
     tokio::task::spawn_blocking(move || auto_done_rx.recv_timeout(Duration::from_secs(5)))
         .await

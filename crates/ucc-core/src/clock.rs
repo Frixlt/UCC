@@ -370,6 +370,52 @@ impl DeterministicClock for MockDeterministicClock {
     }
 }
 
+/// Real monotonic clock adapter for `DeterministicClock` (`CLOCK_HYGIENE`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MonotonicDeterministicClock;
+
+impl MonotonicDeterministicClock {
+    /// Creates a new `MonotonicDeterministicClock` anchored at a process-global monotonic origin.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    fn origin() -> std::time::Instant {
+        static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+        // CLOCK_HYGIENE: RealClock adapter
+        *ORIGIN.get_or_init(std::time::Instant::now)
+    }
+}
+
+impl DeterministicClock for MonotonicDeterministicClock {
+    fn awake_now(&self) -> AwakeInstant {
+        // CLOCK_HYGIENE: RealClock adapter
+        let elapsed_ns = u64::try_from(Self::origin().elapsed().as_nanos()).unwrap_or(u64::MAX);
+        AwakeInstant(elapsed_ns)
+    }
+
+    fn boot_now(&self) -> BootTimestamp {
+        let boot_id = read_linux_boot_id().unwrap_or([0u8; 16]);
+        // CLOCK_HYGIENE: RealClock adapter
+        let elapsed_ns = u64::try_from(Self::origin().elapsed().as_nanos()).unwrap_or(u64::MAX);
+        BootTimestamp {
+            boot_id,
+            boot_ns: elapsed_ns,
+        }
+    }
+
+    fn calendar_now(&self) -> CalendarTimestamp {
+        // CLOCK_HYGIENE: RealClock adapter
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_nanos()).ok())
+            .unwrap_or(0);
+        CalendarTimestamp(ns)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

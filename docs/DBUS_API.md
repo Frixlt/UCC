@@ -4,7 +4,7 @@
 
 ## 1. Адресация на шине и регистрация
 
-На Linux демон `uccd` работает на системной шине D-Bus (`system` bus). При заданной переменной `UCC_ALLOW_SESSION_BUS=1` и запуске от непривилегированного пользователя (`geteuid() != 0`) допускается fallback на сессионную шину (`session` bus). На Windows аналогичная поверхность из 135 методов экспортируется через Windows Named Pipe `\\.\pipe\ucc-rusted` (см. раздел 6).
+На Linux демон `uccd` работает на системной шине D-Bus (`system` bus). При заданной переменной `UCC_ALLOW_SESSION_BUS=1` и запуске от непривилегированного пользователя (`geteuid() != 0`) допускается fallback на сессионную шину (`session` bus). На Windows аналогичная поверхность из 137 методов экспортируется через Windows Named Pipe `\\.\pipe\ucc-rusted` (см. раздел 6).
 
 | Параметр | Основное значение (primary) | Устаревший псевдоним (legacy alias) |
 |---|---|---|
@@ -29,7 +29,7 @@
 
 ## 2. Модель авторизации Polkit и ограничения нагрузки
 
-Авторизация всех 135 методов выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`). Классификация `Read` / `Control` / `ManageHardware` унифицирована 1-в-1 между D-Bus (`crates/ucc-dbus/src/interface.rs`) и JSON-RPC IPC (`crates/ucc-dbus/src/ipc.rs`).
+Авторизация всех 137 методов выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`). Классификация `Read` / `Control` / `ManageHardware` унифицирована 1-в-1 между D-Bus (`crates/ucc-dbus/src/interface.rs`) и JSON-RPC IPC (`crates/ucc-dbus/src/ipc.rs`).
 
 ### Действия Polkit (`AuthAction`)
 
@@ -79,7 +79,7 @@
 
 ---
 
-## 3. Методы D-Bus (всего 135)
+## 3. Методы D-Bus (всего 137)
 
 Обозначения в столбце **Polkit**:
 - `Read` = `com.uniwill.uccd.read`
@@ -267,7 +267,7 @@
 | 129 | `GetHotkeyActionsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-карта назначений WMI-горячих клавиш. |
 | 130 | `SetHotkeyAction` | `(ss) -> (b)` | `(key: &str, action: &str) -> bool` | `ManageHardware` | `Misc` `[64B]` | Назначает действие для WMI-клавиши (`VALID_HOTKEY_IDS` / `VALID_HOTKEY_ACTIONS`). Требует `manage-hardware`. |
 
-### 3.11. Аддитивные M16-методы и DND-уведомления (5 методов)
+### 3.11. Аддитивные M16-методы, DND-уведомления и лимит мощности Lightbar (7 методов)
 
 | # | Метод | Сигнатура D-Bus | Rust-аргументы -> возврат | Polkit | Lane | Описание |
 |---|---|---|---|---|---|---|
@@ -276,6 +276,8 @@
 | 133 | `GetActiveLeasesJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | Возвращает список активных аренд `LeaseManager` (TempProfile, PowerInhibit и др.). |
 | 134 | `GetDiagnosticsJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | Возвращает диагностический снимок состояния доменов, владения EC и dead-man lease. |
 | 135 | `TriggerLightbarNotification` | `(b) -> (b)` | `(dnd_active: bool) -> bool` | `Control` | `Lighting` | Запускает анимацию уведомления на фронтальной панели и/или логотипе крышки с учётом статуса DND. |
+| 136 | `GetLightbarPowerLimitPercent` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Возвращает текущий программный лимит мощности передней полосы Lightbar (в процентах, по умолчанию `39`). |
+| 137 | `SetLightbarPowerLimitPercent` | `(i) -> (b)` | `(percent: i32) -> bool` | `ManageHardware` | `Misc` | Задаёт программный лимит мощности передней полосы Lightbar (`MIN_LIGHTBAR_POWER_LIMIT_PERCENT..=MAX_LIGHTBAR_POWER_LIMIT_PERCENT`) с немедленным пересчётом HID-яркости. |
 
 ---
 
@@ -562,7 +564,7 @@
 
 ## 6. Windows Named Pipe IPC (`crates/ucc-dbus/src/ipc.rs`, `named_pipe.rs`)
 
-На Windows демон обслуживает идентичный набор из 135 методов `UccdBackend` (включая `HasTemporaryFanCurves`) поверх именованного канала `\\.\pipe\ucc-rusted` (`WINDOWS_NAMED_PIPE_PATH`).
+На Windows демон обслуживает идентичный набор из 137 методов `UccdBackend` (включая `HasTemporaryFanCurves` и `Get/SetLightbarPowerLimitPercent`) поверх именованного канала `\\.\pipe\ucc-rusted` (`WINDOWS_NAMED_PIPE_PATH`).
 
 ### Фрейминг и ограничения размера
 
@@ -659,7 +661,7 @@ gdbus monitor --system \
   - `experimental.hotkeyActions`: map from `VALID_HOTKEY_IDS` (`fn_f2`, `fn_f4`, `fn_f6`, `fn_f7`, `camera`, `fan_boost`, `mode_button`) to `VALID_HOTKEY_ACTIONS` (`default`, `firmware`, `disabled`, `lock_screen`, `cycle_profiles`, `toggle_custom_max`, `toggle_webcam`, `toggle_win_lock`, `emit_key_f13`..`emit_key_f20`).
 
 ### D-Bus / IPC Extensions (`com.uniwill.uccd`, `de.uniwill.uccd`, `\\.\pipe\ucc-rusted`)
-- `HasTemporaryFanCurves() -> b` (`AuthAction::Read` / `OffloadLane::Read`): additive read-only getter exposing live temporary fan-curve override state (135 methods / 7 signals total, 1:1 parity across canonical, legacy, and Windows Named Pipe IPC).
+- `HasTemporaryFanCurves() -> b` (`AuthAction::Read` / `OffloadLane::Read`): additive read-only getter exposing live temporary fan-curve override state (137 methods / 7 signals total including `Get/SetLightbarPowerLimitPercent`, 1:1 parity across canonical, legacy, and Windows Named Pipe IPC).
 - `GetCpuPowerValuesJSON() -> s`: optional `"pl1W"`, `"pl2W"`, `"pl4W"`, `"tccLimitC"`, `"pmscMode"` (`"office"|"gaming"|"turbo"|"custom"`).
 - `GetDGpuInfoValuesJSON() -> s`: optional `"ctgpW"`, `"dynamicBoostW"`.
 - `GetSystemInfoJSON() -> s`: `"tccSupported"`, `"tccMinC": 80`, `"tccMaxC": 105`, `"tccOffset"`, `"tccLimitC"` (`105 - tccOffset`).

@@ -12,9 +12,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ucc_contracts::OwnershipState;
+use ucc_core::clock::DeterministicClock;
 
 use crate::arbiter_queue::{AbortFlag, BoxedTask, DomainQueue};
 pub use crate::arbiter_queue::{
@@ -376,22 +377,26 @@ impl HardwareArbiter {
         self.ownership_and_epoch().0
     }
 
-    #[inline]
-    fn monotonic_now() -> Instant {
-        // CLOCK_HYGIENE: RealClock adapter
-        Instant::now()
-    }
-
     /// Waits up to `timeout` until all domains in `HardwareDomain::ALL` have no live queued
     /// work and no in-flight task (`W9-R3`), returning `true` once quiescent or `false` if
     /// `timeout` elapses, any worker stopped, `shutting_down` is set, `HardwareDomain::Ec` is
     /// `Poisoned`, or `cancelled()` returns `true`.
-    pub fn wait_quiescent_until(
+    pub fn wait_quiescent_until(&self, timeout: Duration, cancelled: impl FnMut() -> bool) -> bool {
+        let clock = ucc_core::clock::MonotonicDeterministicClock::new();
+        self.wait_quiescent_until_with_clock(timeout, &clock, cancelled)
+    }
+
+    /// Deterministic clock-injected variant of [`Self::wait_quiescent_until`] (`CLOCK_HYGIENE`).
+    pub fn wait_quiescent_until_with_clock(
         &self,
         timeout: Duration,
+        clock: &dyn DeterministicClock,
         mut cancelled: impl FnMut() -> bool,
     ) -> bool {
-        let deadline = Self::monotonic_now().checked_add(timeout);
+        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        let deadline_ns = clock.awake_now().0.saturating_add(timeout_ns);
+        let wait_mu = Mutex::new(());
+        let wait_cv = Condvar::new();
         loop {
             if cancelled()
                 || self.fence.shutting_down.load(Ordering::SeqCst)
@@ -399,51 +404,52 @@ impl HardwareArbiter {
             {
                 return false;
             }
-            let mut aborted_to_drop = Vec::new();
-            let mut all_idle = true;
-            let mut any_stopped = false;
-            for domain in HardwareDomain::ALL {
-                let dom_idx = domain as usize;
-                let exec = &self.executors[dom_idx];
-                let (lock, _) = &*exec.queue;
-                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let (pruned_p0, aborted) = q.prune_aborted();
-                if pruned_p0 > 0 {
-                    self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
-                }
-                aborted_to_drop.extend(aborted);
-                if q.stopped {
-                    any_stopped = true;
-                    break;
-                }
-                if q.total_len() > 0
-                    || exec.in_flight.load(Ordering::SeqCst)
-                    || self.fence.p0_pending[dom_idx].load(Ordering::Acquire) > 0
-                {
-                    all_idle = false;
-                    break;
-                }
-            }
-            drop_tasks_safely(aborted_to_drop);
+            let (all_idle, any_stopped) = self.poll_quiescence_once();
             if any_stopped {
                 return false;
             }
             if all_idle {
                 return true;
             }
-            if let Some(deadline) = deadline {
-                let now = Self::monotonic_now();
-                if now >= deadline {
-                    return false;
-                }
-                let step = deadline
-                    .saturating_duration_since(now)
-                    .min(Duration::from_millis(1));
-                std::thread::sleep(step);
-            } else {
-                std::thread::sleep(Duration::from_millis(1));
+            let now_ns = clock.awake_now().0;
+            if now_ns >= deadline_ns {
+                return false;
+            }
+            let remaining_ns = deadline_ns.saturating_sub(now_ns);
+            let step = Duration::from_nanos(remaining_ns).min(Duration::from_millis(1));
+            let guard = wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = wait_cv.wait_timeout(guard, step);
+        }
+    }
+
+    fn poll_quiescence_once(&self) -> (bool, bool) {
+        let mut aborted_to_drop = Vec::new();
+        let mut all_idle = true;
+        let mut any_stopped = false;
+        for domain in HardwareDomain::ALL {
+            let dom_idx = domain as usize;
+            let exec = &self.executors[dom_idx];
+            let (lock, _) = &*exec.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (pruned_p0, aborted) = q.prune_aborted();
+            if pruned_p0 > 0 {
+                self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
+            }
+            aborted_to_drop.extend(aborted);
+            if q.stopped {
+                any_stopped = true;
+                break;
+            }
+            if q.total_len() > 0
+                || exec.in_flight.load(Ordering::SeqCst)
+                || self.fence.p0_pending[dom_idx].load(Ordering::Acquire) > 0
+            {
+                all_idle = false;
+                break;
             }
         }
+        drop_tasks_safely(aborted_to_drop);
+        (all_idle, any_stopped)
     }
 
     /// Claims hardware ownership (e.g., startup or resume) and increments `arbiter_epoch`.

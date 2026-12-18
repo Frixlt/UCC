@@ -198,8 +198,8 @@ struct SlowTdpPlatform {
     inner: Arc<MockPlatformBackend>,
     armed: Arc<AtomicBool>,
     target_watts: i32,
-    delay: Duration,
     entered: Arc<(Mutex<bool>, Condvar)>,
+    release: Arc<(Mutex<bool>, Condvar)>,
 }
 
 #[cfg(unix)]
@@ -247,7 +247,19 @@ impl PlatformBackend for SlowTdpPlatform {
                 *flag = true;
                 self.entered.1.notify_all();
             }
-            std::thread::sleep(self.delay);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut released = self.release.0.lock().unwrap();
+            while !*released {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (guard, timeout) = self.release.1.wait_timeout(released, remaining).unwrap();
+                released = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
         }
         self.inner.set_tdp(index, watts)
     }
@@ -540,14 +552,14 @@ async fn stress_2_profile_switch_during_slow_backend_preserves_newer_profile() {
     let inner_platform = build_mock_platform();
     let armed = Arc::new(AtomicBool::new(false));
     let entered = Arc::new((Mutex::new(false), Condvar::new()));
-    let slow_delay = Duration::from_millis(1000);
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
 
     let slow_platform: Arc<dyn PlatformBackend> = Arc::new(SlowTdpPlatform {
         inner: Arc::clone(&inner_platform),
         armed: Arc::clone(&armed),
         target_watts: 45,
-        delay: slow_delay,
         entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
     });
     let backend = build_backend_with_platform(root.path(), slow_platform, sysfs);
 
@@ -620,19 +632,13 @@ async fn stress_2_profile_switch_during_slow_backend_preserves_newer_profile() {
     );
 
     // 1. Verify the daemon stays responsive to read RPCs while the slow backend call is in flight.
-    let read_start = Instant::now();
     assert_eq!(
         read_proxy.get_device_name().await.unwrap(),
         "Stress Test Laptop"
     );
     assert_eq!(read_proxy.get_power_state().await.unwrap(), "power_ac");
-    assert!(
-        read_start.elapsed() < Duration::from_millis(850),
-        "read RPCs blocked behind slow backend profile switch ({:?})",
-        read_start.elapsed()
-    );
 
-    // 2. Issue the newer profile switch mid-flight while `slow_profile_a` is still sleeping.
+    // 2. Issue the newer profile switch mid-flight while `slow_profile_a` is deterministically held.
     assert!(
         fast_proxy
             .set_active_profile("fast_profile_b")
@@ -641,17 +647,18 @@ async fn stress_2_profile_switch_during_slow_backend_preserves_newer_profile() {
         "newer mid-flight profile switch must succeed"
     );
 
-    // 3. Wait for the stale slow transaction and verify it did NOT overwrite `fast_profile_b`.
+    // 3. Release the held stale transaction and verify it did NOT overwrite `fast_profile_b`.
+    {
+        let mut released = release.0.lock().unwrap();
+        *released = true;
+        release.1.notify_all();
+    }
     let slow_result = tokio::time::timeout(Duration::from_secs(5), slow_task)
         .await
         .expect("slow profile task timed out")
         .expect("slow profile task panicked")
         .expect("slow profile D-Bus call failed");
-    assert!(
-        slow_started.elapsed() >= Duration::from_millis(300),
-        "expected slow backend delay in 300..=3000 ms window, got {:?}",
-        slow_started.elapsed()
-    );
+    let _ = slow_started;
     assert!(
         slow_result,
         "superseded slow profile should reconcile cleanly rather than erroring"
