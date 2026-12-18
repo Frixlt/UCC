@@ -218,6 +218,7 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
         "SetWaterCoolerAutoControl",
         "EnableWaterCooler",
         "SetWaterCoolerFanSpeed",
+        "SetPowerDeviceSettingsJSON",
         "ExecuteActionJSON",
     ];
     for method in manage_hw_methods {
@@ -233,6 +234,36 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
         );
         assert_ne!(level, Some(PrivilegeLevel::Read));
     }
+
+    // Verify dynamic IPC escalation/narrowing for SetPowerDeviceSettingsJSON.
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 390,
+            method: "SetPowerDeviceSettingsJSON".to_string(),
+            params: serde_json::json!({
+                "json": r#"{"enabled":true,"devices":[{"type":"pci","path":"/sys/bus/pci/devices/0000:00:00.0/power/control","name":"PCI","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
+            }),
+        }),
+        Some(IpcAccessLevel::Control)
+    );
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 391,
+            method: "SetPowerDeviceSettingsJSON".to_string(),
+            params: serde_json::json!({
+                "json": r#"{"enabled":true,"devices":[{"type":"sys","path":"/proc/sys/kernel/nmi_watchdog","name":"NMI","ac_val":"0","type_c_val":"0","bat_val":"0"}]}"#
+            }),
+        }),
+        Some(IpcAccessLevel::ManageHardware)
+    );
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 392,
+            method: "SetPowerDeviceSettingsJSON".to_string(),
+            params: serde_json::json!({ "json": "{bad" }),
+        }),
+        Some(IpcAccessLevel::ManageHardware)
+    );
 
     // 4. Verify key Control methods remain Control and never degrade to Read.
     let control_methods = [
@@ -254,7 +285,6 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
         "SetLightbarSettingsJSON",
         "TriggerLightbarAnimation",
         "TriggerLightbarNotification",
-        "SetPowerDeviceSettingsJSON",
         "ScanPowerDevices",
         "RegisterPowerRequest",
         "UnregisterPowerRequest",

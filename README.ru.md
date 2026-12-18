@@ -30,7 +30,7 @@
 
 ## Область проекта и архитектура процессов
 
-Все привилегированные операции с оборудованием выполняются внутри единственного root-демона (`uccd`) с последовательной обработкой команд. Пользовательские клиенты работают без прав root и взаимодействуют с демоном исключительно через системную шину D-Bus (`com.uniwill.uccd` по пути `/com/uniwill/uccd` и прозрачный совместимый псевдоним `de.uniwill.uccd` по пути `/de/uniwill/uccd`: **135 методов** — 130 базовых методов `v1.0` плюс 5 аддитивных методов M16/уведомлений — и **7 сигналов**).
+Все привилегированные операции с оборудованием выполняются внутри единственного root-демона (`uccd`) с последовательной обработкой команд. Пользовательские клиенты работают без прав root и взаимодействуют с демоном исключительно через системную шину D-Bus (`com.uniwill.uccd` по пути `/com/uniwill/uccd` и прозрачный совместимый псевдоним `de.uniwill.uccd` по пути `/de/uniwill/uccd`: **137 методов** — 130 базовых методов `v1.0` плюс 7 аддитивных методов M16/уведомлений/lightbar — и **7 сигналов**).
 
 ### Исполняемые файлы времени выполнения (7 Rust + 1 автономный Qt6 GUI)
 
@@ -57,7 +57,7 @@
 | `ucc-config` | Библиотека (`#![forbid(unsafe_code)]`) | Хранение `/etc/ucc/settings` (с резервным чтением `/etc/ucc/settings.json`) и `~/.config/ucc/settings.json`, dirfd-pinned `O_NOFOLLOW` атомарная запись с восстановлением из `.bak`, автономный импортёр |
 | `ucc-hardware` | Библиотека | Определение DMI/платформы, ioctl `/dev/uwcc` (`uwcc-rs`) и `tuxedo-drivers`, `O_NOFOLLOW` sysfs/procfs (CPU/PCI/USB/ASPM/зарядка), NVML (`libloading`, fail-closed защита `D3cold` для NVIDIA/AMD), BlueZ GATT, абстракции Windows WMI/WinRT |
 | `ucc-lighting` | Библиотека | Поклавишная RGB-подсветка клавиатуры, физическая калибровка LED Mechrevo, контроллер Lightbar и 5 анимаций уведомлений, прямые `O_NOFOLLOW` транспорты USB `hidraw` и Windows HID (`048D:600B`, `CE00`, `7001`, `7000`) |
-| `ucc-dbus` | Библиотека | Интерфейс `zbus` 5.5 (`com.uniwill.uccd` + `de.uniwill.uccd`, 135 методов включая `HasTemporaryFanCurves`, 7 сигналов), клиентские прокси, Named Pipe IPC (Windows), авторизация Polkit |
+| `ucc-dbus` | Библиотека | Интерфейс `zbus` 5.5 (`com.uniwill.uccd` + `de.uniwill.uccd`, 137 методов включая `HasTemporaryFanCurves`, 7 сигналов), клиентские прокси, Named Pipe IPC (Windows), авторизация Polkit |
 | `uccd` | Бинарники | `uccd`, `ucc-hardware`, `ucc-sleep`, `ucc-import-check` |
 | `ucc-cli` | Биб. + Бин. | `ucc-cli`, генерация автодополнений shell и man-страницы |
 | `ucc-desktop` | Биб. + Бин. | Настольные утилиты и `ucc-desktop-tray` |
@@ -335,7 +335,7 @@ dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
 | [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) | Поддерживаемые шасси Uniwill/Clevo/Mechrevo/TUXEDO, проверки возможностей, калибровка LED |
 | [`docs/UWCC_DRIVER.md`](docs/UWCC_DRIVER.md) | Встроенный драйвер ядра `uwcc-rs` на Rust `no_std` (`/dev/uwcc`, `GPL-2.0-only`, `SMRW`, `PWUP`, `RamFan 1.5`, `hwmon`, DKMS) |
 | [`docs/rust/WINDOWS_PORT.md`](docs/rust/WINDOWS_PORT.md) | Архитектура порта Windows L1/L2 (`ADR-06`): Named Pipe IPC, `WindowsWmiEcBackend`, WinRT BLE, Windows HID, CI |
-| [`docs/DBUS_API.md`](docs/DBUS_API.md) | Полный справочник `com.uniwill.uccd` / `de.uniwill.uccd` (135 методов включая `HasTemporaryFanCurves`, 7 сигналов, действия Polkit) |
+| [`docs/DBUS_API.md`](docs/DBUS_API.md) | Полный справочник `com.uniwill.uccd` / `de.uniwill.uccd` (137 методов включая `HasTemporaryFanCurves`, 7 сигналов, действия Polkit) |
 | [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) | Подкоманды `ucc-cli`, флаги, схемы JSON-вывода, коды возврата |
 | [`docs/BUILDING.md`](docs/BUILDING.md) | Зависимости сборки, параметры CMake/Cargo, упаковка (Arch/DEB/RPM/Nix), режим предпросмотра |
 | [`docs/TESTING.md`](docs/TESTING.md) | Тесты workspace (12 крейтов Rust / 28 CTest), `ldd`-инварианты `ucc-gui`, D-Bus interop, фикстуры аудита GUI |

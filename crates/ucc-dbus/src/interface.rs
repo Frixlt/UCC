@@ -1716,8 +1716,13 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
+                let Ok(requires_manage_hw) =
+                    crate::ipc::validate_and_classify_power_device_settings_json(json)
+                else {
+                    return false;
+                };
                 let sender = header.sender().map(|s| s.as_str());
-                let action = if power_device_settings_requires_manage_hardware(json) {
+                let action = if requires_manage_hw {
                     AuthAction::ManageHardware
                 } else {
                     AuthAction::Control
@@ -4856,44 +4861,12 @@ macro_rules! impl_uccd_methods {
 impl_uccd_methods!(UccdInterface, "com.uniwill.uccd");
 impl_uccd_methods!(UccdLegacyInterface, "de.uniwill.uccd");
 
-fn power_device_settings_requires_manage_hardware(json: &str) -> bool {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
-        return false;
-    };
-    let Some(obj) = val.as_object() else {
-        return false;
-    };
-    if let Some(devices) = obj.get("devices").and_then(|v| v.as_array()) {
-        for entry in devices {
-            if let Some(dtype) = entry.get("type").and_then(|v| v.as_str()) {
-                if matches!(dtype, "sys" | "service") || dtype.contains("wakeup") {
-                    return true;
-                }
-            }
-        }
-    }
-    if let Some(cpu_map) = obj.get("cpu").and_then(|v| v.as_object()) {
-        for mode_cfg in cpu_map.values() {
-            if let Some(mode_obj) = mode_cfg.as_object() {
-                if mode_obj
-                    .get("aspm")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty())
-                {
-                    return true;
-                }
-                if mode_obj.get("noTurbo").is_some_and(|v| !v.is_null()) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod p2_power_device_auth_tests {
-    use super::power_device_settings_requires_manage_hardware;
+    use crate::ipc::{
+        power_device_settings_requires_manage_hardware,
+        validate_and_classify_power_device_settings_json,
+    };
 
     #[test]
     fn escalates_kernel_sysctl_service_aspm_and_no_turbo_to_manage_hardware() {
@@ -4912,5 +4885,8 @@ mod p2_power_device_auth_tests {
         assert!(!power_device_settings_requires_manage_hardware(
             r#"{"enabled":true,"cpu":{"ac":{"governor":"schedutil","epp":"balance_performance","aspm":""}},"devices":[{"type":"pci","path":"/sys/bus/pci/devices/0000:00:00.0/power/control","name":"PCI","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
         ));
+        // Malformed JSON is rejected before Polkit and fails closed to ManageHardware.
+        assert!(validate_and_classify_power_device_settings_json("{bad").is_err());
+        assert!(power_device_settings_requires_manage_hardware("{bad"));
     }
 }

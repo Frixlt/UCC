@@ -586,20 +586,65 @@ pub fn validate_profile_json(profile_json: &str) -> Result<ucc_core::UccProfile,
     validate_and_classify_profile_json(profile_json).map(|(p, _)| p)
 }
 
+/// Validates JSON syntax of a `SetPowerDeviceSettingsJSON` payload and classifies whether it
+/// requests privileged kernel/service mutations (`sys`, `service`, `*wakeup*`, non-empty `aspm`,
+/// or `noTurbo`).
+///
+/// Returns `Err` for syntactically invalid JSON so callers reject malformed payloads before
+/// Polkit / backend dispatch.
+pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bool, String> {
+    let val: Value = serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Ok(false);
+    };
+    if let Some(devices) = obj.get("devices").and_then(|v| v.as_array()) {
+        for entry in devices {
+            if let Some(dtype) = entry.get("type").and_then(|v| v.as_str()) {
+                if matches!(dtype, "sys" | "service") || dtype.contains("wakeup") {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if let Some(cpu_map) = obj.get("cpu").and_then(|v| v.as_object()) {
+        for mode_cfg in cpu_map.values() {
+            if let Some(mode_obj) = mode_cfg.as_object() {
+                if mode_obj
+                    .get("aspm")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Ok(true);
+                }
+                if mode_obj.get("noTurbo").is_some_and(|v| !v.is_null()) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Fail-closed classifier for `SetPowerDeviceSettingsJSON`: returns `true` (`ManageHardware`)
+/// for privileged tunables or malformed JSON.
+pub fn power_device_settings_requires_manage_hardware(json: &str) -> bool {
+    validate_and_classify_power_device_settings_json(json).unwrap_or(true)
+}
+
 /// Single source of truth mapping every known D-Bus / IPC method name to its static
 /// (fail-closed) [`PrivilegeLevel`].
 ///
 /// Methods whose effective privilege depends on request parameters (such as
-/// `ApplyProfile`, `ApplyFanProfiles`, `SetWaterCoolerFanSpeed`, or `ExecuteActionJSON`)
-/// fail closed to [`PrivilegeLevel::ManageHardware`] here; [`required_access_level`]
-/// narrows them to [`PrivilegeLevel::Control`] (or [`PrivilegeLevel::Read`] for
-/// `ExecuteActionJSON`) only when the validated payload proves no privileged mutation is
-/// requested.
+/// `ApplyProfile`, `ApplyFanProfiles`, `SetWaterCoolerFanSpeed`, `SetPowerDeviceSettingsJSON`,
+/// or `ExecuteActionJSON`) fail closed to [`PrivilegeLevel::ManageHardware`] here;
+/// [`required_access_level`] narrows them to [`PrivilegeLevel::Control`] (or
+/// [`PrivilegeLevel::Read`] for `ExecuteActionJSON`) only when the validated payload proves no
+/// privileged mutation is requested.
 ///
 /// Strictly fail-closed: unknown method names return `None`.
 pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
     match method {
-        // Static ManageHardware methods (12)
+        // Static ManageHardware methods (13)
         "SetChargeStartThreshold"
         | "SetChargeEndThreshold"
         | "SetChargeType"
@@ -614,7 +659,7 @@ pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
         | "SetHotkeyAction"
         | "SetLightbarPowerLimitPercent" => Some(PrivilegeLevel::ManageHardware),
 
-        // Payload-classified methods (fail closed to ManageHardware without payload) (13)
+        // Payload-classified methods (fail closed to ManageHardware without payload) (14)
         "ApplyProfile"
         | "AddCustomProfile"
         | "SaveCustomProfile"
@@ -627,9 +672,10 @@ pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
         | "SaveCustomFanProfile"
         | "EnableWaterCooler"
         | "SetWaterCoolerFanSpeed"
+        | "SetPowerDeviceSettingsJSON"
         | "ExecuteActionJSON" => Some(PrivilegeLevel::ManageHardware),
 
-        // Static Control methods (28)
+        // Static Control methods (27)
         "SetManualPowerMode"
         | "SetActiveProfile"
         | "SetTempProfile"
@@ -649,7 +695,6 @@ pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
         | "SetLightbarSettingsJSON"
         | "TriggerLightbarAnimation"
         | "TriggerLightbarNotification"
-        | "SetPowerDeviceSettingsJSON"
         | "ScanPowerDevices"
         | "RegisterPowerRequest"
         | "UnregisterPowerRequest"
@@ -811,6 +856,13 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
                 _ => Some(IpcAccessLevel::ManageHardware),
             }
         }
+
+        "SetPowerDeviceSettingsJSON" => match str_param(&req.params, "json") {
+            Some(s) if !power_device_settings_requires_manage_hardware(s) => {
+                Some(IpcAccessLevel::Control)
+            }
+            _ => Some(IpcAccessLevel::ManageHardware),
+        },
 
         "ExecuteActionJSON" => {
             let raw = str_param(&req.params, "requestJson")
@@ -2049,6 +2101,9 @@ fn dispatch_inner(
             }
             if let Err(resp) = check_json_depth_param(req.id, "json", json_str) {
                 return resp;
+            }
+            if validate_and_classify_power_device_settings_json(json_str).is_err() {
+                return IpcResponse::success(req.id, Value::Bool(false));
             }
             IpcResponse::success(
                 req.id,

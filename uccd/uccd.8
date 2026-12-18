@@ -54,9 +54,16 @@ before system sleep and
 after wake-up to save and restore active hardware lighting and cooling state.
 .SH FILES
 .TP
-.I /etc/ucc/settings
-Persistent configuration and custom profile store managed by
-.BR uccd .
+.I /etc/ucc/settings.json
+Primary persistent configuration and custom profile store managed by
+.B uccd
+(with automatic fallback to legacy
+.IR /etc/ucc/settings ).
+.TP
+.I /usr/share/ucc/installed_version
+Package-installed daemon version marker used by
+.B GetDriverHealthJSON
+to detect stale running daemons after upgrades.
 .TP
 .I /run/ucc/uccd.pid
 Runtime PID file for the active system daemon instance.
@@ -70,7 +77,9 @@ Durable profile transaction journal for crash-safe rollback and recovery.
 .TP
 .I /usr/share/dbus-1/system.d/com.uniwill.uccd.conf
 System D-Bus policy configuration for
-.BR com.uniwill.uccd .
+.B com.uniwill.uccd
+(and transparent legacy alias
+.BR de.uniwill.uccd ).
 .TP
 .I /usr/share/polkit-1/actions/com.uniwill.uccd.policy
 Polkit action definitions authorizing desktop read/control operations.
