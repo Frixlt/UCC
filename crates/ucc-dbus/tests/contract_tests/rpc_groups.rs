@@ -295,6 +295,10 @@ async fn test_contract_devices_and_charging_group() {
     let pdev_stat = proxy.get_power_device_status_json().await.unwrap();
     assert!(pdev_stat.contains("online"));
     assert!(proxy
+        .set_power_device_settings_json(r#"{"enabled":true,"devices":[]}"#)
+        .await
+        .unwrap());
+    assert!(!proxy
         .set_power_device_settings_json(r#"[{"id":"device-2"}]"#)
         .await
         .unwrap());

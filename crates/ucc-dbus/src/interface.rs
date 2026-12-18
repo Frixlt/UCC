@@ -4885,8 +4885,16 @@ mod p2_power_device_auth_tests {
         assert!(!power_device_settings_requires_manage_hardware(
             r#"{"enabled":true,"cpu":{"ac":{"governor":"schedutil","epp":"balance_performance","aspm":""}},"devices":[{"type":"pci","path":"/sys/bus/pci/devices/0000:00:00.0/power/control","name":"PCI","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
         ));
-        // Malformed JSON is rejected before Polkit and fails closed to ManageHardware.
-        assert!(validate_and_classify_power_device_settings_json("{bad").is_err());
-        assert!(power_device_settings_requires_manage_hardware("{bad"));
+        // Malformed or non-object JSON is rejected before Polkit and fails closed to ManageHardware.
+        for bad in ["{bad", "[]", "null", "123"] {
+            assert!(
+                validate_and_classify_power_device_settings_json(bad).is_err(),
+                "expected Err for non-object/malformed JSON payload: {bad}"
+            );
+            assert!(
+                power_device_settings_requires_manage_hardware(bad),
+                "expected fail-closed ManageHardware for payload: {bad}"
+            );
+        }
     }
 }

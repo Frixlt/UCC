@@ -590,12 +590,12 @@ pub fn validate_profile_json(profile_json: &str) -> Result<ucc_core::UccProfile,
 /// requests privileged kernel/service mutations (`sys`, `service`, `*wakeup*`, non-empty `aspm`,
 /// or `noTurbo`).
 ///
-/// Returns `Err` for syntactically invalid JSON so callers reject malformed payloads before
-/// Polkit / backend dispatch.
+/// Returns `Err` for syntactically invalid or non-object JSON so callers reject malformed payloads
+/// before Polkit / backend dispatch.
 pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bool, String> {
     let val: Value = serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
     let Some(obj) = val.as_object() else {
-        return Ok(false);
+        return Err("Settings must be a JSON object".to_string());
     };
     if let Some(devices) = obj.get("devices").and_then(|v| v.as_array()) {
         for entry in devices {

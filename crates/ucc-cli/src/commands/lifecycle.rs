@@ -1116,9 +1116,11 @@ where
                 "/bin/kill"
             } else if std::path::Path::new("/usr/bin/kill").exists() {
                 "/usr/bin/kill"
+            } else if std::path::Path::new("/run/current-system/sw/bin/kill").exists() {
+                "/run/current-system/sw/bin/kill"
             } else {
                 crate::format::write_stderr_line(&format!(
-                    "Warning: neither /bin/kill nor /usr/bin/kill found to forward SIG{sig_name} to child PID {pid}; falling back to SIGKILL via start_kill()"
+                    "Warning: neither /bin/kill, /usr/bin/kill, nor /run/current-system/sw/bin/kill found to forward SIG{sig_name} to child PID {pid}; falling back to SIGKILL via start_kill()"
                 ));
                 return ForwardOutcome::Failed;
             };
