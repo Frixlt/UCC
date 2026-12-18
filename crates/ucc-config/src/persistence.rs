@@ -2442,6 +2442,8 @@ pub fn atomic_write_bytes_nofollow(
     }
     #[cfg(not(unix))]
     {
+        use std::io::Write as _;
+
         if let Some(p) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(p)?;
         }

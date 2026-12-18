@@ -59,11 +59,28 @@ pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
         const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        let flags = WIN_FILE_FLAG_BACKUP_SEMANTICS | WIN_FILE_FLAG_OPEN_REPARSE_POINT;
         let dir = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(WIN_FILE_FLAG_BACKUP_SEMANTICS | WIN_FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(parent)?;
+            .custom_flags(flags)
+            .open(parent)
+            .or_else(|err| {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED)
+                ) {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(flags)
+                        .open(parent)
+                } else {
+                    Err(err)
+                }
+            })?;
         let meta = dir.metadata()?;
         if (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_dir() {
             return Err(io::Error::new(
@@ -74,7 +91,15 @@ pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
                 ),
             ));
         }
-        dir.sync_all()?;
+        match dir.sync_all() {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED | ERROR_NOT_SUPPORTED)
+                ) => {}
+            Err(err) => return Err(err),
+        }
     }
     #[cfg(all(not(unix), not(windows)))]
     {

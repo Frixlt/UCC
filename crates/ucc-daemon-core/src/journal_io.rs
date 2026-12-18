@@ -189,11 +189,28 @@ pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        let flags = WIN_FILE_FLAG_BACKUP_SEMANTICS | WIN_FILE_FLAG_OPEN_REPARSE_POINT;
         let dir = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(WIN_FILE_FLAG_BACKUP_SEMANTICS | WIN_FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(parent)?;
+            .custom_flags(flags)
+            .open(parent)
+            .or_else(|err| {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED)
+                ) {
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(flags)
+                        .open(parent)
+                } else {
+                    Err(err)
+                }
+            })?;
         let meta = dir.metadata()?;
         if (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_dir() {
             return Err(io::Error::new(
@@ -204,7 +221,15 @@ pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
                 ),
             ));
         }
-        dir.sync_all()?;
+        match dir.sync_all() {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED | ERROR_NOT_SUPPORTED)
+                ) => {}
+            Err(err) => return Err(err),
+        }
     }
     #[cfg(all(not(unix), not(windows)))]
     {
