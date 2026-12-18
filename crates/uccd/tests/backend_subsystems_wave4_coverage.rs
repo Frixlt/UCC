@@ -1919,9 +1919,10 @@ fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
         }
         fn set_lightbar_power_limit_percent(&self, percent: u8) {
             self.recorded_limits.lock().unwrap().push(percent);
-            if !self
-                .first_call_entered
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            if percent == 50
+                && !self
+                    .first_call_entered
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 while !self.release_first.load(std::sync::atomic::Ordering::SeqCst)
@@ -1957,10 +1958,13 @@ fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
         None,
     ));
     backend.activate_hardware();
+    recorded_limits.lock().unwrap().clear();
 
-    let b1 = Arc::clone(&backend);
-    let t1 = std::thread::spawn(move || {
-        assert!(b1.set_lightbar_power_limit_percent(40));
+    // t0 enters RecordingLimitTransport(50) and holds HidLighting + lightbar_ctrl while t1(40)
+    // and t2(90) persist their settings and queue behind the arbiter.
+    let b0 = Arc::clone(&backend);
+    let t0 = std::thread::spawn(move || {
+        assert!(b0.set_lightbar_power_limit_percent(50));
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while !first_call_entered.load(std::sync::atomic::Ordering::SeqCst)
@@ -1970,30 +1974,60 @@ fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
     }
     assert!(
         first_call_entered.load(std::sync::atomic::Ordering::SeqCst),
-        "first call must enter lightbar transport"
+        "blocker call t0 must enter lightbar transport"
     );
 
-    // Second concurrent call persists 90 and waits for lightbar_ctrl while t1 finishes.
+    // t1 persists stale value 40 and queues behind t0 before acquiring lightbar_ctrl.
+    let b1 = Arc::clone(&backend);
+    let t1 = std::thread::spawn(move || {
+        assert!(b1.set_lightbar_power_limit_percent(40));
+    });
+    let t1_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while (backend.get_lightbar_power_limit_percent() != 40
+        || backend
+            .facade()
+            .arbiter()
+            .queued_count(HardwareDomain::HidLighting)
+            < 1)
+        && std::time::Instant::now() < t1_deadline
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(backend.get_lightbar_power_limit_percent(), 40);
+
+    // t2 persists newer value 90 and also queues behind t0 before lightbar_ctrl is released.
     let b2 = Arc::clone(&backend);
     let t2 = std::thread::spawn(move || {
         assert!(b2.set_lightbar_power_limit_percent(90));
     });
-    // Wait until settings reflect 90 (persisted before lightbar_ctrl lock).
-    let persist_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while backend.get_lightbar_power_limit_percent() != 90
-        && std::time::Instant::now() < persist_deadline
+    let t2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while (backend.get_lightbar_power_limit_percent() != 90
+        || backend
+            .facade()
+            .arbiter()
+            .queued_count(HardwareDomain::HidLighting)
+            < 2)
+        && std::time::Instant::now() < t2_deadline
     {
         std::thread::yield_now();
     }
     assert_eq!(backend.get_lightbar_power_limit_percent(), 90);
+
+    // Release t0: both queued callers (t1 and t2) must re-read live_pct == 90 under lightbar_ctrl,
+    // so stale value 40 is NEVER written to hardware regardless of wakeup order.
     release_first.store(true, std::sync::atomic::Ordering::SeqCst);
+    t0.join().unwrap();
     t1.join().unwrap();
     t2.join().unwrap();
 
     let limits = recorded_limits.lock().unwrap();
+    assert!(
+        !limits.contains(&40),
+        "stale persisted value 40 must never be applied once 90 was persisted: {limits:?}"
+    );
     assert_eq!(
-        limits.last().copied(),
-        Some(90),
-        "hardware lightbar power limit must converge to latest persisted setting 90: {limits:?}"
+        limits.as_slice(),
+        &[50, 90, 90],
+        "both queued callers must converge to latest persisted setting 90: {limits:?}"
     );
 }
