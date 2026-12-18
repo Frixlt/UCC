@@ -15,7 +15,7 @@
 ## 1. Текущая архитектура (`v1.0.0-rc2`) и целевой переход (`v1.2 → v2.0`)
 
 - **100% Rust в фоне (0 МБ Qt/KF6/QML/Bluetooth в фоновых процессах):**
-  - `uccd` — системный демон (Tokio, **11 доменных модулей** в `src/backend/`, D-Bus `com.uniwill.uccd` + `de.uniwill.uccd` — **135 D-Bus методов + 7 сигналов** (130 v1.0 + 4 аддитивных M16 + TriggerLightbarNotification), Named Pipe JSON-RPC на Windows с SDDL `0x0012019b`, Polkit/SDDL, телеметрия, профили, охлаждение, BLE LCT22002, подсветка).
+  - `uccd` — системный демон (Tokio, **11 доменных модулей** в `src/backend/`, D-Bus `com.uniwill.uccd` + `de.uniwill.uccd` — **137 D-Bus методов + 7 сигналов** (130 v1.0 + 4 аддитивных M16 + TriggerLightbarNotification + Get/SetLightbarPowerLimitPercent), Named Pipe JSON-RPC на Windows с SDDL `0x0012019b`, Polkit/SDDL, телеметрия, профили, охлаждение, BLE LCT22002, подсветка).
   - `ucc-cli` — кросс-платформенная CLI-утилита и диагностика.
   - `ucc-desktop-tray` — лёгкий SNI-трей на Rust (без Qt/KDE).
   - `ucc-session-agent` — пользовательский агент сессии (уведомления, Wayland/Hyprland/KDE refresh, `LidDisplayHandler` DPMS).
@@ -61,7 +61,7 @@
 
 ## 4. План миграции `v1.0 → v1.2 → v2.0` (Strangler Fig + правила аудита ARB)
 
-Переход от `v1.0` к целевой платформе `v2.0` выполняется итеративно по паттерну **Strangler Fig** без «большого взрыва» и без ломки публичных контрактов (`135 D-Bus методов + 7 сигналов` — 130 базовых `v1.0` + 5 аддитивных M16/уведомлений — и `settings.json` v1):
+Переход от `v1.0` к целевой платформе `v2.0` выполняется итеративно по паттерну **Strangler Fig** без «большого взрыва» и без ломки публичных контрактов (`137 D-Bus методов + 7 сигналов` — 130 базовых `v1.0` + 5 аддитивных M16/уведомлений — и `settings.json` v1):
 
 ### 4.1. Инварианты процесса и запрет усечения требований (`A01-01`, `A01-02`)
 1. **Единый реестр объёма (`REQUIREMENTS_TRACEABILITY.toml`):** все **75 обязательных требований** (`v1.2.0 GA` и `v2.0.0 GA`) зафиксированы в машиночитаемом реестре и привязаны к контрактам `C01–C13` и доказательным гейтам `F01–F20` / `G-PROCESS..G-RELEASE`.
