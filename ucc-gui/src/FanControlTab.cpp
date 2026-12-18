@@ -920,7 +920,7 @@ void FanControlTab::onPumpVoltageChanged( int index )
   m_waterCoolerReadOp.reset();
   const quint64 gen = m_wcPumpOp.begin();
   updateManualControlState();
-  m_uccdClient->callBoolAsync( QStringLiteral( "SetWaterCoolerPumpVoltage" ), { voltage }, this,
+  m_uccdClient->setWaterCoolerPumpVoltageAsync( voltage, this,
     [this, index, prevIndex, label, gen]( bool ok, const QString &err ) {
       if ( !m_wcPumpOp.isCurrent( gen ) ) return;
       m_wcPumpOp.finish( gen );

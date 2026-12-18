@@ -2458,9 +2458,9 @@ void MainWindow::refreshLightbarPowerLimit()
       if ( m_closing || !m_lightbarPowerLimitOp.isCurrent( gen ) )
         return;
       m_lightbarPowerLimitOp.finish( gen );
-      if ( val.has_value() )
+      if ( val.has_value() && *val >= 10 && *val <= 100 )
       {
-        const int clamped = qBound( 10, *val, 100 );
+        const int clamped = *val;
         m_lastLightbarPowerLimit = clamped;
         if ( m_lightbarPowerLimitSlider )
         {
