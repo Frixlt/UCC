@@ -500,6 +500,51 @@ impl UccSettings {
         }
     }
 
+    /// Resolves a profile by ID, name, or canonical alias, falling back to the
+    /// 4 immutable built-in profiles (`Quiet`, `Office`, `High Performance`,
+    /// `Max Energy Save`) when `self.profiles` only contains custom user profiles.
+    pub fn get_profile_or_builtin(&self, id_or_name: &str) -> Option<&UccProfile> {
+        if let Some(p) = self.get_profile(id_or_name) {
+            return Some(p);
+        }
+        static BUILTINS: std::sync::OnceLock<[UccProfile; 4]> = std::sync::OnceLock::new();
+        let builtins = BUILTINS.get_or_init(|| {
+            [
+                default_quiet_profile(),
+                default_office_profile(),
+                default_high_performance_profile(),
+                default_max_energy_save_profile(),
+            ]
+        });
+        let trimmed = id_or_name.trim();
+        if let Some(p) = builtins.iter().find(|p| {
+            Self::eq_ignore_case(&p.id, trimmed) || Self::eq_ignore_case(&p.name, trimmed)
+        }) {
+            return Some(p);
+        }
+        let alias_id = if Self::eq_ignore_case(trimmed, ALIAS_QUIET) {
+            Some(PROFILE_ID_QUIET)
+        } else if Self::eq_ignore_case(trimmed, ALIAS_BALANCED)
+            || Self::eq_ignore_case(trimmed, "office")
+        {
+            Some(PROFILE_ID_OFFICE)
+        } else if Self::eq_ignore_case(trimmed, ALIAS_PERFORMANCE)
+            || Self::eq_ignore_case(trimmed, "enthusiast")
+            || Self::eq_ignore_case(trimmed, "high performance")
+            || Self::eq_ignore_case(trimmed, "high_performance")
+        {
+            Some(PROFILE_ID_HIGH_PERFORMANCE)
+        } else if Self::eq_ignore_case(trimmed, ALIAS_MAX_ENERGY_SAVE)
+            || Self::eq_ignore_case(trimmed, "max energy save")
+            || Self::eq_ignore_case(trimmed, "powersave")
+        {
+            Some(PROFILE_ID_MAX_ENERGY_SAVE)
+        } else {
+            None
+        }?;
+        builtins.iter().find(|p| p.id == alias_id)
+    }
+
     /// Returns the active profile assigned to a given system power state ("power_ac", "power_bat", "power_type_c", "power_wc"),
     /// falling back to `physical_fallback` (e.g. underlying `"power_ac"`/`"power_type_c"`/`"power_bat"`) when `"power_wc"` is unmapped (`TA-07`),
     /// and from `"power_type_c"` to `"power_ac"` per F06.
@@ -509,7 +554,7 @@ impl UccSettings {
         physical_fallback: Option<&str>,
     ) -> Option<&UccProfile> {
         if let Some(profile_id) = self.state_map.get(mode) {
-            if let Some(profile) = self.get_profile(profile_id) {
+            if let Some(profile) = self.get_profile_or_builtin(profile_id) {
                 return Some(profile);
             }
         }
@@ -517,19 +562,19 @@ impl UccSettings {
         if mode == "power_wc" {
             if let Some(phys_mode) = physical_fallback {
                 if let Some(phys_id) = self.state_map.get(phys_mode) {
-                    if let Some(profile) = self.get_profile(phys_id) {
+                    if let Some(profile) = self.get_profile_or_builtin(phys_id) {
                         return Some(profile);
                     }
                 }
                 if phys_mode == "power_type_c" {
                     if let Some(ac_id) = self.state_map.get("power_ac") {
-                        if let Some(profile) = self.get_profile(ac_id) {
+                        if let Some(profile) = self.get_profile_or_builtin(ac_id) {
                             return Some(profile);
                         }
                     }
                 }
             } else if let Some(ac_id) = self.state_map.get("power_ac") {
-                if let Some(profile) = self.get_profile(ac_id) {
+                if let Some(profile) = self.get_profile_or_builtin(ac_id) {
                     return Some(profile);
                 }
             }
@@ -538,7 +583,7 @@ impl UccSettings {
         // F06 fallback: Type-C falls back to AC
         if mode == "power_type_c" {
             if let Some(ac_id) = self.state_map.get("power_ac") {
-                if let Some(profile) = self.get_profile(ac_id) {
+                if let Some(profile) = self.get_profile_or_builtin(ac_id) {
                     return Some(profile);
                 }
             }
@@ -846,5 +891,63 @@ mod tests {
         let settings = UccSettings::from_json(json).expect("deserialize with null maps");
         assert!(settings.state_map.is_empty());
         assert!(settings.profiles.is_empty());
+    }
+
+    #[test]
+    fn test_get_profile_or_builtin_resolves_builtins_when_settings_has_only_custom_profiles() {
+        let mut settings = UccSettings {
+            profiles: std::collections::HashMap::new(),
+            state_map: std::collections::HashMap::new(),
+            ..Default::default()
+        };
+        let custom = UccProfile::new("custom-ac", "Custom AC");
+        settings.profiles.insert(custom.id.clone(), custom);
+
+        // Raw get_profile() still only inspects persisted custom profiles.
+        assert!(settings.get_profile(PROFILE_ID_OFFICE).is_none());
+        assert!(settings.get_profile("Office [Built-in]").is_none());
+
+        // get_profile_or_builtin() resolves built-in IDs, display names, and legacy aliases.
+        assert_eq!(
+            settings
+                .get_profile_or_builtin("Office [Built-in]")
+                .map(|p| p.id.as_str()),
+            Some(PROFILE_ID_OFFICE)
+        );
+        assert_eq!(
+            settings
+                .get_profile_or_builtin("Quiet [Built-in]")
+                .map(|p| p.id.as_str()),
+            Some(PROFILE_ID_QUIET)
+        );
+        assert_eq!(
+            settings
+                .get_profile_or_builtin("balanced")
+                .map(|p| p.id.as_str()),
+            Some(PROFILE_ID_OFFICE)
+        );
+        assert_eq!(
+            settings
+                .get_profile_or_builtin("powersave")
+                .map(|p| p.id.as_str()),
+            Some(PROFILE_ID_MAX_ENERGY_SAVE)
+        );
+        assert_eq!(
+            settings
+                .get_profile_or_builtin("custom-ac")
+                .map(|p| p.id.as_str()),
+            Some("custom-ac")
+        );
+
+        // Explicit state_map entries pointing to a built-in profile resolve via built-ins.
+        settings
+            .state_map
+            .insert("power_ac".to_string(), PROFILE_ID_OFFICE.to_string());
+        assert_eq!(
+            settings
+                .get_active_profile_for_mode("power_ac")
+                .map(|p| p.id.as_str()),
+            Some(PROFILE_ID_OFFICE)
+        );
     }
 }

@@ -1168,7 +1168,7 @@ impl LiveUccdBackend {
         let power_wc_enables_wc = settings
             .state_map
             .get("power_wc")
-            .and_then(|id| settings.get_profile(id))
+            .and_then(|id| settings.get_profile_or_builtin(id))
             .is_some_and(|p| p.fan.enable_water_cooler);
         let initial_wc_enabled = wc_supported
             && settings.water_cooler_enabled.unwrap_or(

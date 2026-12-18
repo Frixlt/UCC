@@ -799,7 +799,7 @@ impl LiveUccdBackend {
                                 .update_settings_with_commit_deferred(
                                     |s| {
                                         if let Some(expected) = expected_stored_profile {
-                                            match s.profiles.get(&expected.id) {
+                                            match s.get_profile_or_builtin(&expected.id) {
                                                 None => return None,
                                                 Some(current) if current != expected => {
                                                     stale_err = true;
@@ -855,7 +855,8 @@ impl LiveUccdBackend {
                                         }
                                         if let Some(updates) = persist_state_updates {
                                             if updates.iter().any(|(_, pid)| {
-                                                !pid.is_empty() && !s.profiles.contains_key(pid)
+                                                !pid.is_empty()
+                                                    && s.get_profile_or_builtin(pid).is_none()
                                             }) {
                                                 return None;
                                             }
@@ -1023,7 +1024,7 @@ impl LiveUccdBackend {
                     let (updated, durability_unknown) = self.update_settings_with_commit_deferred(
                         |s| {
                             if let Some(expected) = expected_stored_profile {
-                                match s.profiles.get(&expected.id) {
+                                match s.get_profile_or_builtin(&expected.id) {
                                     None => return None,
                                     Some(current) if current != expected => {
                                         stale_err = true;
@@ -1071,7 +1072,7 @@ impl LiveUccdBackend {
                             }
                             if let Some(updates) = persist_state_updates {
                                 if updates.iter().any(|(_, pid)| {
-                                    !pid.is_empty() && !s.profiles.contains_key(pid)
+                                    !pid.is_empty() && s.get_profile_or_builtin(pid).is_none()
                                 }) {
                                     return None;
                                 }
@@ -1111,7 +1112,7 @@ impl LiveUccdBackend {
                 } else if let Some(expected) = expected_stored_profile {
                     let _cfg_guard = self.lock_mutex(&self.config_manager);
                     let s = self.read_rw(&self.settings);
-                    match s.profiles.get(&expected.id) {
+                    match s.get_profile_or_builtin(&expected.id) {
                         None => return ApplyOutcome::Failed,
                         Some(current) if current != expected => {
                             return ApplyOutcome::StaleRevision;
@@ -3172,7 +3173,7 @@ impl LiveUccdBackend {
                 {
                     (|| {
                         if let Some(expected) = expected_stored_profile {
-                            match candidate.profiles.get(&expected.id) {
+                            match candidate.get_profile_or_builtin(&expected.id) {
                                 None => return None,
                                 Some(stored) if stored != expected => {
                                     stale_err = true;
@@ -3221,7 +3222,8 @@ impl LiveUccdBackend {
                         }
                         if let Some(updates) = persist_state_updates {
                             if updates.iter().any(|(_, prof_id)| {
-                                !prof_id.is_empty() && !candidate.profiles.contains_key(prof_id)
+                                !prof_id.is_empty()
+                                    && candidate.get_profile_or_builtin(prof_id).is_none()
                             }) {
                                 return None;
                             }
@@ -3239,7 +3241,7 @@ impl LiveUccdBackend {
                     })()
                     .is_some()
                 } else if let Some(expected) = expected_stored_profile {
-                    match candidate.profiles.get(&expected.id) {
+                    match candidate.get_profile_or_builtin(&expected.id) {
                         None => false,
                         Some(stored) if stored != expected => {
                             stale_err = true;

@@ -145,7 +145,7 @@ pub fn atomic_write_bytes(dest: &Path, data: &[u8], mode: Option<u32>) -> io::Re
     let mut o = OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
-    o.custom_flags(libc::O_NOFOLLOW);
+    o.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     let mut tmp = PathBuf::new();
     let mut file_opt = None;
     let mut last_err = None;
@@ -179,8 +179,19 @@ pub fn atomic_write_bytes(dest: &Path, data: &[u8], mode: Option<u32>) -> io::Re
         file.sync_all()
     });
     drop(file);
-    res.and_then(|()| fs::rename(&tmp, dest))
-        .inspect_err(|_| drop(fs::remove_file(&tmp)))
+    res.and_then(|()| {
+        fs::rename(&tmp, dest)?;
+        #[cfg(unix)]
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(parent)?;
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })
+    .inspect_err(|_| drop(fs::remove_file(&tmp)))
 }
 pub fn atomic_symlink(target: &Path, link_path: &Path) -> io::Result<()> {
     #[cfg(unix)]
@@ -188,8 +199,26 @@ pub fn atomic_symlink(target: &Path, link_path: &Path) -> io::Result<()> {
         if let Some(p) = link_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(p)?;
         }
-        let tmp = tmp_path(link_path);
-        std::os::unix::fs::symlink(target, &tmp)?;
+        let mut tmp = PathBuf::new();
+        let mut created = false;
+        let mut last_err = None;
+        for _ in 0..16 {
+            let candidate = tmp_path(link_path);
+            match std::os::unix::fs::symlink(target, &candidate) {
+                Ok(()) => {
+                    tmp = candidate;
+                    created = true;
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        if !created {
+            return Err(last_err.unwrap_or_else(|| {
+                Error::new(ErrorKind::AlreadyExists, "temp symlink collision")
+            }));
+        }
         fs::rename(&tmp, link_path).inspect_err(|_| drop(fs::remove_file(&tmp)))
     }
     #[cfg(not(unix))]

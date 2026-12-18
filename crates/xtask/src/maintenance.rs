@@ -801,8 +801,12 @@ fn write_arch_pkginfo(stage: &Path, repo_root: &Path) -> Res<()> {
          arch = {arch}\n"
     );
     let expand_ver = |s: &str| {
-        s.replace("$epoch", epoch.as_deref().unwrap_or("0"))
+        let ep = epoch.as_deref().unwrap_or("0");
+        s.replace("${epoch}", ep)
+            .replace("$epoch", ep)
+            .replace("${pkgver}", &pkgver)
             .replace("$pkgver", &pkgver)
+            .replace("${pkgrel}", &pkgrel)
             .replace("$pkgrel", &pkgrel)
     };
     for (key, values) in [
@@ -826,10 +830,38 @@ fn parse_pkgbuild_scalar(text: &str, key: &str) -> Option<String> {
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix(&prefix) {
-            let val = rest.trim().trim_matches('\'').trim_matches('"');
-            if !val.starts_with('(') {
-                return Some(val.to_string());
+            let rest = rest.trim();
+            if rest.starts_with('(') {
+                continue;
             }
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut escaped = false;
+            let mut end = rest.len();
+            for (idx, ch) in rest.char_indices() {
+                if in_single {
+                    if ch == '\'' {
+                        in_single = false;
+                    }
+                } else if in_double {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_double = false;
+                    }
+                } else if ch == '\'' {
+                    in_single = true;
+                } else if ch == '"' {
+                    in_double = true;
+                } else if ch == '#' {
+                    end = idx;
+                    break;
+                }
+            }
+            let val = rest[..end].trim().trim_matches('\'').trim_matches('"');
+            return Some(val.to_string());
         }
     }
     None
@@ -1174,5 +1206,39 @@ optdepends=('uwcc-dkms>=1.1.3: driver (/dev/uwcc, dead-man UAPI)' # inline comme
         assert!(real_optdepends
             .iter()
             .any(|s| s.starts_with("qt6-wayland:")));
+    }
+
+    #[test]
+    fn pkgbuild_scalar_inline_comments_and_braced_version_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"1.2.1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("PKGBUILD"),
+            "epoch=2 # epoch comment\n\
+             pkgrel=3 # release bump\n\
+             pkgdesc='Uniwill Control Center # not a comment'\n\
+             license=('GPL-3.0-or-later')\n\
+             depends=('dbus')\n\
+             provides=(\"ucc=${epoch}:${pkgver}-${pkgrel}\")\n",
+        )
+        .unwrap();
+
+        write_arch_pkginfo(&stage, &repo).unwrap();
+        let pkginfo = fs::read_to_string(stage.join(".PKGINFO")).unwrap();
+        assert!(pkginfo.contains("pkgver = 2:1.2.1-3\n"), "{pkginfo}");
+        assert!(
+            pkginfo.contains("pkgdesc = Uniwill Control Center # not a comment\n"),
+            "{pkginfo}"
+        );
+        assert!(pkginfo.contains("provides = ucc=2:1.2.1-3\n"), "{pkginfo}");
     }
 }

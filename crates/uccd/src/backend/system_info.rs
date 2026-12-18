@@ -23,6 +23,33 @@ const MODINFO_CACHE_TTL_NS: u64 = 60 * 1_000_000_000;
 const MODINFO_TIMEOUT: Duration = Duration::from_secs(2);
 use ucc_hardware::{classify_manufacturer, dgpu_to_legacy_json_string, igpu_to_legacy_json_string};
 
+fn read_small_regular_file_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                nix::libc::O_NONBLOCK
+                    | nix::libc::O_NOCTTY
+                    | nix::libc::O_CLOEXEC
+                    | nix::libc::O_NOFOLLOW,
+            )
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(max_bytes).read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
 impl LiveUccdBackend {
     fn read_dmi_field(&self, field: &str) -> String {
         self.sysfs
@@ -1003,9 +1030,9 @@ impl LiveUccdBackend {
         // #50: Detect stale running `uccd` userspace or `uwcc_rs` kernel module after package upgrade.
         let running_uccd_version = env!("CARGO_PKG_VERSION").to_string();
         let installed_uccd_version = if allow_sysfs() {
-            self.sysfs
-                .read(&self.sys_root.join("usr/share/ucc/installed_version"))
-                .ok()
+            let marker = self.sys_root.join("usr/share/ucc/installed_version");
+            read_small_regular_file_nofollow(&marker, 64)
+                .or_else(|| self.sysfs.read(&marker).ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         } else {
@@ -1049,9 +1076,9 @@ impl LiveUccdBackend {
             None
         };
         let installed_driver_srcversion = if is_uwcc && allow_sysfs() {
-            self.sysfs
-                .read(&self.sys_root.join("run/ucc/installed_uwcc_srcversion"))
-                .ok()
+            let marker = self.sys_root.join("run/ucc/installed_uwcc_srcversion");
+            read_small_regular_file_nofollow(&marker, 128)
+                .or_else(|| self.sysfs.read(&marker).ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
@@ -1309,5 +1336,30 @@ mod deadman_health_tests {
         assert!(!none_sup);
         assert_eq!(none_status, "unsupported_dkms_upgrade_required");
         assert!(!none_warn.is_empty());
+    }
+
+    #[test]
+    fn read_small_regular_file_nofollow_reads_regular_and_rejects_symlink_and_oversize() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let regular = tmp.path().join("installed_version");
+        std::fs::write(&regular, "1.2.0\n").expect("write regular");
+        assert_eq!(
+            super::read_small_regular_file_nofollow(&regular, 64).as_deref(),
+            Some("1.2.0\n")
+        );
+
+        let oversized = tmp.path().join("oversized");
+        std::fs::write(&oversized, "x".repeat(128)).expect("write oversized");
+        assert_eq!(
+            super::read_small_regular_file_nofollow(&oversized, 64),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("version_link");
+            std::os::unix::fs::symlink(&regular, &link).expect("symlink");
+            assert_eq!(super::read_small_regular_file_nofollow(&link, 64), None);
+        }
     }
 }

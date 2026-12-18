@@ -1267,7 +1267,7 @@ impl UccdBackend for LiveUccdBackend {
             }
             let prof = {
                 let settings = self.read_rw(&self.settings);
-                settings.get_profile(id).cloned()
+                settings.get_profile_or_builtin(id).cloned()
             };
             let Some(prof) = prof else {
                 return false;
@@ -1727,7 +1727,7 @@ impl UccdBackend for LiveUccdBackend {
             for _ in 0..3 {
                 let resolved = {
                     let s = self.read_rw(&self.settings);
-                    s.get_profile(profile_id).cloned()
+                    s.get_profile_or_builtin(profile_id).cloned()
                 };
                 let Some(prof) = resolved else {
                     return false;
@@ -1762,7 +1762,7 @@ impl UccdBackend for LiveUccdBackend {
                             if self.is_tx_journal_blocked()
                                 || self.cooler_suspending.load(Ordering::SeqCst)
                                 || !self.allows_runtime_mutation()
-                                || !s.profiles.contains_key(&prof.id)
+                                || s.get_profile_or_builtin(&prof.id).is_none()
                             {
                                 return None;
                             }
@@ -1905,7 +1905,7 @@ impl UccdBackend for LiveUccdBackend {
                             updates.push((key, String::new()));
                             continue;
                         }
-                        let Some(prof) = s.get_profile(v).cloned() else {
+                        let Some(prof) = s.get_profile_or_builtin(v).cloned() else {
                             return false;
                         };
                         if prof.validate().is_err() {
@@ -1950,7 +1950,8 @@ impl UccdBackend for LiveUccdBackend {
                                 || self.cooler_suspending.load(Ordering::SeqCst)
                                 || !self.allows_runtime_mutation()
                                 || updates.iter().any(|(_, prof_id)| {
-                                    !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
+                                    !prof_id.is_empty()
+                                        && s.get_profile_or_builtin(prof_id).is_none()
                                 })
                             {
                                 return None;
@@ -4668,7 +4669,7 @@ impl LiveUccdBackend {
                 }
                 let found = {
                     let settings = self.read_rw(&self.settings);
-                    settings.get_profile(profile_name).cloned()
+                    settings.get_profile_or_builtin(profile_name).cloned()
                 };
                 let Some(prof) = found else {
                     return false;
@@ -4896,7 +4897,7 @@ impl LiveUccdBackend {
     pub(super) fn resolve_temp_profile_alias(&self, profile_id: &str) -> String {
         let trimmed = profile_id.trim();
         let s = self.read_rw(&self.settings);
-        if let Some(p) = s.get_profile(trimmed) {
+        if let Some(p) = s.get_profile_or_builtin(trimmed) {
             return p.id.clone();
         }
         if let Some(p) = s
@@ -4948,7 +4949,7 @@ impl LiveUccdBackend {
         }
         let prof = {
             let settings = self.read_rw(&self.settings);
-            settings.get_profile(trimmed).cloned()
+            settings.get_profile_or_builtin(trimmed).cloned()
         };
         let Some(prof) = prof else {
             return Err(ActionError::non_retryable(
@@ -4979,7 +4980,7 @@ impl LiveUccdBackend {
                 {
                     return None;
                 }
-                let Some(live_prof) = s.get_profile(&prof.id).cloned() else {
+                let Some(live_prof) = s.get_profile_or_builtin(&prof.id).cloned() else {
                     validation_err = Some(ActionError::non_retryable(
                         ActionErrorCode::ValidationError,
                         format!("unknown profile_id: {trimmed}"),

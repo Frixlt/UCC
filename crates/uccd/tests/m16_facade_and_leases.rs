@@ -7559,3 +7559,118 @@ fn r10_p2_shutdown_and_emergency_handoff_without_fan_control_respects_ran_p0_por
         );
     }
 }
+
+#[test]
+fn driver_health_reads_installed_version_with_production_sysfs_policy() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let marker_dir = tmp.path().join("usr/share/ucc");
+    std::fs::create_dir_all(&marker_dir).expect("mkdir usr/share/ucc");
+    let marker = marker_dir.join("installed_version");
+    std::fs::write(&marker, "9.9.9\n").expect("write installed_version");
+
+    let mut caps = PlatformCapabilities {
+        backend: ucc_hardware::PlatformBackendKind::Uwcc,
+        ..Default::default()
+    };
+    caps.device.vendor = ucc_hardware::DeviceVendor::Uniwill;
+    let mock = Arc::new(ucc_hardware::MockPlatformBackend::new(caps));
+    let clock = Arc::new(MockClock::new());
+    clock.set_awake_now(10_000_000_000);
+
+    // Production RealSysfs rejects paths outside /sys and /proc; GetDriverHealthJSON must still
+    // read usr/share/ucc/installed_version safely via O_NOFOLLOW regular-file open.
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "p1-1-real-sysfs-health".into(),
+        platform: mock,
+        sysfs: Arc::new(ucc_hardware::RealSysfs),
+        lighting_transport: Arc::new(MockLightingTransport::new()),
+        config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::new(
+            tmp.path().join("sys"),
+            tmp.path().join("proc"),
+            default_process_runner(),
+            tmp.path().join("bin"),
+        ),
+        lid_policy: Default::default(),
+    })
+    .with_clock(clock);
+    backend.facade().mark_running(false);
+
+    let health: serde_json::Value =
+        serde_json::from_str(&backend.get_driver_health_json()).expect("valid health json");
+    assert_eq!(health["installedUccdVersion"], "9.9.9");
+    assert_eq!(health["pendingRestart"], true);
+    assert_eq!(health["healthy"], false);
+
+    // Symlink at installed_version must be rejected even under production RealSysfs.
+    #[cfg(unix)]
+    {
+        let target = tmp.path().join("real_ver");
+        std::fs::write(&target, "8.8.8\n").expect("write target");
+        std::fs::remove_file(&marker).expect("remove regular marker");
+        std::os::unix::fs::symlink(&target, &marker).expect("symlink marker");
+
+        let health_sym: serde_json::Value =
+            serde_json::from_str(&backend.get_driver_health_json()).expect("valid health json");
+        assert_eq!(health_sym["installedUccdVersion"], "unknown");
+        assert_eq!(health_sym["pendingRestart"], false);
+    }
+}
+
+#[test]
+fn custom_only_settings_can_activate_builtin_profile() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let settings_path = tmp.path().join("settings.json");
+    let custom = ucc_config::UccProfile::new("frixit-ac", "Frixit AC");
+
+    let mut settings = ucc_config::UccSettings {
+        profiles: std::collections::HashMap::new(),
+        state_map: std::collections::HashMap::new(),
+        ..Default::default()
+    };
+    settings.profiles.insert(custom.id.clone(), custom);
+    settings
+        .state_map
+        .insert("power_ac".to_string(), "frixit-ac".to_string());
+    std::fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&settings).expect("serialize settings"),
+    )
+    .expect("write settings.json");
+
+    let mock = Arc::new(ucc_hardware::MockPlatformBackend::new(
+        PlatformCapabilities::default(),
+    ));
+    let sysfs = Arc::new(MockSysfs::new());
+    let clock = Arc::new(MockClock::new());
+    clock.set_awake_now(10_000_000_000);
+
+    let backend = make_test_backend_with_sysfs(tmp.path(), mock, sysfs, clock);
+    backend.facade().mark_running(false);
+
+    assert!(
+        backend.set_active_profile("Office [Built-in]"),
+        "SetActiveProfile must accept built-in profile even when settings.json has only custom profiles"
+    );
+    let active: ucc_config::UccProfile =
+        serde_json::from_str(&backend.get_active_profile_json()).expect("parse active profile");
+    assert_eq!(active.id, ucc_config::PROFILE_ID_OFFICE);
+
+    assert!(
+        backend.set_temp_profile("Quiet [Built-in]"),
+        "SetTempProfile must accept built-in profile even when settings.json has only custom profiles"
+    );
+    let temp_active: ucc_config::UccProfile =
+        serde_json::from_str(&backend.get_active_profile_json()).expect("parse temp profile");
+    assert_eq!(temp_active.id, ucc_config::PROFILE_ID_QUIET);
+
+    assert!(
+        backend.set_state_map("power_bat", "Max Energy Save [Built-in]"),
+        "SetStateMap must accept built-in profile when settings.json has only custom profiles"
+    );
+}
