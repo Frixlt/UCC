@@ -216,6 +216,7 @@ impl CoolerPacketEncoder {
 }
 
 /// BLE Write rate limiter ensuring at least `BLE_WRITE_GAP` (80 ms) between writes
+#[derive(Clone)]
 pub struct BleWriteLimiter {
     last_write: Option<Instant>,
     min_gap: Duration,
@@ -429,6 +430,7 @@ pub struct QueuedCoolerCommand {
 }
 
 /// Coalescing, generation-aware, 80ms rate-limited command queue (`M5.6`).
+#[derive(Clone)]
 pub struct CoolerCommandQueue {
     generation: u64,
     queue: VecDeque<QueuedCoolerCommand>,
@@ -1295,10 +1297,15 @@ impl CoolerController {
             return Err(CoolerError::OverheatProtectionActive);
         }
         if self.mode != CoolerMode::Manual {
-            self.queue.clear_fan_and_pump();
-            self.mode = CoolerMode::Manual;
             let pump = self.desired_pump_target();
-            let _ = Self::enqueue_pump_target(&mut self.queue, pump);
+            let mut next_queue = self.queue.clone();
+            next_queue.clear_fan_and_pump();
+            Self::enqueue_pump_target(&mut next_queue, pump)?;
+            next_queue.enqueue(cmd)?;
+            self.queue = next_queue;
+            self.mode = CoolerMode::Manual;
+            self.manual_fan = target;
+            return Ok(());
         }
         self.manual_fan = target;
         self.queue.enqueue(cmd)
@@ -1314,10 +1321,15 @@ impl CoolerController {
             return Err(CoolerError::OverheatProtectionActive);
         }
         if self.mode != CoolerMode::Manual {
-            self.queue.clear_fan_and_pump();
-            self.mode = CoolerMode::Manual;
             let fan = self.desired_fan_target();
-            let _ = Self::enqueue_fan_target(&mut self.queue, fan);
+            let mut next_queue = self.queue.clone();
+            next_queue.clear_fan_and_pump();
+            Self::enqueue_fan_target(&mut next_queue, fan)?;
+            next_queue.enqueue(cmd)?;
+            self.queue = next_queue;
+            self.mode = CoolerMode::Manual;
+            self.manual_pump = target;
+            return Ok(());
         }
         self.manual_pump = target;
         self.queue.enqueue(cmd)

@@ -22,7 +22,7 @@ pub fn sha256_reader<R: io::Read>(reader: &mut R) -> io::Result<String> {
     let mut c = Command::new("sha256sum")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
     if let Some(mut w) = c.stdin.take() {
         io::copy(reader, &mut w)?;
@@ -30,12 +30,15 @@ pub fn sha256_reader<R: io::Read>(reader: &mut R) -> io::Result<String> {
     let out = c.wait_with_output()?;
     let s = String::from_utf8_lossy(&out.stdout);
     let hex = s.split_whitespace().next().unwrap_or("").to_lowercase();
-    (out.status.success() && hex.len() == 64)
+    (out.status.success() && hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         .then_some(hex)
-        .ok_or_else(|| Error::other("sha256sum failed"))
+        .ok_or_else(|| {
+            let err_msg = String::from_utf8_lossy(&out.stderr);
+            Error::other(format!("sha256sum failed: {}", err_msg.trim()))
+        })
 }
-pub fn sha256_hex(data: &[u8]) -> String {
-    sha256_reader(&mut &*data).unwrap_or_default()
+pub fn sha256_hex(data: &[u8]) -> io::Result<String> {
+    sha256_reader(&mut &*data)
 }
 pub fn resolve_cargo_target_dir(repo_root: &Path) -> Result<PathBuf, String> {
     match std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
@@ -46,20 +49,29 @@ pub fn resolve_cargo_target_dir(repo_root: &Path) -> Result<PathBuf, String> {
             .map_err(|e| e.to_string()),
     }
 }
-pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
+pub fn read_regular_bytes_nofollow(path: &Path, max_bytes: Option<u64>) -> io::Result<Vec<u8>> {
     let mut o = OpenOptions::new();
     o.read(true);
     #[cfg(unix)]
-    o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     let f = o.open(path)?;
     if !f.metadata()?.is_file() {
         return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
     }
     let mut buf = Vec::new();
-    f.take(MAX_REGULAR_TEXT_BYTES + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_REGULAR_TEXT_BYTES {
-        return Err(Error::new(ErrorKind::InvalidData, "file too large"));
+    if let Some(limit) = max_bytes {
+        f.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+        if buf.len() as u64 > limit {
+            return Err(Error::new(ErrorKind::InvalidData, "file too large"));
+        }
+    } else {
+        let mut f = f;
+        f.read_to_end(&mut buf)?;
     }
+    Ok(buf)
+}
+pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
+    let buf = read_regular_bytes_nofollow(path, Some(MAX_REGULAR_TEXT_BYTES))?;
     String::from_utf8(buf).map_err(|e| Error::new(ErrorKind::InvalidData, e))
 }
 pub fn load_toml(p: &Path) -> Result<toml_edit::DocumentMut, String> {
@@ -108,22 +120,50 @@ pub fn walk_files_sorted(dir: &Path, ext: &str, skip_hidden: bool) -> Result<Vec
     out.sort();
     Ok(out)
 }
+fn random_suffix() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(nanos);
+    hasher.write_u32(std::process::id());
+    hasher.finish()
+}
 fn tmp_path(dest: &Path) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let b = dest.file_name().and_then(|n| n.to_str()).unwrap_or("ucc");
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    dest.with_file_name(format!(".{b}.tmp.{}.{n}", std::process::id()))
+    let r = random_suffix();
+    dest.with_file_name(format!(".{b}.tmp.{}.{n}.{r:016x}", std::process::id()))
 }
 pub fn atomic_write_bytes(dest: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
     if let Some(p) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(p)?;
     }
-    let tmp = tmp_path(dest);
     let mut o = OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
     o.custom_flags(libc::O_NOFOLLOW);
-    let mut file = o.open(&tmp)?;
+    let mut tmp = PathBuf::new();
+    let mut file_opt = None;
+    let mut last_err = None;
+    for _ in 0..16 {
+        let candidate = tmp_path(dest);
+        match o.open(&candidate) {
+            Ok(f) => {
+                tmp = candidate;
+                file_opt = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    let mut file = file_opt.ok_or_else(|| {
+        last_err.unwrap_or_else(|| Error::new(ErrorKind::AlreadyExists, "temp file collision"))
+    })?;
     let res = file.write_all(data).and_then(|()| {
         #[cfg(unix)]
         if let Some(m) = mode.or_else(|| {
@@ -272,11 +312,11 @@ mod tests {
     #[test]
     fn sha256_and_atomic_write_work() {
         assert_eq!(
-            sha256_hex(b""),
+            sha256_hex(b"").unwrap(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            sha256_hex(b"abc"),
+            sha256_hex(b"abc").unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let dir = tempfile::tempdir().unwrap();

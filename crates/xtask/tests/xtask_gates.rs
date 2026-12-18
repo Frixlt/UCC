@@ -163,7 +163,7 @@ fn deployment_install_rollback_and_desktop_transition_work() {
     fs::write(&pkg, b"pkg-bytes").unwrap();
     let manifest = json!({
         "package_file": "ucc-rusted.pkg.tar.zst",
-        "package_sha256": xtask::sha256_hex(b"pkg-bytes"),
+        "package_sha256": xtask::sha256_hex(b"pkg-bytes").unwrap(),
     });
     fs::write(bundle.join("manifest.json"), manifest.to_string()).unwrap();
 

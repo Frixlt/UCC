@@ -191,7 +191,23 @@ fn store_cached_unix_user(server_guid: &str, sender: &str, uid: u32, clock: &dyn
         });
         let remaining: usize = cache.values().map(HashMap::len).sum();
         if remaining >= MAX_TRACKED_AUTH_SENDERS {
-            cache.clear();
+            // Evict the oldest entry instead of wiping the entire cache.
+            let oldest = cache
+                .iter()
+                .flat_map(|(guid, inner)| {
+                    inner
+                        .iter()
+                        .map(move |(s, (_, ts))| (guid.clone(), s.clone(), *ts))
+                })
+                .min_by_key(|(_, _, ts)| *ts);
+            if let Some((guid, old_sender, _)) = oldest {
+                if let Some(inner) = cache.get_mut(&guid) {
+                    inner.remove(&old_sender);
+                    if inner.is_empty() {
+                        cache.remove(&guid);
+                    }
+                }
+            }
         }
     }
     if let Some(inner) = cache.get_mut(server_guid) {
@@ -359,7 +375,7 @@ pub(crate) async fn get_or_create_dbus_proxy(
             *slot = proxy.clone();
         } else {
             if cache.len() >= MAX_CACHED_PROXY_CONNS {
-                cache.clear();
+                cache.remove(0);
             }
             cache.push(proxy.clone());
         }

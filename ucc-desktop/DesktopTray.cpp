@@ -96,8 +96,10 @@ void DesktopTray::loadPolicy() {
   m_policyLoading=true;const auto generation=m_policyGeneration;
   readUccdBatch(this,{"GetPowerPolicyJSON","GetActiveProfileJSON"},[this,generation](QVariantMap replies){
     m_policyLoading=false;if(!m_client->isConnected()) return;
-    if(replies.contains("GetPowerPolicyJSON") && generation==m_policyGeneration) setPolicy(replies["GetPowerPolicyJSON"].toString());
-    if(replies.contains("GetActiveProfileJSON")) m_profile=QJsonDocument::fromJson(replies["GetActiveProfileJSON"].toString().toUtf8()).object()["name"].toString();
+    if(generation==m_policyGeneration) {
+      if(replies.contains("GetPowerPolicyJSON")) setPolicy(replies["GetPowerPolicyJSON"].toString());
+      if(replies.contains("GetActiveProfileJSON")) m_profile=QJsonDocument::fromJson(replies["GetActiveProfileJSON"].toString().toUtf8()).object()["name"].toString();
+    }
     updateIcon();
     if(m_policyAgain) {m_policyAgain=false;loadPolicy();}
   });

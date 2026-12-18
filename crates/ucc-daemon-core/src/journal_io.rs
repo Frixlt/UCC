@@ -41,7 +41,7 @@ pub(super) fn open_journal_read(path: &Path) -> io::Result<(File, Metadata)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
+        opts.custom_flags(o_nofollow_flag() | o_nonblock_flag() | libc::O_CLOEXEC);
     }
     let file = opts.open(path)?;
     let meta = verify_regular_file(&file, path)?;
@@ -133,7 +133,9 @@ pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
         };
         let dir = OpenOptions::new()
             .read(true)
-            .custom_flags(o_nonblock_flag())
+            .custom_flags(
+                o_nofollow_flag() | libc::O_DIRECTORY | libc::O_CLOEXEC | o_nonblock_flag(),
+            )
             .open(parent)?;
         if !dir.metadata()?.is_dir() {
             return Err(io::Error::new(

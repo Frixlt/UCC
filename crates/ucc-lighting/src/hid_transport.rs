@@ -942,6 +942,9 @@ impl UniwillHidTransport {
         if avg_rgb == 0 {
             return lb_level;
         }
+        if clamped_percent == 0 {
+            return 0;
+        }
         let budget = u64::from(clamped_percent) * 765;
         let max_safe = (budget / avg_rgb).clamp(1, 100) as u8;
         lb_level.min(max_safe)

@@ -991,7 +991,15 @@ class UccIndicator extends PanelMenu.Button {
             const dst = { fanProfileId };
             if (src.tableCPU)            dst.cpu            = src.tableCPU;
             if (src.tableGPU)            dst.gpu            = src.tableGPU;
-            if (src.tablePump)           dst.pump           = src.tablePump;
+            if (src.tablePump) {
+                if (!Array.isArray(src.tablePump)) return false;
+                for (const point of src.tablePump) {
+                    const speed = point?.speed;
+                    if (!Number.isInteger(speed) || (speed !== 0 && speed !== 2 && speed !== 3 && speed !== 4))
+                        return false;
+                }
+                dst.pump = src.tablePump;
+            }
             if (src.tableWaterCoolerFan) dst.waterCoolerFan = src.tableWaterCoolerFan;
             return Boolean(await this._client.applyFanProfiles(JSON.stringify(dst)));
         } catch {

@@ -290,7 +290,7 @@ static bool uwcc_ec_reg_affects_fan_cache(u16 addr)
 static bool uwcc_ec_write_is_manual_fan(u16 addr, u8 val)
 {
 	if (addr == 0x0751U) {
-		u8 mask = (uwcc_project_id != 0x1AU) ? 0xC0U : 0x40U;
+		u8 mask = (READ_ONCE(uwcc_project_id) != 0x1AU) ? 0xC0U : 0x40U;
 		return (val & mask) != 0U;
 	}
 	return addr == 0x0787U || addr == 0x07C6U ||
@@ -1400,7 +1400,7 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 		}
 		if (ACPI_FAILURE(status) || !output.pointer) {
 			if (allocated)
-				kfree(output.pointer);
+				ACPI_FREE(output.pointer);
 			ret = -EIO;
 			break;
 		}
@@ -1412,7 +1412,7 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 
 			memcpy(out_buf + pos, &dword, chunk);
 			if (allocated)
-				kfree(output.pointer);
+				ACPI_FREE(output.pointer);
 			pos += (u16)chunk;
 		} else if (obj->type == ACPI_TYPE_BUFFER && obj->buffer.pointer) {
 			size_t copy_len = min_t(size_t, (size_t)(len - pos),
@@ -1420,21 +1420,24 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 
 			if (copy_len == 0) {
 				if (allocated)
-					kfree(output.pointer);
+					ACPI_FREE(output.pointer);
 				ret = -EPROTO;
 				break;
 			}
 			memcpy(out_buf + pos, obj->buffer.pointer, copy_len);
 			if (allocated)
-				kfree(output.pointer);
+				ACPI_FREE(output.pointer);
 			pos += (u16)copy_len;
 		} else {
 			if (allocated)
-				kfree(output.pointer);
+				ACPI_FREE(output.pointer);
 			ret = -EPROTO;
 			break;
 		}
 	}
+
+	if (ret != 0)
+		memset(out_buf, 0, len);
 
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;

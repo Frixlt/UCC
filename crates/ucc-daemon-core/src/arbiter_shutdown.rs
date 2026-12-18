@@ -8,7 +8,10 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
-use super::{ArbiterPriority, FencingToken, HardwareArbiter, ShutdownState, CURRENT_WORKER_DOMAIN};
+use super::{
+    pack_ownership_epoch, unpack_ownership_epoch, ArbiterPriority, FencingToken, HardwareArbiter,
+    OwnershipState, ShutdownState, CURRENT_WORKER_DOMAIN,
+};
 use crate::arbiter_queue::{ArbiterError, HardwareDomain, QueuedTask};
 use std::borrow::Cow;
 
@@ -113,6 +116,20 @@ impl HardwareArbiter {
                         if !tasks.is_empty() {
                             to_cancel.push((domain.as_str(), tasks));
                         }
+                    }
+                    // Fence any active Claimed ownership after marking all queues stopped
+                    // so concurrent claim_ownership() cannot race past shutdown fencing.
+                    let (cur_state, _, cur_epoch) =
+                        unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
+                    if matches!(cur_state, OwnershipState::Claimed(_)) {
+                        self.fence.ownership_epoch.store(
+                            pack_ownership_epoch(
+                                OwnershipState::Fenced(cur_epoch),
+                                true,
+                                cur_epoch,
+                            ),
+                            Ordering::SeqCst,
+                        );
                     }
                     Some(to_cancel)
                 }

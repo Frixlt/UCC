@@ -2481,13 +2481,26 @@ impl PlatformBackend for UwccBackend {
             }
             Ok(())
         } else {
+            let deadman_gen = self.current_deadman_gen();
             let prev = self.read_ec_ctrl(uwcc_ec_reg::AP_OEM)?;
             let next = prev | uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
             let mutated = next != prev;
             if mutated {
-                self.transport.ec_write(uwcc_ec_reg::AP_OEM, next)?;
+                if let Err(err) = self.transport.ec_write(uwcc_ec_reg::AP_OEM, next) {
+                    if Self::is_deadman_lease_lost(&err) {
+                        if let Some(gen) = deadman_gen {
+                            self.invalidate_deadman_lease_if_gen(gen);
+                        }
+                    }
+                    return Err(err);
+                }
             }
             if let Err(err) = self.transport.ec_write(reg, raw) {
+                if Self::is_deadman_lease_lost(&err) {
+                    if let Some(gen) = deadman_gen {
+                        self.invalidate_deadman_lease_if_gen(gen);
+                    }
+                }
                 if mutated {
                     let _ = self.rollback_ec_rmw_entries(
                         &ec_guard,

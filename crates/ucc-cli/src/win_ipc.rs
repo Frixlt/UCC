@@ -612,6 +612,11 @@ impl Win32IpcProxy {
     }
 
     pub async fn set_water_cooler_pump_voltage(&self, voltage: i32) -> zbus::Result<bool> {
+        if !ucc_dbus::is_valid_pump_voltage_code(voltage) {
+            return Err(zbus::Error::Failure(format!(
+                "unsupported pump voltage code {voltage} (allowed: 0, 2, 3, 4)"
+            )));
+        }
         self.call_write_bool("SetWaterCoolerPumpVoltage", json!({ "voltage": voltage }))
             .await
     }

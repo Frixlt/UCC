@@ -26,12 +26,15 @@ resolve_bin() {
     local dbg="${target_dir}${triple_sub}/debug/ucc-import-check"
     local rel="${target_dir}${triple_sub}/release/ucc-import-check"
     if [[ -f "${rel}" && -x "${rel}" && -f "${dbg}" && -x "${dbg}" ]]; then
-        if [[ "${rel}" -nt "${dbg}" ]]; then
+        if [[ "${UCC_TEST_PROFILE:-}" == "release" ]]; then
             printf '%s\n' "${rel}"
-        else
+            return 0
+        elif [[ "${UCC_TEST_PROFILE:-}" == "debug" ]]; then
             printf '%s\n' "${dbg}"
+            return 0
         fi
-        return 0
+        echo "ERROR: Both release and debug ucc-import-check exist. Set UCC_IMPORT_CHECK_BIN or UCC_TEST_PROFILE=release|debug." >&2
+        return 1
     fi
     if [[ -f "${rel}" && -x "${rel}" ]]; then
         printf '%s\n' "${rel}"

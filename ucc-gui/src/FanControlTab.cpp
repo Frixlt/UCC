@@ -916,6 +916,16 @@ void FanControlTab::onPumpVoltageChanged( int index )
     return;
   }
   const int voltage = m_pumpVoltageCombo->itemData(index).toInt();
+  if (voltage != 0 && voltage != 2 && voltage != 3 && voltage != 4)
+  {
+    if (prevIndex >= 0 && prevIndex < m_pumpVoltageCombo->count())
+    {
+      const QSignalBlocker blocked(m_pumpVoltageCombo);
+      m_pumpVoltageCombo->setCurrentIndex(prevIndex);
+    }
+    emit waterCoolerManualChanged(false, QStringLiteral("Unsupported pump voltage code (12V is disallowed)"));
+    return;
+  }
   const QString label = m_pumpVoltageCombo->itemText(index);
   m_waterCoolerReadOp.reset();
   const quint64 gen = m_wcPumpOp.begin();

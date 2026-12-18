@@ -14,7 +14,11 @@ fn wb(p: &Path, b: &[u8]) -> io::Result<()> {
     xtask::atomic_write_bytes(p, b, Some(0o644))
 }
 fn cp(src: &Path, dst: &Path, mode: u32) -> io::Result<()> {
-    xtask::atomic_write_bytes(dst, &fs::read(src)?, Some(mode))
+    xtask::atomic_write_bytes(
+        dst,
+        &xtask::read_regular_bytes_nofollow(src, None)?,
+        Some(mode),
+    )
 }
 fn pjson<T: serde::Serialize>(v: &T, ok: bool, err: &str) -> Result<(), BoxErr> {
     println!("{}", serde_json::to_string_pretty(v)?);

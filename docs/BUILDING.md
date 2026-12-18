@@ -12,7 +12,7 @@ This document covers building the `ucc-rusted` Rust workspace, security and depe
 
 | Component | Minimum Version / Package | Purpose |
 | --- | --- | --- |
-| Rust / Cargo | MSRV `1.89` (`Cargo.toml`), pinned CI/dev toolchain `1.99.1` (`rust-toolchain.toml`, `profile = "minimal"`, components `rustfmt`, `clippy`) | Building all 12 workspace crates (`edition = "2021"`) |
+| Rust / Cargo | MSRV `1.89` (`Cargo.toml`), pinned CI/dev toolchain `1.99.1` (`rust-toolchain.toml`, `profile = "minimal"`, components `rustfmt`, `clippy`); `uwcc-dkms` PKGBUILD requires `rust>=1:1.99.1` and `rust-src>=1:1.99.1` for Rust-for-Linux kernel builds | Building all 12 workspace crates (`edition = "2021"`) and optional `uwcc-rs` DKMS module |
 | C++ Compiler | C++20 (`g++ >= 9` or compatible Clang) | Building static `libucc-dbus`, `ucc-desktop-support`, and `ucc-gui` |
 | CMake / Ninja | `cmake >= 3.20`, `ninja` | Configuring and building the Qt6 client |
 | Build Tools | `git`, `pkg-config` (`pkgconf`) | Resolving short git commit hash and system libraries |

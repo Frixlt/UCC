@@ -152,7 +152,7 @@ impl PipeAclPolicy {
         for required_sid in REQUIRED_ALLOW_SIDS {
             let has_allow = aces
                 .iter()
-                .any(|ace| ace.ace_type == "A" && ace.account_sid == *required_sid);
+                .any(|ace| is_allow_ace_type(&ace.ace_type) && ace.account_sid == *required_sid);
             if !has_allow {
                 return Err(PipeAclError::MissingRequiredSid(
                     (*required_sid).to_string(),

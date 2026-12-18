@@ -202,7 +202,13 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
     void launchNext(const std::shared_ptr<BatchState> &self)
     {
       if (hasConsumer && !guard) return;
-      if (detail::AsyncReadScheduler::instance().generation != generation) return;
+      if (detail::AsyncReadScheduler::instance().generation != generation) {
+        const qsizetype unlaunched = methods.size() - nextIndex;
+        nextIndex = methods.size();
+        remaining -= unlaunched;
+        if (remaining <= 0 && ready) ready(values);
+        return;
+      }
       if (nextIndex >= methods.size()) return;
       const QString method = methods.at(nextIndex++);
       readUccdAsync(guard.data(), method, {}, [self, method](std::optional<QVariant> value) {

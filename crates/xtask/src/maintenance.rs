@@ -95,10 +95,9 @@ fn wjson(p: &Path, v: &Value, m: u32) -> Res<()> {
 }
 #[rustfmt::skip]
 fn sha256(p: &Path) -> Res<String> { crate::sha256_reader(&mut fs::File::open(p).map_err(err)?).map_err(err) }
-#[rustfmt::skip]
 fn copy_p(src: &Path, dst: &Path) -> Res<()> {
-    if let Some(p) = dst.parent() { fs::create_dir_all(p).map_err(err)?; }
-    fs::copy(src, dst).map(|_| ()).map_err(err)
+    let bytes = crate::read_regular_bytes_nofollow(src, None).map_err(err)?;
+    crate::atomic_write_bytes(dst, &bytes, None).map_err(err)
 }
 #[rustfmt::skip]
 fn safe_join(root: &Path, raw: &str) -> Res<PathBuf> {
@@ -761,19 +760,140 @@ fn write_arch_pkginfo(stage: &Path, repo_root: &Path) -> Res<()> {
             }
         }
     }
-    let pkginfo = format!(
+    let pkgbuild_path = repo_root.join("PKGBUILD");
+    let pkgbuild_text = crate::read_regular_to_string_nofollow(&pkgbuild_path).map_err(|e| {
+        format!(
+            "failed to read PKGBUILD metadata from {}: {e}",
+            pkgbuild_path.display()
+        )
+    })?;
+    let pkgrel = parse_pkgbuild_scalar(&pkgbuild_text, "pkgrel")
+        .ok_or_else(|| format!("missing pkgrel in {}", pkgbuild_path.display()))?;
+    let epoch = parse_pkgbuild_scalar(&pkgbuild_text, "epoch");
+    let full_pkgver = match epoch.as_deref().filter(|e| !e.is_empty() && *e != "0") {
+        Some(ep) => format!("{ep}:{pkgver}-{pkgrel}"),
+        None => format!("{pkgver}-{pkgrel}"),
+    };
+    let pkgdesc = parse_pkgbuild_scalar(&pkgbuild_text, "pkgdesc").unwrap_or_else(|| {
+        "Uniwill Control Center (Rust daemon, CLI, Qt GUI, and desktop tray)".to_string()
+    });
+    let url = parse_pkgbuild_scalar(&pkgbuild_text, "url")
+        .unwrap_or_else(|| "https://github.com/Frixlt/UCC".to_string());
+    let license = parse_pkgbuild_array(&pkgbuild_text, "license");
+    let depends = parse_pkgbuild_array(&pkgbuild_text, "depends");
+    if depends.is_empty() {
+        return Err(format!("missing depends in {}", pkgbuild_path.display()));
+    }
+    let optdepends = parse_pkgbuild_array(&pkgbuild_text, "optdepends");
+    let provides = parse_pkgbuild_array(&pkgbuild_text, "provides");
+    let conflicts = parse_pkgbuild_array(&pkgbuild_text, "conflicts");
+    let replaces = parse_pkgbuild_array(&pkgbuild_text, "replaces");
+    let backup = parse_pkgbuild_array(&pkgbuild_text, "backup");
+    let mut pkginfo = format!(
         "pkgname = {PACKAGE_NAME}\n\
          pkgbase = {PACKAGE_NAME}\n\
-         pkgver = {pkgver}-1\n\
-         pkgdesc = Uniwill Control Center (Rust daemon, CLI, Qt GUI, and desktop tray)\n\
-         url = https://github.com/Frixlt/UCC\n\
+         pkgver = {full_pkgver}\n\
+         pkgdesc = {pkgdesc}\n\
+         url = {url}\n\
          builddate = {builddate}\n\
          packager = ucc-xtask <noreply@localhost>\n\
          size = {size}\n\
-         arch = {arch}\n\
-         license = GPL-3.0-or-later\n"
+         arch = {arch}\n"
     );
+    let expand_ver = |s: &str| {
+        s.replace("$epoch", epoch.as_deref().unwrap_or("0"))
+            .replace("$pkgver", &pkgver)
+            .replace("$pkgrel", &pkgrel)
+    };
+    for (key, values) in [
+        ("license", &license),
+        ("depend", &depends),
+        ("optdepend", &optdepends),
+        ("provides", &provides),
+        ("conflict", &conflicts),
+        ("replaces", &replaces),
+        ("backup", &backup),
+    ] {
+        for val in values {
+            pkginfo.push_str(&format!("{key} = {}\n", expand_ver(val)));
+        }
+    }
     crate::atomic_write_bytes(&stage.join(".PKGINFO"), pkginfo.as_bytes(), Some(0o644)).map_err(err)
+}
+
+fn parse_pkgbuild_scalar(text: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(&prefix) {
+            let val = rest.trim().trim_matches('\'').trim_matches('"');
+            if !val.starts_with('(') {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_pkgbuild_array(text: &str, key: &str) -> Vec<String> {
+    let prefix = format!("{key}=(");
+    let mut collected = String::new();
+    let mut in_array = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !in_array {
+            if let Some(rest) = trimmed.strip_prefix(&prefix) {
+                in_array = true;
+                if let Some((before_close, _)) = rest.split_once(')') {
+                    collected.push_str(before_close);
+                    break;
+                }
+                collected.push_str(rest);
+                collected.push(' ');
+            }
+        } else if let Some((before_close, _)) = trimmed.split_once(')') {
+            collected.push_str(before_close);
+            break;
+        } else {
+            collected.push_str(trimmed);
+            collected.push(' ');
+        }
+    }
+    let mut items = Vec::new();
+    let mut chars = collected.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            chars.next();
+            let mut item = String::new();
+            for c in chars.by_ref() {
+                if c == quote {
+                    break;
+                }
+                item.push(c);
+            }
+            if !item.is_empty() {
+                items.push(item);
+            }
+        } else {
+            let mut item = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                item.push(c);
+                chars.next();
+            }
+            if !item.is_empty() {
+                items.push(item);
+            }
+        }
+    }
+    items
 }
 
 fn install_system_package_assets(repo_root: &Path, stage: &Path) -> Res<()> {
@@ -862,6 +982,21 @@ mod tests {
             "[workspace.package]\nversion = \"1.2.0\"\n",
         )
         .unwrap();
+        fs::write(
+            repo.join("PKGBUILD"),
+            "pkgrel=1\n\
+             epoch=1\n\
+             pkgdesc='Test UCC package'\n\
+             url='https://example.invalid/ucc'\n\
+             license=('GPL-3.0-or-later')\n\
+             depends=('qt6-base' 'dbus')\n\
+             optdepends=('uwcc-dkms>=1.1.3: native driver')\n\
+             provides=(\"uniwill-control-center=$epoch:$pkgver\")\n\
+             conflicts=('tuxedo-drivers')\n\
+             replaces=('frixit-control-center')\n\
+             backup=('etc/xdg/autostart/ucc-desktop-tray.desktop')\n",
+        )
+        .unwrap();
         fs::write(stage.join("usr/bin/uccd"), b"binary-payload").unwrap();
         #[cfg(unix)]
         {
@@ -875,7 +1010,26 @@ mod tests {
         write_arch_pkginfo(&stage, &repo).unwrap();
         let pkginfo = fs::read_to_string(stage.join(".PKGINFO")).unwrap();
         assert!(pkginfo.contains(&format!("pkgname = {PACKAGE_NAME}\n")));
-        assert!(pkginfo.contains("pkgver = 1.2.0-1\n"));
+        assert!(pkginfo.contains("pkgver = 1:1.2.0-1\n"), "{pkginfo}");
+        assert!(pkginfo.contains("depend = qt6-base\n"), "{pkginfo}");
+        assert!(pkginfo.contains("depend = dbus\n"), "{pkginfo}");
+        assert!(
+            pkginfo.contains("optdepend = uwcc-dkms>=1.1.3: native driver\n"),
+            "{pkginfo}"
+        );
+        assert!(
+            pkginfo.contains("provides = uniwill-control-center=1:1.2.0\n"),
+            "{pkginfo}"
+        );
+        assert!(pkginfo.contains("conflict = tuxedo-drivers\n"), "{pkginfo}");
+        assert!(
+            pkginfo.contains("replaces = frixit-control-center\n"),
+            "{pkginfo}"
+        );
+        assert!(
+            pkginfo.contains("backup = etc/xdg/autostart/ucc-desktop-tray.desktop\n"),
+            "{pkginfo}"
+        );
         assert!(pkginfo.contains("size = 14\n"));
         assert!(pkginfo.contains("arch = "));
         assert!(pkginfo.contains("builddate = "));
@@ -932,10 +1086,17 @@ mod tests {
         fs::write(repo.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
         assert!(write_arch_pkginfo(&stage, &repo).is_err());
 
-        // Distracting earlier version + prerelease SemVer in [workspace.package].
+        // Distracting earlier version + prerelease SemVer in [workspace.package], missing PKGBUILD.
         fs::write(
             repo.join("Cargo.toml"),
             "[workspace.dependencies]\nfoo = { version = \"0.1.0\" }\n[workspace.package]\nversion = \"1.2.1-rc.1\"\n",
+        )
+        .unwrap();
+        assert!(write_arch_pkginfo(&stage, &repo).is_err());
+
+        fs::write(
+            repo.join("PKGBUILD"),
+            "pkgrel=1\nlicense=('GPL-3.0-or-later')\ndepends=('dbus')\n",
         )
         .unwrap();
         write_arch_pkginfo(&stage, &repo).unwrap();

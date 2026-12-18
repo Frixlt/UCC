@@ -325,7 +325,8 @@ impl IdempotencyCache {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(o_nofollow_flag());
+            opts.mode(0o600)
+                .custom_flags(o_nofollow_flag() | libc::O_CLOEXEC);
         }
         let mut created: Option<(PathBuf, File)> = None;
         let mut last_err: Option<io::Error> = None;

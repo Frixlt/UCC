@@ -430,6 +430,15 @@ void DashboardTab::setupUI()
     if(readOnlyPreview){m_previewPumpEdited=true;return;}
     if(index<0 || !m_profileManager || !m_profileManager->getClient()) return;
     const int voltage=m_waterCoolerPumpSelector->itemData(index).toInt();
+    if(voltage!=0 && voltage!=2 && voltage!=3 && voltage!=4) {
+      refreshWaterCoolerStatus();
+      if (auto *mw = qobject_cast<QMainWindow *>(window())) {
+        if (auto *sb = mw->statusBar()) {
+          sb->showMessage(tr("Unsupported pump voltage code (12V is disallowed)"), 4000);
+        }
+      }
+      return;
+    }
     const QString label=m_waterCoolerPumpSelector->itemText(index);
     m_waterCoolerReadOp.reset();
     const quint64 gen=m_wcPumpWriteOp.begin();

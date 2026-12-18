@@ -168,10 +168,10 @@ fi
 %{_bindir}/ucc-cli
 %{_bindir}/ucc-desktop-tray
 %{_bindir}/ucc-session-agent
-%dir /usr/lib/ucc
-/usr/lib/ucc/ucc-hardware
-/usr/lib/ucc/ucc-sleep
-/usr/lib/ucc/ucc-import-check
+%dir %{_prefix}/lib/ucc
+%{_prefix}/lib/ucc/ucc-hardware
+%{_prefix}/lib/ucc/ucc-sleep
+%{_prefix}/lib/ucc/ucc-import-check
 %config(noreplace) %{_sysconfdir}/xdg/autostart/ucc-desktop-tray.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/ucc-session-agent.desktop
 %{_unitdir}/uccd.service
