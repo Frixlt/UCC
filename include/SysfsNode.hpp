@@ -219,8 +219,16 @@ private:
     while ( std::getline( iss, token, delim ) )
     {
       // Trim whitespace
-      token.erase( 0, token.find_first_not_of( " \t\n\r" ) );
-      token.erase( token.find_last_not_of( " \t\n\r" ) + 1 );
+      const size_t first = token.find_first_not_of( " \t\n\r" );
+      if ( first == std::string::npos )
+      {
+        token.clear();
+      }
+      else
+      {
+        const size_t last = token.find_last_not_of( " \t\n\r" );
+        token = token.substr( first, last - first + 1 );
+      }
 
       if ( token.empty() )
         continue;
@@ -304,8 +312,16 @@ private:
     while ( std::getline( iss, token, delim ) )
     {
       // Trim whitespace
-      token.erase( 0, token.find_first_not_of( " \t\n\r" ) );
-      token.erase( token.find_last_not_of( " \t\n\r" ) + 1 );
+      const size_t first = token.find_first_not_of( " \t\n\r" );
+      if ( first == std::string::npos )
+      {
+        token.clear();
+      }
+      else
+      {
+        const size_t last = token.find_last_not_of( " \t\n\r" );
+        token = token.substr( first, last - first + 1 );
+      }
 
       if ( not token.empty() )
         result.push_back( token );

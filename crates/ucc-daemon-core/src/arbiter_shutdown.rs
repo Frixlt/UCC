@@ -164,7 +164,8 @@ impl HardwareArbiter {
         for (idx, exec) in self.executors.iter().enumerate() {
             let dom_mask = HardwareDomain::ALL[idx].mask();
             if exec.exited.load(Ordering::Acquire) {
-                if let Some(handle) = exec.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let handle = exec.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(handle) = handle {
                     if handle.thread().id() != current_tid {
                         let _ = handle.join();
                     }

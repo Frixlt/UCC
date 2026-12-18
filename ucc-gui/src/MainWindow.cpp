@@ -725,6 +725,8 @@ void MainWindow::setupUI()
   connect(m_lightbarPowerLimitSlider, &QSlider::valueChanged, this, [this](int val) {
     if (m_lightbarPowerLimitValueLabel)
       m_lightbarPowerLimitValueLabel->setText(QStringLiteral("%1%").arg(val));
+    if (m_lightbarPowerLimitSlider && !m_lightbarPowerLimitSlider->isSliderDown())
+      applyLightbarPowerLimit(val);
   });
   connect(m_lightbarPowerLimitSlider, &QSlider::sliderReleased, this, [this]() {
     if (m_lightbarPowerLimitSlider)
@@ -2023,7 +2025,6 @@ void MainWindow::onTabChanged( int index )
   {
     refreshMuxState();
     refreshModeButtonAction();
-  refreshLightbarPowerLimit();
     refreshLightbarPowerLimit();
     updateExperimentalLockState();
     if ( !m_experimentalRisksAccepted && !m_experimentalPromptOpen )
@@ -3825,6 +3826,7 @@ void MainWindow::fetchStartupCapabilities()
 
   refreshModeButtonAction();
   refreshMuxState();
+  refreshLightbarPowerLimit();
 
   m_capabilitiesInFlight = true;
   readUccdBatch( this, capabilityMethods, [this, gen]( const QVariantMap &values ) {
@@ -4276,8 +4278,14 @@ QString MainWindow::buildProfileJSON() const
   }
   if ( sourceFan.isEmpty() && !existingFanObj.isEmpty() )
     sourceFan = existingFanObj;
-  fanObj["manualFanSpeed"] = sourceFan.value("manualFanSpeed").toInt(-1);
-  fanObj["manualPumpVoltage"] = sourceFan.value("manualPumpVoltage").toInt(-1);
+  const int rawManualFan = sourceFan.value("manualFanSpeed").toInt(-1);
+  fanObj["manualFanSpeed"] = (rawManualFan >= 0 && rawManualFan <= 100) ? rawManualFan : -1;
+  const int rawManualPump = sourceFan.value("manualPumpVoltage").toInt(-1);
+  // 12V pump code (1) is hardware-forbidden; only Off(4), 7V(2), 8V(3), 11V(0) are valid.
+  fanObj["manualPumpVoltage"] = (rawManualPump == 0 || rawManualPump == 2
+                                 || rawManualPump == 3 || rawManualPump == 4)
+                                  ? rawManualPump
+                                  : -1;
   fanObj["fanProfile"]       = fanProfileId;
   fanObj["sameSpeed"]        = m_sameFanSpeedCheckBox   ? m_sameFanSpeedCheckBox->isChecked()   : true;
   fanObj["autoControlWC"]    = m_autoWaterControlCheckBox ? m_autoWaterControlCheckBox->isChecked() : true;
@@ -5167,6 +5175,7 @@ void MainWindow::resetAllAsyncOps( bool includePowerMode )
 
   m_muxOp.reset();
   m_modeButtonOp.reset();
+  m_lightbarPowerLimitOp.reset();
   if ( includePowerMode || m_powerModeOp.busy )
     m_powerModeOp.reset();
 }
@@ -5199,6 +5208,7 @@ void MainWindow::onUccdConnectionChanged( bool connected )
   {
     const bool wasMuxBusy = m_muxOp.busy;
     const bool wasModeButtonBusy = m_modeButtonOp.busy;
+    const bool wasLightbarPowerLimitBusy = m_lightbarPowerLimitOp.busy;
     resetAllAsyncOps();
     m_systemInfoLoaded = false;
     m_cpuCoreCountLoaded = false;
@@ -5237,6 +5247,19 @@ void MainWindow::onUccdConnectionChanged( bool connected )
     m_syncedHotkeyKeys.clear();
     if ( m_modeButtonStatusLabel )
       m_modeButtonStatusLabel->setText( QStringLiteral( "Daemon is disconnected." ) );
+
+    if ( wasLightbarPowerLimitBusy )
+    {
+      if ( m_lightbarPowerLimitSlider )
+      {
+        const QSignalBlocker blocked( m_lightbarPowerLimitSlider );
+        m_lightbarPowerLimitSlider->setValue( m_lastLightbarPowerLimit );
+      }
+      if ( m_lightbarPowerLimitValueLabel )
+        m_lightbarPowerLimitValueLabel->setText( QStringLiteral( "%1%" ).arg( m_lastLightbarPowerLimit ) );
+    }
+    if ( m_lightbarPowerLimitStatusLabel )
+      m_lightbarPowerLimitStatusLabel->setText( QStringLiteral( "Daemon is disconnected." ) );
 
     updateExperimentalLockState();
     updateButtonStates();

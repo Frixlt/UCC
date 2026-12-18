@@ -1857,14 +1857,6 @@ async fn main() {
                         if reconnected {
                             connected = true;
                         }
-                        let want_slow = connected
-                            && profile_stream.is_some()
-                            && wc_stream.is_some()
-                            && owner_stream.is_some();
-                        if want_slow != slow_refresh {
-                            slow_refresh = want_slow;
-                            refresh = make_refresh_interval(slow_refresh);
-                        }
                         fan_auto = next_fan_auto;
 
                         if reconnected
@@ -1920,6 +1912,15 @@ async fn main() {
                                     break;
                                 }
                             }
+                        }
+                        let want_slow = connected
+                            && !tray_dirty
+                            && profile_stream.is_some()
+                            && wc_stream.is_some()
+                            && owner_stream.is_some();
+                        if want_slow != slow_refresh {
+                            slow_refresh = want_slow;
+                            refresh = make_refresh_interval(slow_refresh);
                         }
                         state = next;
                         write_tasks.note_snapshot_refresh();

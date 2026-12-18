@@ -716,16 +716,26 @@ pub fn run_parser_check(repo_root: &Path, versions_matched: usize, sbom_json: &s
 }
 
 fn write_arch_pkginfo(stage: &Path, repo_root: &Path) -> Res<()> {
-    let cargo_toml = fs::read_to_string(repo_root.join("Cargo.toml")).map_err(err)?;
-    let pkgver = cargo_toml
-        .lines()
-        .find_map(|line| {
-            let trimmed = line.trim();
-            trimmed
-                .strip_prefix("version = \"")
-                .and_then(|rest| rest.strip_suffix('"'))
-        })
-        .unwrap_or("1.2.0");
+    let cargo_toml_path = repo_root.join("Cargo.toml");
+    let cargo_toml = fs::read_to_string(&cargo_toml_path).map_err(err)?;
+    let doc: toml_edit::DocumentMut = cargo_toml.parse().map_err(err)?;
+    let raw_ver = doc
+        .get("workspace")
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "missing [workspace.package].version in {}",
+                cargo_toml_path.display()
+            )
+        })?;
+    let pkgver = raw_ver.split_once('-').map_or_else(
+        || raw_ver.to_string(),
+        |(base, pre)| format!("{base}{}", pre.replace(['-', '.'], "")),
+    );
     let arch = std::env::consts::ARCH;
     let builddate = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -908,5 +918,28 @@ mod tests {
             fs::read_link(&link).unwrap(),
             Path::new("uccd-sleep.service")
         );
+    }
+
+    #[test]
+    fn write_arch_pkginfo_parses_workspace_version_normalizes_prerelease_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+
+        // Missing [workspace.package].version must fail closed (no silent "1.2.0" fallback).
+        fs::write(repo.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        assert!(write_arch_pkginfo(&stage, &repo).is_err());
+
+        // Distracting earlier version + prerelease SemVer in [workspace.package].
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace.dependencies]\nfoo = { version = \"0.1.0\" }\n[workspace.package]\nversion = \"1.2.1-rc.1\"\n",
+        )
+        .unwrap();
+        write_arch_pkginfo(&stage, &repo).unwrap();
+        let pkginfo = fs::read_to_string(stage.join(".PKGINFO")).unwrap();
+        assert!(pkginfo.contains("pkgver = 1.2.1rc1-1\n"), "{pkginfo}");
     }
 }

@@ -2633,6 +2633,7 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 		return -ENODEV;
 
 	mutex_lock(&uwcc_ec_lock);
+	uwcc_project_id = 0;
 	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
 	spin_lock(&uwcc_cache_lock);
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
@@ -2825,6 +2826,7 @@ err_unwind:
 	}
 #endif
 	mutex_lock(&uwcc_ec_lock);
+	uwcc_project_id = 0;
 	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
 	spin_lock(&uwcc_cache_lock);
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
@@ -2900,6 +2902,7 @@ void uwcc_acpi_exit(void)
 		pr_warn("uwcc_rs: failed to restore auto fan control on exit (%d)\n", ret);
 
 	mutex_lock(&uwcc_ec_lock);
+	uwcc_project_id = 0;
 	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
 	spin_lock(&uwcc_cache_lock);
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));

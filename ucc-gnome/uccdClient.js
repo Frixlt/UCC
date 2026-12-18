@@ -524,6 +524,8 @@ export class UccdClient {
     }
 
     async setWaterCoolerPumpVoltage(code) {
+        if (code !== 0 && code !== 2 && code !== 3 && code !== 4)
+            return false;
         return await this._callVoid('SetWaterCoolerPumpVoltage', [code], 'i');
     }
 

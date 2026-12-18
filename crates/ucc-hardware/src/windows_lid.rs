@@ -423,7 +423,8 @@ impl WindowsLidMonitor {
 
 impl Drop for WindowsLidMonitor {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
             let _ = self.transport.unregister_lid_notification(handle);
         }
     }
@@ -673,5 +674,18 @@ mod tests {
         transport.fail_code.store(0, Ordering::SeqCst);
         assert_eq!(monitor.unregister(), Err(WindowsLidError::NotRegistered));
         assert!(!monitor.is_registered());
+    }
+
+    #[test]
+    fn drop_unregisters_without_holding_handle_lock() {
+        let transport = Arc::new(DeadHandleTransport {
+            fail_code: AtomicU32::new(0),
+        });
+        let monitor = WindowsLidMonitor::new(transport);
+        monitor
+            .register(0x3000, DEVICE_NOTIFY_WINDOW_HANDLE)
+            .expect("register before drop");
+        assert!(monitor.is_registered());
+        drop(monitor);
     }
 }

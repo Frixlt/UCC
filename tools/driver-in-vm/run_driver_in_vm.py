@@ -433,17 +433,16 @@ def verify_causal_vm_restore(
             was_manual = ((ec_state.get("07C6", 0) & 0x07) != 0) or ((ec_state.get("0751", 0) & 0x40) != 0)
             ec_state[addr] = ival
             now_manual = ((ec_state.get("07C6", 0) & 0x07) != 0) or ((ec_state.get("0751", 0) & 0x40) != 0)
+            if addr in ("1804", "1809"):
+                episode_legacy_pwm = True
             if not was_manual and now_manual:
                 manual_entered_idx = idx
                 manual_c6_val = ec_state.get("07C6", 0)
                 manual_51_val = ec_state.get("0751", 0)
-                episode_legacy_pwm = addr in ("1804", "1809")
             elif now_manual:
                 if not (addr == "07C6" and val == "0000"):
                     manual_c6_val |= ec_state.get("07C6", 0)
                 manual_51_val = ec_state.get("0751", 0)
-                if addr in ("1804", "1809"):
-                    episode_legacy_pwm = True
 
             if addr == "07C6" and val == "0000":
                 prev_was_c6_zero = True
@@ -475,7 +474,6 @@ def verify_causal_vm_restore(
                     manual_entered_idx = None
                     manual_c6_val = 0
                     manual_51_val = 0
-                    episode_legacy_pwm = False
         else:
             prev_was_c6_zero = False
             prev_was_c6_zero_from_manual = False
