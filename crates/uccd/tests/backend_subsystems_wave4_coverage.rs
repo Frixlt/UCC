@@ -1817,6 +1817,22 @@ fn zone1_lightbar_power_limit_and_nvml_ctgp_respect_domain_poison_and_suspend() 
     );
     backend.activate_hardware();
 
+    // Enable managed lightbar with non-black color so set_lightbar_power_limit_percent issues real HID writes.
+    let mut lb_cfg: Value = serde_json::from_str(&backend.get_lightbar_settings_json()).unwrap();
+    lb_cfg["managed"] = json!(true);
+    lb_cfg["enabled"] = json!(true);
+    lb_cfg["brightness"] = json!(200);
+    lb_cfg["color"] = json!([255, 255, 255]);
+    assert!(backend.set_lightbar_settings_json(&lb_cfg.to_string()));
+
+    // Positive baseline: healthy HidLighting MUST perform HID writes on set_lightbar_power_limit_percent.
+    let baseline_ops = lighting.ops().len();
+    assert!(backend.set_lightbar_power_limit_percent(45));
+    assert!(
+        lighting.ops().len() > baseline_ops,
+        "healthy HidLighting must emit HID writes when managed lightbar power limit changes"
+    );
+
     // 1. Poison HidLighting -> set_lightbar_power_limit_percent must not perform any HID write.
     backend
         .facade()
@@ -1835,7 +1851,10 @@ fn zone1_lightbar_power_limit_and_nvml_ctgp_respect_domain_poison_and_suspend() 
     assert!(!backend.set_lightbar_power_limit_percent(60));
     assert_eq!(lighting.ops().len(), before_ops);
 
-    // 3. Poison EC -> NVML cTGP queries must not call platform.read_ctgp_limits().
+    // Resume before testing EC poison so cooler_suspending == false and EC poison guard is exercised directly.
+    backend.on_system_resume();
+
+    // 3. Poison EC -> NVML cTGP queries & write path must not call platform.read_ctgp_limits().
     backend
         .facade()
         .arbiter()
@@ -1844,9 +1863,137 @@ fn zone1_lightbar_power_limit_and_nvml_ctgp_respect_domain_poison_and_suspend() 
     let _ = backend.get_nvidia_power_ctrl_available();
     let _ = backend.get_nvidia_power_ctrl_default_power_limit();
     let _ = backend.get_nvidia_power_ctrl_max_power_limit();
+    let _ = backend.set_nvidia_power_offset(10);
     assert_eq!(
         ctgp_reads.load(Ordering::SeqCst),
         reads_before,
         "poisoned EC must prevent nvml_cache from calling platform.read_ctgp_limits()"
+    );
+}
+
+#[test]
+fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
+    struct RecordingLimitTransport {
+        inner: Arc<MockLightingTransport>,
+        recorded_limits: Arc<Mutex<Vec<u8>>>,
+        first_call_entered: Arc<std::sync::atomic::AtomicBool>,
+        release_first: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl LightingTransport for RecordingLimitTransport {
+        fn detect_keyboard(
+            &self,
+        ) -> Result<Option<ucc_lighting::KeyboardCapabilities>, LightingError> {
+            self.inner.detect_keyboard()
+        }
+        fn set_keyboard_buffer_input(&self, enabled: bool) -> Result<(), LightingError> {
+            self.inner.set_keyboard_buffer_input(enabled)
+        }
+        fn write_keyboard_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+            self.inner.write_keyboard_brightness(brightness)
+        }
+        fn write_keyboard_zones(
+            &self,
+            colors: &[ucc_lighting::RgbColor],
+        ) -> Result<(), LightingError> {
+            self.inner.write_keyboard_zones(colors)
+        }
+        fn read_keyboard_colors(&self) -> Result<Vec<ucc_lighting::RgbColor>, LightingError> {
+            self.inner.read_keyboard_colors()
+        }
+        fn detect_lightbar(
+            &self,
+        ) -> Result<Option<ucc_lighting::LightbarCapabilities>, LightingError> {
+            self.inner.detect_lightbar()
+        }
+        fn write_lightbar_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+            self.inner.write_lightbar_brightness(brightness)
+        }
+        fn write_lightbar_color(&self, color: ucc_lighting::RgbColor) -> Result<(), LightingError> {
+            self.inner.write_lightbar_color(color)
+        }
+        fn write_lightbar_zones(
+            &self,
+            colors: &[ucc_lighting::RgbColor],
+        ) -> Result<(), LightingError> {
+            self.inner.write_lightbar_zones(colors)
+        }
+        fn set_lightbar_power_limit_percent(&self, percent: u8) {
+            self.recorded_limits.lock().unwrap().push(percent);
+            if !self
+                .first_call_entered
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while !self.release_first.load(std::sync::atomic::Ordering::SeqCst)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+            }
+            self.inner.set_lightbar_power_limit_percent(percent);
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &sysfs);
+    let inner_platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+    seed_platform_defaults(&inner_platform);
+    let recorded_limits = Arc::new(Mutex::new(Vec::new()));
+    let first_call_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let transport: Arc<dyn LightingTransport> = Arc::new(RecordingLimitTransport {
+        inner: build_lighting(),
+        recorded_limits: Arc::clone(&recorded_limits),
+        first_call_entered: Arc::clone(&first_call_entered),
+        release_first: Arc::clone(&release_first),
+    });
+    let backend = Arc::new(build_backend_with(
+        tmp.path(),
+        tmp.path().to_path_buf(),
+        inner_platform,
+        sysfs,
+        transport,
+        None,
+    ));
+    backend.activate_hardware();
+
+    let b1 = Arc::clone(&backend);
+    let t1 = std::thread::spawn(move || {
+        assert!(b1.set_lightbar_power_limit_percent(40));
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !first_call_entered.load(std::sync::atomic::Ordering::SeqCst)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::yield_now();
+    }
+    assert!(
+        first_call_entered.load(std::sync::atomic::Ordering::SeqCst),
+        "first call must enter lightbar transport"
+    );
+
+    // Second concurrent call persists 90 and waits for lightbar_ctrl while t1 finishes.
+    let b2 = Arc::clone(&backend);
+    let t2 = std::thread::spawn(move || {
+        assert!(b2.set_lightbar_power_limit_percent(90));
+    });
+    // Wait until settings reflect 90 (persisted before lightbar_ctrl lock).
+    let persist_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while backend.get_lightbar_power_limit_percent() != 90
+        && std::time::Instant::now() < persist_deadline
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(backend.get_lightbar_power_limit_percent(), 90);
+    release_first.store(true, std::sync::atomic::Ordering::SeqCst);
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    let limits = recorded_limits.lock().unwrap();
+    assert_eq!(
+        limits.last().copied(),
+        Some(90),
+        "hardware lightbar power limit must converge to latest persisted setting 90: {limits:?}"
     );
 }

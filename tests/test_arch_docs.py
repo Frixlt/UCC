@@ -8392,6 +8392,30 @@ class TestBoundedAndNofollowIo(unittest.TestCase):
             self.assertIsNone(epoch)
             self.assertTrue(any("invalid external trust floor" in e for e in errors), errors)
 
+    def test_cli_trust_floor_file_rejects_symlink_via_main(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real = root / "real_floor.txt"
+            real.write_text("12", encoding="utf-8")
+            link = root / "link_floor.txt"
+            link.symlink_to(real)
+            manifest = root / "candidate.json"
+            manifest.write_text("{}", encoding="utf-8")
+            rc = check_arch_docs.main(
+                [
+                    "--repo-root",
+                    str(root),
+                    "--mode",
+                    "release-gate",
+                    "--candidate-manifest",
+                    str(manifest),
+                    "--trust-floor-file",
+                    str(link),
+                    "--require-external-trust-floor",
+                ]
+            )
+            self.assertNotEqual(rc, 0)
+
     def test_read_text_bounded_rejects_symlink_dir_and_oversized(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

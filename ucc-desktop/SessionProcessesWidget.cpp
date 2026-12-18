@@ -49,7 +49,9 @@ QJsonArray SessionProcessesWidget::selected() const {
 void SessionProcessesWidget::updateActions() {m_selected->setEnabled(!readOnlyPreview && !m_job->isRunning() && !selected().isEmpty());m_all->setEnabled(!readOnlyPreview && !m_job->isRunning() && m_table->rowCount()>0);}
 void SessionProcessesWidget::confirmTermination(const QJsonArray &processes) {
   if(readOnlyPreview || m_job->isRunning() || processes.isEmpty()) return;
+  if(m_confirmBox) {m_confirmBox->raise();m_confirmBox->activateWindow();return;}
   auto *box=new QMessageBox(QMessageBox::Warning,QStringLiteral("Terminate GPU processes"),QStringLiteral("Terminate %1 selected process(es)?").arg(processes.size()),QMessageBox::Yes|QMessageBox::No,this);
+  m_confirmBox=box;
   box->setAttribute(Qt::WA_DeleteOnClose);
   QStringList names;for(const auto &value:processes) {const auto p=value.toObject();names<<QStringLiteral("%1 (PID %2)").arg(p[QStringLiteral("name")].toString()).arg(p[QStringLiteral("pid")].toInteger());}
   box->setTextFormat(Qt::PlainText);

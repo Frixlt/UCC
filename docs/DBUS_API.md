@@ -51,7 +51,8 @@
    - **СЖО (`EnableWaterCooler`, `SetWaterCoolerFanSpeed`, `SetWaterCoolerAutoControl`)**: `EnableWaterCooler(true)`, `SetWaterCoolerFanSpeed(1..=100)` и `SetWaterCoolerAutoControl(true)` требуют `Control`; отключение (`EnableWaterCooler(false)`, `SetWaterCoolerAutoControl(false)`) и нулевая скорость (`SetWaterCoolerFanSpeed(0)`) эскалируются до `ManageHardware`.
 6. **Лимиты размера полезной нагрузки и идентификаторов**:
    - `MAX_DBUS_JSON_PAYLOAD_BYTES = 262144` байт (256 KiB, отметка `[256KB]` в таблицах) — проверяется на строковых и JSON-параметрах (`payload_within_limit`, а также `validate_and_classify_profile_json`).
-   - `MAX_DBUS_IDENTIFIER_BYTES = 64` байта (отметка `[64B]` в таблицах) — проверяется на коротких идентификаторах (`SetDisplayRefreshRate`, `SetModeButtonAction`, `SetHotkeyAction`).
+   - `MAX_DBUS_IDENTIFIER_BYTES = 64` байта (отметка `[64B]` в таблицах) — проверяется на коротких идентификаторах (`SetDisplayRefreshRate`, `SetMuxBootMode`, `SetManualPowerMode`, `RegisterPowerRequest`, `UnregisterPowerRequest`, `SetStateMap(state)`, `SetChargingProfile`, `SetChargingPriority`, `SetChargeType`, `SetModeButtonAction`, `SetHotkeyAction`).
+   - `MAX_PROFILE_LABEL_BYTES = 128` байт (отметка `[128B]` в таблицах) — проверяется симметрично на всех идентификаторах и именах профилей (`SetActiveProfile`, `SetTempProfile`, `DeleteCustomProfile`, `SetStateMap(profile_id)`, `GetFanProfile`, `SetFanProfile`, а также при создании/удалении пользовательских профилей).
    - Запрет напряжения помпы `1 = 12V` (`FORBIDDEN_PUMP_VOLTAGE_CODE = 1` / `PumpVoltage::V12`): отклоняется на всех границах (в `SetWaterCoolerPumpVoltage`, в `fan.manualPumpVoltage` внутри профилей и в Named Pipe IPC); допустимые ручные коды — строго `0` (`11V`), `2` (`7V`), `3` (`8V`), `4` (`Off`) (плюс сентинел `-1` / `null` в профиле).
 7. **Ограничения конкурентности Polkit**:
    - Глобальный семафор чтения: `MAX_CONCURRENT_READ_POLKIT = 32` (ожидание пермита до 2 с).
@@ -71,7 +72,7 @@
 | `PowerGpu` | 4 | Политика питания, устройства питания, GPU MUX, NVIDIA cTGP/D0, кривые вентиляторов CPU/dGPU |
 | `Cooler` | 4 | Внешняя СЖО (LCT): подключение, вентилятор, помпа, LED, автоконтроль |
 | `Display` | 4 | Яркость дисплея, частота обновления, программный переключатель веб-камеры |
-| `Misc` | 8 | Fn-Lock, сбор телеметрии, `SetMonitorHistoryHorizon`, `ConsumeModeReapplyPending`, `SetModeButtonAction`, `SetHotkeyAction` |
+| `Misc` | 8 | Fn-Lock, сбор телеметрии, `SetMonitorHistoryHorizon`, `ConsumeModeReapplyPending`, `SetModeButtonAction`, `SetLightbarPowerLimitPercent`, `SetHotkeyAction` |
 
 - Таймаут ожидания слота в очереди (`UCC_OFFLOAD_QUEUE_TIMEOUT_MS`): по умолчанию `500` мс (минимум `10` мс).
 - Если ожидание в очереди превысило `25` мс, проверяется живость клиента через `org.freedesktop.DBus.NameHasOwner` (таймаут `4 с`, подключено в `offload_or_checked`, `offload_try` / `offload_try_with_deadline` и `offload_fdo_result`); при отключении клиента задача отменяется.
@@ -130,7 +131,7 @@
 | 27 | `GetCpuPowerValuesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON энергопотребления CPU (`powerDraw`, опционально `maxPowerLimit`, `pl1W`, `pl2W`, `pl4W`, `tccLimitC`, `pmscMode`). |
 | 28 | `GetPrimeState` | `() -> (s)` | `() -> String` | `Read` | `Read` | Текущий режим NVIDIA PRIME / гибридной графики. |
 | 29 | `GetMuxStateJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON состояния GPU MUX switch (`available`, `activeGpu`, `bootMode`, `pendingBootMode`, `coldRebootRequired`, `supportedModes`, `supportsDds`, `writable`); восстанавливает `pendingBootMode` из `OemMagicVariable` после перезапуска `uccd`. |
-| 30 | `SetMuxBootMode` | `(s) -> (b)` | `(mode: &str) -> bool` | `ManageHardware` | `PowerGpu` `[256KB]` | Задаёт режим GPU MUX на следующую загрузку: в приоритете через Uniwill `OemMagicVariable` (`9f33f85c-13ca-4fd1-9c4a-96217722c593`, смещение payload `0x62` -> `OemDisplayModeDxe`, `outb(0x0E, 0xCF9)` при обычной перезагрузке, `coldRebootRequired: false`, требует `CAP_LINUX_IMMUTABLE`), с fail-closed fallback на `UWCC_IOC_MUX_SET` (`MXDM` / DSDT `TPNV` `SMI 0xB8` -> `TpvDxe`, `coldRebootRequired: true`) при отсутствии или несовпадении схемы `OemMagicVariable` (включая `coreboot`). Требует `manage-hardware`. |
+| 30 | `SetMuxBootMode` | `(s) -> (b)` | `(mode: &str) -> bool` | `ManageHardware` | `PowerGpu` `[64B]` | Задаёт режим GPU MUX на следующую загрузку: в приоритете через Uniwill `OemMagicVariable` (`9f33f85c-13ca-4fd1-9c4a-96217722c593`, смещение payload `0x62` -> `OemDisplayModeDxe`, `outb(0x0E, 0xCF9)` при обычной перезагрузке, `coldRebootRequired: false`, требует `CAP_LINUX_IMMUTABLE`), с fail-closed fallback на `UWCC_IOC_MUX_SET` (`MXDM` / DSDT `TPNV` `SMI 0xB8` -> `TpvDxe`, `coldRebootRequired: true`) при отсутствии или несовпадении схемы `OemMagicVariable` (включая `coreboot`). Требует `manage-hardware`. |
 | 31 | `GetCpuFrequencyLimitsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON пределов частоты CPU (`min`, `max` в кГц). |
 | 32 | `GetAvailableGovernors` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив доступных scaling governors ядра. |
 | 33 | `GetAvailableEPPs` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив доступных значений Energy Performance Preference (EPP). |
@@ -157,15 +158,15 @@
 | 49 | `GetDefaultProfilesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив встроенных профилей. |
 | 50 | `GetCustomProfilesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив пользовательских профилей. |
 | 51 | `GetDefaultValuesProfileJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON шаблонного профиля со значениями по умолчанию для текущей платформы. |
-| 52 | `SetActiveProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Profile` `[256KB]` | Активирует профиль по его `id` (с обновлением конфигурации и аппаратного состояния). |
-| 53 | `SetTempProfile` | `(s) -> (b)` | `(profile_name: &str) -> bool` | `Control` | `Profile` `[256KB]` | Временно активирует профиль по имени/ID без изменения постоянной привязки. |
+| 52 | `SetActiveProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Profile` `[128B]` | Активирует профиль по его `id` (с обновлением конфигурации и аппаратного состояния). |
+| 53 | `SetTempProfile` | `(s) -> (b)` | `(profile_name: &str) -> bool` | `Control` | `Profile` `[128B]` | Временно активирует профиль по имени/ID без изменения постоянной привязки. |
 | 54 | `ApplyProfile` | `(s) -> (b)` | `(profile_json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[256KB]` | Валидирует (включая запрет `manualPumpVoltage == 1`) и применяет переданный JSON-профиль к оборудованию. |
 | 55 | `AddCustomProfile` | `(s) -> (b)` | `(profile_json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[256KB]` | Валидирует и добавляет новый пользовательский профиль в хранилище настроек. |
 | 56 | `SaveCustomProfile` | `(s) -> (b)` | `(profile_json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[256KB]` | Валидирует и создаёт/перезаписывает пользовательский профиль по `id`. |
 | 57 | `UpdateCustomProfile` | `(s) -> (b)` | `(profile_json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[256KB]` | Валидирует и обновляет существующий пользовательский профиль. |
-| 58 | `DeleteCustomProfile` | `(s) -> (b)` | `(profile_id: &str) -> bool` | `Control` | `Profile` `[256KB]` | Удаляет пользовательский профиль по `profile_id`. |
+| 58 | `DeleteCustomProfile` | `(s) -> (b)` | `(profile_id: &str) -> bool` | `Control` | `Profile` `[128B]` | Удаляет пользовательский профиль по `profile_id`. |
 | 59 | `GetSettingsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON глобальных настроек (`stateMap`, `cpuSettingsEnabled`, `fanControlEnabled`, `fahrenheit`, `chargingProfile`, и др.). |
-| 60 | `SetStateMap` | `(ss) -> (b)` | `(state: &str, profile_id: &str) -> bool` | `Control` | `Profile` `[256KB]` | Привязывает состояние питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`) к `profile_id`. |
+| 60 | `SetStateMap` | `(ss) -> (b)` | `(state: &str, profile_id: &str) -> bool` | `Control` | `Profile` `[64B/128B]` | Привязывает состояние питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`) к `profile_id`. |
 | 61 | `SetBatchStateMap` | `(s) -> (b)` | `(state_map_json: &str) -> bool` | `Control` | `Profile` `[256KB]` | Атомарно обновляет несколько привязок `stateMap` из JSON-объекта (внутренний лимит бэкенда `uccd` — `64 KiB`, `MAX_STATE_MAP_JSON_BYTES`). |
 | 62 | `ODMProfilesAvailable` | `() -> (as)` | `() -> Vec<String>` | `Read` | `Read` | Список имён аппаратных ODM-профилей (например, `quiet`, `balanced`, `enthusiast`). |
 | 63 | `ODMPowerLimitsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON текущих и допустимых ODM-лимитов мощности (PL1, PL2, PL4). |
@@ -177,9 +178,9 @@
 |---|---|---|---|---|---|---|
 | 65 | `GetPowerState` | `() -> (s)` | `() -> String` | `Read` | `Read` | Текущее состояние питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`). |
 | 66 | `GetPowerPolicyJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON текущего решения политики питания (`real_power_source`, `current_mode`, `manual_mode`, `profile_state`, `registered_apps`, `revision`). |
-| 67 | `SetManualPowerMode` | `(s) -> (b)` | `(mode_val: &str) -> bool` | `Control` | `PowerGpu` `[256KB]` | Устанавливает ручной режим питания (`auto`, `ac`, `type_c`, `bat`). |
-| 68 | `RegisterPowerRequest` | `(sss) -> (b)` | `(name: &str, reason: &str, mode_val: &str) -> bool` | `Control` | `PowerGpu` `[256KB]` | Регистрирует запрос приложения на удержание режима питания (привязан к `sender`, автоматически снимается при отключении клиента). |
-| 69 | `UnregisterPowerRequest` | `(s) -> (b)` | `(name: &str) -> bool` | `Control` | `PowerGpu` `[256KB]` | Снимает ранее зарегистрированный запрос питания приложения по `name`. |
+| 67 | `SetManualPowerMode` | `(s) -> (b)` | `(mode_val: &str) -> bool` | `Control` | `PowerGpu` `[64B]` | Устанавливает ручной режим питания (`auto`, `ac`, `type_c`, `bat`). |
+| 68 | `RegisterPowerRequest` | `(sss) -> (b)` | `(name: &str, reason: &str, mode_val: &str) -> bool` | `Control` | `PowerGpu` `[64B]` | Регистрирует запрос приложения на удержание режима питания (привязан к `sender`, автоматически снимается при отключении клиента). |
+| 69 | `UnregisterPowerRequest` | `(s) -> (b)` | `(name: &str) -> bool` | `Control` | `PowerGpu` `[64B]` | Снимает ранее зарегистрированный запрос питания приложения по `name`. |
 | 70 | `GetPowerDeviceSettingsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON настроек управления питанием периферийных устройств (PCI/USB/крышка/NVIDIA wake). |
 | 71 | `GetPowerDeviceStatusJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON актуального статуса обнаруженных и управляемых устройств питания. |
 | 72 | `SetPowerDeviceSettingsJSON` | `(s) -> (b)` | `(json: &str) -> bool` | `Control` | `PowerGpu` `[256KB]` | Валидирует, сохраняет и применяет настройки `powerDevices`. |
@@ -190,16 +191,16 @@
 | # | Метод | Сигнатура D-Bus | Rust-аргументы -> возврат | Polkit | Lane | Описание |
 |---|---|---|---|---|---|---|
 | 74 | `GetFanProfileNames` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив встроенных профилей вентиляторов. |
-| 75 | `GetFanProfile` | `(s) -> (s)` | `(name: &str) -> String` | `Read` | `Read` `[256KB]` | JSON таблиц кривых (`tableCPU`, `tableGPU`, `tablePump`, `tableWaterCoolerFan`) для указанного профиля вентиляторов. |
-| 76 | `SetFanProfile` | `(ss) -> (b)` | `(name: &str, json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[256KB]` | Устанавливает/обновляет профиль вентиляторов по имени. |
+| 75 | `GetFanProfile` | `(s) -> (s)` | `(name: &str) -> String` | `Read` | `Read` `[128B]` | JSON таблиц кривых (`tableCPU`, `tableGPU`, `tablePump`, `tableWaterCoolerFan`) для указанного профиля вентиляторов. |
+| 76 | `SetFanProfile` | `(ss) -> (b)` | `(name: &str, json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[128B+256KB]` | Устанавливает/обновляет профиль вентиляторов по имени. |
 | 77 | `SetFanProfileCPU` | `(s) -> (b)` | `(points_json: &str) -> bool` | `Control \| ManageHardware*` | `PowerGpu` `[256KB]` | Задаёт временную кривую вентилятора CPU (JSON-массив точек `{temp, speed}`). |
 | 78 | `SetFanProfileDGPU` | `(s) -> (b)` | `(points_json: &str) -> bool` | `Control \| ManageHardware*` | `PowerGpu` `[256KB]` | Задаёт временную кривую вентилятора dGPU (JSON-массив точек `{temp, speed}`). |
 | 79 | `ApplyFanProfiles` | `(s) -> (b)` | `(fan_profiles_json: &str) -> bool` | `Control \| ManageHardware*` | `PowerGpu` `[256KB]` | Применяет временный набор кривых (`cpu`, `gpu`, `pump`, `waterCoolerFan`) к контроллеру вентиляторов. |
 | 80 | `RevertFanProfiles` | `() -> (b)` | `() -> bool` | `Control` | `PowerGpu` | Возвращает кривые вентиляторов к настройкам активного профиля / автоматическому управлению. |
 | 81 | `HasTemporaryFanCurves` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Возвращает `true`, если активны временные кривые вентиляторов (до `RevertFanProfiles` или смены профиля). Доступен на `com.uniwill.uccd`, `de.uniwill.uccd` и Windows Named Pipe IPC. |
 | 82 | `GetCustomFanProfilesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив пользовательских профилей вентиляторов. |
-| 83 | `SaveCustomFanProfile` | `(sss) -> (b)` | `(id: &str, name: &str, json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[256KB]` | Сохраняет пользовательский профиль вентиляторов. |
-| 84 | `DeleteCustomFanProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Profile` `[256KB]` | Удаляет пользовательский профиль вентиляторов по `id`. |
+| 83 | `SaveCustomFanProfile` | `(sss) -> (b)` | `(id: &str, name: &str, json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[128B+256KB]` | Сохраняет пользовательский профиль вентиляторов. |
+| 84 | `DeleteCustomFanProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Profile` `[128B]` | Удаляет пользовательский профиль вентиляторов по `id`. |
 | 85 | `GetFansMinSpeed` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Минимально допустимая скорость вентиляторов (в процентах). |
 | 86 | `GetFansOffAvailable` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Поддерживается ли полная остановка вентиляторов (0%). |
 
@@ -212,8 +213,8 @@
 | 89 | `GetKeyboardBacklightStatesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив текущих состояний зон подсветки (`[{brightness, red, green, blue}, ...]`). |
 | 90 | `SetKeyboardBacklightStatesJSON` | `(s) -> (b)` | `(keyboard_backlight_states_json: &str) -> bool` | `Control` | `Lighting` `[256KB]` | Применяет состояние подсветки клавиатуры по зонам (поддерживает массив зон или объект `{brightness, states}`). |
 | 91 | `GetCustomKeyboardProfilesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив пользовательских профилей подсветки клавиатуры. |
-| 92 | `SaveCustomKeyboardProfile` | `(sss) -> (b)` | `(id: &str, name: &str, json: &str) -> bool` | `Control` | `Lighting` `[256KB]` | Сохраняет пользовательский профиль подсветки клавиатуры. |
-| 93 | `DeleteCustomKeyboardProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Lighting` `[256KB]` | Удаляет пользовательский профиль подсветки клавиатуры по `id`. |
+| 92 | `SaveCustomKeyboardProfile` | `(sss) -> (b)` | `(id: &str, name: &str, json: &str) -> bool` | `Control` | `Lighting` `[128B+256KB]` | Сохраняет пользовательский профиль подсветки клавиатуры. |
+| 93 | `DeleteCustomKeyboardProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Lighting` `[128B]` | Удаляет пользовательский профиль подсветки клавиатуры по `id`. |
 | 94 | `GetLightbarSettingsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON конфигурации передней полосы Lightbar (`managed`, `silent_mode`, `welcome_anim`, `power_settings`). |
 | 95 | `GetLightbarStatusJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON текущего состояния Lightbar (доступность, активная анимация, базовый цвет). |
 | 96 | `SetLightbarSettingsJSON` | `(s) -> (b)` | `(json: &str) -> bool` | `Control` | `Lighting` `[256KB]` | Нормализует, сохраняет и применяет настройки Lightbar; эмитит `LightbarSettingsChanged`. |
@@ -225,10 +226,10 @@
 |---|---|---|---|---|---|---|
 | 98 | `GetChargingProfilesAvailable` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив доступных профилей зарядки (например, `["high_capacity", "balanced", "stationary"]`). |
 | 99 | `GetCurrentChargingProfile` | `() -> (s)` | `() -> String` | `Read` | `Read` | Дескриптор активного профиля зарядки. |
-| 100 | `SetChargingProfile` | `(s) -> (b)` | `(profile_descriptor: &str) -> bool` | `ManageHardware` | `Charging` `[256KB]` | Устанавливает профиль зарядки АКБ. Требует `manage-hardware`. |
+| 100 | `SetChargingProfile` | `(s) -> (b)` | `(profile_descriptor: &str) -> bool` | `ManageHardware` | `Charging` `[64B]` | Устанавливает профиль зарядки АКБ. Требует `manage-hardware`. |
 | 101 | `GetChargingPrioritiesAvailable` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив доступных приоритетов зарядки. |
 | 102 | `GetCurrentChargingPriority` | `() -> (s)` | `() -> String` | `Read` | `Read` | Дескриптор текущего приоритета зарядки. |
-| 103 | `SetChargingPriority` | `(s) -> (b)` | `(priority_descriptor: &str) -> bool` | `ManageHardware` | `Charging` `[256KB]` | Устанавливает приоритет зарядки АКБ. Требует `manage-hardware`. |
+| 103 | `SetChargingPriority` | `(s) -> (b)` | `(priority_descriptor: &str) -> bool` | `ManageHardware` | `Charging` `[64B]` | Устанавливает приоритет зарядки АКБ. Требует `manage-hardware`. |
 | 104 | `GetChargeStartAvailableThresholds` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив допустимых порогов начала зарядки (%). |
 | 105 | `GetChargeEndAvailableThresholds` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив допустимых порогов окончания зарядки (%). |
 | 106 | `GetChargeStartThreshold` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Текущий порог начала зарядки (%, `-1` если недоступно). |
@@ -236,7 +237,7 @@
 | 108 | `SetChargeStartThreshold` | `(i) -> (b)` | `(value: i32) -> bool` | `ManageHardware` | `Charging` | Устанавливает порог начала зарядки (%). Требует `manage-hardware`. |
 | 109 | `SetChargeEndThreshold` | `(i) -> (b)` | `(value: i32) -> bool` | `ManageHardware` | `Charging` | Устанавливает порог окончания зарядки (%). Требует `manage-hardware`. |
 | 110 | `GetChargeType` | `() -> (s)` | `() -> String` | `Read` | `Read` | Текущий sysfs `charge_type` аккумулятора. |
-| 111 | `SetChargeType` | `(s) -> (b)` | `(type_val: &str) -> bool` | `ManageHardware` | `Charging` `[256KB]` | Устанавливает sysfs `charge_type`. Требует `manage-hardware`. |
+| 111 | `SetChargeType` | `(s) -> (b)` | `(type_val: &str) -> bool` | `ManageHardware` | `Charging` `[64B]` | Устанавливает sysfs `charge_type`. Требует `manage-hardware`. |
 
 ### 3.9. Система жидкостного охлаждения / Water Cooler LCT (15 методов)
 

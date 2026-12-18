@@ -47,10 +47,9 @@ def _baseline_events() -> list[dict[str, str]]:
         _ev("W", "1804", "0096"),
         _ev("W", "07C6", "0000"),
         _ev("W", "0751", "0000"),
-        # Phase 2: deadman_sigkill_restore (0x0751=0xC0, duty=160=0xA0 -> RMW BIT(6) restore idx=16 -> 0x80)
+        # Phase 2: deadman_sigkill_restore (clean RamFan 1.5: 0x0751=0xC0 without 0x1804 -> RMW BIT(6) restore -> 0x80)
         _ev("W", "07C6", "0004"),
         _ev("W", "0751", "00C0"),
-        _ev("W", "1804", "00A0"),
         _ev("W", "07C6", "0000"),
         _ev("W", "0751", "0080"),
         # Phase 3: pm_suspend_resume_restore (0x0751=0x40 -> restore idx=20)
@@ -154,6 +153,15 @@ class CausalVmRestoreTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "clustered|physical"):
             RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
 
+    def test_verify_causal_vm_restore_rejects_legacy_pwm_with_bit7_preserved(self) -> None:
+        # Regression (Zone 8 P1): writing legacy PWM 0x1804 inside Phase 2 while keeping
+        # restore_51=0x80 contradicts kernel uwcc_deadman.legacy_pwm_active (clears 0xC0 -> 0x00).
+        events = copy.deepcopy(_baseline_events())
+        p2_c0_idx = next(i for i, e in enumerate(events) if e == _ev("W", "0751", "00C0"))
+        events.insert(p2_c0_idx + 1, _ev("W", "1804", "00A0"))
+        with self.assertRaisesRegex(RuntimeError, "legacy_pwm_active"):
+            RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
+
     def test_rejects_duplicate_marker(self) -> None:
         report = copy.deepcopy(_baseline_guest_report())
         report["tests"].append(
@@ -211,7 +219,8 @@ class CausalVmRestoreTests(unittest.TestCase):
     def test_f14_rejects_clobbered_non_boost_bit_on_sigkill_restore(self) -> None:
         events = _baseline_events()
         # Corrupt Phase 2 SIGKILL restore from 0x0080 (BIT(7) preserved) to 0x0000 (clobbered).
-        events[16] = _ev("W", "0751", "0000")
+        sigkill_restore_idx = events.index(_ev("W", "0751", "0080"))
+        events[sigkill_restore_idx] = _ev("W", "0751", "0000")
         with self.assertRaisesRegex(RuntimeError, "F-14 violation.*SIGKILL restore clobbered"):
             RUNNER.verify_causal_vm_restore(events, guest_report=_baseline_guest_report())
 
@@ -225,8 +234,9 @@ class CausalVmRestoreTests(unittest.TestCase):
         events.insert(12, _ev("W", "07C6", "0000"))
         events.insert(13, _ev("W", "0751", "0000"))
         # Insert idempotent release-restore pair after Phase 2 (from deadman_foreign_tgid_rejected close(fd))
-        events.insert(19, _ev("W", "07C6", "0000"))
-        events.insert(20, _ev("W", "0751", "0080"))
+        p2_end = events.index(_ev("W", "0751", "0080")) + 1
+        events.insert(p2_end, _ev("W", "07C6", "0000"))
+        events.insert(p2_end + 1, _ev("W", "0751", "0080"))
         # Insert idempotent release-restore pair after Phase 3 (immediately before F-14 tail)
         f14_idx = len(events) - 4
         events.insert(f14_idx, _ev("W", "07C6", "0000"))

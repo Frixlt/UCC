@@ -57,6 +57,11 @@ void GuiAudit::batteryAndProcessPageStaysReadOnlyUntilConfirmed() {
       QTest::mouseClick(ephemeralBtn,Qt::LeftButton);
       QPointer<QMessageBox> ephemeralBox;
       QTRY_VERIFY((ephemeralBox=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))!=nullptr);
+      // Regression (Zone 7 P3): re-entrant confirmTermination while a dialog is already open
+      // must focus the existing dialog instead of stacking duplicate QMessageBox instances.
+      ephemeralWidget->confirmTermination(snapshot["processes"].toArray());
+      QCoreApplication::processEvents();
+      QCOMPARE(ephemeralWidget->findChildren<QMessageBox*>().size(),1);
       delete ephemeralParent;
       QCoreApplication::processEvents();
       QVERIFY(ephemeralBox.isNull());

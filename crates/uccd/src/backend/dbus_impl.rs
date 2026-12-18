@@ -3706,9 +3706,13 @@ impl UccdBackend for LiveUccdBackend {
                 {
                     return;
                 }
-                if let Err(err) = lb.set_power_limit_percent(pct) {
+                let live_pct = self
+                    .read_rw(&self.settings)
+                    .experimental
+                    .lightbar_power_limit_percent;
+                if let Err(err) = lb.set_power_limit_percent(live_pct) {
                     tracing::warn!(
-                        percent = pct,
+                        percent = live_pct,
                         error = %err,
                         "set_lightbar_power_limit_percent: live lightbar re-apply failed"
                     );

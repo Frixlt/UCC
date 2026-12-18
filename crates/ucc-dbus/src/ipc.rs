@@ -869,6 +869,21 @@ fn check_identifier_size(req_id: u64, param_name: &str, value: &str) -> Result<(
     Ok(())
 }
 
+fn check_profile_label_size(req_id: u64, param_name: &str, value: &str) -> Result<(), IpcResponse> {
+    if value.len() > crate::MAX_PROFILE_LABEL_BYTES {
+        let actual = value.len();
+        return Err(IpcResponse::failure(
+            req_id,
+            format!(
+                "param '{param_name}' ('{}') exceeds max length of {} bytes ({actual})",
+                truncate_error_value(value),
+                crate::MAX_PROFILE_LABEL_BYTES
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn check_json_depth_param(req_id: u64, param_name: &str, payload: &str) -> Result<(), IpcResponse> {
     if let Err(err) = ucc_contracts::check_json_depth(payload, ucc_contracts::MAX_ACTION_JSON_DEPTH)
     {
@@ -1321,7 +1336,7 @@ fn dispatch_inner(
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            if let Err(resp) = check_identifier_size(req.id, "name", name) {
+            if let Err(resp) = check_profile_label_size(req.id, "name", name) {
                 return resp;
             }
             IpcResponse::success(req.id, Value::String(backend.get_fan_profile(name)))
@@ -1632,7 +1647,7 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id").or_else(|| str_param(p, "profile_id")) else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            if let Err(resp) = check_identifier_size(req.id, "id", id) {
+            if let Err(resp) = check_profile_label_size(req.id, "id", id) {
                 return resp;
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_active_profile(id)))
@@ -1643,7 +1658,7 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileName'");
             };
-            if let Err(resp) = check_identifier_size(req.id, "profileName", profile_name) {
+            if let Err(resp) = check_profile_label_size(req.id, "profileName", profile_name) {
                 return resp;
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_temp_profile(profile_name)))
@@ -1714,7 +1729,7 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileId'");
             };
-            if let Err(resp) = check_identifier_size(req.id, "profileId", profile_id) {
+            if let Err(resp) = check_profile_label_size(req.id, "profileId", profile_id) {
                 return resp;
             }
             IpcResponse::success(
@@ -1869,7 +1884,7 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileId'");
             };
-            if let Err(resp) = check_identifier_size(req.id, "profileId", profile_id) {
+            if let Err(resp) = check_profile_label_size(req.id, "profileId", profile_id) {
                 return resp;
             }
             IpcResponse::success(
@@ -1957,7 +1972,7 @@ fn dispatch_inner(
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            if let Err(resp) = check_identifier_size(req.id, "name", name) {
+            if let Err(resp) = check_profile_label_size(req.id, "name", name) {
                 return resp;
             }
             let Some(json_str) = str_param(p, "json") else {
@@ -2502,6 +2517,70 @@ mod tests {
                     "{method} returned unexpected error for {bad_id:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn zone5_profile_label_limit_is_symmetric_at_128_bytes_across_profile_methods() {
+        let backend = DefaultUccdBackend::new();
+        let valid_128 = "p".repeat(crate::MAX_PROFILE_LABEL_BYTES);
+        let invalid_129 = "p".repeat(crate::MAX_PROFILE_LABEL_BYTES + 1);
+
+        let valid_cases = [
+            ("SetActiveProfile", json!({ "id": valid_128 })),
+            ("SetTempProfile", json!({ "profileName": valid_128 })),
+            ("DeleteCustomProfile", json!({ "profileId": valid_128 })),
+            (
+                "SetStateMap",
+                json!({ "state": "power_ac", "profileId": valid_128 }),
+            ),
+            ("GetFanProfile", json!({ "name": valid_128 })),
+            ("SetFanProfile", json!({ "name": valid_128, "json": "{}" })),
+        ];
+        for (method, params) in valid_cases {
+            let req = IpcRequest {
+                id: 10,
+                method: method.to_string(),
+                params,
+            };
+            let resp = dispatch_json_rpc_authorized(&backend, &req, true);
+            assert!(
+                resp.error.is_none(),
+                "{method} must accept 128-byte profile label symmetrically: {:?}",
+                resp.error
+            );
+        }
+
+        let invalid_cases = [
+            ("SetActiveProfile", json!({ "id": invalid_129 })),
+            ("SetTempProfile", json!({ "profileName": invalid_129 })),
+            ("DeleteCustomProfile", json!({ "profileId": invalid_129 })),
+            (
+                "SetStateMap",
+                json!({ "state": "power_ac", "profileId": invalid_129 }),
+            ),
+            ("GetFanProfile", json!({ "name": invalid_129 })),
+            (
+                "SetFanProfile",
+                json!({ "name": invalid_129, "json": "{}" }),
+            ),
+        ];
+        for (method, params) in invalid_cases {
+            let req = IpcRequest {
+                id: 11,
+                method: method.to_string(),
+                params,
+            };
+            let resp = dispatch_json_rpc_authorized(&backend, &req, true);
+            assert!(!resp.ok, "{method} must reject 129-byte profile label");
+            assert!(
+                resp.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("exceeds max length of 128 bytes"),
+                "{method} unexpected error: {:?}",
+                resp.error
+            );
         }
     }
 }

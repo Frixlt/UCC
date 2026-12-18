@@ -45,7 +45,7 @@ dbus-run-session -- cargo test --locked \
 
 In CI (`.github/workflows/build.yml`), workspace tests run on both the pinned toolchain (`1.99.1`) and MSRV (`1.89.0`) with `--locked --no-fail-fast`.
 
-### Rust Workspace Inventory (12 Crates, 204 Integration Targets)
+### Rust Workspace Inventory (12 Crates, 198 Integration Targets)
 
 All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-session -- cargo test --workspace --locked`:
 
@@ -53,7 +53,7 @@ All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-ses
 | --- | ---: | --- |
 | `ucc-core` | 14 | `a1_rc007_core_regressions`, `core_charging_and_fans`, `core_display_and_thresholds`, `core_edge_cases`, `core_profile_invariants`, `core_remaining_coverage`, `core_serialization`, `core_validation_rules`, `cpu_and_cooling_properties`, `domain_validation`, `dto_mapping`, `power_policy_properties`, `property_invariants`, `release_v1_regressions` |
 | `ucc-contracts` | 2 | `a1_rc007_action_regressions`, `contracts_action_coverage` |
-| `ucc-daemon-core` | 26 | `a1_rc001_arbiter_regressions`, `a1_rc002_tx_journal_regressions`, `a1_rc006_lifecycle_regressions`, `agent1_audit_regressions`, `daemon_core_dispatch_controllers_coverage`, `daemon_core_full_coverage`, `daemon_core_wave3_coverage`, `daemon_core_wave4_coverage`, `executor_eventbus_and_controllers`, `ha_formal_model_check`, `ha_mcdc_and_faults`, `ha_perf_bench`, `ha_plus_crash_and_soak`, `ha_plus_model_checker`, `hardware_port_dispatch`, `loom_arbiter_fencing`, `p0_barrier_and_lifecycle`, `rca_systemic_gates`, `tx_fault_matrix_and_journal`, `w3_f1_regressions`, `w4_f1_regressions`, `w5_f2_regressions`, `w6_f2_regressions`, `wave2_telemetry_regressions`, `wave_c_round1_regressions`, `wave_d_issues` |
+| `ucc-daemon-core` | 29 | `a1_rc001_arbiter_regressions`, `a1_rc002_tx_journal_regressions`, `a1_rc006_lifecycle_regressions`, `agent1_audit_regressions`, `daemon_core_dispatch_controllers_coverage`, `daemon_core_full_coverage`, `daemon_core_wave3_coverage`, `daemon_core_wave4_coverage`, `executor_eventbus_and_controllers`, `ha_formal_model_check`, `ha_mcdc_and_faults`, `ha_perf_bench`, `ha_plus_crash_and_soak`, `ha_plus_model_checker`, `hardware_port_dispatch`, `loom_arbiter_fencing`, `p0_barrier_and_lifecycle`, `r1_arbiter_lifecycle_regressions`, `r1_executor_idempotency_regressions`, `r1_tx_journal_regressions`, `rca_systemic_gates`, `tx_fault_matrix_and_journal`, `w3_f1_regressions`, `w4_f1_regressions`, `w5_f2_regressions`, `w6_f2_regressions`, `wave2_telemetry_regressions`, `wave_c_round1_regressions`, `wave_d_issues` |
 | `ucc-config` | 22 | `config_and_import_fuzz_corpus`, `config_atomic_writes`, `config_backup_and_defaults`, `config_coverage`, `config_edge_cases`, `config_file_permissions`, `config_hardening_regression`, `config_migration_v1_2`, `config_persistence`, `config_policy_parsing`, `config_remaining_coverage`, `config_schema_migration`, `config_security`, `config_thresholds_and_restore`, `config_validation`, `config_wave3_coverage`, `config_wave4_coverage`, `corruption_recovery`, `offline_import`, `platform_backend_settings`, `settings_manager_tests`, `windows_platform_paths` |
 | `ucc-hardware` | 43 | `a1_rc008_hardware_regressions`, `agent1_hardware_regressions`, `cooler_protocol`, `cooler_stress_tests`, `cooling_engine`, `cpu_topology_and_control`, `deadman_and_cloexec`, `fake_bluez_cooler`, `fan_ewma_and_cpu_properties`, `hardware_backends`, `hardware_device_discovery`, `hardware_driver_contracts`, `hardware_fan_and_cooler`, `hardware_full_coverage`, `hardware_ioctl_bounds`, `hardware_platform_profile`, `hardware_probe_matrix`, `hardware_safety`, `hardware_sysfs_guards`, `hardware_traits`, `hardware_wave3_coverage`, `hardware_wave4_coverage`, `ioctl_abi`, `ioctl_preconditions`, `metrics_and_ble_fuzz_corpus`, `metrics_codec_and_ble_properties`, `nvml_device_lifecycle`, `nvml_edge_cases`, `nvml_error_handling`, `nvml_guard`, `nvml_memory_and_bdf`, `nvml_telemetry_abi`, `platform_backend`, `power_devices_and_tunables`, `rca_thermal_and_eintr_gates`, `sysfs_failure_matrix`, `sysfs_path_containment`, `telemetry_suite`, `uwcc_backend`, `vendor_detection`, `windows_power_display_lid`, `windows_wmi_backend`, `winrt_ble_cooler` |
 | `ucc-dbus` | 15 | `a2_rc_004_regressions`, `auth_tests`, `contract_tests`, `dbus_auth_and_payloads`, `dbus_introspection_parity`, `dbus_ipc_pipe_auth_coverage`, `dbus_method_dispatch`, `dbus_security_limits`, `dbus_skeleton`, `dbus_wave3_coverage`, `dbus_wave4_coverage`, `ipc_framing`, `m16_superset_contract`, `named_pipe_ipc`, `v1_security_regressions` |
@@ -62,8 +62,8 @@ All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-ses
 | `ucc-desktop` | 11 | `desktop_full_coverage`, `desktop_wave3_coverage`, `desktop_wave4_coverage`, `pidfd_terminator`, `tray_actions`, `tray_lifecycle_and_timeouts`, `tray_menu`, `tray_reconnect`, `tray_security`, `tray_state_sync`, `window_activation` |
 | `ucc-session-agent` | 7 | `session_agent_full_coverage`, `session_agent_integration`, `session_agent_wave3_coverage`, `session_agent_wave4_coverage`, `session_alerts_state`, `session_lid_and_display`, `session_refresh_and_timeouts` |
 | `ucc-lighting` | 13 | `a1_rc008_lighting_regressions`, `hid_transport`, `hidraw_linux_transport`, `lighting_device_controls`, `lighting_full_coverage`, `lighting_hidraw_interface`, `lighting_protocol`, `lighting_safety`, `lighting_tests`, `lighting_wave3_coverage`, `lighting_wave4_coverage`, `phase1_lighting_fixes`, `windows_hid_transport` |
-| `xtask` | 11 | `arch_check_coverage`, `arch_check_wave3_coverage`, `arch_check_wave4_coverage`, `build_verification`, `deployment_security`, `maintenance_workflows`, `packaging_contracts`, `phase3_and_maintenance_coverage`, `phase3_maint_main_wave3_coverage`, `phase3_maint_wave4_coverage`, `semantic_validator_fixtures` |
-| **Total** | **204** | **12 workspace crates (unit + integration suites)** |
+| `xtask` | 2 | `build_verification`, `xtask_gates` |
+| **Total** | **198** | **12 workspace crates (unit + integration suites)** |
 
 ---
 
@@ -71,9 +71,9 @@ All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-ses
 
 The out-of-tree `uwcc-rs` Rust kernel driver (`kernel/uwcc-rs/`) is verified outside Cargo via standalone `rustc` test harnesses, `rustfmt`, C11/C++20 UAPI ABI checks, and packaging checks (matching the `uwcc-kernel-uapi` CI job).
 
-### Host `no_std` Unit Tests (22 Tests)
+### Host `no_std` Unit Tests (23 Tests)
 
-Compile and run the `ring_buffer` (7 tests) and `validation` (15 tests) modules directly with `rustc` (place outputs in an executable `$TMPDIR` on `noexec` `/tmp` systems):
+Compile and run the `ring_buffer` (7 tests) and `validation` (16 tests) modules directly with `rustc` (place outputs in an executable `$TMPDIR` on `noexec` `/tmp` systems):
 
 ```bash
 OUT_DIR="${TMPDIR:-/tmp}"
@@ -342,7 +342,7 @@ CI (`docs-hygiene`) additionally validates all JSON files under `docs/rust/`, `s
 
 ## 5. CI Workflow Structure
 
-The repository ships **8** GitHub Actions workflows (pinning all **17** unique actions across **103** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, `phase2/**`, `phase3/**`, and `polish/**`, on `pull_request`, and via `workflow_dispatch`), plus `codeql.yml` (CodeQL static analysis), `coverage.yml` (Codecov via `cargo-llvm-cov`), `formal-and-assurance.yml` (nightly TLA+ TLC model checks, `cargo-mutants`, sanitizers, and QEMU/KVM `driver-in-vm` checks), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`), and `scorecard.yml` (OpenSSF Scorecard).
+The repository ships **8** GitHub Actions workflows (pinning all **17** unique actions across **106** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, `phase2/**`, `phase3/**`, and `polish/**`, on `pull_request`, and via `workflow_dispatch`), plus `codeql.yml` (CodeQL static analysis), `coverage.yml` (Codecov via `cargo-llvm-cov`), `formal-and-assurance.yml` (nightly TLA+ TLC model checks, `cargo-mutants`, sanitizers, and QEMU/KVM `driver-in-vm` checks), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`), and `scorecard.yml` (OpenSSF Scorecard).
 
 ### `.github/workflows/build.yml` (`Build & Test`)
 

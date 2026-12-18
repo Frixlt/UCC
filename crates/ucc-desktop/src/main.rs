@@ -13,10 +13,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH};
-use ucc_desktop::{
-    activate_or_launch_gui, spawn_tray_bounded_with_quit, update_fan_auto,
-    update_water_cooler_state, TrayAction,
-};
+use ucc_desktop::{activate_or_launch_gui, spawn_tray_bounded_with_quit, TrayAction};
 use zbus::export::futures_core::Stream;
 use zbus::Connection;
 
@@ -1754,6 +1751,7 @@ async fn main() {
         connected && profile_stream.is_some() && wc_stream.is_some() && owner_stream.is_some();
     let mut refresh = make_refresh_interval(slow_refresh);
     let mut fan_auto = state.fan_auto.unwrap_or(true);
+    let mut tray_dirty = false;
     if connected && !fan_auto {
         match update_tray_bounded(&handle, &shutdown_rx, |tray| {
             tray.set_fan_auto(false);
@@ -1765,6 +1763,7 @@ async fn main() {
                 warn!("Tray handle closed while applying initial live fan_auto state");
             }
             TrayUpdateOutcome::TimedOut => {
+                tray_dirty = true;
                 warn!("Timed out applying initial live fan_auto state to tray");
             }
             TrayUpdateOutcome::Shutdown => {
@@ -1777,7 +1776,7 @@ async fn main() {
 
     macro_rules! mark_service_absent {
         ($reason:expr) => {{
-            if connected {
+            if connected || tray_dirty {
                 connected = false;
                 fan_auto = true;
                 match update_tray_bounded(&handle, &shutdown_rx, |tray| {
@@ -1786,11 +1785,14 @@ async fn main() {
                 })
                 .await
                 {
-                    TrayUpdateOutcome::Updated => {}
+                    TrayUpdateOutcome::Updated => {
+                        tray_dirty = false;
+                    }
                     TrayUpdateOutcome::Closed => {
                         warn!("Tray handle closed while marking uccd service absent");
                     }
                     TrayUpdateOutcome::TimedOut => {
+                        tray_dirty = true;
                         warn!("Timed out marking uccd service absent in tray");
                     }
                     TrayUpdateOutcome::Shutdown => {
@@ -1828,15 +1830,19 @@ async fn main() {
                     Ok(next) => {
                         let next = merge_snapshot(&state, next);
                         let reconnected = !connected;
+                        let force_resync = tray_dirty;
                         let profiles_changed = (next.profile_names != state.profile_names
-                            || next.profile_ids != state.profile_ids)
+                            || next.profile_ids != state.profile_ids
+                            || force_resync)
                             && !next.profile_names.is_empty();
                         let active_changed = !profiles_changed
                             && (next.active_idx != state.active_idx
-                                || next.active_name != state.active_name);
+                                || next.active_name != state.active_name
+                                || force_resync);
                         let wc_changed = next.wc_supported != state.wc_supported
                             || next.wc_enabled != state.wc_enabled
-                            || next.wc_connected != state.wc_connected;
+                            || next.wc_connected != state.wc_connected
+                            || force_resync;
                         let next_fan_auto = resolve_fan_auto_on_snapshot(
                             fan_auto,
                             next.fan_auto,
@@ -1844,7 +1850,7 @@ async fn main() {
                             profiles_changed,
                             active_changed,
                         );
-                        let fan_auto_changed = next_fan_auto != fan_auto;
+                        let fan_auto_changed = next_fan_auto != fan_auto || force_resync;
 
                         if reconnected {
                             connected = true;
@@ -1860,6 +1866,7 @@ async fn main() {
                         fan_auto = next_fan_auto;
 
                         if reconnected
+                            || force_resync
                             || profiles_changed
                             || active_changed
                             || wc_changed
@@ -1873,7 +1880,7 @@ async fn main() {
                             let next_wc_enabled = next.wc_enabled.unwrap_or(false);
                             let next_wc_connected = next.wc_connected.unwrap_or(false);
                             match update_tray_bounded(&handle, &shutdown_rx, move |tray| {
-                                if reconnected {
+                                if reconnected || force_resync {
                                     tray.set_daemon_connected(true);
                                 }
                                 if let Some((profile_ids, profiles)) = next_profiles {
@@ -1897,11 +1904,14 @@ async fn main() {
                             })
                             .await
                             {
-                                TrayUpdateOutcome::Updated => {}
+                                TrayUpdateOutcome::Updated => {
+                                    tray_dirty = false;
+                                }
                                 TrayUpdateOutcome::Closed => {
                                     warn!("Tray handle closed during atomic snapshot update");
                                 }
                                 TrayUpdateOutcome::TimedOut => {
+                                    tray_dirty = true;
                                     warn!("Timed out during atomic snapshot tray update");
                                 }
                                 TrayUpdateOutcome::Shutdown => {
@@ -2070,6 +2080,7 @@ async fn main() {
                                                 warn!("Tray handle closed after SelectProfile");
                                             }
                                             TrayUpdateOutcome::TimedOut => {
+                                                tray_dirty = true;
                                                 warn!("Timed out updating tray after SelectProfile");
                                             }
                                             TrayUpdateOutcome::Shutdown => {
@@ -2099,6 +2110,7 @@ async fn main() {
                                             );
                                         }
                                         TrayUpdateOutcome::TimedOut => {
+                                            tray_dirty = true;
                                             warn!(
                                                 "Timed out resyncing tray profile after rejection"
                                             );
@@ -2133,6 +2145,7 @@ async fn main() {
                                                 );
                                             }
                                             TrayUpdateOutcome::TimedOut => {
+                                                tray_dirty = true;
                                                 warn!(
                                                     "Timed out resyncing tray profile after error"
                                                 );
@@ -2151,11 +2164,41 @@ async fn main() {
                             None => break,
                             Some(Ok(true)) => {
                                 fan_auto = target_fan_auto;
-                                update_fan_auto(&handle, fan_auto).await;
+                                let next_fan_auto = fan_auto;
+                                match update_tray_bounded(&handle, &shutdown_rx, move |tray| {
+                                    tray.set_fan_auto(next_fan_auto);
+                                })
+                                .await
+                                {
+                                    TrayUpdateOutcome::Updated => {}
+                                    TrayUpdateOutcome::Closed => {
+                                        warn!("Tray handle closed after ToggleFanAuto");
+                                    }
+                                    TrayUpdateOutcome::TimedOut => {
+                                        tray_dirty = true;
+                                        warn!("Timed out updating tray after ToggleFanAuto");
+                                    }
+                                    TrayUpdateOutcome::Shutdown => break,
+                                }
                             }
                             Some(Ok(false)) => {
                                 warn!("Daemon rejected fan Auto/Max toggle");
-                                update_fan_auto(&handle, fan_auto).await;
+                                let current_fan_auto = fan_auto;
+                                match update_tray_bounded(&handle, &shutdown_rx, move |tray| {
+                                    tray.set_fan_auto(current_fan_auto);
+                                })
+                                .await
+                                {
+                                    TrayUpdateOutcome::Updated => {}
+                                    TrayUpdateOutcome::Closed => {
+                                        warn!("Tray handle closed while resyncing fan_auto after rejection");
+                                    }
+                                    TrayUpdateOutcome::TimedOut => {
+                                        tray_dirty = true;
+                                        warn!("Timed out resyncing tray fan_auto after rejection");
+                                    }
+                                    TrayUpdateOutcome::Shutdown => break,
+                                }
                             }
                             Some(Err(err)) => {
                                 warn!("Failed to toggle fan Auto/Max: {err}");
@@ -2164,7 +2207,22 @@ async fn main() {
                                 } else if is_service_absent_error(&err) {
                                     mark_service_absent!(err);
                                 } else {
-                                    update_fan_auto(&handle, fan_auto).await;
+                                    let current_fan_auto = fan_auto;
+                                    match update_tray_bounded(&handle, &shutdown_rx, move |tray| {
+                                        tray.set_fan_auto(current_fan_auto);
+                                    })
+                                    .await
+                                    {
+                                        TrayUpdateOutcome::Updated => {}
+                                        TrayUpdateOutcome::Closed => {
+                                            warn!("Tray handle closed while resyncing fan_auto after error");
+                                        }
+                                        TrayUpdateOutcome::TimedOut => {
+                                            tray_dirty = true;
+                                            warn!("Timed out resyncing tray fan_auto after error");
+                                        }
+                                        TrayUpdateOutcome::Shutdown => break,
+                                    }
                                 }
                             }
                         }
@@ -2179,16 +2237,43 @@ async fn main() {
                                 ));
                                 state.wc_enabled = Some(enabled);
                                 state.wc_connected = Some(wc_conn);
-                                update_water_cooler_state(&handle, enabled, wc_conn).await;
+                                match update_tray_bounded(&handle, &shutdown_rx, move |tray| {
+                                    tray.set_water_cooler_enabled(enabled);
+                                    tray.set_water_cooler_connected(wc_conn);
+                                })
+                                .await
+                                {
+                                    TrayUpdateOutcome::Updated => {}
+                                    TrayUpdateOutcome::Closed => {
+                                        warn!("Tray handle closed after ToggleWaterCooler");
+                                    }
+                                    TrayUpdateOutcome::TimedOut => {
+                                        tray_dirty = true;
+                                        warn!("Timed out updating tray after ToggleWaterCooler");
+                                    }
+                                    TrayUpdateOutcome::Shutdown => break,
+                                }
                             }
                             Some(Ok(false)) => {
                                 warn!("Daemon rejected EnableWaterCooler({target})");
-                                update_water_cooler_state(
-                                    &handle,
-                                    state.wc_enabled.unwrap_or(false),
-                                    state.wc_connected.unwrap_or(false),
-                                )
-                                .await;
+                                let enabled = state.wc_enabled.unwrap_or(false);
+                                let wc_conn = state.wc_connected.unwrap_or(false);
+                                match update_tray_bounded(&handle, &shutdown_rx, move |tray| {
+                                    tray.set_water_cooler_enabled(enabled);
+                                    tray.set_water_cooler_connected(wc_conn);
+                                })
+                                .await
+                                {
+                                    TrayUpdateOutcome::Updated => {}
+                                    TrayUpdateOutcome::Closed => {
+                                        warn!("Tray handle closed while resyncing water cooler after rejection");
+                                    }
+                                    TrayUpdateOutcome::TimedOut => {
+                                        tray_dirty = true;
+                                        warn!("Timed out resyncing tray water cooler after rejection");
+                                    }
+                                    TrayUpdateOutcome::Shutdown => break,
+                                }
                             }
                             Some(Err(err)) => {
                                 warn!("Failed to toggle EnableWaterCooler({target}): {err}");
@@ -2197,12 +2282,24 @@ async fn main() {
                                 } else if is_service_absent_error(&err) {
                                     mark_service_absent!(err);
                                 } else {
-                                    update_water_cooler_state(
-                                        &handle,
-                                        state.wc_enabled.unwrap_or(false),
-                                        state.wc_connected.unwrap_or(false),
-                                    )
-                                    .await;
+                                    let enabled = state.wc_enabled.unwrap_or(false);
+                                    let wc_conn = state.wc_connected.unwrap_or(false);
+                                    match update_tray_bounded(&handle, &shutdown_rx, move |tray| {
+                                        tray.set_water_cooler_enabled(enabled);
+                                        tray.set_water_cooler_connected(wc_conn);
+                                    })
+                                    .await
+                                    {
+                                        TrayUpdateOutcome::Updated => {}
+                                        TrayUpdateOutcome::Closed => {
+                                            warn!("Tray handle closed while resyncing water cooler after error");
+                                        }
+                                        TrayUpdateOutcome::TimedOut => {
+                                            tray_dirty = true;
+                                            warn!("Timed out resyncing tray water cooler after error");
+                                        }
+                                        TrayUpdateOutcome::Shutdown => break,
+                                    }
                                 }
                             }
                         }

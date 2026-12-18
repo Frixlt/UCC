@@ -5082,7 +5082,7 @@ def main(argv: list[str] | None = None) -> int:
         ev_dir_resolved = raw_ev_dir.resolve()
     else:
         ev_dir_resolved = None
-    tf_file_resolved = Path(args.trust_floor_file).resolve() if args.trust_floor_file is not None else None
+    tf_file_resolved = Path(args.trust_floor_file) if args.trust_floor_file is not None else None
     sp_file_resolved = Path(args.suite_policy).resolve() if args.suite_policy is not None else None
     norm_release_version = (
         args.release_version.strip().lstrip("v") if args.release_version is not None else None

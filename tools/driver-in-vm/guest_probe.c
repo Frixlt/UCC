@@ -824,9 +824,12 @@ static void test_deadman_sigkill_restore(void)
 			_exit(10);
 		if (deadman_claim_with_retry(cfd, 1, 15000, &ctok) != 0)
 			_exit(11);
+		/* Phase 2 verifies clean RamFan 1.5 (project_id=0x1A) SIGKILL restore:
+		 * do not write legacy PWM 0x1804/0x1809 here (Phase 1 already tests legacy PWM),
+		 * so uwcc_deadman.legacy_pwm_active stays false and F-14 preserves 0x0751 BIT(7).
+		 */
 		if (ec_write_u8(cfd, 0x07C6, 0x04) != 0 ||
-		    ec_write_u8(cfd, 0x0751, 0xC0) != 0 ||
-		    ec_write_u8(cfd, 0x1804, 160) != 0)
+		    ec_write_u8(cfd, 0x0751, 0xC0) != 0)
 			_exit(12);
 		if (write_full(pfd[1], &ctok, sizeof(ctok)) != 0)
 			_exit(13);

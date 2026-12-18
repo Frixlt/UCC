@@ -370,7 +370,13 @@ impl DeterministicClock for MockDeterministicClock {
     }
 }
 
-/// Real monotonic clock adapter for `DeterministicClock` (`CLOCK_HYGIENE`).
+/// Real monotonic (`Awake`-axis) clock adapter for `DeterministicClock` (`CLOCK_HYGIENE`).
+///
+/// Because `ucc-core` forbids `unsafe` FFI and `std::time::Instant` maps to `CLOCK_MONOTONIC`
+/// (which pauses during S3/S0ix suspend), `boot_now()` intentionally fails closed with a zero
+/// `boot_id` (`[0u8; 16]`) so `OpDeadline::Boot` callers can never mistake process-local
+/// monotonic time for `CLOCK_BOOTTIME`. Production `Boot`-axis callers must use
+/// `ucc_hardware::RealClock` (`CLOCK_BOOTTIME`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MonotonicDeterministicClock;
 
@@ -396,13 +402,10 @@ impl DeterministicClock for MonotonicDeterministicClock {
     }
 
     fn boot_now(&self) -> BootTimestamp {
-        let boot_id = read_linux_boot_id().unwrap_or([0u8; 16]);
-        // CLOCK_HYGIENE: RealClock adapter
-        let elapsed_ns = u64::try_from(Self::origin().elapsed().as_nanos()).unwrap_or(u64::MAX);
-        BootTimestamp {
-            boot_id,
-            boot_ns: elapsed_ns,
-        }
+        // Fail closed: `std::time::Instant` is `CLOCK_MONOTONIC` (pauses on suspend) and
+        // process-local, so returning a non-zero `boot_id` would violate `CLOCK_BOOTTIME`
+        // (`C02`/`C08`). Zero `boot_id` ensures `BootTimestamp::is_expired_relative_to` fails closed.
+        BootTimestamp::new([0u8; 16], 0)
     }
 
     fn calendar_now(&self) -> CalendarTimestamp {
@@ -419,6 +422,26 @@ impl DeterministicClock for MonotonicDeterministicClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monotonic_deterministic_clock_awake_is_monotonic_and_boot_fails_closed() {
+        let clock = MonotonicDeterministicClock::new();
+        let a0 = clock.awake_now();
+        let a1 = clock.awake_now();
+        assert!(a1 >= a0, "awake_now must be monotonic");
+
+        let boot = clock.boot_now();
+        assert_eq!(
+            boot.boot_id, [0u8; 16],
+            "MonotonicDeterministicClock::boot_now must fail closed with zero boot_id"
+        );
+        assert_eq!(boot.boot_ns, 0);
+        let synthetic_deadline = BootTimestamp::new([0xAA; 16], u64::MAX);
+        assert!(
+            synthetic_deadline.is_expired_relative_to(boot),
+            "Boot deadline must fail closed when evaluated against MonotonicDeterministicClock"
+        );
+    }
 
     #[test]
     fn awake_instant_conversions_saturation_and_checked_add() {

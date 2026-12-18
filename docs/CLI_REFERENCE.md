@@ -170,7 +170,7 @@ ucc-cli fan revert
 | `disable` | `off` | — | `EnableWaterCooler(false)` | Отключение СЖО. |
 | `fan` | — | `<PERCENT>` (`0..=100`) | `SetWaterCoolerFanSpeed` | Скорость вентилятора СЖО в %. |
 | `pump` | — | `<CODE>` | `SetWaterCoolerPumpVoltage` | Код напряжения помпы: `0`=11V High, `2`=7V Low, `3`=8V Med, `4`=Off. Код `1` (12V) и любые прочие значения отклоняются локально с кодом `1`. |
-| `led` | — | `<R> <G> <B>` (`0..=255`) `<MODE>` (`0..=10`) | `SetWaterCoolerLEDColor` | Цвет RGB (`0..=255`) и режим (`0..=10`; `0`=static, `1`=breathing и др.). |
+| `led` | — | `<R> <G> <B>` (`0..=255`) `<MODE>` (`0..=3`) | `SetWaterCoolerLEDColor` | Цвет RGB (`0..=255`) и режим (`0..=3`: `0`=static, `1`=breathing, `2`=color cycle, `3`=off). |
 | `led-off` | `led_off` | — | `TurnOffWaterCoolerLED` | Выключение LED СЖО. |
 
 ```bash

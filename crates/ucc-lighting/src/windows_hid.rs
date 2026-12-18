@@ -648,11 +648,16 @@ fn open_verified_windows_hid_handle<H>(
     Ok(handle)
 }
 
+/// Win32 `IOCTL_HID_SET_FEATURE` (`CTL_CODE(FILE_DEVICE_KEYBOARD=0x0b, 100, METHOD_IN_DIRECT=1, FILE_ANY_ACCESS=0)`).
+pub const IOCTL_HID_SET_FEATURE: u32 = 0x000B_0191;
+/// Win32 `IOCTL_HID_GET_FEATURE` (`CTL_CODE(FILE_DEVICE_KEYBOARD=0x0b, 100, METHOD_OUT_DIRECT=2, FILE_ANY_ACCESS=0)`).
+pub const IOCTL_HID_GET_FEATURE: u32 = 0x000B_0192;
+
 #[cfg(windows)]
 mod win_hid_ffi {
     use super::{
         open_verified_windows_hid_handle, validate_windows_hid_device_path, WinHidDeviceRecord,
-        WinHidSysApi,
+        WinHidSysApi, IOCTL_HID_GET_FEATURE, IOCTL_HID_SET_FEATURE,
     };
     use crate::handle_cache::HandleSlotCache;
     use crate::transport::LightingError;
@@ -681,6 +686,7 @@ mod win_hid_ffi {
     const WAIT_OBJECT_0: u32 = 0;
     const WAIT_TIMEOUT: u32 = 0x0000_0102;
     const HID_OUTPUT_WRITE_TIMEOUT_MS: u32 = 5_000;
+    const HID_FEATURE_IO_TIMEOUT_MS: u32 = 5_000;
     const HIDP_STATUS_SUCCESS: NtStatus = 0x0011_0000_u32 as i32;
 
     #[repr(C)]
@@ -753,16 +759,6 @@ mod win_hid_ffi {
         ) -> Boolean;
         fn HidD_FreePreparsedData(preparsed_data: PreparsedData) -> Boolean;
         fn HidP_GetCaps(preparsed_data: PreparsedData, capabilities: *mut HidpCaps) -> NtStatus;
-        fn HidD_SetFeature(
-            hid_device_object: Handle,
-            report_buffer: *const c_void,
-            report_buffer_length: u32,
-        ) -> Boolean;
-        fn HidD_GetFeature(
-            hid_device_object: Handle,
-            report_buffer: *mut c_void,
-            report_buffer_length: u32,
-        ) -> Boolean;
     }
 
     #[link(name = "setupapi")]
@@ -807,6 +803,16 @@ mod win_hid_ffi {
             buffer: *const c_void,
             number_of_bytes_to_write: u32,
             number_of_bytes_written: *mut u32,
+            overlapped: *mut Overlapped,
+        ) -> Bool;
+        fn DeviceIoControl(
+            device: Handle,
+            io_control_code: u32,
+            in_buffer: *const c_void,
+            in_buffer_size: u32,
+            out_buffer: *mut c_void,
+            out_buffer_size: u32,
+            bytes_returned: *mut u32,
             overlapped: *mut Overlapped,
         ) -> Bool;
         fn CreateEventW(
@@ -1173,12 +1179,18 @@ mod win_hid_ffi {
                 LightingError::InvalidConfig("HID feature report length exceeds u32::MAX".into())
             })?;
             self.with_open_handle(path, |handle| {
-                let ok = unsafe {
-                    HidD_SetFeature(handle.as_raw(), report.as_ptr() as *const c_void, len)
-                };
-                if ok == 0 {
-                    return Err(LightingError::Io(std::io::Error::last_os_error()));
-                }
+                // Handles are opened with `FILE_FLAG_OVERLAPPED`, so feature reports must use
+                // `DeviceIoControl(IOCTL_HID_SET_FEATURE)` with an `OVERLAPPED` structure and
+                // bounded wait/cancel instead of synchronous `HidD_SetFeature(..., NULL)`.
+                device_io_control_overlapped(
+                    handle.as_raw(),
+                    IOCTL_HID_SET_FEATURE,
+                    report.as_ptr().cast::<c_void>(),
+                    len,
+                    ptr::null_mut(),
+                    0,
+                    "IOCTL_HID_SET_FEATURE",
+                )?;
                 // `report[0]` is the leading Windows HID Report ID (`0x00`); pass the unframed
                 // ITE payload (`report[1..]`) to match Linux OEM post-feature pacing.
                 let payload = report.get(1..).unwrap_or(&[]);
@@ -1268,15 +1280,85 @@ mod win_hid_ffi {
                 LightingError::InvalidConfig("HID feature report length exceeds u32::MAX".into())
             })?;
             self.with_open_handle(path, |handle| {
-                let ok = unsafe {
-                    HidD_GetFeature(handle.as_raw(), buf.as_mut_ptr() as *mut c_void, len)
-                };
-                if ok == 0 {
-                    return Err(LightingError::Io(std::io::Error::last_os_error()));
-                }
+                device_io_control_overlapped(
+                    handle.as_raw(),
+                    IOCTL_HID_GET_FEATURE,
+                    ptr::null(),
+                    0,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    len,
+                    "IOCTL_HID_GET_FEATURE",
+                )?;
                 Ok(())
             })
         }
+    }
+
+    fn device_io_control_overlapped(
+        handle: Handle,
+        ioctl_code: u32,
+        in_buf: *const c_void,
+        in_len: u32,
+        out_buf: *mut c_void,
+        out_len: u32,
+        op_name: &str,
+    ) -> Result<u32, LightingError> {
+        let raw_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if raw_event.is_null() {
+            return Err(LightingError::Io(std::io::Error::last_os_error()));
+        }
+        let event = WinHandleGuard { handle: raw_event };
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: event.as_raw(),
+        };
+        let overlapped_ptr = ptr::addr_of_mut!(overlapped);
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                ioctl_code,
+                in_buf,
+                in_len,
+                out_buf,
+                out_len,
+                ptr::null_mut(),
+                overlapped_ptr,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_IO_PENDING) {
+                return Err(LightingError::Io(err));
+            }
+            let wait = unsafe { WaitForSingleObject(event.as_raw(), HID_FEATURE_IO_TIMEOUT_MS) };
+            if wait != WAIT_OBJECT_0 {
+                let wait_err = if wait == WAIT_TIMEOUT {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("HID {op_name} timed out after {HID_FEATURE_IO_TIMEOUT_MS} ms"),
+                    )
+                } else {
+                    std::io::Error::last_os_error()
+                };
+                // Cancel pending IRP and wait for completion before `overlapped` and caller
+                // buffers leave scope so the kernel cannot DMA/write into freed memory.
+                unsafe {
+                    let _ = CancelIoEx(handle, overlapped_ptr);
+                    let mut cancelled_bytes: u32 = 0;
+                    let _ = GetOverlappedResult(handle, overlapped_ptr, &mut cancelled_bytes, 1);
+                }
+                return Err(LightingError::Io(wait_err));
+            }
+        }
+        let mut transferred: u32 = 0;
+        let done = unsafe { GetOverlappedResult(handle, overlapped_ptr, &mut transferred, 0) };
+        if done == 0 {
+            return Err(LightingError::Io(std::io::Error::last_os_error()));
+        }
+        Ok(transferred)
     }
 }
 
@@ -1286,6 +1368,22 @@ pub use win_hid_ffi::LiveWinHidSysApi;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_hid_feature_ioctl_codes_match_win32_ctl_code_spec() {
+        // CTL_CODE(FILE_DEVICE_KEYBOARD=0x000b, Function=100, Method, FILE_ANY_ACCESS=0)
+        const FILE_DEVICE_KEYBOARD: u32 = 0x000B;
+        const METHOD_IN_DIRECT: u32 = 1;
+        const METHOD_OUT_DIRECT: u32 = 2;
+        assert_eq!(
+            IOCTL_HID_SET_FEATURE,
+            (FILE_DEVICE_KEYBOARD << 16) | (100 << 2) | METHOD_IN_DIRECT
+        );
+        assert_eq!(
+            IOCTL_HID_GET_FEATURE,
+            (FILE_DEVICE_KEYBOARD << 16) | (100 << 2) | METHOD_OUT_DIRECT
+        );
+    }
 
     #[test]
     fn validate_windows_hid_device_path_rejects_invalid_paths() {

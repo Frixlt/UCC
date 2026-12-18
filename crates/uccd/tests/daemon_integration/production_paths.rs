@@ -314,20 +314,27 @@ async fn m8_prod_restarted_daemon_is_not_overwritten_by_timed_out_predecessor_cl
         .expect("timed-out predecessor cleanup should enter set_fans_auto");
     let (replacement, _, _, _) =
         build_custom_backend(root.path(), true, |_| {}, |_| platform.clone());
-    let replacement_task = tokio::spawn(start_runtime(replacement, name, false));
-    // Release predecessor cleanup after replacement has started racing for bus/hardware handoff.
+    let mut replacement_task = tokio::spawn(start_runtime(replacement, name, false));
+    // Prove replacement genuinely blocks waiting for predecessor cleanup before release.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut replacement_task)
+            .await
+            .is_err(),
+        "replacement daemon must wait for timed-out predecessor cleanup before starting"
+    );
+    // Release predecessor cleanup after replacement has blocked on bus/hardware handoff.
     let _ = auto_release_tx.send(());
     let replacement = replacement_task.await.unwrap();
-    platform.clear_journal();
+    let writes_after_replacement_start = platform.journal().len();
     tokio::task::spawn_blocking(move || auto_done_rx.recv_timeout(Duration::from_secs(5)))
         .await
         .unwrap()
         .expect("timed-out predecessor cleanup thread should complete");
-    let writes = platform.journal();
+    let post_start_writes = &platform.journal()[writes_after_replacement_start..];
     replacement.shutdown(Duration::from_secs(1)).await;
     assert!(
-        !writes.contains(&PlatformWrite::SetFansAuto),
-        "predecessor reset fan control after successor had acquired and primed {name}: {writes:?}"
+        !post_start_writes.contains(&PlatformWrite::SetFansAuto),
+        "predecessor reset fan control after successor had acquired and primed {name}: {post_start_writes:?}"
     );
 }
 

@@ -409,7 +409,6 @@ def verify_causal_vm_restore(
         ("W", "0751", "0040"),
         ("W", "1804", "0096"),
         ("W", "0751", "00C0"),
-        ("W", "1804", "00A0"),
         ("W", "0751", "0080"),
         ("W", "0786", "000A"),
         ("W", "0786", "0000"),
@@ -424,6 +423,7 @@ def verify_causal_vm_restore(
     manual_entered_idx: int | None = None
     manual_c6_val = 0
     manual_51_val = 0
+    episode_legacy_pwm = False
     prev_was_c6_zero = False
     prev_was_c6_zero_from_manual = False
 
@@ -437,10 +437,13 @@ def verify_causal_vm_restore(
                 manual_entered_idx = idx
                 manual_c6_val = ec_state.get("07C6", 0)
                 manual_51_val = ec_state.get("0751", 0)
+                episode_legacy_pwm = addr in ("1804", "1809")
             elif now_manual:
                 if not (addr == "07C6" and val == "0000"):
                     manual_c6_val |= ec_state.get("07C6", 0)
                 manual_51_val = ec_state.get("0751", 0)
+                if addr in ("1804", "1809"):
+                    episode_legacy_pwm = True
 
             if addr == "07C6" and val == "0000":
                 prev_was_c6_zero = True
@@ -455,12 +458,14 @@ def verify_causal_vm_restore(
                         "manual_c6": manual_c6_val,
                         "manual_51": manual_51_val,
                         "restore_51": ival,
+                        "legacy_pwm_written": episode_legacy_pwm,
                         "physical_progress": had_physical_progress,
                     }
                 )
                 manual_entered_idx = None
                 manual_c6_val = 0
                 manual_51_val = 0
+                episode_legacy_pwm = False
                 prev_was_c6_zero = False
                 prev_was_c6_zero_from_manual = False
             else:
@@ -470,6 +475,7 @@ def verify_causal_vm_restore(
                     manual_entered_idx = None
                     manual_c6_val = 0
                     manual_51_val = 0
+                    episode_legacy_pwm = False
         else:
             prev_was_c6_zero = False
             prev_was_c6_zero_from_manual = False
@@ -511,7 +517,20 @@ def verify_causal_vm_restore(
             f"causal phase order mismatch on host observer: expected 0x0751 sequence "
             f"{[hex(x) for x in expected_51_seq]}, observed {[hex(x) for x in actual_51_seq]}"
         )
-    # F-14: Phase 2 SIGKILL restore must clear only BIT(6) on 0x0751 and preserve non-boost BIT(7).
+    # Enforce kernel legacy_pwm_active contract: if an episode wrote 0x1804/0x1809,
+    # uwcc_ec_restore_fan_auto_locked() clears 0xC0 on 0x0751 (restore_51 & 0xC0 == 0x00).
+    for idx_ep, ep in enumerate(progress_episodes[:3], start=1):
+        if ep.get("legacy_pwm_written") and (ep["restore_51"] & 0xC0) != 0x00:
+            raise RuntimeError(
+                f"legacy_pwm_active violation in phase #{idx_ep}: episode wrote 0x1804/0x1809 "
+                f"so restore must clear 0xC0 on 0x0751 (observed 0x{ep['restore_51']:02x})"
+            )
+    # F-14: Phase 2 SIGKILL restore (clean RamFan 1.5 without 0x1804/0x1809) must clear only BIT(6)
+    # on 0x0751 and preserve non-boost BIT(7).
+    if progress_episodes[1].get("legacy_pwm_written"):
+        raise RuntimeError(
+            "F-14 violation: Phase 2 SIGKILL episode unexpectedly wrote legacy PWM 0x1804/0x1809"
+        )
     if (progress_episodes[1]["restore_51"] & 0xC0) != 0x80:
         raise RuntimeError(
             f"F-14 violation: Phase 2 SIGKILL restore clobbered non-boost 0x0751 bit "

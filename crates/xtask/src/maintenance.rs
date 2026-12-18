@@ -334,9 +334,17 @@ pub fn prepare_deployment_cli(
     } else {
         b
     };
-    let (st_s, bn_s) = (stage.to_string_lossy(), bins.to_string_lossy());
-    run_ok(r, "cargo", &["xtask", "install-runtime", &st_s, &bn_s], &[])?;
-    install_user_systemd_units(root, &stage)?;
+    let stage_usr = stage.join("usr");
+    fs::create_dir_all(&stage_usr).map_err(err)?;
+    let (st_usr_s, bn_s) = (stage_usr.to_string_lossy(), bins.to_string_lossy());
+    run_ok(
+        r,
+        "cargo",
+        &["xtask", "install-runtime", &st_usr_s, &bn_s],
+        &[],
+    )?;
+    install_user_systemd_units(root, &stage_usr)?;
+    install_system_package_assets(root, &stage)?;
     let caps = bundle.join("capabilities.json");
     if let Some(cp) = kv.get("--capabilities") {
         copy_p(Path::new(cp), &caps)?;
@@ -388,24 +396,22 @@ pub fn prepare_deployment_cli(
     let pkg = bundle.join(&pkg_name);
     if let Some(prebuilt) = kv.get("--package") {
         let src = Path::new(prebuilt);
-        if !dry {
-            let entries = run_ok(r, "bsdtar", &["-tf", &src.to_string_lossy()], &[])?;
-            if !entries.lines().any(|line| line.trim() == ".PKGINFO") {
-                return Err(format!(
-                    "prebuilt package missing .PKGINFO: {}",
-                    src.display()
-                ));
-            }
+        let entries = run_ok(r, "bsdtar", &["-tf", &src.to_string_lossy()], &[])?;
+        if !entries.lines().any(|line| line.trim() == ".PKGINFO") {
+            return Err(format!(
+                "prebuilt package missing .PKGINFO: {}",
+                src.display()
+            ));
         }
         copy_p(src, &pkg)?;
     } else if !dry {
         write_arch_pkginfo(&stage, root)?;
-        run_ok(
-            r,
-            "bsdtar",
-            &["--zstd", "-cf", &pkg.to_string_lossy(), "-C", &st_s, "."],
-            &[],
-        )?;
+        let st_s = stage.to_string_lossy().into_owned();
+        let pkg_s = pkg.to_string_lossy().into_owned();
+        let top_entries = collect_stage_archive_entries(&stage)?;
+        let mut tar_args: Vec<&str> = vec!["--zstd", "-cf", &pkg_s, "-C", &st_s];
+        tar_args.extend(top_entries.iter().map(String::as_str));
+        run_ok(r, "bsdtar", &tar_args, &[])?;
     } else if !pkg.exists() {
         crate::atomic_write_bytes(&pkg, b"", Some(0o644)).map_err(err)?;
     }
@@ -724,9 +730,16 @@ fn write_arch_pkginfo(stage: &Path, repo_root: &Path) -> Res<()> {
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir).map_err(err)? {
             let entry = entry.map_err(err)?;
-            let meta = entry.metadata().map_err(err)?;
+            let path = entry.path();
+            if dir == stage && entry.file_name() == ".PKGINFO" {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).map_err(err)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             if meta.is_dir() {
-                stack.push(entry.path());
+                stack.push(path);
             } else if meta.is_file() {
                 size = size.saturating_add(meta.len());
             }
@@ -745,6 +758,60 @@ fn write_arch_pkginfo(stage: &Path, repo_root: &Path) -> Res<()> {
          license = GPL-3.0-or-later\n"
     );
     crate::atomic_write_bytes(&stage.join(".PKGINFO"), pkginfo.as_bytes(), Some(0o644)).map_err(err)
+}
+
+fn install_system_package_assets(repo_root: &Path, stage: &Path) -> Res<()> {
+    let assets = [
+        ("uccd/uccd.service", "usr/lib/systemd/system/uccd.service"),
+        (
+            "uccd/uccd-sleep.service",
+            "usr/lib/systemd/system/uccd-sleep.service",
+        ),
+        (
+            "uccd/com.uniwill.uccd.conf",
+            "usr/share/dbus-1/system.d/com.uniwill.uccd.conf",
+        ),
+        (
+            "uccd/com.uniwill.uccd.service",
+            "usr/share/dbus-1/system-services/com.uniwill.uccd.service",
+        ),
+        (
+            "uccd/com.uniwill.uccd.policy",
+            "usr/share/polkit-1/actions/com.uniwill.uccd.policy",
+        ),
+    ];
+    for (src_rel, dst_rel) in assets {
+        let src = repo_root.join(src_rel);
+        if src.is_file() {
+            let dst = stage.join(dst_rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(err)?;
+            }
+            crate::atomic_write_bytes(&dst, &fs::read(&src).map_err(err)?, Some(0o644))
+                .map_err(err)?;
+        }
+    }
+    fs::create_dir_all(stage.join("etc/ucc")).map_err(err)?;
+    Ok(())
+}
+
+fn collect_stage_archive_entries(stage: &Path) -> Res<Vec<String>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(stage).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "non-UTF-8 entry in staging directory".to_string())?;
+        entries.push(name);
+    }
+    entries.sort();
+    // Ensure .PKGINFO is always first (required by pacman/libalpm).
+    if let Some(pos) = entries.iter().position(|e| e == ".PKGINFO") {
+        let pkginfo = entries.remove(pos);
+        entries.insert(0, pkginfo);
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -774,7 +841,15 @@ mod tests {
         )
         .unwrap();
         fs::write(stage.join("usr/bin/uccd"), b"binary-payload").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/nonexistent/target", stage.join("usr/bin/broken-link"))
+                .unwrap();
+            std::os::unix::fs::symlink(&stage, stage.join("usr/cycle-link")).unwrap();
+        }
 
+        write_arch_pkginfo(&stage, &repo).unwrap();
+        // Second call must remain idempotent (not include prior .PKGINFO in size).
         write_arch_pkginfo(&stage, &repo).unwrap();
         let pkginfo = fs::read_to_string(stage.join(".PKGINFO")).unwrap();
         assert!(pkginfo.contains(&format!("pkgname = {PACKAGE_NAME}\n")));
@@ -782,5 +857,12 @@ mod tests {
         assert!(pkginfo.contains("size = 14\n"));
         assert!(pkginfo.contains("arch = "));
         assert!(pkginfo.contains("builddate = "));
+
+        let entries = collect_stage_archive_entries(&stage).unwrap();
+        assert_eq!(entries.first().map(String::as_str), Some(".PKGINFO"));
+        assert!(
+            entries.iter().all(|e| !e.starts_with("./")),
+            "archive entries must not have ./ prefix: {entries:?}"
+        );
     }
 }

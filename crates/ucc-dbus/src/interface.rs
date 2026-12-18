@@ -283,6 +283,18 @@ fn identifier_within_limit(method: &str, param: &str, value: &str) -> bool {
     false
 }
 
+fn profile_label_within_limit(method: &str, param: &str, value: &str) -> bool {
+    if value.len() <= crate::MAX_PROFILE_LABEL_BYTES {
+        return true;
+    }
+    tracing::debug!(
+        "Rejecting oversized D-Bus profile label '{param}' on {method}: {} bytes (limit {})",
+        value.len(),
+        crate::MAX_PROFILE_LABEL_BYTES
+    );
+    false
+}
+
 fn json_depth_within_limit(method: &str, payload: &str) -> bool {
     if let Err(err) = ucc_contracts::check_json_depth(payload, ucc_contracts::MAX_ACTION_JSON_DEPTH)
     {
@@ -2116,7 +2128,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_name: &str,
             ) -> bool {
-                if !identifier_within_limit("SetTempProfile", "profile_name", profile_name) {
+                if !profile_label_within_limit("SetTempProfile", "profile_name", profile_name) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2145,7 +2157,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 id: &str,
             ) -> bool {
-                if !identifier_within_limit("SetActiveProfile", "id", id) {
+                if !profile_label_within_limit("SetActiveProfile", "id", id) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2569,7 +2581,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 profile_id: &str,
             ) -> bool {
-                if !identifier_within_limit("DeleteCustomProfile", "profile_id", profile_id) {
+                if !profile_label_within_limit("DeleteCustomProfile", "profile_id", profile_id) {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2645,7 +2657,7 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 name: &str,
             ) -> String {
-                if !identifier_within_limit("GetFanProfile", "name", name) {
+                if !profile_label_within_limit("GetFanProfile", "name", name) {
                     return "{}".to_string();
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2685,7 +2697,7 @@ macro_rules! impl_uccd_methods {
                 name: &str,
                 json: &str,
             ) -> bool {
-                if !identifier_within_limit("SetFanProfile", "name", name)
+                if !profile_label_within_limit("SetFanProfile", "name", name)
                     || !payload_within_limit("SetFanProfile", json)
                 {
                     return false;
@@ -2750,7 +2762,7 @@ macro_rules! impl_uccd_methods {
                 profile_id: &str,
             ) -> bool {
                 if !identifier_within_limit("SetStateMap", "state", state)
-                    || !identifier_within_limit("SetStateMap", "profile_id", profile_id)
+                    || !profile_label_within_limit("SetStateMap", "profile_id", profile_id)
                 {
                     return false;
                 }
@@ -4231,7 +4243,7 @@ macro_rules! impl_uccd_methods {
                 }
                 self.offload_or(
                     OffloadLane::Read,
-                    || i32::from(ucc_core::DEFAULT_LIGHTBAR_POWER_LIMIT_PERCENT),
+                    || 0,
                     |b| b.get_lightbar_power_limit_percent(),
                 )
                 .await
