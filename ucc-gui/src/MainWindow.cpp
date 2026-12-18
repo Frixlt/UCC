@@ -1118,7 +1118,7 @@ void MainWindow::setupProfilesPage()
     {
       QJsonObject o = v.toObject();
       QString name = o["name"].toString();
-      if ( m_profileFanProfileCombo->findText( name ) == -1 )
+      if ( m_profileFanProfileCombo->findData( o["id"].toString() ) == -1 )
         m_profileFanProfileCombo->addItem( name, o["id"].toString() );
     }
   }
@@ -3115,13 +3115,14 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     if ( fanObj.contains( "fanProfile" ) )
     {
       const QString fanProfileRef = fanObj["fanProfile"].toString( "fan-balanced" );
-      const int idx = m_profileFanProfileCombo->findData( fanProfileRef );
+      const QString resolvedId = m_profileManager->resolveFanProfileId( fanProfileRef );
+      const int idx = m_profileFanProfileCombo->findData( resolvedId );
       if ( idx >= 0 )
       {
         m_profileFanProfileCombo->setCurrentIndex( idx );
         if ( !fanTabBusy )
         {
-          const int tabIdx = m_fanControlTab->fanProfileCombo()->findData( fanProfileRef );
+          const int tabIdx = m_fanControlTab->fanProfileCombo()->findData( resolvedId );
           if ( tabIdx >= 0 )
           {
             m_fanControlTab->fanProfileCombo()->setCurrentIndex( tabIdx );
@@ -3131,7 +3132,9 @@ void MainWindow::loadProfileDetails( const QString &profileId )
       }
       else
       {
-        // Referenced fan profile was not found
+        // Do not silently save the first built-in over a missing or ambiguous reference.
+        m_profileFanProfileCombo->setPlaceholderText( tr( "Fan profile unavailable" ) );
+        m_profileFanProfileCombo->setCurrentIndex( -1 );
         fanProfileNotFound = true;
         missingFanProfile = fanProfileRef;
       }
@@ -3566,7 +3569,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
       missingParts << QString( "keyboard '%1'" ).arg( missingKeyboardProfile );
     if ( fanProfileNotFound )
       missingParts << QString( "fan '%1'" ).arg( missingFanProfile );
-    const QString summary = QString( "Profile '%1' had missing subprofiles (%2); defaults assigned for session." )
+    const QString summary = tr( "Profile '%1' has unavailable subprofiles (%2)." )
                               .arg( m_profileCombo->currentText(), missingParts.join( QStringLiteral( ", " ) ) );
     qWarning() << summary;
     if ( !m_resumingFromSleep )
@@ -4234,7 +4237,9 @@ QString MainWindow::buildProfileJSON() const
   // Fan - embed cached fan profile tables without blocking the UI thread on synchronous D-Bus reads (#71)
   const QJsonObject existingFanObj = existingObj.value( "fan" ).toObject();
   QJsonObject fanObj = existingFanObj;
-  QString fanProfileId  = m_profileFanProfileCombo->currentData().toString();
+  const QString fanProfileId = m_profileFanProfileCombo->currentIndex() < 0
+      ? existingFanObj.value( "fanProfile" ).toString()
+      : m_profileFanProfileCombo->currentData().toString();
   QString fanProfileJSON = m_profileManager
     ? m_profileManager->cachedFanProfile( fanProfileId ).value_or( QString() )
     : QString();
@@ -4256,7 +4261,8 @@ QString MainWindow::buildProfileJSON() const
       copiedTablesFromProfile = true;
     }
   }
-  if ( !copiedTablesFromProfile && existingFanObj.value( "fanProfile" ).toString() != fanProfileId )
+  if ( !copiedTablesFromProfile && m_profileManager
+       && m_profileManager->resolveFanProfileId( existingFanObj.value( "fanProfile" ).toString() ) != fanProfileId )
   {
     for ( const char *key : { "tableCPU", "tableGPU", "tablePump", "tableWaterCoolerFan" } )
       fanObj.remove( QString::fromLatin1( key ) );
@@ -5098,6 +5104,8 @@ void MainWindow::reloadFanProfiles( bool notifyCurrent )
   // Populate the Profiles page combo with ALL built-in + custom fan profiles regardless of Watercool filter
   if ( m_profileFanProfileCombo )
   {
+    const bool preserveMissing = m_profileFanProfileCombo->currentIndex() < 0
+        && m_profileFanProfileCombo->count() > 0;
     const QString prevId = m_profileFanProfileCombo->currentData().toString();
     m_profileFanProfileCombo->blockSignals(true);
     m_profileFanProfileCombo->clear();
@@ -5118,12 +5126,8 @@ void MainWindow::reloadFanProfiles( bool notifyCurrent )
       if ( !seenIds.contains( id ) )
         m_profileFanProfileCombo->addItem( o["name"].toString(), id );
     }
-    if ( !prevId.isEmpty() )
-    {
-      const int idx = m_profileFanProfileCombo->findData( prevId );
-      if ( idx >= 0 )
-        m_profileFanProfileCombo->setCurrentIndex( idx );
-    }
+    if ( preserveMissing || !prevId.isEmpty() )
+      m_profileFanProfileCombo->setCurrentIndex( m_profileFanProfileCombo->findData( prevId ) );
     m_profileFanProfileCombo->blockSignals(false);
   }
 

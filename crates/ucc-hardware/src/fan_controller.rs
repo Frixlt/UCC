@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fan control orchestrator operating strictly against [`PlatformBackend`].
 
-use crate::platform::{PlatformBackend, PlatformError};
+use crate::platform::{PlatformBackend, PlatformError, ThermalPolicyVerdict};
 use crate::RealClock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -228,7 +228,7 @@ impl FanController {
             timestamp_ms,
             0,
             crate::platform::DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
-            crate::platform::ThermalPolicyVerdict::Normal,
+            ThermalPolicyVerdict::Normal,
             is_cancelled,
         )
     }
@@ -240,7 +240,8 @@ impl FanController {
     /// - all active fan writes succeed,
     /// - all active fan actuator readbacks succeed (never substituting the commanded target),
     /// - `sample_age_ms <= max_sample_age_ms` and sensors are fresh,
-    /// - `policy == ThermalPolicyVerdict::Normal`.
+    /// - the external policy is Normal,
+    /// - each hot channel meets its required duty floor and has a live tachometer.
     #[allow(clippy::too_many_arguments)]
     pub fn tick_cancellable_verified(
         &mut self,
@@ -249,9 +250,10 @@ impl FanController {
         timestamp_ms: i64,
         sample_age_ms: u64,
         max_sample_age_ms: u64,
-        policy: crate::platform::ThermalPolicyVerdict,
+        policy: ThermalPolicyVerdict,
         is_cancelled: impl Fn() -> bool,
     ) -> FanTickSnapshot {
+        let cycle_started = RealClock::monotonic_now();
         let count = self.fan_logics.len();
         if count == 0 {
             return FanTickSnapshot {
@@ -366,31 +368,20 @@ impl FanController {
             }
         }
 
-        let effective_policy = if matches!(policy, crate::platform::ThermalPolicyVerdict::Normal) {
-            let mut derived = crate::platform::ThermalPolicyVerdict::Normal;
-            for (temp_opt, logic) in temps_c.iter().zip(self.fan_logics.iter()) {
-                if let Some(t) = *temp_opt {
-                    let sp = logic.safety_policy();
-                    if t >= sp.emergency_temp_c {
-                        derived = crate::platform::ThermalPolicyVerdict::Emergency;
-                        break;
-                    }
-                    if t >= sp.critical_temp_c {
-                        derived = crate::platform::ThermalPolicyVerdict::Warning;
-                    }
-                }
-            }
-            derived
-        } else {
-            policy
-        };
+        // A hot reading requires verified cooling. It does not by itself mean
+        // the active controller failed. A revoked lease still requires cooldown.
+        let hot = temps_c
+            .iter()
+            .zip(&self.fan_logics)
+            .any(|(temp, logic)| temp.is_some_and(|t| t >= logic.safety_policy().critical_temp_c));
+        let requires_cooldown = hot || policy != ThermalPolicyVerdict::Normal;
 
         // Once the kernel has revoked manual control during sustained heat, a new
         // CLAIM on every timeout would fight the firmware. Keep sampling the EC
         // until all monitored channels clear their normal hysteresis bands.
         if self.last_deadman_owner_gen.is_some()
             && backend.deadman_owner_generation().is_none()
-            && effective_policy != crate::platform::ThermalPolicyVerdict::Normal
+            && requires_cooldown
             && !self.thermal_handoff
         {
             tracing::warn!(
@@ -400,7 +391,7 @@ impl FanController {
             self.thermal_handoff = true;
         }
         if self.thermal_handoff {
-            let cooled = effective_policy == crate::platform::ThermalPolicyVerdict::Normal
+            let cooled = !requires_cooldown
                 && sample_age_ms <= max_sample_age_ms
                 && temps_c.iter().zip(&self.fan_logics).all(|(temp, logic)| {
                     let sp = logic.safety_policy();
@@ -519,7 +510,7 @@ impl FanController {
                     .zip(calculated_speeds.iter())
                     .all(|(measured, calc)| calc.is_none() || measured.is_some());
             let sensor_fresh = !has_failed_sensor && temps_c.iter().any(Option::is_some);
-            if !is_cancelled() && actuator_readback_verified {
+            if actuator_readback_verified && !is_cancelled() {
                 if let Some(owner_gen) = backend.deadman_owner_generation() {
                     if self.last_deadman_owner_gen != Some(owner_gen) {
                         self.thermal_cycle_seq = 0;
@@ -528,13 +519,31 @@ impl FanController {
                     let base_seq = self
                         .thermal_cycle_seq
                         .max(backend.deadman_last_proof_cycle_seq());
-                    if let Some(next_seq) = base_seq.checked_add(1) {
+                    let cooling_verified = !hot
+                        || (policy == ThermalPolicyVerdict::Normal
+                            && self.hot_channels_verified(
+                                backend,
+                                &temps_c,
+                                &calculated_speeds,
+                                &speeds_percent,
+                                &is_cancelled,
+                            ));
+                    // Include time spent in EC writes and tachometer reads. A
+                    // stalled transaction must not renew using an old sample.
+                    let elapsed =
+                        RealClock::monotonic_now().saturating_duration_since(cycle_started);
+                    let age = Duration::from_millis(sample_age_ms).saturating_add(elapsed);
+                    if let Some(next_seq) = base_seq.checked_add(1).filter(|_| {
+                        cooling_verified
+                            && age <= Duration::from_millis(max_sample_age_ms)
+                            && !is_cancelled()
+                    }) {
                         let evidence = crate::platform::ThermalCycleEvidence {
                             owner_generation: owner_gen,
                             cycle_seq: next_seq,
-                            sample_age_ms,
+                            sample_age_ms: age.as_millis() as u64,
                             max_sample_age_ms,
-                            policy: effective_policy,
+                            policy,
                             actuator_readback_verified,
                             sensor_fresh,
                         };
@@ -556,6 +565,31 @@ impl FanController {
             calculated_speeds,
             fallback_auto: false,
         }
+    }
+
+    fn hot_channels_verified(
+        &self,
+        backend: &dyn PlatformBackend,
+        temps: &[Option<i32>],
+        targets: &[Option<u8>],
+        measured: &[Option<u8>],
+        is_cancelled: &impl Fn() -> bool,
+    ) -> bool {
+        self.fan_logics.iter().enumerate().all(|(i, logic)| {
+            let Some(temp) = temps[i] else {
+                return false;
+            };
+            // Use the same raw-temperature floor as the speed controller.
+            // At 90 °C the default policy requires full duty, even if EWMA lags.
+            let Some(floor) = logic.safety_policy().evaluate_raw_emergency_floor(temp) else {
+                return true;
+            };
+            let allowed = floor..=100;
+            targets[i].is_some_and(|target| allowed.contains(&target))
+                && measured[i].is_some_and(|actual| allowed.contains(&actual))
+                && !is_cancelled()
+                && backend.read_fan_rpm(i).is_ok_and(|rpm| rpm > 0)
+        })
     }
 
     fn sync_profiles(&mut self) {

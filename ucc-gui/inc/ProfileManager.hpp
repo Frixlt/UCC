@@ -56,7 +56,8 @@ public:
   QString activeProfileId() const { return m_activeProfileId; }
   QString activeProfileName() const;
   QString activeKeyboardProfileId() const { return m_activeKeyboardProfileId; }
-  QString activeFanProfileId() const { return m_activeFanProfileId; }
+  QString resolveFanProfileId( const QString &reference ) const;
+  QString activeFanProfileId() const { return resolveFanProfileId( m_activeFanProfileId ); }
   std::optional< bool > activeAutoControlWC() const { return m_activeAutoControlWC; }
   int activeProfileIndex() const { return m_activeProfileIndex; }
   bool isConnected() const { return m_connected; }

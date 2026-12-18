@@ -467,7 +467,7 @@ void ProfileManager::applyActiveProfileState( bool hasActiveProfileJson,
   if ( m_activeKeyboardProfileId != prevKbId )
     emit activeKeyboardProfileChanged( m_activeKeyboardProfileId );
   if ( m_activeFanProfileId != prevFpId )
-    emit activeFanProfileChanged( m_activeFanProfileId );
+    emit activeFanProfileChanged( activeFanProfileId() );
 }
 
 // Active profile name (for display)
@@ -795,7 +795,7 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
     emit activeKeyboardProfileChanged( kbId );
 
   if ( fpChanged )
-    emit activeFanProfileChanged( fpId );
+    emit activeFanProfileChanged( activeFanProfileId() );
 
   if ( !triggeredFullRefresh && m_client && m_client->isConnected() )
   {
@@ -1066,6 +1066,42 @@ void ProfileManager::loadCustomFanProfilesFromSettings()
   parseNamedJsonArray(
     QByteArray::fromRawData( jsonOpt->data(), static_cast< qsizetype >( jsonOpt->size() ) ),
     m_customFanProfilesData );
+}
+
+// Legacy settings and profile signals may contain a name. Resolve against
+// the full catalog before the water-cooler tab filters its own list.
+QString ProfileManager::resolveFanProfileId( const QString &reference ) const
+{
+  const QString key = reference.trimmed();
+  if ( key.isEmpty() )
+    return {};
+
+  for ( const auto &entry : m_builtinFanProfilesData )
+  {
+    const auto obj = entry.toObject();
+    const QString id = obj.value( "id" ).toString();
+    if ( !id.isEmpty() && ( id.compare( key, Qt::CaseInsensitive ) == 0
+         || obj.value( "name" ).toString().compare( key, Qt::CaseInsensitive ) == 0
+         || id.compare( QStringLiteral( "fan-" ) + key, Qt::CaseInsensitive ) == 0 ) )
+      return id;
+  }
+
+  QString match;
+  bool ambiguous = false;
+  for ( const auto &entry : m_customFanProfilesData )
+  {
+    const auto obj = entry.toObject();
+    const QString id = obj.value( "id" ).toString();
+    if ( id == key )
+      return id;
+    if ( id.isEmpty() || obj.value( "name" ).toString().compare( key, Qt::CaseInsensitive ) != 0 )
+      continue;
+    if ( !match.isEmpty() && match != id )
+      ambiguous = true;
+    match = id;
+  }
+  // Preserve unresolved references until a later refresh or explicit selection.
+  return ambiguous || match.isEmpty() ? key : match;
 }
 
 std::optional< QString > ProfileManager::cachedFanProfile( const QString &fanProfileId ) const

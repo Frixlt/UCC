@@ -1885,9 +1885,7 @@ impl PlatformBackend for UwccBackend {
             }
         };
 
-        // Compute combined CPU/GPU manual targets so shared FAN_MODE_BOOST (0x0751 BIT(6)) and
-        // RamFan 1.5 split tables account for BOTH fans instead of letting a cooler GPU overwrite
-        // a 100% CPU fan target.
+        // Serialize both RamFan tables and the shared boost bit with the same target snapshot.
         let mut targets_guard = self
             .manual_fan_targets
             .lock()
@@ -1895,19 +1893,21 @@ impl PlatformBackend for UwccBackend {
         let deadman_gen = self.ensure_deadman_claimed()?;
         let mut next_targets = *targets_guard;
         next_targets[fan_idx] = Some(percent);
-        // Default any unset peer fan to fail-safe 100% instead of mirroring `percent`,
-        // while computing `max_target` ONLY from explicitly commanded targets so a
-        // cold-start single-fan low-speed write does not spuriously latch Fan Boost.
+        // An unset peer gets a fail-safe table, not a vote for global boost.
         let cpu_target = next_targets[0].unwrap_or(100);
         let gpu_target = next_targets[1].unwrap_or(100);
-        let max_target = next_targets.into_iter().flatten().max().unwrap_or(percent);
         let explicit_boost = self.explicit_fan_boost.load(Ordering::Acquire);
 
         // On Uniwill 0x1A with RamFan 1.5 (0x078E BIT(6) == 1), legacy 0x1804/0x1809 are unmapped
         // (read back 0xFF) and firmware caps non-RamFan/non-boost duty at ~57-58% (~3400 RPM).
         // Drive independent CPU/GPU targets across the full 0..=100% range via RamFan 1.5 while
-        // preserving Custom mode (CUME + 0x0726 BIT(7) + UFME) and latching BOOST at >= 98%.
+        // preserving Custom mode (CUME + 0x0726 BIT(7) + UFME). BOOST forces
+        // both fans to maximum, so only engage it when both targets request it.
         if self.is_chassis_0x1a() && self.ramfan_supported {
+            let shared_target = match next_targets {
+                [Some(cpu), Some(gpu)] => cpu.min(gpu),
+                _ => 0,
+            };
             // With F-31 fixed (`duty[0]` encodes `points[0].duty_percent` rather than forcing 0x00),
             // 0% target uses `(79°C, 0%) -> (80°C, 30%) -> (RAMFAN_MAX_TEMP_C, 100%)` so slot 0
             // holds 0% below 80°C while the upper points step to 30% and 100% as a thermal ramp.
@@ -2082,9 +2082,9 @@ impl PlatformBackend for UwccBackend {
                         } else {
                             explicit_boost
                         };
-                        if effective_explicit_boost || max_target >= 98 {
+                        if effective_explicit_boost || shared_target >= 98 {
                             next_fan_mode |= uwcc_ec_reg::FAN_MODE_BOOST_BIT;
-                        } else if max_target < 95 {
+                        } else if shared_target < 95 {
                             next_fan_mode &= !uwcc_ec_reg::FAN_MODE_BOOST_BIT;
                         }
                         if next_fan_mode != prev_fan_mode {
@@ -2142,6 +2142,8 @@ impl PlatformBackend for UwccBackend {
             return Ok(());
         }
 
+        // Legacy PWM has no independent full-range tables.
+        let max_target = next_targets.into_iter().flatten().max().unwrap_or(percent);
         let duty = percent_to_ec_duty(percent);
         let peer_idx = 1 - fan_idx;
         let peer_reg = match peer_idx {
@@ -3898,9 +3900,15 @@ mod tests {
 
         let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
 
-        // (a) 100% manual fan sets FAN_MODE_BOOST_BIT implicitly; applying a RamFan curve
-        //     without explicit boost clears FAN_MODE_BOOST_BIT.
+        // (a) Both targets must request full speed for implicit boost.
+        // Applying a RamFan curve clears this implicit boost.
         backend.set_fan_speed_percent(0, 100).unwrap();
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
+                & uwcc_ec_reg::FAN_MODE_BOOST_BIT,
+            0
+        );
+        backend.set_fan_speed_percent(1, 100).unwrap();
         assert_ne!(
             transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
                 & uwcc_ec_reg::FAN_MODE_BOOST_BIT,

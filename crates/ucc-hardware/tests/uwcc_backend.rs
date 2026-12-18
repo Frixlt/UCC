@@ -2627,7 +2627,7 @@ fn decode_inou0000_12byte_rejects_0xff_pl_sentinels() {
 }
 
 #[test]
-fn chassis_0x1a_ramfan_manual_speed_sets_independent_cpu_gpu_and_boost_on_max() {
+fn chassis_0x1a_ramfan_boost_requires_both_targets_or_explicit_request() {
     let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
     // Match live MECHREVO X6AR55xY EC: 0x078E = 0xFC (RamFan 1.5 BIT(6) set),
     // 0x0727 = 0xC0 (PL4D + CUME), 0x1804/0x1809 unmapped (0xFF).
@@ -2641,9 +2641,12 @@ fn chassis_0x1a_ramfan_manual_speed_sets_independent_cpu_gpu_and_boost_on_max() 
     {
         let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
 
-        // CPU at 100%, GPU at 55%: RamFan 1.5 must latch with CPU=200, GPU=110,
-        // and the cooler GPU MUST NOT clear FAN_MODE_BOOST (0x0751 BIT(6))!
+        // The temporary 100% fallback for an unset peer is not a request for shared boost.
         backend.set_fan_speed_percent(0, 100).unwrap();
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE),
+            Some(uwcc_ec_reg::FAN_MODE_USER_BIT)
+        );
         backend.set_fan_speed_percent(1, 55).unwrap();
 
         assert_eq!(
@@ -2671,11 +2674,32 @@ fn chassis_0x1a_ramfan_manual_speed_sets_independent_cpu_gpu_and_boost_on_max() 
         );
         assert_eq!(
             transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE),
-            Some(uwcc_ec_reg::FAN_MODE_USER_BIT | uwcc_ec_reg::FAN_MODE_BOOST_BIT),
-            "Cool GPU fan (55%) must NOT clear FAN_MODE_BOOST while CPU fan is at 100%"
+            Some(uwcc_ec_reg::FAN_MODE_USER_BIT),
+            "Global boost overrides the independent GPU table"
         );
 
-        // Drop CPU to 80% (max(80, 55) = 80 < 95): BOOST clears cleanly, RamFan holds 80%/55%.
+        let boosted = || {
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
+                & uwcc_ec_reg::FAN_MODE_BOOST_BIT
+                != 0
+        };
+        backend.set_fan_speed_percent(1, 98).unwrap();
+        assert!(boosted());
+        backend.set_fan_speed_percent(0, 95).unwrap();
+        assert!(boosted());
+        backend.set_fan_speed_percent(0, 94).unwrap();
+        assert!(!boosted());
+        backend.set_fan_speed_percent(0, 30).unwrap();
+        backend.set_fan_speed_percent(1, 100).unwrap();
+        assert!(!boosted());
+        assert_eq!(transport.get_reg(0x0F21), Some(60));
+        assert_eq!(transport.get_reg(0x0F51), Some(200));
+        backend.set_fan_speed_percent(0, 100).unwrap();
+        assert!(boosted());
+        backend.set_fan_speed_percent(1, 55).unwrap();
+        assert!(!boosted());
+
+        // Independent lower targets retain the programmed per-channel duties.
         backend.set_fan_speed_percent(0, 80).unwrap();
         assert_eq!(transport.get_reg(0x0F21), Some(160));
         assert_eq!(transport.get_reg(0x0F51), Some(110));
