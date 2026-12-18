@@ -462,7 +462,8 @@ impl PowerDeviceController {
 
             // 3. Apply individual device policies (bounded count & subprocess budget)
             let mut device_results = Vec::new();
-            let subprocess_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            const MAX_SUBPROCESS_CALLS: usize = 16;
+            let mut subprocess_calls: usize = 0;
 
             if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
                 for dev in devices.iter().take(64) {
@@ -475,15 +476,17 @@ impl PowerDeviceController {
                     let mut guarded = false;
 
                     let ok = if dev_type == "wifi" {
-                        if std::time::Instant::now() > subprocess_deadline {
+                        if subprocess_calls >= MAX_SUBPROCESS_CALLS {
                             false
                         } else {
+                            subprocess_calls += 1;
                             self.run_command("iw", &["dev", path_str, "set", "power_save", value])
                         }
                     } else if dev_type == "service" {
-                        if std::time::Instant::now() > subprocess_deadline {
+                        if subprocess_calls >= MAX_SUBPROCESS_CALLS {
                             false
                         } else {
+                            subprocess_calls += 1;
                             let action = if value == "active" { "start" } else { "stop" };
                             self.run_command("systemctl", &[action, "nvidia-powerd.service"])
                         }

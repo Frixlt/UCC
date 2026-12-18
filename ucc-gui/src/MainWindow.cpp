@@ -4942,11 +4942,10 @@ void MainWindow::onRemoveFanProfileClicked()
 
   // Confirm deletion
   QPointer< MainWindow > self( this );
-  QMessageBox::StandardButton reply = QMessageBox::question(
-    this, "Remove Fan Profile",
-    confirmMessage,
-    QMessageBox::Yes | QMessageBox::No
-  );
+  QMessageBox msgBox( QMessageBox::Question, "Remove Fan Profile", confirmMessage,
+                      QMessageBox::Yes | QMessageBox::No, this );
+  msgBox.setTextFormat( Qt::PlainText );
+  QMessageBox::StandardButton reply = static_cast< QMessageBox::StandardButton >( msgBox.exec() );
   if ( !self || m_closing ) return;
   if ( isFanMutationBusy() || !m_UccdClient || !m_UccdClient->isConnected() )
     return;

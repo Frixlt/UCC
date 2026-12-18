@@ -102,6 +102,10 @@ struct AsyncReadScheduler {
 
   void dispatch(PendingAsyncRead req)
   {
+    if (req.hasConsumer && !req.consumer) {
+      if (!QCoreApplication::closingDown()) pump();
+      return;
+    }
     const ResolvedDbusTarget target = resolveDbusTarget();
     auto message = QDBusMessage::createMethodCall(target.serviceName, dbusPath(),
                                                   dbusInterface(), req.method);

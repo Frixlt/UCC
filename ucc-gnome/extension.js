@@ -1030,9 +1030,9 @@ class UccIndicator extends PanelMenu.Button {
                 payload = JSON.stringify(parsed);
             }
         } catch {
-            payload = typeof json === 'string' ? json : JSON.stringify(json);
+            return false;
         }
-        if (!payload) return false;
+        if (!payload || this._destroyed) return false;
         return Boolean(await this._client.setKeyboardBacklight(payload));
     }
 

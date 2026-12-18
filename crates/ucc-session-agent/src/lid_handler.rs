@@ -157,7 +157,8 @@ impl LidDisplayHandler {
                 .filter_map(|mon| build_cmd(mon, false))
                 .collect()
         } else {
-            if self.disabled_monitors.is_empty() {
+            let act = self.action_for_source_str(self.source);
+            if self.disabled_monitors.is_empty() && act != "screen_off" && act != "lock" {
                 return Vec::new();
             }
             let mut targets = std::mem::take(&mut self.disabled_monitors);

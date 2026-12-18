@@ -1279,7 +1279,18 @@ where
                     match res {
                         Ok(()) => {
                             let _ = child.start_kill();
-                            break (child.wait().await, Some(130));
+                            let wait_res = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                child.wait(),
+                            )
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "timed out waiting for child process after Ctrl-C",
+                                ))
+                            });
+                            break (wait_res, Some(130));
                         }
                         Err(_) => {
                             ctrl_c_dropped = true;

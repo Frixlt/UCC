@@ -363,12 +363,29 @@ pub async fn run_keyboard(
                         .find(|item| item.get("name").and_then(Value::as_str) == Some(id))
                 });
             if let Some(item) = matched {
+                let resolved_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id.as_str());
                 if let Some(json_content) = item.get("json").and_then(json_field_to_string) {
+                    let payload = match serde_json::from_str::<Value>(&json_content) {
+                        Ok(Value::Array(states)) => json!({
+                            "keyboardProfileId": resolved_id,
+                            "states": states,
+                        })
+                        .to_string(),
+                        Ok(Value::Object(mut obj)) => {
+                            obj.insert(
+                                "keyboardProfileId".to_string(),
+                                Value::String(resolved_id.to_string()),
+                            );
+                            Value::Object(obj).to_string()
+                        }
+                        _ => json_content.into_owned(),
+                    };
                     return client
                         .run_write_rpc(
-                            client
-                                .proxy()
-                                .set_keyboard_backlight_states_json(&json_content),
+                            client.proxy().set_keyboard_backlight_states_json(&payload),
                             json_mode,
                         )
                         .await;
