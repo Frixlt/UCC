@@ -5,7 +5,6 @@
 //! directory `fsync`, fail-closed downgrade guard, and atomic compaction (`M16.TRANS`, `C05`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +16,7 @@ use ucc_contracts::{
 };
 
 #[path = "journal_io.rs"]
-mod journal_io;
+pub(crate) mod journal_io;
 
 /// Schema version embedded in every `TxJournal` JSONL record (`C05`).
 pub const TX_JOURNAL_SCHEMA_VERSION: u16 = 1;
@@ -756,12 +755,12 @@ impl TxJournal {
                 .map_err(io::IntoInnerError::into_error)?;
             tmp.sync_all()?;
             drop(tmp);
-            fs::rename(&tmp_path, &self.path)?;
+            journal_io::rename_in_parent_dir(&tmp_path, &self.path)?;
             journal_io::sync_parent_dir(&self.path)?;
             Ok(())
         };
         if let Err(err) = write_and_rename() {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = journal_io::unlink_in_parent_dir(&tmp_path);
             return Err(err);
         }
         Ok(())

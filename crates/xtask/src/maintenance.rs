@@ -837,59 +837,95 @@ fn parse_pkgbuild_scalar(text: &str, key: &str) -> Option<String> {
 
 fn parse_pkgbuild_array(text: &str, key: &str) -> Vec<String> {
     let prefix = format!("{key}=(");
-    let mut collected = String::new();
-    let mut in_array = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if !in_array {
-            if let Some(rest) = trimmed.strip_prefix(&prefix) {
-                in_array = true;
-                if let Some((before_close, _)) = rest.split_once(')') {
-                    collected.push_str(before_close);
-                    break;
-                }
-                collected.push_str(rest);
-                collected.push(' ');
-            }
-        } else if let Some((before_close, _)) = trimmed.split_once(')') {
-            collected.push_str(before_close);
+    let mut start_idx = None;
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with(&prefix) {
+            let leading = line.len() - trimmed.len();
+            start_idx = Some(offset + leading + prefix.len());
             break;
-        } else {
-            collected.push_str(trimmed);
-            collected.push(' ');
         }
+        offset += line.len();
     }
+    let Some(start) = start_idx else {
+        return Vec::new();
+    };
     let mut items = Vec::new();
-    let mut chars = collected.chars().peekable();
-    while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+    let mut escaped = false;
+
+    for ch in text[start..].chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
             continue;
         }
-        if ch == '\'' || ch == '"' {
-            let quote = ch;
-            chars.next();
-            let mut item = String::new();
-            for c in chars.by_ref() {
-                if c == quote {
-                    break;
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if escaped {
+                current.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if escaped {
+            current.push(ch);
+            in_token = true;
+            escaped = false;
+            continue;
+        }
+        match ch {
+            ')' => {
+                if in_token && !current.is_empty() {
+                    items.push(std::mem::take(&mut current));
                 }
-                item.push(c);
+                break;
             }
-            if !item.is_empty() {
-                items.push(item);
+            '#' if !in_token => {
+                in_comment = true;
             }
-        } else {
-            let mut item = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() {
-                    break;
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            '\\' => {
+                escaped = true;
+                in_token = true;
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    if !current.is_empty() {
+                        items.push(std::mem::take(&mut current));
+                    }
+                    in_token = false;
                 }
-                item.push(c);
-                chars.next();
             }
-            if !item.is_empty() {
-                items.push(item);
+            c => {
+                current.push(c);
+                in_token = true;
             }
         }
     }
@@ -1102,5 +1138,41 @@ mod tests {
         write_arch_pkginfo(&stage, &repo).unwrap();
         let pkginfo = fs::read_to_string(stage.join(".PKGINFO")).unwrap();
         assert!(pkginfo.contains("pkgver = 1.2.1rc1-1\n"), "{pkginfo}");
+    }
+
+    #[test]
+    fn parse_pkgbuild_array_handles_quoted_parens_comments_and_real_pkgbuild() {
+        let sample = "\
+optdepends=('uwcc-dkms>=1.1.3: driver (/dev/uwcc, dead-man UAPI)' # inline comment)\n\
+            'tuxedo-drivers: legacy interface'\n\
+            # full-line comment with )\n\
+            \"bluez: Bluetooth (BLE) cooler\")\n";
+        let parsed = parse_pkgbuild_array(sample, "optdepends");
+        assert_eq!(
+            parsed,
+            vec![
+                "uwcc-dkms>=1.1.3: driver (/dev/uwcc, dead-man UAPI)",
+                "tuxedo-drivers: legacy interface",
+                "bluez: Bluetooth (BLE) cooler",
+            ]
+        );
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let real_pkgbuild = fs::read_to_string(repo_root.join("PKGBUILD")).unwrap();
+        let real_optdepends = parse_pkgbuild_array(&real_pkgbuild, "optdepends");
+        assert_eq!(real_optdepends.len(), 5, "{real_optdepends:?}");
+        assert!(real_optdepends[0].contains("(/dev/uwcc, protected dead-man UAPI)"));
+        assert!(real_optdepends
+            .iter()
+            .any(|s| s.starts_with("tuxedo-drivers:")));
+        assert!(real_optdepends.iter().any(|s| s.starts_with("bluez:")));
+        assert!(real_optdepends.iter().any(|s| s.starts_with("kscreen:")));
+        assert!(real_optdepends
+            .iter()
+            .any(|s| s.starts_with("qt6-wayland:")));
     }
 }

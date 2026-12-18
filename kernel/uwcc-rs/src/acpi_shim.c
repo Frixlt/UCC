@@ -652,7 +652,7 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 	 * clear BIT(7) | BIT(6) (0xC0) so fans cannot remain stuck at 0% PWM.
 	 */
 	spin_lock(&uwcc_deadman_lock);
-	clear_legacy_bit7 = (uwcc_project_id != 0x1AU) || uwcc_deadman.legacy_pwm_active;
+	clear_legacy_bit7 = (READ_ONCE(uwcc_project_id) != 0x1AU) || uwcc_deadman.legacy_pwm_active;
 	spin_unlock(&uwcc_deadman_lock);
 	reg751_mask = clear_legacy_bit7 ? 0xC0U : 0x40U;
 
@@ -2636,7 +2636,7 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 		return -ENODEV;
 
 	mutex_lock(&uwcc_ec_lock);
-	uwcc_project_id = 0;
+	WRITE_ONCE(uwcc_project_id, 0);
 	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
 	spin_lock(&uwcc_cache_lock);
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
@@ -2776,7 +2776,7 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 
 	if (uwcc_ec_read_locked(UWCC_EC_REG_PROJECT_ID, &proj) == 0) {
 		out_caps->project_id = proj;
-		uwcc_project_id = proj;
+		WRITE_ONCE(uwcc_project_id, proj);
 	}
 	if (uwcc_ec_read_locked(UWCC_EC_REG_EC_VER_HI, &ver_hi) == 0 &&
 	    uwcc_ec_read_locked(UWCC_EC_REG_EC_VER_LO, &ver_lo) == 0)
@@ -2787,10 +2787,14 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 #if IS_ENABLED(CONFIG_ACPI_WMI)
 	atomic_set(&uwcc_wmi_bound, 0);
 	if (wmi_has_guid(UWCC_WMI_EVENT_GUID)) {
-		if (wmi_driver_register(&uwcc_wmi_driver) == 0) {
+		int wmi_ret = wmi_driver_register(&uwcc_wmi_driver);
+
+		if (wmi_ret == 0) {
 			uwcc_wmi_registered = true;
 			if (atomic_read(&uwcc_wmi_bound) > 0)
 				flags |= UWCC_FLAG_HAS_WMI_EVENTS;
+		} else {
+			pr_warn("uwcc_rs: wmi_driver_register failed (%d)\n", wmi_ret);
 		}
 	}
 #endif
@@ -2829,7 +2833,7 @@ err_unwind:
 	}
 #endif
 	mutex_lock(&uwcc_ec_lock);
-	uwcc_project_id = 0;
+	WRITE_ONCE(uwcc_project_id, 0);
 	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
 	spin_lock(&uwcc_cache_lock);
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
@@ -2905,7 +2909,7 @@ void uwcc_acpi_exit(void)
 		pr_warn("uwcc_rs: failed to restore auto fan control on exit (%d)\n", ret);
 
 	mutex_lock(&uwcc_ec_lock);
-	uwcc_project_id = 0;
+	WRITE_ONCE(uwcc_project_id, 0);
 	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
 	spin_lock(&uwcc_cache_lock);
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));

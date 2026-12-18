@@ -32,6 +32,7 @@ const IFACE_NAME  = 'com.uniwill.uccd';
 const READ_TIMEOUT_MS = 12000;
 const WRITE_TIMEOUT_MS = 35000;
 const MAX_CONCURRENT_READS = 4;
+const MAX_QUEUED_READS = 128;
 
 function parseEnvBool(raw) {
     if (typeof raw !== 'string') return null;
@@ -245,6 +246,10 @@ export class UccdClient {
             if (this._inFlightReads < MAX_CONCURRENT_READS) {
                 this._startQueuedRead(entry);
             } else {
+                if (this._readQueue.length >= MAX_QUEUED_READS) {
+                    const dropped = this._readQueue.shift();
+                    if (dropped) dropped.resolve(null);
+                }
                 this._readQueue.push(entry);
             }
         });
@@ -512,6 +517,8 @@ export class UccdClient {
     }
 
     async setDisplayBrightness(v) {
+        if (!Number.isInteger(v) || v < 0 || v > 100)
+            return false;
         return await this._callVoid('SetDisplayBrightness', [v], 'i');
     }
 
@@ -520,6 +527,8 @@ export class UccdClient {
     }
 
     async setWaterCoolerFanSpeed(percent) {
+        if (!Number.isInteger(percent) || percent < 0 || percent > 100)
+            return false;
         return await this._callVoid('SetWaterCoolerFanSpeed', [percent], 'i');
     }
 
@@ -530,6 +539,11 @@ export class UccdClient {
     }
 
     async setWaterCoolerLEDColor(r, g, b, mode) {
+        if (!Number.isInteger(r) || r < 0 || r > 255 ||
+            !Number.isInteger(g) || g < 0 || g > 255 ||
+            !Number.isInteger(b) || b < 0 || b > 255 ||
+            !Number.isInteger(mode) || mode < 0 || mode > 3)
+            return false;
         return await this._callVoid('SetWaterCoolerLEDColor', [r, g, b, mode], 'iiii', 'WaterCoolerLED');
     }
 

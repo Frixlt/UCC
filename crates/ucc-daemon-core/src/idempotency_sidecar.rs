@@ -369,11 +369,11 @@ impl IdempotencyCache {
         })();
         drop(tmp_file);
         if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
+            let _ = crate::journal::journal_io::unlink_in_parent_dir(&tmp_path);
             return Err((err, false));
         }
-        if let Err(err) = std::fs::rename(&tmp_path, target) {
-            let _ = std::fs::remove_file(&tmp_path);
+        if let Err(err) = crate::journal::journal_io::rename_in_parent_dir(&tmp_path, target) {
+            let _ = crate::journal::journal_io::unlink_in_parent_dir(&tmp_path);
             return Err((err, false));
         }
         ensure_parent_dir_durable(target).map_err(|e| (e, false))?;

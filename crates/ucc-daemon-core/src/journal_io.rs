@@ -152,6 +152,79 @@ pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Atomically renames `from` to `to` within their shared parent directory using `dirfd` + `renameat`
+/// on Unix (`O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`) to avoid path-based TOCTOU.
+pub(crate) fn rename_in_parent_dir(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let parent = match to.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let from_parent = match from.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if from_parent != parent {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rename_in_parent_dir requires source and destination in the same directory",
+            ));
+        }
+        let from_name = from.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "source path missing file name")
+        })?;
+        let to_name = to.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination path missing file name",
+            )
+        })?;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                o_nofollow_flag() | libc::O_DIRECTORY | libc::O_CLOEXEC | o_nonblock_flag(),
+            )
+            .open(parent)?;
+        nix::fcntl::renameat(&dir, from_name, &dir, to_name).map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+/// Removes `path` from its parent directory using `dirfd` + `unlinkat` on Unix
+/// (`O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`) to avoid path-based TOCTOU.
+pub(crate) fn unlink_in_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path missing file name"))?;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                o_nofollow_flag() | libc::O_DIRECTORY | libc::O_CLOEXEC | o_nonblock_flag(),
+            )
+            .open(parent)?;
+        nix::unistd::unlinkat(&dir, name, nix::unistd::UnlinkatFlags::NoRemoveDir)
+            .map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::remove_file(path)
+    }
+}
+
 /// Encodes a 16-byte `boot_id` as 32 lowercase ASCII hex bytes.
 pub(super) fn format_boot_id_hex(boot_id: &[u8; 16]) -> [u8; 32] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -492,5 +565,18 @@ mod tests {
         assert!(check_incompatible_schema_prefix(&leading_zero).is_err());
         let valid = format!(r#"{{"schema_version": {TX_JOURNAL_SCHEMA_VERSION}}}"#);
         assert!(check_incompatible_schema_prefix(&valid).is_ok());
+    }
+
+    #[test]
+    fn dirfd_rename_and_unlink_work_in_same_parent_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("tmp.jsonl");
+        let dst = dir.path().join("final.jsonl");
+        fs::write(&src, b"payload").expect("write");
+        rename_in_parent_dir(&src, &dst).expect("renameat");
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).expect("read"), b"payload");
+        unlink_in_parent_dir(&dst).expect("unlinkat");
+        assert!(!dst.exists());
     }
 }

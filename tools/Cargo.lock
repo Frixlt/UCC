@@ -563,6 +563,7 @@ version = "1.2.0"
 dependencies = [
  "arc-swap",
  "libc",
+ "nix",
  "serde",
  "serde_json",
  "thiserror",
