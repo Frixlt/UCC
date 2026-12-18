@@ -2,6 +2,10 @@
 obj-m := uwcc_rs.o
 uwcc_rs-y := src/uwcc_rs.o src/acpi_shim.o
 ccflags-y += -I$(src)/include -I$(src)/src -Wall -Werror=implicit-function-declaration
+UWCC_MOD_VERSION := $(shell sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p' $(src)/dkms.conf)
+ifneq ($(UWCC_MOD_VERSION),)
+ccflags-y += -DUWCC_MODULE_VERSION=\"$(UWCC_MOD_VERSION)\"
+endif
 
 # Do not use the implicit %.rs rule. It imports the kernel's libkernel and
 # libcore metadata, which are specific to the exact compiler used for Linux.

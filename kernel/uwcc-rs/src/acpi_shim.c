@@ -2994,6 +2994,11 @@ module_exit(uwcc_module_exit);
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("ucc-rusted contributors");
 MODULE_DESCRIPTION("Uniwill INOU0000 EC/WMI/hwmon driver (no_std Rust)");
+#ifdef UWCC_MODULE_VERSION
+MODULE_VERSION(UWCC_MODULE_VERSION);
+#else
+MODULE_VERSION("1.2.0");
+#endif
 MODULE_INFO(uwcc_core, "rust-no-std");
 
 #endif /* __KERNEL__ */

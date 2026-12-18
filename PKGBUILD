@@ -12,7 +12,7 @@ arch=('x86_64')
 url='https://github.com/Frixlt/UCC'
 license=('GPL-3.0-or-later')
 depends=('qt6-base' 'qt6-charts' 'qt6-svg' 'systemd-libs' 'dbus' 'polkit' 'hicolor-icon-theme' 'libxcb')
-makedepends=('cmake' 'ninja' 'pkgconf' 'rust')
+makedepends=('cmake' 'ninja' 'pkgconf' 'rust>=1.89')
 optdepends=('uwcc-dkms>=1.1.3: freestanding Rust Uniwill EC/WMI/hwmon driver (/dev/uwcc, protected dead-man UAPI)'
             'tuxedo-drivers: legacy TUXEDO hardware interface'
             'bluez: Bluetooth water cooler'

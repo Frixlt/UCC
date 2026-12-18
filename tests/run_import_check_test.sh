@@ -33,8 +33,13 @@ resolve_bin() {
             printf '%s\n' "${dbg}"
             return 0
         fi
-        echo "ERROR: Both release and debug ucc-import-check exist. Set UCC_IMPORT_CHECK_BIN or UCC_TEST_PROFILE=release|debug." >&2
-        return 1
+        if [[ -n "${CI:-}" && "${CI,,}" != "0" && "${CI,,}" != "false" && "${CI,,}" != "no" ]]; then
+            echo "ERROR: Both release and debug ucc-import-check exist in CI. Set UCC_IMPORT_CHECK_BIN or UCC_TEST_PROFILE=release|debug." >&2
+            return 1
+        fi
+        echo "WARNING: Both release and debug ucc-import-check exist; defaulting to debug (set UCC_TEST_PROFILE=release|debug to override)." >&2
+        printf '%s\n' "${dbg}"
+        return 0
     fi
     if [[ -f "${rel}" && -x "${rel}" ]]; then
         printf '%s\n' "${rel}"

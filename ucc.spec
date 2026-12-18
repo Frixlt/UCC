@@ -29,6 +29,7 @@ Requires:       qt6-qtbase >= 6.0
 Requires:       qt6-qtcharts
 Requires:       qt6-qtsvg
 Requires:       polkit
+Requires:       libxcb
 Recommends:     (uwcc-dkms >= 1.1.3 or tuxedo-drivers)
 Requires(post): systemd
 Requires(preun): systemd
