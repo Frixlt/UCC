@@ -46,8 +46,75 @@ fn read_small_regular_file_nofollow(path: &Path, max_bytes: u64) -> Option<Strin
         return None;
     }
     let mut buf = String::new();
-    file.take(max_bytes).read_to_string(&mut buf).ok()?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_string(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
     Some(buf)
+}
+
+#[cfg(unix)]
+fn read_nixos_store_symlink_file(
+    path: &Path,
+    allowed_store_prefix: &Path,
+    require_root_uid: bool,
+    max_bytes: u64,
+) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    // Only allow symlink resolution for NixOS `/run/current-system/sw/.../installed_version`
+    // pointing to a root-owned regular file inside `/nix/store/`.
+    let path_str = path.to_string_lossy();
+    if !path_str.contains("/run/current-system/sw/")
+        || path.file_name().and_then(|n| n.to_str()) != Some("installed_version")
+    {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.starts_with(allowed_store_prefix)
+        || canon.file_name().and_then(|n| n.to_str()) != Some("installed_version")
+    {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            nix::libc::O_NONBLOCK
+                | nix::libc::O_NOCTTY
+                | nix::libc::O_CLOEXEC
+                | nix::libc::O_NOFOLLOW,
+        )
+        .open(&canon)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes || (require_root_uid && meta.uid() != 0) {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_string(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn read_installed_version_marker(path: &Path, max_bytes: u64) -> Option<String> {
+    if let Some(val) = read_small_regular_file_nofollow(path, max_bytes) {
+        return Some(val);
+    }
+    #[cfg(unix)]
+    {
+        read_nixos_store_symlink_file(path, Path::new("/nix/store"), true, max_bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 impl LiveUccdBackend {
@@ -1031,7 +1098,7 @@ impl LiveUccdBackend {
         let running_uccd_version = env!("CARGO_PKG_VERSION").to_string();
         let installed_uccd_version = if allow_sysfs() {
             let marker = self.sys_root.join("usr/share/ucc/installed_version");
-            read_small_regular_file_nofollow(&marker, 64)
+            read_installed_version_marker(&marker, 64)
                 .or_else(|| self.sysfs.read(&marker).ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -1361,5 +1428,50 @@ mod deadman_health_tests {
             std::os::unix::fs::symlink(&regular, &link).expect("symlink");
             assert_eq!(super::read_small_regular_file_nofollow(&link, 64), None);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_nixos_store_symlink_file_allows_store_and_rejects_outside_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_store = tmp
+            .path()
+            .join("nix/store/abc123-ucc-rusted-1.2.0/share/ucc");
+        let fake_sw = tmp.path().join("run/current-system/sw/share/ucc");
+        let outside_dir = tmp.path().join("var/tmp");
+        std::fs::create_dir_all(&fake_store).expect("mkdir fake_store");
+        std::fs::create_dir_all(&fake_sw).expect("mkdir fake_sw");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside_dir");
+
+        let store_file = fake_store.join("installed_version");
+        std::fs::write(&store_file, "1.2.1\n").expect("write store file");
+        let sw_link = fake_sw.join("installed_version");
+        std::os::unix::fs::symlink(&store_file, &sw_link).expect("symlink to store");
+
+        let store_prefix = std::fs::canonicalize(tmp.path().join("nix/store")).expect("canon");
+        assert_eq!(
+            super::read_nixos_store_symlink_file(&sw_link, &store_prefix, false, 64).as_deref(),
+            Some("1.2.1\n")
+        );
+
+        // Symlink pointing outside the allowed store prefix must be rejected.
+        let outside_file = outside_dir.join("installed_version");
+        std::fs::write(&outside_file, "9.9.9\n").expect("write outside");
+        std::fs::remove_file(&sw_link).expect("rm link");
+        std::os::unix::fs::symlink(&outside_file, &sw_link).expect("symlink outside");
+        assert_eq!(
+            super::read_nixos_store_symlink_file(&sw_link, &store_prefix, false, 64),
+            None
+        );
+
+        // Non-NixOS path must be rejected even if it points inside the store.
+        let regular_dir = tmp.path().join("usr/share/ucc");
+        std::fs::create_dir_all(&regular_dir).expect("mkdir usr");
+        let non_nixos_link = regular_dir.join("installed_version");
+        std::os::unix::fs::symlink(&store_file, &non_nixos_link).expect("symlink usr");
+        assert_eq!(
+            super::read_nixos_store_symlink_file(&non_nixos_link, &store_prefix, false, 64),
+            None
+        );
     }
 }

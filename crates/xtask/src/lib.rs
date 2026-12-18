@@ -180,13 +180,19 @@ pub fn atomic_write_bytes(dest: &Path, data: &[u8], mode: Option<u32>) -> io::Re
     });
     drop(file);
     res.and_then(|()| {
+        #[cfg(unix)]
+        let parent_dir = match dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => Some(
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                    .open(parent)?,
+            ),
+            None => None,
+        };
         fs::rename(&tmp, dest)?;
         #[cfg(unix)]
-        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let dir = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
-                .open(parent)?;
+        if let Some(dir) = parent_dir {
             let _ = dir.sync_all();
         }
         Ok(())
@@ -357,6 +363,16 @@ mod tests {
             let link = dir.path().join("link.txt");
             atomic_symlink(&file, &link).unwrap();
             assert!(read_regular_to_string_nofollow(&link).is_err());
+
+            // Symlinked parent directory must fail BEFORE overwriting the target file.
+            let real_dir = dir.path().join("real_dir");
+            fs::create_dir_all(&real_dir).unwrap();
+            let real_file = real_dir.join("keep.txt");
+            fs::write(&real_file, b"original").unwrap();
+            let dir_link = dir.path().join("dir_link");
+            std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+            assert!(atomic_write_bytes(&dir_link.join("keep.txt"), b"overwritten", None).is_err());
+            assert_eq!(fs::read(&real_file).unwrap(), b"original");
         }
     }
 }
