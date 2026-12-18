@@ -1017,7 +1017,7 @@ private slots:
     class LightbarReplyObject : public QDBusVirtualObject
     {
     public:
-      std::atomic< int > mode{ 0 }; // 0=bool(true), 1=string("42"), 2=int(39)
+      std::atomic< int > mode{ 0 }; // 0=bool(true), 1=string("42"), 2=int(39), 3=int(0), 4=int(101)
 
       QString introspect( const QString & ) const override
       {
@@ -1036,8 +1036,12 @@ private slots:
             bus.send( msg.createReply( true ) );
           else if ( m == 1 )
             bus.send( msg.createReply( QStringLiteral( "42" ) ) );
-          else
+          else if ( m == 2 )
             bus.send( msg.createReply( 39 ) );
+          else if ( m == 3 )
+            bus.send( msg.createReply( 0 ) );
+          else
+            bus.send( msg.createReply( 101 ) );
           return true;
         }
         return false;
@@ -1156,6 +1160,20 @@ private slots:
     invokeGet( 2, intVal, intErr );
     QVERIFY2( intErr.isEmpty(), qPrintable( intErr ) );
     QCOMPARE( intVal, std::optional< int >( 39 ) );
+
+    // sentinel 0 (auth/offload failure) must be rejected as std::nullopt
+    std::optional< int > zeroVal;
+    QString zeroErr;
+    invokeGet( 3, zeroVal, zeroErr );
+    QVERIFY( !zeroVal.has_value() );
+    QVERIFY( zeroErr.contains( QStringLiteral( "unavailable or out of range" ) ) );
+
+    // out-of-range 101 must be rejected as std::nullopt
+    std::optional< int > overVal;
+    QString overErr;
+    invokeGet( 4, overVal, overErr );
+    QVERIFY( !overVal.has_value() );
+    QVERIFY( overErr.contains( QStringLiteral( "unavailable or out of range" ) ) );
   }
 };
 

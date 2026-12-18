@@ -2348,7 +2348,9 @@ def _load_suite_policy(
         if not suite_policy_path.is_file():
             return None, [f"suite policy file not found: `{suite_policy_path}`."]
         try:
-            raw = _loads_strict_json(_read_text_bounded(suite_policy_path))
+            raw = _loads_strict_json(
+                _read_text_bounded(suite_policy_path, disallow_symlink=True)
+            )
         except Exception as exc:
             return None, [f"invalid suite policy JSON `{suite_policy_path}`: {exc}."]
         if not isinstance(raw, dict):
@@ -5083,7 +5085,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         ev_dir_resolved = None
     tf_file_resolved = Path(args.trust_floor_file) if args.trust_floor_file is not None else None
-    sp_file_resolved = Path(args.suite_policy).resolve() if args.suite_policy is not None else None
+    sp_file_resolved = Path(args.suite_policy) if args.suite_policy is not None else None
     norm_release_version = (
         args.release_version.strip().lstrip("v") if args.release_version is not None else None
     )

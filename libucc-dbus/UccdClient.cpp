@@ -1076,7 +1076,17 @@ QDBusPendingCallWatcher *UccdClient::getLightbarPowerLimitPercentAsync(
         cb( std::nullopt, QStringLiteral( "Unexpected non-integer reply for %1" ).arg( method ) );
         return;
       }
-      cb( front.toInt(), QString() );
+      const int val = front.toInt();
+      if ( val < 10 || val > 100 )
+      {
+        cb(
+          std::nullopt,
+          QStringLiteral( "Lightbar power limit unavailable or out of range (%1) for %2" )
+            .arg( val )
+            .arg( method ) );
+        return;
+      }
+      cb( val, QString() );
     } );
   return watcher;
 }

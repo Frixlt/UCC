@@ -8416,6 +8416,42 @@ class TestBoundedAndNofollowIo(unittest.TestCase):
             )
             self.assertNotEqual(rc, 0)
 
+    def test_cli_suite_policy_rejects_symlink_via_main(self) -> None:
+        import contextlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real = root / "real_policy.json"
+            real.write_text(
+                '{"release-gate": {"mandatory_suites": ["unit"]}}',
+                encoding="utf-8",
+            )
+            link = root / "link_policy.json"
+            link.symlink_to(real)
+            manifest = root / "candidate.json"
+            manifest.write_text("{}", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = check_arch_docs.main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--mode",
+                        "release-gate",
+                        "--candidate-manifest",
+                        str(manifest),
+                        "--enforce-suite-policy",
+                        "--suite-policy",
+                        str(link),
+                    ]
+                )
+            self.assertNotEqual(rc, 0)
+            err = stderr.getvalue().lower()
+            self.assertTrue(
+                "symbolic link" in err or "symlink" in err or "too many levels" in err,
+                err,
+            )
+
     def test_read_text_bounded_rejects_symlink_dir_and_oversized(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

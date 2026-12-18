@@ -1831,14 +1831,16 @@ async fn main() {
                         let next = merge_snapshot(&state, next);
                         let reconnected = !connected;
                         let force_resync = tray_dirty;
-                        let profiles_changed = (next.profile_names != state.profile_names
-                            || next.profile_ids != state.profile_ids
-                            || force_resync)
+                        let profiles_changed_real = (next.profile_names != state.profile_names
+                            || next.profile_ids != state.profile_ids)
                             && !next.profile_names.is_empty();
-                        let active_changed = !profiles_changed
+                        let active_changed_real = !profiles_changed_real
                             && (next.active_idx != state.active_idx
-                                || next.active_name != state.active_name
-                                || force_resync);
+                                || next.active_name != state.active_name);
+                        let profiles_changed = (profiles_changed_real || force_resync)
+                            && !next.profile_names.is_empty();
+                        let active_changed =
+                            !profiles_changed && (active_changed_real || force_resync);
                         let wc_changed = next.wc_supported != state.wc_supported
                             || next.wc_enabled != state.wc_enabled
                             || next.wc_connected != state.wc_connected
@@ -1847,8 +1849,8 @@ async fn main() {
                             fan_auto,
                             next.fan_auto,
                             reconnected,
-                            profiles_changed,
-                            active_changed,
+                            profiles_changed_real,
+                            active_changed_real,
                         );
                         let fan_auto_changed = next_fan_auto != fan_auto || force_resync;
 
@@ -2399,6 +2401,8 @@ async fn main() {
                 }
                 if conn_pair.is_some() && (connected || uccd_owner.is_some()) {
                     refresh_from_proxy!();
+                } else if tray_dirty {
+                    mark_service_absent!("retrying stale disconnected tray state");
                 }
             }
             action = rx.recv() => {

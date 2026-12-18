@@ -277,7 +277,7 @@
 | 133 | `GetActiveLeasesJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | Возвращает список активных аренд `LeaseManager` (TempProfile, PowerInhibit и др.). |
 | 134 | `GetDiagnosticsJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | Возвращает диагностический снимок состояния доменов, владения EC и dead-man lease. |
 | 135 | `TriggerLightbarNotification` | `(b) -> (b)` | `(dnd_active: bool) -> bool` | `Control` | `Lighting` | Запускает анимацию уведомления на фронтальной панели и/или логотипе крышки с учётом статуса DND. |
-| 136 | `GetLightbarPowerLimitPercent` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Возвращает текущий программный лимит мощности передней полосы Lightbar (в процентах, по умолчанию `39`). |
+| 136 | `GetLightbarPowerLimitPercent` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Возвращает текущий программный лимит мощности передней полосы Lightbar (`10..=100`, по умолчанию `39`; sentinel `0` при отказе Polkit или ошибке чтения offload-пула). |
 | 137 | `SetLightbarPowerLimitPercent` | `(i) -> (b)` | `(percent: i32) -> bool` | `ManageHardware` | `Misc` | Задаёт программный лимит мощности передней полосы Lightbar (`MIN_LIGHTBAR_POWER_LIMIT_PERCENT..=MAX_LIGHTBAR_POWER_LIMIT_PERCENT`) с немедленным пересчётом HID-яркости. |
 
 ---

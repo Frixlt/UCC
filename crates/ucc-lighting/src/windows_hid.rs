@@ -1182,7 +1182,10 @@ mod win_hid_ffi {
                 // Handles are opened with `FILE_FLAG_OVERLAPPED`, so feature reports must use
                 // `DeviceIoControl(IOCTL_HID_SET_FEATURE)` with an `OVERLAPPED` structure and
                 // bounded wait/cancel instead of synchronous `HidD_SetFeature(..., NULL)`.
-                device_io_control_overlapped(
+                // Per Microsoft WDK (`hidclass.h`), `IOCTL_HID_SET_FEATURE` completes with
+                // `STATUS_SUCCESS` and `IoStatus.Information = 0`, so do not compare `transferred`
+                // against `len`.
+                let _ = device_io_control_overlapped(
                     handle.as_raw(),
                     IOCTL_HID_SET_FEATURE,
                     report.as_ptr().cast::<c_void>(),
@@ -1280,7 +1283,10 @@ mod win_hid_ffi {
                 LightingError::InvalidConfig("HID feature report length exceeds u32::MAX".into())
             })?;
             self.with_open_handle(path, |handle| {
-                device_io_control_overlapped(
+                // Per Microsoft WDK (`hidclass.h`), `IOCTL_HID_GET_FEATURE` may report `len - 1`
+                // (excluding Report ID 0) or `0` in `IoStatus.Information` on `STATUS_SUCCESS`,
+                // matching `hid.dll!HidD_GetFeature`.
+                let _ = device_io_control_overlapped(
                     handle.as_raw(),
                     IOCTL_HID_GET_FEATURE,
                     ptr::null(),

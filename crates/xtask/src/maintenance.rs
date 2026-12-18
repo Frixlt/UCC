@@ -397,9 +397,15 @@ pub fn prepare_deployment_cli(
     if let Some(prebuilt) = kv.get("--package") {
         let src = Path::new(prebuilt);
         let entries = run_ok(r, "bsdtar", &["-tf", &src.to_string_lossy()], &[])?;
-        if !entries.lines().any(|line| line.trim() == ".PKGINFO") {
+        let has_leading_pkginfo = entries
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take_while(|line| line.starts_with('.') && !line.starts_with("./"))
+            .any(|line| line == ".PKGINFO");
+        if !has_leading_pkginfo {
             return Err(format!(
-                "prebuilt package missing .PKGINFO: {}",
+                "prebuilt package must have .PKGINFO among leading metadata entries: {}",
                 src.display()
             ));
         }
@@ -762,6 +768,7 @@ fn write_arch_pkginfo(stage: &Path, repo_root: &Path) -> Res<()> {
 
 fn install_system_package_assets(repo_root: &Path, stage: &Path) -> Res<()> {
     let assets = [
+        ("uccd/uccd.8", "usr/share/man/man8/uccd.8"),
         ("uccd/uccd.service", "usr/lib/systemd/system/uccd.service"),
         (
             "uccd/uccd-sleep.service",
@@ -782,15 +789,20 @@ fn install_system_package_assets(repo_root: &Path, stage: &Path) -> Res<()> {
     ];
     for (src_rel, dst_rel) in assets {
         let src = repo_root.join(src_rel);
-        if src.is_file() {
-            let dst = stage.join(dst_rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent).map_err(err)?;
-            }
-            crate::atomic_write_bytes(&dst, &fs::read(&src).map_err(err)?, Some(0o644))
-                .map_err(err)?;
+        if !src.is_file() {
+            return Err(format!("missing system package asset: {}", src.display()));
         }
+        let dst = stage.join(dst_rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(err)?;
+        }
+        crate::atomic_write_bytes(&dst, &fs::read(&src).map_err(err)?, Some(0o644)).map_err(err)?;
     }
+    crate::atomic_symlink(
+        Path::new("uccd-sleep.service"),
+        &stage.join("usr/lib/systemd/system/uccd-pre-sleep.service"),
+    )
+    .map_err(err)?;
     fs::create_dir_all(stage.join("etc/ucc")).map_err(err)?;
     Ok(())
 }
@@ -863,6 +875,38 @@ mod tests {
         assert!(
             entries.iter().all(|e| !e.starts_with("./")),
             "archive entries must not have ./ prefix: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn install_system_package_assets_fails_closed_and_matches_stage_dist() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(repo.join("uccd")).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+
+        // Missing assets must fail closed instead of silently skipping.
+        assert!(install_system_package_assets(&repo, &stage).is_err());
+
+        for f in [
+            "uccd.8",
+            "uccd.service",
+            "uccd-sleep.service",
+            "com.uniwill.uccd.conf",
+            "com.uniwill.uccd.service",
+            "com.uniwill.uccd.policy",
+        ] {
+            fs::write(repo.join("uccd").join(f), format!("content:{f}")).unwrap();
+        }
+
+        install_system_package_assets(&repo, &stage).unwrap();
+        assert!(stage.join("usr/share/man/man8/uccd.8").is_file());
+        assert!(stage.join("etc/ucc").is_dir());
+        let link = stage.join("usr/lib/systemd/system/uccd-pre-sleep.service");
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new("uccd-sleep.service")
         );
     }
 }
