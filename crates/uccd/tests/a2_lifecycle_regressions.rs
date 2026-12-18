@@ -1148,10 +1148,10 @@ fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3
 
     struct GatedChargingSysfs {
         inner: Arc<MockSysfs>,
-        direct_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
-        direct_release_rx: Mutex<Option<mpsc::Receiver<()>>>,
-        profile_phase2d_tx: Mutex<Option<mpsc::Sender<()>>>,
-        profile_phase2d_release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        direct_entered_tx: mpsc::Sender<()>,
+        direct_release_rx: Mutex<mpsc::Receiver<()>>,
+        profile_phase2d_tx: mpsc::Sender<()>,
+        profile_phase2d_release_rx: Mutex<mpsc::Receiver<()>>,
         end_writes: std::sync::atomic::AtomicUsize,
     }
 
@@ -1174,22 +1174,22 @@ fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if nth == 0 {
                     // Direct setter A pauses right after writing uncommitted 80.
-                    if let Some(tx) = self.direct_entered_tx.lock().unwrap().take() {
-                        let _ = tx.send(());
-                    }
-                    if let Some(rx) = self.direct_release_rx.lock().unwrap().take() {
-                        let _ = rx.recv_timeout(Duration::from_secs(5));
-                    }
+                    self.direct_entered_tx.send(()).unwrap();
+                    self.direct_release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("release direct charging write");
                 } else if nth == 1 {
                     // Profile apply Phase 2d wrote 80 even though sysfs already read 80
                     // (proving has_inflight_end prevented skipping); pause before Phase 3 so
                     // we can dirty brightness via direct setter.
-                    if let Some(tx) = self.profile_phase2d_tx.lock().unwrap().take() {
-                        let _ = tx.send(());
-                    }
-                    if let Some(rx) = self.profile_phase2d_release_rx.lock().unwrap().take() {
-                        let _ = rx.recv_timeout(Duration::from_secs(5));
-                    }
+                    self.profile_phase2d_tx.send(()).unwrap();
+                    self.profile_phase2d_release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("release profile Phase 2d");
                 }
             }
             res
@@ -1220,10 +1220,10 @@ fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3
     let (p2d_release_tx, p2d_release_rx) = mpsc::channel();
     let gated_sysfs = Arc::new(GatedChargingSysfs {
         inner: Arc::clone(&inner_sysfs),
-        direct_entered_tx: Mutex::new(Some(direct_entered_tx)),
-        direct_release_rx: Mutex::new(Some(direct_release_rx)),
-        profile_phase2d_tx: Mutex::new(Some(p2d_tx)),
-        profile_phase2d_release_rx: Mutex::new(Some(p2d_release_rx)),
+        direct_entered_tx,
+        direct_release_rx: Mutex::new(direct_release_rx),
+        profile_phase2d_tx: p2d_tx,
+        profile_phase2d_release_rx: Mutex::new(p2d_release_rx),
         end_writes: std::sync::atomic::AtomicUsize::new(0),
     });
 
@@ -1270,6 +1270,20 @@ fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3
         .recv_timeout(Duration::from_secs(5))
         .expect("profile P must execute Phase 2d write under has_inflight_end");
 
+    // A holds hw_reconcile_lock. Once P has written its own threshold, A
+    // must detect supersession and release the lock needed by the brightness
+    // setter. Keep P paused until that setter has actually committed.
+    direct_release_tx.send(()).unwrap();
+    assert!(
+        !handle_a.join().expect("join A"),
+        "superseded direct charging setter A must return false"
+    );
+    assert_eq!(
+        inner_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+        "75"
+    );
+    assert_eq!(inner_sysfs.read(&end_path).unwrap().trim(), "80");
+
     // Dirty brightness via direct setter between Phase 2c and Phase 3 commit.
     assert!(backend.set_display_brightness(30));
     assert_eq!(
@@ -1278,7 +1292,7 @@ fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3
     );
 
     // Let Profile P finish Phase 3 (re-applying dirty brightness back to 75 and committing 80).
-    let _ = p2d_release_tx.send(());
+    p2d_release_tx.send(()).unwrap();
     assert!(handle_p.join().expect("join profile"));
     assert_eq!(
         inner_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
@@ -1286,12 +1300,6 @@ fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3
         "Phase 3 must re-apply brightness after concurrent direct write dirtied it"
     );
 
-    // Now release Thread A; it must observe supersession and return false without clobbering 80.
-    let _ = direct_release_tx.send(());
-    assert!(
-        !handle_a.join().expect("join A"),
-        "superseded direct charging setter A must return false"
-    );
     assert_eq!(
         inner_sysfs.read(&end_path).unwrap().trim(),
         "80",

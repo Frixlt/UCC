@@ -1873,11 +1873,14 @@ fn zone1_lightbar_power_limit_and_nvml_ctgp_respect_domain_poison_and_suspend() 
 
 #[test]
 fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
+    use std::sync::mpsc;
+    use std::time::Instant;
+
     struct RecordingLimitTransport {
         inner: Arc<MockLightingTransport>,
         recorded_limits: Arc<Mutex<Vec<u8>>>,
-        first_call_entered: Arc<std::sync::atomic::AtomicBool>,
-        release_first: Arc<std::sync::atomic::AtomicBool>,
+        first_call_entered: mpsc::Sender<()>,
+        release_first: Mutex<mpsc::Receiver<()>>,
     }
     impl LightingTransport for RecordingLimitTransport {
         fn detect_keyboard(
@@ -1919,17 +1922,13 @@ fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
         }
         fn set_lightbar_power_limit_percent(&self, percent: u8) {
             self.recorded_limits.lock().unwrap().push(percent);
-            if percent == 50
-                && !self
-                    .first_call_entered
-                    .swap(true, std::sync::atomic::Ordering::SeqCst)
-            {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                while !self.release_first.load(std::sync::atomic::Ordering::SeqCst)
-                    && std::time::Instant::now() < deadline
-                {
-                    std::thread::yield_now();
-                }
+            if percent == 50 {
+                self.first_call_entered.send(()).unwrap();
+                self.release_first
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("release first lightbar write after publishing both updates");
             }
             self.inner.set_lightbar_power_limit_percent(percent);
         }
@@ -1941,13 +1940,13 @@ fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
     let inner_platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
     seed_platform_defaults(&inner_platform);
     let recorded_limits = Arc::new(Mutex::new(Vec::new()));
-    let first_call_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let release_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
     let transport: Arc<dyn LightingTransport> = Arc::new(RecordingLimitTransport {
         inner: build_lighting(),
         recorded_limits: Arc::clone(&recorded_limits),
-        first_call_entered: Arc::clone(&first_call_entered),
-        release_first: Arc::clone(&release_first),
+        first_call_entered: entered_tx,
+        release_first: Mutex::new(release_rx),
     });
     let backend = Arc::new(build_backend_with(
         tmp.path(),
@@ -1960,62 +1959,38 @@ fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
     backend.activate_hardware();
     recorded_limits.lock().unwrap().clear();
 
-    // t0 enters RecordingLimitTransport(50) and holds HidLighting + lightbar_ctrl while t1(40)
-    // and t2(90) persist their settings and queue behind the arbiter.
-    let b0 = Arc::clone(&backend);
-    let t0 = std::thread::spawn(move || {
-        assert!(b0.set_lightbar_power_limit_percent(50));
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !first_call_entered.load(std::sync::atomic::Ordering::SeqCst)
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::yield_now();
-    }
-    assert!(
-        first_call_entered.load(std::sync::atomic::Ordering::SeqCst),
-        "blocker call t0 must enter lightbar transport"
-    );
+    // The arbiter only checks admission. The first call holds lightbar_ctrl
+    // during I/O, so subsequent settings can be published but cannot reach HID.
+    let spawn_write = |percent| {
+        let backend = Arc::clone(&backend);
+        std::thread::spawn(move || {
+            assert!(backend.set_lightbar_power_limit_percent(percent));
+        })
+    };
+    let t0 = spawn_write(50);
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first call must hold lightbar_ctrl");
 
-    // t1 persists stale value 40 and queues behind t0 before acquiring lightbar_ctrl.
-    let b1 = Arc::clone(&backend);
-    let t1 = std::thread::spawn(move || {
-        assert!(b1.set_lightbar_power_limit_percent(40));
-    });
-    let t1_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while (backend.get_lightbar_power_limit_percent() != 40
-        || backend
-            .facade()
-            .arbiter()
-            .queued_count(HardwareDomain::HidLighting)
-            < 1)
-        && std::time::Instant::now() < t1_deadline
-    {
-        std::thread::yield_now();
-    }
-    assert_eq!(backend.get_lightbar_power_limit_percent(), 40);
+    // update_settings_with_commit_deferred publishes settings after saving.
+    // Wait for that observable state, independent of the arbiter queue depth.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let wait_for_limit = |expected| {
+        while backend.get_lightbar_power_limit_percent() != expected {
+            assert!(
+                Instant::now() < deadline,
+                "lightbar setting {expected} was not published"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let t1 = spawn_write(40);
+    wait_for_limit(40);
+    let t2 = spawn_write(90);
+    wait_for_limit(90);
+    assert_eq!(recorded_limits.lock().unwrap().as_slice(), &[50]);
 
-    // t2 persists newer value 90 and also queues behind t0 before lightbar_ctrl is released.
-    let b2 = Arc::clone(&backend);
-    let t2 = std::thread::spawn(move || {
-        assert!(b2.set_lightbar_power_limit_percent(90));
-    });
-    let t2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while (backend.get_lightbar_power_limit_percent() != 90
-        || backend
-            .facade()
-            .arbiter()
-            .queued_count(HardwareDomain::HidLighting)
-            < 2)
-        && std::time::Instant::now() < t2_deadline
-    {
-        std::thread::yield_now();
-    }
-    assert_eq!(backend.get_lightbar_power_limit_percent(), 90);
-
-    // Release t0: both queued callers (t1 and t2) must re-read live_pct == 90 under lightbar_ctrl,
-    // so stale value 40 is NEVER written to hardware regardless of wakeup order.
-    release_first.store(true, std::sync::atomic::Ordering::SeqCst);
+    release_tx.send(()).unwrap();
     t0.join().unwrap();
     t1.join().unwrap();
     t2.join().unwrap();
