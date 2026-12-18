@@ -410,6 +410,23 @@ pub fn prepare_deployment_cli(
         }
         copy_p(src, &pkg)?;
     } else if !dry {
+        if !kv.contains_key("--allow-runtime-only-pkg") {
+            return Err(
+                "building a full Arch package requires a prebuilt makepkg artifact via --package <path.pkg.tar.zst>; \
+                 prepare-deployment staging only contains Rust runtime binaries (missing ucc-gui, .desktop, icons, GNOME extension, and docs). \
+                 Pass --allow-runtime-only-pkg only for an intentional runtime-only archive"
+                    .to_string(),
+            );
+        }
+        let install_src = root.join("ucc.install");
+        if install_src.is_file() {
+            crate::atomic_write_bytes(
+                &stage.join(".INSTALL"),
+                &fs::read(&install_src).map_err(err)?,
+                Some(0o644),
+            )
+            .map_err(err)?;
+        }
         write_arch_pkginfo(&stage, root)?;
         let st_s = stage.to_string_lossy().into_owned();
         let pkg_s = pkg.to_string_lossy().into_owned();

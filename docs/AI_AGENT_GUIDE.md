@@ -23,7 +23,7 @@
 | `crates/ucc-cli` | `src/main.rs`, `src/cli.rs`, `src/client.rs`, `src/format.rs`, `src/commands/*.rs` | CLI-клиент `ucc-cli` поверх `UccdProxy`: подкоманды `status`, `monitor`, `profile`, `statemap`, `fan`, `keyboard`, `cooler`, `charging`, `cpu`, `gpu`, `power-limits`, `brightness`, `webcam`, `fnlock`, `lightbar`, `devices`, `power`, `hotkeys`, `run`, `export`, `import`, `reset`, `completions`, `man`, `version` (автодополнения для bash/zsh/fish/powershell/elvish и man-страница). |
 | `crates/ucc-desktop` | `src/main.rs`, `src/tray.rs`, `src/launcher.rs`, `src/telemetry.rs`, `src/pidfd.rs` | Автономный системный трей `ucc-desktop-tray` на протоколе SNI (`ksni`/`zbus`, `ADR-03`), чтение батареи и процессов GPU, безопасное завершение пользовательских процессов через `pidfd` (защита от PID reuse), запуск/активация `ucc-gui` с передачей `xdg-activation-v1` токена. |
 | `crates/ucc-session-agent` | `src/main.rs`, `src/alerts.rs`, `src/lid_handler.rs`, `src/notification_monitor.rs`, `src/notifications.rs`, `src/refresh_advisor.rs` | Пользовательский агент сессии: пересылка событий уведомлений без передачи текста уведомления, предупреждения `DriverHealth`, обработка крышки, предложения смены частоты экрана KScreen/композитора. |
-| `crates/xtask` | `src/main.rs`, `src/lib.rs`, `src/maintenance.rs`, `src/arch_check.rs`, `src/phase3_check.rs`, `src/release.rs` | Сборочные, CI и релизные задачи: `check-versions`, `release`, `dist` (CycloneDX 1.5 SBOM + `RELEASE_MANIFEST.json`), `install-runtime`, `import-offline`, `maintenance`, `capture-gallery`, `parser-check`, `arch-check`, `baseline-check`, `phase2-check`, `phase3-check`, `wiring-check`, `semantic-check`. |
+| `crates/xtask` | `src/main.rs`, `src/lib.rs`, `src/maintenance.rs`, `src/arch_check/`, `src/phase3_check.rs`, `src/release.rs` | Сборочные, CI и релизные задачи: `check-versions`, `release`, `dist` (CycloneDX 1.5 SBOM + `RELEASE_MANIFEST.json`), `install-runtime`, `import-offline`, `maintenance`, `capture-gallery`, `parser-check`, `arch-check`, `baseline-check`, `phase2-check`, `phase3-check`, `wiring-check`, `semantic-check`. |
 
 ### 1.2 Ядерный драйвер `kernel/uwcc-rs`
 
@@ -150,7 +150,7 @@
 - `Profile`, `Charging`, `Lighting`, `PowerGpu`, `Cooler`, `Display`: по 4 слота
 - `Misc`: 8 слотов
 
-Таймаут ожидания слота по умолчанию — `500 ms` (переопределяется переменной `UCC_OFFLOAD_QUEUE_TIMEOUT_MS`, минимум `10 ms`). Если запрос ждал в очереди более `25 ms`, вызывается `sender_is_alive` для отсечения уже отключившихся клиентов.
+Таймаут ожидания слота по умолчанию — `500 ms` (переопределяется переменной `UCC_OFFLOAD_QUEUE_TIMEOUT_MS`, минимум `100 ms`). Если запрос ждал в очереди более `25 ms`, вызывается `sender_is_alive` для отсечения уже отключившихся клиентов.
 - **Правило**: любые синхронные операции (sysfs, ioctl, файловая запись конфигов, блокирующие вызовы драйверов) должны исполняться через `OffloadLanes`, а не напрямую на async worker-потоках Tokio. Не ставьте взаимозависимые операции на одну и ту же линию без учёта лимита слотов.
 
 ### 4.3 `ENV_LOCK` в параллельных тестах

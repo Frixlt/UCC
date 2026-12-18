@@ -2348,6 +2348,193 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
     }
 }
 
+/// Atomically writes `data` to `dest` using a directory-anchored `O_NOFOLLOW | O_DIRECTORY |
+/// O_CLOEXEC` parent file descriptor (`openat` + `renameat` + parent `fsync` on Unix) so
+/// path-based symlink swaps cannot race between creation and rename.
+pub fn atomic_write_bytes_nofollow(
+    dest: &Path,
+    data: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{openat, renameat, OFlag};
+        use nix::sys::stat::Mode;
+        use nix::unistd::{unlinkat, UnlinkatFlags};
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if parent != Path::new(".") {
+            fs::create_dir_all(parent)?;
+        }
+        let dest_name = dest.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid destination file path {}", dest.display()),
+            )
+        })?;
+        let dir_handle = unix_io::open_dir_nofollow(parent).map_err(|e| match e {
+            ConfigError::Io(io_err) => io_err,
+            other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string()),
+        })?;
+        let dir_fd = dir_handle.as_fd();
+        let effective_mode = mode.or_else(|| {
+            fs::symlink_metadata(dest)
+                .ok()
+                .filter(|x| x.is_file())
+                .map(|x| x.permissions().mode() & 0o777)
+        });
+        let create_flags =
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let create_mode = Mode::from_bits_truncate(effective_mode.unwrap_or(0o600));
+
+        let mut tmp_name = String::new();
+        let mut file_opt = None;
+        let mut last_err = None;
+        let base = dest_name.to_string_lossy();
+        for attempt in 0u64..16 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = format!(".{base}.tmp.{}.{attempt}.{nanos:x}", std::process::id());
+            match openat(dir_fd, candidate.as_str(), create_flags, create_mode) {
+                Ok(owned_fd) => {
+                    tmp_name = candidate;
+                    file_opt = Some(fs::File::from(owned_fd));
+                    break;
+                }
+                Err(nix::errno::Errno::EEXIST) => {
+                    last_err = Some(std::io::Error::from_raw_os_error(
+                        nix::errno::Errno::EEXIST as i32,
+                    ));
+                }
+                Err(errno) => return Err(std::io::Error::from_raw_os_error(errno as i32)),
+            }
+        }
+        let mut file = file_opt.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp file collision")
+            })
+        })?;
+        use std::io::Write as _;
+        let write_res = file.write_all(data).and_then(|()| {
+            if let Some(m) = effective_mode {
+                file.set_permissions(fs::Permissions::from_mode(m & 0o777))?;
+            }
+            file.sync_all()
+        });
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = unlinkat(dir_fd, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+            return Err(e);
+        }
+        if let Err(errno) = renameat(dir_fd, tmp_name.as_str(), dir_fd, dest_name) {
+            let _ = unlinkat(dir_fd, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+            return Err(std::io::Error::from_raw_os_error(errno as i32));
+        }
+        let _ = unix_io::sync_dir(&dir_handle, parent);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(p) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(p)?;
+        }
+        let _ = mode;
+        let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let res = f.write_all(data).and_then(|()| f.sync_all());
+        drop(f);
+        res.and_then(|()| fs::rename(&tmp, dest))
+            .inspect_err(|_| drop(fs::remove_file(&tmp)))
+    }
+}
+
+/// Atomically creates or replaces a symlink at `link_path` pointing to `target` using a
+/// directory-anchored `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` parent fd (`symlinkat` + `renameat`
+/// + parent `fsync`).
+pub fn atomic_symlink_nofollow(target: &Path, link_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::renameat;
+        use nix::unistd::{symlinkat, unlinkat, UnlinkatFlags};
+        use std::os::fd::AsFd;
+
+        let parent = link_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if parent != Path::new(".") {
+            fs::create_dir_all(parent)?;
+        }
+        let link_name = link_path
+            .file_name()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Invalid symlink path {}", link_path.display()),
+                )
+            })?;
+        let dir_handle = unix_io::open_dir_nofollow(parent).map_err(|e| match e {
+            ConfigError::Io(io_err) => io_err,
+            other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string()),
+        })?;
+        let dir_fd = dir_handle.as_fd();
+        let base = link_name.to_string_lossy();
+        let mut tmp_name = String::new();
+        let mut created = false;
+        let mut last_err = None;
+        for attempt in 0u64..16 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = format!(".{base}.tmp.{}.{attempt}.{nanos:x}", std::process::id());
+            match symlinkat(target, dir_fd, candidate.as_str()) {
+                Ok(()) => {
+                    tmp_name = candidate;
+                    created = true;
+                    break;
+                }
+                Err(nix::errno::Errno::EEXIST) => {
+                    last_err = Some(std::io::Error::from_raw_os_error(
+                        nix::errno::Errno::EEXIST as i32,
+                    ));
+                }
+                Err(errno) => return Err(std::io::Error::from_raw_os_error(errno as i32)),
+            }
+        }
+        if !created {
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp symlink collision")
+            }));
+        }
+        if let Err(errno) = renameat(dir_fd, tmp_name.as_str(), dir_fd, link_name) {
+            let _ = unlinkat(dir_fd, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+            return Err(std::io::Error::from_raw_os_error(errno as i32));
+        }
+        let _ = unix_io::sync_dir(&dir_handle, parent);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, link_path);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks unsupported",
+        ))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

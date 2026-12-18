@@ -17,11 +17,18 @@ def _resolve_default_checker():
     if _ENV_CHECKER:
         return Path(_ENV_CHECKER)
     repo_root = Path(__file__).resolve().parents[1]
-    target_dir = Path(os.environ.get('CARGO_TARGET_DIR') or (repo_root / 'target'))
+    raw_target = os.environ.get('CARGO_TARGET_DIR', '').strip()
+    if raw_target:
+        p = Path(raw_target)
+        target_dir = p if p.is_absolute() else (repo_root / p)
+    else:
+        target_dir = repo_root / 'target'
+    triple = os.environ.get('CARGO_BUILD_TARGET', '').strip()
+    base_dir = (target_dir / triple) if triple else target_dir
     profile = os.environ.get('UCC_TEST_PROFILE', '').strip().lower()
     order = ('release', 'debug') if profile == 'release' else ('debug', 'release')
     for prof in order:
-        cand = target_dir / prof / 'ucc-import-check'
+        cand = base_dir / prof / 'ucc-import-check'
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
     return None

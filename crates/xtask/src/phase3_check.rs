@@ -302,7 +302,13 @@ fn check_tools_hygiene(repo_root: &Path) -> Value {
         match crate::read_regular_to_string_nofollow(f) {
             Err(_) => v.push(format!("{rel}: read")),
             Ok(c) => {
-                if c.lines().next() != Some("// SPDX-License-Identifier: GPL-3.0-or-later") {
+                let normalized = c.strip_prefix('\u{feff}').unwrap_or(&c);
+                let mut lines = normalized.lines();
+                let first_code_line = match lines.next() {
+                    Some(l) if l.starts_with("#!") => lines.next(),
+                    other => other,
+                };
+                if first_code_line != Some("// SPDX-License-Identifier: GPL-3.0-or-later") {
                     v.push(format!("{rel}: missing SPDX"));
                 }
                 let nm = f.file_name().and_then(|n| n.to_str());

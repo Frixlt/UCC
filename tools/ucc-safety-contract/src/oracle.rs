@@ -2075,6 +2075,18 @@ impl FourWayOracle {
                     Some(w.timestamp_ns),
                 );
             }
+            if matches!(w.addr, 0x1804 | 0x1809) && w.value > 200 {
+                return InvariantOutcome::violation(
+                    INV_HW_EC_REGISTER_WRITE_SAFETY,
+                    domain,
+                    source,
+                    format!(
+                        "EC write to fan PWM register 0x{:04X} exceeds SSOT max duty 200 (val={})",
+                        w.addr, w.value
+                    ),
+                    Some(w.timestamp_ns),
+                );
+            }
             let effective_force_clear = rule.force_clear_mask | w.force_clear_mask;
             if (w.value & effective_force_clear) != 0 {
                 return InvariantOutcome::violation(
@@ -2681,6 +2693,19 @@ impl FourWayOracle {
                         format!(
                             "non-monotonic accepted heartbeat (gen={}, seq={}) after (gen={}, seq={})",
                             hb.generation, hb.seq, prev_gen, prev_seq
+                        ),
+                        Some(hb.timestamp_ns),
+                    );
+                }
+                const UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1_000_000;
+                if hb.generation.saturating_sub(prev_gen) > UWCC_DEADMAN_MAX_GEN_JUMP {
+                    return InvariantOutcome::violation(
+                        INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+                        domain,
+                        source,
+                        format!(
+                            "dead-man generation jump exceeds SSOT limit {} (prev_gen={}, gen={})",
+                            UWCC_DEADMAN_MAX_GEN_JUMP, prev_gen, hb.generation
                         ),
                         Some(hb.timestamp_ns),
                     );

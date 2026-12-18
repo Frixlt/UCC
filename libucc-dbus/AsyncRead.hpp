@@ -206,7 +206,9 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
         const qsizetype unlaunched = methods.size() - nextIndex;
         nextIndex = methods.size();
         remaining -= unlaunched;
-        if (remaining <= 0 && ready) ready(values);
+        if (remaining <= 0) {
+          if (auto cb = std::exchange(ready, {})) cb(values);
+        }
         return;
       }
       if (nextIndex >= methods.size()) return;
@@ -219,8 +221,8 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
           self->nextIndex = self->methods.size();
           self->remaining -= unlaunched;
         }
-        if (--self->remaining == 0) {
-          if (self->ready) self->ready(self->values);
+        if (--self->remaining <= 0) {
+          if (auto cb = std::exchange(self->ready, {})) cb(self->values);
           return;
         }
         self->launchNext(self);

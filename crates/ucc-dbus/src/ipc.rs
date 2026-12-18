@@ -586,13 +586,20 @@ pub fn validate_profile_json(profile_json: &str) -> Result<ucc_core::UccProfile,
     validate_and_classify_profile_json(profile_json).map(|(p, _)| p)
 }
 
-/// Validates JSON syntax of a `SetPowerDeviceSettingsJSON` payload and classifies whether it
-/// requests privileged kernel/service mutations (`sys`, `service`, `*wakeup*`, non-empty `aspm`,
-/// or `noTurbo`).
+/// Validates size, depth, and JSON object syntax of a `SetPowerDeviceSettingsJSON` payload and
+/// classifies whether it requests privileged kernel/service/wakeup/poweroff mutations (`sys`,
+/// `service`, `*wakeup*`, non-empty `aspm`, `noTurbo`, or `lid` wakeup/system-power actions).
 ///
-/// Returns `Err` for syntactically invalid or non-object JSON so callers reject malformed payloads
-/// before Polkit / backend dispatch.
+/// Returns `Err` for oversized, overly nested, syntactically invalid, or non-object JSON so
+/// callers reject malformed payloads before Polkit / backend dispatch.
 pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bool, String> {
+    if json.len() > MAX_IPC_FRAME_BYTES {
+        return Err(format!(
+            "power device settings JSON exceeds maximum size ({MAX_IPC_FRAME_BYTES} bytes)"
+        ));
+    }
+    ucc_contracts::check_json_depth(json, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+        .map_err(|e| format!("JSON nesting depth exceeded: {}", e.message))?;
     let val: Value = serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
     let Some(obj) = val.as_object() else {
         return Err("Settings must be a JSON object".to_string());
@@ -619,6 +626,23 @@ pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bo
                 if mode_obj.get("noTurbo").is_some_and(|v| !v.is_null()) {
                     return Ok(true);
                 }
+            }
+        }
+    }
+    if let Some(lid) = obj.get("lid").and_then(|v| v.as_object()) {
+        if lid
+            .get("wakeOnlyLidAndKeyboard")
+            .is_some_and(|v| !v.is_null())
+        {
+            return Ok(true);
+        }
+        for mode_key in ["ac", "type_c", "bat"] {
+            if lid
+                .get(mode_key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| matches!(s.trim(), "poweroff" | "hibernate" | "suspend"))
+            {
+                return Ok(true);
             }
         }
     }

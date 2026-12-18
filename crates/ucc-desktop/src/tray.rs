@@ -308,6 +308,10 @@ impl Tray for UccTray {
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or("Unknown");
+            let safe_profile = profile
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
             let fan = if self.fan_auto.load(Ordering::SeqCst) {
                 "Auto"
             } else {
@@ -315,9 +319,9 @@ impl Tray for UccTray {
             };
             if self.water_cooler_supported.load(Ordering::SeqCst) {
                 let wc = self.water_cooler_status_text();
-                format!("Profile: {profile}\nFan: {fan} · Water Cooler: {wc}")
+                format!("Profile: {safe_profile}\nFan: {fan} · Water Cooler: {wc}")
             } else {
-                format!("Profile: {profile}\nFan: {fan}")
+                format!("Profile: {safe_profile}\nFan: {fan}")
             }
         };
         ToolTip {

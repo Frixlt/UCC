@@ -589,8 +589,12 @@ impl UccSettings {
             }
         }
 
-        // Fallback to Office / Balanced profile
-        self.get_profile(PROFILE_ID_OFFICE)
+        if self.state_map.is_empty() && self.profiles.is_empty() {
+            return None;
+        }
+
+        // Fallback to Office / Balanced profile (including built-ins for custom-only settings.json)
+        self.get_profile_or_builtin(PROFILE_ID_OFFICE)
     }
 
     /// Returns the active profile assigned to a given system power state ("power_ac", "power_bat", "power_type_c", "power_wc").

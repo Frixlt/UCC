@@ -56,7 +56,7 @@
 | `ucc-daemon-core` | Библиотека (`#![forbid(unsafe_code)]`) | Арбитр оборудования, `ProfileTxEngine`, durable-журнал (`C05`), `LeaseManager`, `StateStore`, `ActionExecutor` |
 | `ucc-config` | Библиотека (`#![forbid(unsafe_code)]`) | Хранение `/etc/ucc/settings` (с резервным чтением `/etc/ucc/settings.json`) и `~/.config/ucc/settings.json`, dirfd-pinned `O_NOFOLLOW` атомарная запись с восстановлением из `.bak`, автономный импортёр |
 | `ucc-hardware` | Библиотека | Определение DMI/платформы, ioctl `/dev/uwcc` (`uwcc-rs`) и `tuxedo-drivers`, `O_NOFOLLOW` sysfs/procfs (CPU/PCI/USB/ASPM/зарядка), NVML (`libloading`, fail-closed защита `D3cold` для NVIDIA/AMD), BlueZ GATT, абстракции Windows WMI/WinRT |
-| `ucc-lighting` | Библиотека | Поклавишная RGB-подсветка клавиатуры, физическая калибровка LED Mechrevo, контроллер Lightbar и 5 анимаций уведомлений, прямые `O_NOFOLLOW` транспорты USB `hidraw` и Windows HID (`048D:600B`, `CE00`, `7001`, `7000`) |
+| `ucc-lighting` | Библиотека | Поклавишная RGB-подсветка клавиатуры, физическая калибровка LED Mechrevo, контроллер Lightbar и 6 анимаций уведомлений, прямые `O_NOFOLLOW` транспорты USB `hidraw` и Windows HID (`048D:600B`, `CE00`, `7001`, `7000`) |
 | `ucc-dbus` | Библиотека | Интерфейс `zbus` 5.5 (`com.uniwill.uccd` + `de.uniwill.uccd`, 137 методов включая `HasTemporaryFanCurves`, 7 сигналов), клиентские прокси, Named Pipe IPC (Windows), авторизация Polkit |
 | `uccd` | Бинарники | `uccd`, `ucc-hardware`, `ucc-sleep`, `ucc-import-check` |
 | `ucc-cli` | Биб. + Бин. | `ucc-cli`, генерация автодополнений shell и man-страницы |
@@ -76,7 +76,7 @@
 | Profiles | Ядра и частоты CPU, лимиты мощности, TCC/Dynamic Boost, зарядка, частота экрана, клавиатура, привязка профилей |
 | Cooler Settings | Температурные кривые CPU/GPU, копирование/сохранение пресетов, совместная скорость `sameSpeed` |
 | Watercool Settings | Подключение Bluetooth LCT, ручное управление вентилятором и помпой, LED, кривые |
-| Lighting | Объединённый раздел подсветки: подвкладки Keyboard (поклавишный RGB, яркость), Lightbar (цвет/яркость по режимам, 5 анимаций, Silent/Welcome/Test) и Logo |
+| Lighting | Объединённый раздел подсветки: подвкладки Keyboard (поклавишный RGB, яркость), Lightbar (цвет/яркость по режимам, 6 анимаций, Silent/Welcome/Test) и Logo |
 | Power & Devices | Раздельные политики CPU и устройств для AC / Type-C / Battery (governor, EPP, turbo, ASPM, PCI/USB PM, Wi-Fi) |
 | Battery & Processes | Расход батареи (Вт), пользовательские процессы NVIDIA, параметры запуска и частоты KDE |
 | Monitor | Графики истории (температура, мощность, частоты, обороты, напряжение), масштаб и маркеры |
@@ -268,7 +268,7 @@ ucc-session-agent               # Запуск сессионного агент
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Frixlt/UCC/badge)](https://scorecard.dev/viewer/?uri=github.com/Frixlt/UCC)
 [![Codecov](https://codecov.io/gh/Frixlt/UCC/graph/badge.svg)](https://codecov.io/gh/Frixlt/UCC)
-[![Драйвер ядра: uwcc-rs](https://img.shields.io/badge/kernel-uwcc--rs%20(Rust--for--Linux)-E95420.svg)](docs/UWCC_DRIVER.md)
+[![Драйвер ядра: uwcc-rs](https://img.shields.io/badge/kernel-uwcc--rs%20(no__std%20Rust)-E95420.svg)](docs/UWCC_DRIVER.md)
 [![Rust MSRV 1.89 | CI 1.99.1](https://img.shields.io/badge/Rust-MSRV%201.89%20%7C%20CI%201.99.1-orange.svg)](rust-toolchain.toml)
 [![GUI: C++20 / Qt6](https://img.shields.io/badge/GUI-C%2B%2B20%20%2F%20Qt6-41CD52.svg)](CMakeLists.txt)
 [![Платформа: Linux x86_64 | Windows L1/L2](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Windows%20L1%2FL2-lightgrey.svg)](docs/rust/WINDOWS_PORT.md)
@@ -280,7 +280,7 @@ ucc-session-agent               # Запуск сессионного агент
 
 ## Проверка и тестирование
 
-Репозиторий включает расширенный набор Rust-тестов по **12 крейтам workspace** (**1 440+** workspace-тестов + **22** host-теста `no_std` в `kernel/uwcc-rs/src/`, итого **1 460+** тестов Rust), а также **28 целей CTest** (3 C++ unit-теста, 6 Python-тестов, 4 теста GNOME Shell, 12 Qt6 GUI-тестов включая 5 шардов `test_gui_audit_*`, `libucc_dbus_async`, `test_rust_uccd_interop` и `test_gui_ldd_invariants` — отсутствие `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth` и `libucc-dbus.so` по `M12.7` / `ADR-01`).
+Репозиторий включает расширенный набор Rust-тестов по **12 крейтам workspace** (**1 440+** workspace-тестов + **23** host-теста `no_std` в `kernel/uwcc-rs/src/`, итого **1 460+** тестов Rust), а также **28 целей CTest** (3 C++ unit-теста, 6 Python-тестов, 4 теста GNOME Shell, 12 Qt6 GUI-тестов включая 5 шардов `test_gui_audit_*`, `libucc_dbus_async`, `test_rust_uccd_interop` и `test_gui_ldd_invariants` — отсутствие `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth` и `libucc-dbus.so` по `M12.7` / `ADR-01`).
 
 В CI (на закреплённом toolchain `1.99.1` с отдельной проверкой реального MSRV `1.89.0`) также выполняются `cargo-audit`, `cargo deny --locked check` по [`deny.toml`](deny.toml), строгий 100% контроль SPDX (отслеживается бейджем CI), воспроизводимый `make dist` + CycloneDX SBOM и проверки Windows L1/L2 (`windows-check.yml`).
 

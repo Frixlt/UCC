@@ -546,7 +546,9 @@ DeviceSupportStatus UccdClient::checkDeviceSupport( QString *errorDetail )
   if ( !isConnected() )
   {
     if ( errorDetail )
-      *errorDetail = QStringLiteral( "The uccd service is not registered on the D-Bus system bus." );
+      *errorDetail = m_useSessionBus
+        ? QStringLiteral( "The uccd service is not registered on the D-Bus session bus." )
+        : QStringLiteral( "The uccd service is not registered on the D-Bus system bus." );
     return DeviceSupportStatus::DaemonUnavailable;
   }
 
@@ -557,7 +559,9 @@ DeviceSupportStatus UccdClient::checkDeviceSupport( QString *errorDetail )
   if ( !iface )
   {
     if ( errorDetail )
-      *errorDetail = QStringLiteral( "The uccd service is not registered on the D-Bus system bus." );
+      *errorDetail = m_useSessionBus
+        ? QStringLiteral( "The uccd service is not registered on the D-Bus session bus." )
+        : QStringLiteral( "The uccd service is not registered on the D-Bus system bus." );
     return DeviceSupportStatus::DaemonUnavailable;
   }
 

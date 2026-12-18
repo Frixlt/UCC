@@ -285,6 +285,7 @@ void DashboardTab::setupUI()
   auto *profile=FluentTheme::createCard();auto *profileLayout=new QHBoxLayout(profile);profileLayout->setContentsMargins(24,18,24,18);
   auto *profileText=new QVBoxLayout;profileText->setSpacing(6);profileText->addWidget(muted("Active profile"));
   m_activeProfileLabel=new QLabel(QStringLiteral("—"));m_activeProfileLabel->setObjectName("sectionTitle");
+  m_activeProfileLabel->setTextFormat(Qt::PlainText);
   updateActiveProfileLabel();
   profileText->addWidget(m_activeProfileLabel);profileText->addWidget(muted("Power, cooling and lighting"));profileLayout->addLayout(profileText,1);
   auto *manage=new QPushButton("Manage profiles");profileLayout->addWidget(manage);

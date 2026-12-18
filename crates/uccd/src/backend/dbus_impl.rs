@@ -3662,6 +3662,7 @@ impl UccdBackend for LiveUccdBackend {
         if self
             .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_err()
+            || self.is_hid_lighting_poisoned()
         {
             return false;
         }
@@ -3689,15 +3690,15 @@ impl UccdBackend for LiveUccdBackend {
                 return false;
             }
         }
-        let _ = self.run_arbited_write(
+        match self.run_arbited_write(
             HardwareDomain::HidLighting,
             ArbiterPriority::P2Interactive,
             || {
                 let Some(_op_guard) = self.enter_hardware_op() else {
-                    return;
+                    return false;
                 };
                 if self.is_vendor_unsupported() {
-                    return;
+                    return true;
                 }
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
                 if self
@@ -3705,22 +3706,34 @@ impl UccdBackend for LiveUccdBackend {
                     .is_err()
                     || self.is_hid_lighting_poisoned()
                 {
-                    return;
+                    return false;
                 }
                 let live_pct = self
                     .read_rw(&self.settings)
                     .experimental
                     .lightbar_power_limit_percent;
-                if let Err(err) = lb.set_power_limit_percent(live_pct) {
-                    tracing::warn!(
-                        percent = live_pct,
-                        error = %err,
-                        "set_lightbar_power_limit_percent: live lightbar re-apply failed"
-                    );
+                match lb.set_power_limit_percent(live_pct) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            percent = live_pct,
+                            error = %err,
+                            "set_lightbar_power_limit_percent: live lightbar re-apply failed"
+                        );
+                        false
+                    }
                 }
             },
-        );
-        true
+        ) {
+            Some(ok) => ok,
+            None => {
+                tracing::warn!(
+                    percent = pct,
+                    "set_lightbar_power_limit_percent: arbiter rejected HidLighting write"
+                );
+                false
+            }
+        }
     }
 
     fn set_hotkey_action(&self, key: String, action: String) -> bool {

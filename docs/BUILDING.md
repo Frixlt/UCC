@@ -12,13 +12,13 @@ This document covers building the `ucc-rusted` Rust workspace, security and depe
 
 | Component | Minimum Version / Package | Purpose |
 | --- | --- | --- |
-| Rust / Cargo | MSRV `1.89` (`Cargo.toml`), pinned CI/dev toolchain `1.99.1` (`rust-toolchain.toml`, `profile = "minimal"`, components `rustfmt`, `clippy`); `uwcc-dkms` PKGBUILD requires `rust>=1:1.99.1` and `rust-src>=1:1.99.1` for Rust-for-Linux kernel builds | Building all 12 workspace crates (`edition = "2021"`) and optional `uwcc-rs` DKMS module |
+| Rust / Cargo | MSRV `1.89` (`Cargo.toml`), pinned CI/dev toolchain `1.99.1` (`rust-toolchain.toml`, `profile = "minimal"`, components `rustfmt`, `clippy`); `uwcc-dkms` PKGBUILD requires `rust>=1:1.99.1` and `rust-src>=1:1.99.1` for freestanding `no_std` kernel core builds | Building all 12 workspace crates (`edition = "2021"`) and optional `uwcc-rs` DKMS module |
 | C++ Compiler | C++20 (`g++ >= 9` or compatible Clang) | Building static `libucc-dbus`, `ucc-desktop-support`, and `ucc-gui` |
 | CMake / Ninja | `cmake >= 3.20`, `ninja` | Configuring and building the Qt6 client |
 | Build Tools | `git`, `pkg-config` (`pkgconf`) | Resolving short git commit hash and system libraries |
 | Qt6 | `Qt6::Core`, `Qt6::DBus`, `Qt6::Gui`, `Qt6::Widgets`, `Qt6::Charts` (plus `Qt6::Test` when `-DBUILD_TESTS=ON`) | `ucc-gui` interface, telemetry charts, and CTest |
 | System Libraries | `libxcb`, `systemd-libs`, `dbus`, `polkit`, `hicolor-icon-theme` | Optional X11 backdrop blur (`UCC_XCB`), D-Bus, Polkit, systemd integration |
-| Optional (Runtime) | `uwcc-dkms`, `tuxedo-drivers`, `bluez`, `kscreen`, `qt6-wayland` | Native Rust-for-Linux `/dev/uwcc` driver, legacy `/dev/tuxedo_io` interface, BLE water cooler, KDE refresh-rate offers, native Wayland |
+| Optional (Runtime) | `uwcc-dkms`, `tuxedo-drivers`, `bluez`, `kscreen`, `qt6-wayland` | Freestanding `no_std` Rust `/dev/uwcc` driver, legacy `/dev/tuxedo_io` interface, BLE water cooler, KDE refresh-rate offers, native Wayland |
 
 ### GUI Dependency Boundary (`M12.7` / `ADR-01`)
 

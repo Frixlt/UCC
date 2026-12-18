@@ -215,14 +215,10 @@ impl LiveUccdBackend {
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt as _;
+            // Do not pass O_NOFOLLOW: pci.ids is commonly a symlink on Debian/Ubuntu/NixOS.
             std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(
-                    nix::libc::O_NONBLOCK
-                        | nix::libc::O_NOCTTY
-                        | nix::libc::O_CLOEXEC
-                        | nix::libc::O_NOFOLLOW,
-                )
+                .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY | nix::libc::O_CLOEXEC)
                 .open(path)
                 .ok()?
         };
@@ -716,7 +712,12 @@ impl LiveUccdBackend {
         kernel: &str,
         module_name: &'static str,
     ) -> Option<String> {
-        const MODINFO_BINS: [&str; 3] = ["/usr/sbin/modinfo", "/sbin/modinfo", "/usr/bin/modinfo"];
+        const MODINFO_BINS: [&str; 4] = [
+            "/usr/sbin/modinfo",
+            "/sbin/modinfo",
+            "/usr/bin/modinfo",
+            "/run/current-system/sw/bin/modinfo",
+        ];
 
         let now_ns = self.facade.clock().awake_now().as_nanos();
         let cache = MODINFO_CACHE.get_or_init(|| Mutex::new(None));

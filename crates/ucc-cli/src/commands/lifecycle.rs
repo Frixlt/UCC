@@ -502,7 +502,7 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
             u64,
             std::collections::BTreeMap<u64, (ucc_contracts::JournalEntry, bool)>,
         > = std::collections::BTreeMap::new();
-        let mut tx_boot_ids: std::collections::BTreeMap<u64, [u8; 16]> =
+        let mut tx_boot_ids: std::collections::BTreeMap<u64, Option<[u8; 16]>> =
             std::collections::BTreeMap::new();
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -526,15 +526,13 @@ fn inspect_journal_paths(candidates: &[PathBuf]) -> JournalCheckOutcome {
                     path.display()
                 ));
             };
-            if let Some(bid) = boot_id_bytes {
-                if let Some(prev_bid) = tx_boot_ids.insert(rec.tx_id, bid) {
-                    if prev_bid != bid {
-                        return JournalCheckOutcome::Torn(format!(
-                            "'{}' has inconsistent boot_id for tx {}",
-                            path.display(),
-                            rec.tx_id
-                        ));
-                    }
+            if let Some(prev_bid) = tx_boot_ids.insert(rec.tx_id, boot_id_bytes) {
+                if prev_bid != boot_id_bytes {
+                    return JournalCheckOutcome::Torn(format!(
+                        "'{}' has inconsistent boot_id for tx {}",
+                        path.display(),
+                        rec.tx_id
+                    ));
                 }
             }
             let ops = by_tx.entry(rec.tx_id).or_default();

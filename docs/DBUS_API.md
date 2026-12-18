@@ -75,9 +75,9 @@
 | `Display` | 4 | Яркость дисплея, частота обновления, программный переключатель веб-камеры |
 | `Misc` | 8 | Fn-Lock, сбор телеметрии, `SetMonitorHistoryHorizon`, `ConsumeModeReapplyPending`, `SetModeButtonAction`, `SetLightbarPowerLimitPercent`, `SetHotkeyAction` |
 
-- Таймаут ожидания слота в очереди (`UCC_OFFLOAD_QUEUE_TIMEOUT_MS`): по умолчанию `500` мс (минимум `10` мс).
+- Таймаут ожидания слота в очереди (`UCC_OFFLOAD_QUEUE_TIMEOUT_MS`): по умолчанию `500` мс (минимум `100` мс).
 - Если ожидание в очереди превысило `25` мс, проверяется живость клиента через `org.freedesktop.DBus.NameHasOwner` (таймаут `4 с`, подключено в `offload_or_checked`, `offload_try` / `offload_try_with_deadline` и `offload_fdo_result`); при отключении клиента задача отменяется.
-- Большинство методов при отказе Polkit или ошибке очереди возвращают безопасное значение по умолчанию (`false`, `""`, `"{}"`, `[]`, `-1`, `0`). Методы с возвращаемым типом `zbus::fdo::Result<()>` (`SetFnLockStatus`, `SetSensorDataCollectionStatus`, `SetDGpuD0Metrics`, `SetMonitorHistoryHorizon`) и `zbus::fdo::Result<String>` (`GetCapabilitiesJSON`, `GetActiveLeasesJSON`, `GetDiagnosticsJSON`) возвращают D-Bus ошибку `org.freedesktop.DBus.Error.AccessDenied`, `InvalidArgs` или `Failed`.
+- Большинство методов при отказе Polkit или ошибке очереди возвращают безопасное значение по умолчанию (`false`, `""`, `"{}"`, `[]`, `-1`, `0`). Методы с возвращаемым типом `zbus::fdo::Result<()>` (`SetFnLockStatus`, `SetSensorDataCollectionStatus`, `SetDGpuD0Metrics`, `SetMonitorHistoryHorizon`), `zbus::fdo::Result<bool>` (`IsDeviceSupported`) и `zbus::fdo::Result<String>` (`GetCapabilitiesJSON`, `GetActiveLeasesJSON`, `GetDiagnosticsJSON`) возвращают D-Bus ошибку `org.freedesktop.DBus.Error.AccessDenied`, `InvalidArgs` или `Failed`.
 
 ---
 
@@ -87,7 +87,7 @@
 - `Read` = `com.uniwill.uccd.read`
 - `Control` = `com.uniwill.uccd.control`
 - `ManageHardware` = `com.uniwill.uccd.manage-hardware`
-- `Control | ManageHardware*` = динамическая эскалация с `Control` до `ManageHardware` по правилам раздела 2 (профили с привилегированными параметрами, кривые вентиляторов с помпой или нулевой скоростью (CPU/GPU/WC), `EnableWaterCooler(false)`, `SetWaterCoolerFanSpeed(0)`, `SetWaterCoolerAutoControl(false)`).
+- `Control | ManageHardware*` = динамическая эскалация с `Control` до `ManageHardware` по правилам раздела 2 (профили с привилегированными параметрами, кривые вентиляторов с помпой или нулевой скоростью (CPU/GPU/WC), `SetPowerDeviceSettingsJSON` с `sys`/`service`/`*wakeup*`/`aspm`/`noTurbo`/`lid` wakeup или `poweroff`/`hibernate`/`suspend`, `EnableWaterCooler(false)`, `SetWaterCoolerFanSpeed(0)`, `SetWaterCoolerAutoControl(false)`).
 
 ### 3.1. Система, информация об устройстве и диагностика (10 методов)
 

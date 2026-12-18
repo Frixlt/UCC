@@ -1839,7 +1839,7 @@ fn zone1_lightbar_power_limit_and_nvml_ctgp_respect_domain_poison_and_suspend() 
         .arbiter()
         .mark_domain_poisoned(HardwareDomain::HidLighting);
     let before_ops = lighting.ops().len();
-    assert!(backend.set_lightbar_power_limit_percent(50));
+    assert!(!backend.set_lightbar_power_limit_percent(50));
     assert_eq!(
         lighting.ops().len(),
         before_ops,

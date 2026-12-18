@@ -109,7 +109,7 @@ ucc-cli monitor -n 5 --json
 |---|---|---|---|---|
 | `list` | `ls` | — | `GetDefaultProfilesJSON`, `GetCustomProfilesJSON`, `GetProfilesJSON`, `GetActiveProfileJSON` | Список всех профилей с тегами привязок `[AC, BAT, ...]` и активным профилем. |
 | `get` | `show`, `active` | `[ID]` | `GetActiveProfileJSON` / списки профилей | Детали активного профиля (если `ID` опущен) или профиля с указанным `ID`. |
-| `set` | `activate` | `<ID> [--for <DURATION>]` | `SetActiveProfile` (+ `GetActiveProfileJSON` для `--for`) | Активация профиля по `ID`; с `--for` (например, `30s`, `15m`, `2h`) удерживает профиль на клиенте и автоматически возвращает предыдущий профиль через `SetActiveProfile`. |
+| `set` | `activate` | `<ID> [--for <DURATION>]` | `SetActiveProfile` / `AcquireTempProfileLease` + `RenewTempProfileLease` + `ReleaseTempProfileLease` | Активация профиля по `ID`; с `--for` (например, `30s`, `15m`, `2h`) берёт серверный `TempProfile` lease с keepalive (и откатом при обрыве/сигнале/истечении срока). |
 | `defaults` | `default` | — | `GetDefaultProfilesJSON` | Список встроенных профилей. |
 | `customs` | `custom` | — | `GetCustomProfilesJSON` | Список пользовательских профилей. |
 | `apply` | — | `<JSON>` | `ApplyProfile` | Применение профиля напрямую из JSON-строки (JSON валидируется локально до обращения к D-Bus). |
@@ -415,13 +415,14 @@ uccd [OPTIONS]
 | `-h`, `--help` | Вывод справки и выход с кодом `0`. |
 | `--start` | Запуск демона (режим по умолчанию). |
 | `--debug` | Запуск с подробным логированием (`debug,zbus=info`). |
-| `--stop` | Остановка работающего экземпляра по PID-файлу (`SIGTERM`, ожидание 5 с, затем `SIGKILL`). |
+| `--stop` | Остановка работающего экземпляра по PID-файлу на Unix (`SIGTERM`, ожидание 5 с, затем `SIGKILL`; на Windows управление службой выполняется через SCM). |
+| `--console` | *(Windows)* Запуск в интерактивном консольном режиме вместо Windows Service Control Manager (SCM). |
 
 - **PID-файл**: `/run/ucc/uccd.pid` (fallback при отсутствии прав записи: `/run/uccd.pid`, `$XDG_RUNTIME_DIR/uccd.pid`, `/run/user/<euid>/uccd.pid`). Проверяются отсутствие symlink (`O_NOFOLLOW`), владелец и `/proc/<pid>/comm == "uccd"`.
 - **Переменные окружения**:
   - `RUST_LOG` — фильтр `tracing_subscriber` (по умолчанию `info`; перекрывается флагом `--debug`).
   - `UCC_ALLOW_SESSION_BUS=1` — разрешает fallback на сессионную шину D-Bus при запуске не от `root`.
-  - `UCC_OFFLOAD_QUEUE_TIMEOUT_MS` — таймаут ожидания слота в D-Bus offload lane (по умолчанию `500` мс, минимум `10` мс).
+  - `UCC_OFFLOAD_QUEUE_TIMEOUT_MS` — таймаут ожидания слота в D-Bus offload lane (по умолчанию `500` мс, минимум `100` мс).
 - **Завершение**: обработка `SIGINT` и `SIGTERM` с ограниченным таймаутом остановки (`5` с).
 
 ### 3.2. `ucc-sleep` (`crates/uccd/src/bin/ucc-sleep.rs`)
@@ -460,7 +461,7 @@ ucc-hardware --audit | --fan-auto
 ucc-import-check <SETTINGS_JSON> <CAPABILITIES_JSON>
 ```
 
-Проверяет размер входных файлов (лимит `16 MiB`), синтаксис `UccSettings`, секции `powerDevices` и `lightbar`, соответствие `keyboardBacklightStates` и `customKeyboardProfiles` числу зон и `maxBrightness`/`ledIds` из `CAPABILITIES_JSON`, диапазоны и монотонность (`temp > prev_temp`, `speed >= prev_speed`) точек кривых `customFanProfiles` (`temp` `-20..=150`, `speed` `0..=100` для вентиляторов и `0..=3` для `tablePump`/`pump`), валидность всех профилей и наличие привязок `power_ac`, `power_type_c`, `power_bat` в `stateMap`.
+Проверяет размер входных файлов (лимит `8 MiB`), синтаксис `UccSettings`, секции `powerDevices` и `lightbar`, соответствие `keyboardBacklightStates` и `customKeyboardProfiles` числу зон и `maxBrightness`/`ledIds` из `CAPABILITIES_JSON`, диапазоны и монотонность (`temp > prev_temp`, `speed >= prev_speed`) точек кривых `customFanProfiles` (`temp` `-20..=150`, `speed` `0..=100` для вентиляторов и `0..=3` для `tablePump`/`pump`), валидность всех профилей и наличие привязок `power_ac`, `power_type_c`, `power_bat` в `stateMap`.
 
 - Успешный вывод (`exit 0`): `{"ok":true,"profiles":3,"keyboardZones":<N>,"devices":<M>}`.
 - Коды возврата: `0` — валидно, `1` — импорт отклонён (причина в `stderr`), `2` — неверное число аргументов.

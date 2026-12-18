@@ -382,6 +382,30 @@ async fn classify_fan_profile_json_async(fan_json: &str) -> (Result<(), String>,
     }
 }
 
+async fn classify_power_device_settings_json_async(json: &str) -> Result<bool, String> {
+    if json.len() > MAX_DBUS_JSON_PAYLOAD_BYTES {
+        return Err("power device settings payload exceeds maximum size".to_string());
+    }
+    if json.len() <= PRE_AUTH_CLASSIFY_OFFLOAD_BYTES {
+        return crate::ipc::validate_and_classify_power_device_settings_json(json);
+    }
+    let _permit = match tokio::time::timeout(
+        Duration::from_millis(250),
+        pre_auth_classify_semaphore().acquire(),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => return Err("pre-auth power device settings classification busy".to_string()),
+    };
+    let owned = json.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::ipc::validate_and_classify_power_device_settings_json(&owned)
+    })
+    .await
+    .map_err(|e| format!("pre-auth power device settings classification join error: {e}"))?
+}
+
 async fn classify_fan_points_json_async(points_json: &str) -> Result<bool, String> {
     if points_json.len() > MAX_DBUS_JSON_PAYLOAD_BYTES {
         return Err("fan points payload exceeds maximum size".to_string());
@@ -1202,16 +1226,27 @@ macro_rules! impl_uccd_methods {
                 &self,
                 #[zbus(header)] header: zbus::message::Header<'_>,
                 #[zbus(connection)] conn: &zbus::Connection,
-            ) -> bool {
+            ) -> zbus::fdo::Result<bool> {
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
                     .check_auth(conn, sender, AuthAction::Read)
                     .await
                 {
-                    return false;
+                    return Err(zbus::fdo::Error::AccessDenied(
+                        "Polkit authorization denied for com.uniwill.uccd.read".to_string(),
+                    ));
                 }
-                self.offload_or(OffloadLane::Read, || false, |b| b.is_device_supported()).await
+                self.offload_or(
+                    OffloadLane::Read,
+                    || {
+                        Err(zbus::fdo::Error::Failed(
+                            "uccd read queue overloaded or timed out".to_string(),
+                        ))
+                    },
+                    |b| Ok(b.is_device_supported()),
+                )
+                .await
             }
 
             #[zbus(name = "GetDisplayModesJSON")]
@@ -1716,18 +1751,25 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
+                {
+                    return false;
+                }
                 let Ok(requires_manage_hw) =
-                    crate::ipc::validate_and_classify_power_device_settings_json(json)
+                    classify_power_device_settings_json_async(json).await
                 else {
                     return false;
                 };
-                let sender = header.sender().map(|s| s.as_str());
-                let action = if requires_manage_hw {
-                    AuthAction::ManageHardware
-                } else {
-                    AuthAction::Control
-                };
-                if !self.authorizer.check_auth(conn, sender, action).await {
+                if requires_manage_hw
+                    && !self
+                        .authorizer
+                        .check_auth(conn, sender, AuthAction::ManageHardware)
+                        .await
+                {
                     return false;
                 }
                 let json = json.to_owned();
@@ -2368,16 +2410,16 @@ macro_rules! impl_uccd_methods {
                 }
                 let (pump_res, requires_manage_hw) =
                     classify_fan_profile_json_async(fan_profiles_json).await;
+                if let Err(reason) = pump_res {
+                    tracing::warn!(%reason, "Rejecting ApplyFanProfiles with invalid/forbidden pump curve");
+                    return false;
+                }
                 if requires_manage_hw
                     && !self
                         .authorizer
                         .check_auth(conn, sender, AuthAction::ManageHardware)
                         .await
                 {
-                    return false;
-                }
-                if let Err(reason) = pump_res {
-                    tracing::warn!(%reason, "Rejecting ApplyFanProfiles with invalid/forbidden pump curve");
                     return false;
                 }
                 let fan_profiles_json = fan_profiles_json.to_owned();
@@ -2718,16 +2760,16 @@ macro_rules! impl_uccd_methods {
                 }
                 let (pump_res, requires_manage_hw) =
                     classify_fan_profile_json_async(json).await;
+                if let Err(reason) = pump_res {
+                    tracing::warn!(%reason, "Rejecting SetFanProfile with invalid/forbidden pump curve");
+                    return false;
+                }
                 if requires_manage_hw
                     && !self
                         .authorizer
                         .check_auth(conn, sender, AuthAction::ManageHardware)
                         .await
                 {
-                    return false;
-                }
-                if let Err(reason) = pump_res {
-                    tracing::warn!(%reason, "Rejecting SetFanProfile with invalid/forbidden pump curve");
                     return false;
                 }
                 let name = name.to_owned();
@@ -4885,15 +4927,51 @@ mod p2_power_device_auth_tests {
         assert!(!power_device_settings_requires_manage_hardware(
             r#"{"enabled":true,"cpu":{"ac":{"governor":"schedutil","epp":"balance_performance","aspm":""}},"devices":[{"type":"pci","path":"/sys/bus/pci/devices/0000:00:00.0/power/control","name":"PCI","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
         ));
-        // Malformed or non-object JSON is rejected before Polkit and fails closed to ManageHardware.
-        for bad in ["{bad", "[]", "null", "123"] {
+        // P1-1: lid wakeup & system-power actions escalate to ManageHardware.
+        assert!(power_device_settings_requires_manage_hardware(
+            r#"{"enabled":true,"lid":{"wakeOnlyLidAndKeyboard":true}}"#
+        ));
+        assert!(power_device_settings_requires_manage_hardware(
+            r#"{"enabled":true,"lid":{"wakeOnlyLidAndKeyboard":false}}"#
+        ));
+        assert!(power_device_settings_requires_manage_hardware(
+            r#"{"enabled":true,"lid":{"ac":"poweroff"}}"#
+        ));
+        assert!(power_device_settings_requires_manage_hardware(
+            r#"{"enabled":true,"lid":{"bat":"hibernate"}}"#
+        ));
+        assert!(power_device_settings_requires_manage_hardware(
+            r#"{"enabled":true,"lid":{"type_c":"suspend"}}"#
+        ));
+        assert!(!power_device_settings_requires_manage_hardware(
+            r#"{"enabled":true,"lid":{"ac":"ignore","bat":"lock","turnOffKeyboardBacklightOnLidClose":true}}"#
+        ));
+        // Malformed, non-object, oversized, or deeply nested JSON is rejected before Polkit
+        // and fails closed to ManageHardware.
+        let deep = format!(
+            "{}1{}",
+            "{\"a\":".repeat(ucc_contracts::MAX_ACTION_JSON_DEPTH + 4),
+            "}".repeat(ucc_contracts::MAX_ACTION_JSON_DEPTH + 4)
+        );
+        let oversized = format!(
+            "{{\"pad\":\"{}\"}}",
+            "x".repeat(crate::ipc::MAX_IPC_FRAME_BYTES + 1)
+        );
+        for bad in [
+            "{bad",
+            "[]",
+            "null",
+            "123",
+            deep.as_str(),
+            oversized.as_str(),
+        ] {
             assert!(
                 validate_and_classify_power_device_settings_json(bad).is_err(),
-                "expected Err for non-object/malformed JSON payload: {bad}"
+                "expected Err for invalid/oversized/deep JSON payload"
             );
             assert!(
                 power_device_settings_requires_manage_hardware(bad),
-                "expected fail-closed ManageHardware for payload: {bad}"
+                "expected fail-closed ManageHardware for payload"
             );
         }
     }

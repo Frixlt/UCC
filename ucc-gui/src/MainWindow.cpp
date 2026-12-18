@@ -4699,11 +4699,14 @@ void MainWindow::onRemoveProfileClicked()
 
   // Confirm deletion
   QPointer< MainWindow > self( this );
-  QMessageBox::StandardButton reply = QMessageBox::question(
-    this, "Remove Profile",
-    QString("Are you sure you want to remove the profile '%1'?").arg(currentProfile),
-    QMessageBox::Yes | QMessageBox::No
-  );
+  QMessageBox confirmBox(
+    QMessageBox::Question,
+    QStringLiteral( "Remove Profile" ),
+    QString( "Are you sure you want to remove the profile '%1'?" ).arg( currentProfile ),
+    QMessageBox::Yes | QMessageBox::No,
+    this );
+  confirmBox.setTextFormat( Qt::PlainText );
+  const auto reply = static_cast< QMessageBox::StandardButton >( confirmBox.exec() );
   if ( !self || m_closing ) return;
   if ( m_saveOp.busy || !m_UccdClient || !m_UccdClient->isConnected() )
     return;

@@ -618,7 +618,11 @@ pub fn resolve_systemctl_bin(env_override: Option<&str>, allow_test_override: bo
             }
         }
     }
-    for candidate in ["/usr/bin/systemctl", "/bin/systemctl"] {
+    for candidate in [
+        "/usr/bin/systemctl",
+        "/bin/systemctl",
+        "/run/current-system/sw/bin/systemctl",
+    ] {
         if Path::new(candidate).exists() {
             return candidate.to_string();
         }

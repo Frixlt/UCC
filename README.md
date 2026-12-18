@@ -76,7 +76,7 @@ The deprecated Plasma C++/QML applet (`ucc-tray`) is excluded from packaged buil
 | Profiles | CPU cores/frequencies, power limits, TCC/Dynamic Boost, charging, display refresh, keyboard, state assignments |
 | Cooler Settings | CPU/GPU fan curves, copy/save presets, `sameSpeed` shared fan duty |
 | Watercool Settings | Bluetooth LCT connection, fan/pump manual overrides, LED, temperature curves |
-| Lighting | Consolidated Keyboard (per-key RGB, brightness), Lightbar (per-power-mode color/brightness, 5 animations, Silent/Welcome/Test), and Logo subtabs |
+| Lighting | Consolidated Keyboard (per-key RGB, brightness), Lightbar (per-power-mode color/brightness, 6 animations, Silent/Welcome/Test), and Logo subtabs |
 | Power & Devices | Independent AC / Type-C / Battery CPU & device policies (governor, EPP, turbo, ASPM, PCI/USB PM, Wi-Fi) |
 | Battery & Processes | Battery discharge watts, current user's NVIDIA processes, startup & KDE refresh preferences |
 | Monitor | Time-series history (temperature, power, clocks, fans, voltage) with zoom and markers |
@@ -268,7 +268,7 @@ Inspect `ucc-gui` against an isolated fixture without touching `/etc/ucc` or liv
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Frixlt/UCC/badge)](https://scorecard.dev/viewer/?uri=github.com/Frixlt/UCC)
 [![Codecov](https://codecov.io/gh/Frixlt/UCC/graph/badge.svg)](https://codecov.io/gh/Frixlt/UCC)
-[![Kernel: uwcc-rs](https://img.shields.io/badge/kernel-uwcc--rs%20(Rust--for--Linux)-E95420.svg)](docs/UWCC_DRIVER.md)
+[![Kernel: uwcc-rs](https://img.shields.io/badge/kernel-uwcc--rs%20(no__std%20Rust)-E95420.svg)](docs/UWCC_DRIVER.md)
 [![Rust MSRV 1.89 | CI 1.99.1](https://img.shields.io/badge/Rust-MSRV%201.89%20%7C%20CI%201.99.1-orange.svg)](rust-toolchain.toml)
 [![GUI: C++20 / Qt6](https://img.shields.io/badge/GUI-C%2B%2B20%20%2F%20Qt6-41CD52.svg)](CMakeLists.txt)
 [![Platform: Linux x86_64 | Windows L1/L2](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Windows%20L1%2FL2-lightgrey.svg)](docs/rust/WINDOWS_PORT.md)

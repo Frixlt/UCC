@@ -231,7 +231,7 @@ void DesktopTray::updateIcon() {
   const auto batteries=m_snapshot["batteries"].toArray();
   const auto batState=batteries.isEmpty() ? QString() : batteries[0].toObject()["status"].toString();
   const auto iconKey=m_policy["manual_mode"].toString("auto")+'\n'+m_policy["current_mode"].toString()+'\n'+m_profile+'\n'+batState;
-  const auto tooltip=QString("UCC · %1\n%2\n%3\ndGPU: %4").arg(m_policy["current_mode"].toString("unknown"),m_profile,batterySummary(m_snapshot),m_snapshot["gpuState"].toString("unknown"));
+  const auto tooltip=QString("UCC · %1\n%2\n%3\ndGPU: %4").arg(m_policy["current_mode"].toString("unknown").toHtmlEscaped(),m_profile.toHtmlEscaped(),batterySummary(m_snapshot).toHtmlEscaped(),m_snapshot["gpuState"].toString("unknown").toHtmlEscaped());
   const bool iconChanged=(iconKey!=m_lastIconKey);
   const bool tipChanged=(tooltip!=m_lastTooltip);
   if(!iconChanged && !tipChanged) return;

@@ -1443,6 +1443,17 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 	return ret;
 }
 
+static bool uwcc_deadman_is_quiescing(void)
+{
+	bool quiescing;
+
+	spin_lock(&uwcc_deadman_lock);
+	quiescing = uwcc_deadman.suspending || uwcc_deadman.rebooting ||
+		    uwcc_deadman.shutting_down;
+	spin_unlock(&uwcc_deadman_lock);
+	return quiescing;
+}
+
 int uwcc_acpi_pwup(u32 enable, u32 level)
 {
 	union acpi_object arg;
@@ -1459,6 +1470,11 @@ int uwcc_acpi_pwup(u32 enable, u32 level)
 
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
+
+	if (uwcc_deadman_is_quiescing()) {
+		mutex_unlock(&uwcc_ec_lock);
+		return -EBUSY;
+	}
 
 	if (!uwcc_acpi_handle || !uwcc_pwup_handle) {
 		mutex_unlock(&uwcc_ec_lock);
@@ -1502,6 +1518,11 @@ int uwcc_acpi_gpu_power(u32 op, u32 value)
 
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
+
+	if (uwcc_deadman_is_quiescing()) {
+		mutex_unlock(&uwcc_ec_lock);
+		return -EBUSY;
+	}
 
 	if (!uwcc_acpi_handle || !*method_handle) {
 		mutex_unlock(&uwcc_ec_lock);
@@ -1615,6 +1636,11 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
+
+	if (uwcc_deadman_is_quiescing()) {
+		mutex_unlock(&uwcc_ec_lock);
+		return -EBUSY;
+	}
 
 	if (uwcc_mux_backend == UWCC_MUX_BACKEND_NONE) {
 		mutex_unlock(&uwcc_ec_lock);
@@ -1897,6 +1923,12 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		ret = uwcc_rs_ioctl_get_info(&info);
 		if (ret)
 			return ret;
+#if IS_ENABLED(CONFIG_ACPI_WMI)
+		if (uwcc_wmi_registered && atomic_read(&uwcc_wmi_bound) > 0)
+			info.flags |= UWCC_FLAG_HAS_WMI_EVENTS;
+		else
+			info.flags &= ~UWCC_FLAG_HAS_WMI_EVENTS;
+#endif
 		if (copy_to_user(argp, &info, sizeof(info)))
 			return -EFAULT;
 		return 0;
@@ -2884,10 +2916,16 @@ void uwcc_acpi_exit(void)
 	}
 #endif
 
+	bool fan_restore_needed = false;
+
 	{
 		struct pid *old_pid;
 
 		spin_lock(&uwcc_deadman_lock);
+		fan_restore_needed = uwcc_deadman.owner_generation != 0ULL ||
+				     uwcc_deadman.armed || uwcc_deadman.tripped ||
+				     uwcc_deadman.restore_pending ||
+				     uwcc_deadman.legacy_pwm_active;
 		uwcc_deadman.shutting_down = true;
 		old_pid = uwcc_deadman_clear_owner_locked();
 		uwcc_deadman.armed = false;
@@ -2904,9 +2942,11 @@ void uwcc_acpi_exit(void)
 	uwcc_bounded_restore_active = false;
 	spin_unlock(&uwcc_deadman_lock);
 
-	ret = uwcc_acpi_restore_fan_auto();
-	if (ret && ret != -ENODEV)
-		pr_warn("uwcc_rs: failed to restore auto fan control on exit (%d)\n", ret);
+	if (fan_restore_needed) {
+		ret = uwcc_acpi_restore_fan_auto();
+		if (ret && ret != -ENODEV)
+			pr_warn("uwcc_rs: failed to restore auto fan control on exit (%d)\n", ret);
+	}
 
 	mutex_lock(&uwcc_ec_lock);
 	WRITE_ONCE(uwcc_project_id, 0);

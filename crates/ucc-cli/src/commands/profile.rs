@@ -297,6 +297,18 @@ pub async fn run_profile(
                 #[cfg(unix)]
                 let mut sighup =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+                #[cfg(not(unix))]
+                let (ctrl_c_task, mut ctrl_c_rx) = {
+                    let (ctrl_c_tx, ctrl_c_rx) = tokio::sync::oneshot::channel::<()>();
+                    let task = tokio::spawn(async move {
+                        if tokio::signal::ctrl_c().await.is_ok() {
+                            let _ = ctrl_c_tx.send(());
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    });
+                    (task, ctrl_c_rx)
+                };
 
                 let lease_handle = client
                     .acquire_temp_profile_lease(id, Some(*dur), json_mode)
@@ -305,7 +317,7 @@ pub async fn run_profile(
                 #[cfg(unix)]
                 let interrupted_code = {
                     tokio::select! {
-                        _ = tokio::time::sleep(*dur) => None,
+                        biased;
                         _ = async {
                             if let Some(ref mut s) = sigint {
                                 s.recv().await;
@@ -327,20 +339,13 @@ pub async fn run_profile(
                                 std::future::pending::<()>().await;
                             }
                         } => Some(129),
+                        _ = tokio::time::sleep(*dur) => None,
                     }
                 };
                 #[cfg(not(unix))]
                 let interrupted_code = {
                     let sleep = tokio::time::sleep(*dur);
                     tokio::pin!(sleep);
-                    let (ctrl_c_tx, mut ctrl_c_rx) = tokio::sync::oneshot::channel::<()>();
-                    let ctrl_c_task = tokio::spawn(async move {
-                        if tokio::signal::ctrl_c().await.is_ok() {
-                            let _ = ctrl_c_tx.send(());
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    });
                     let mut keepalive =
                         tokio::time::interval(CliClient::SESSION_LEASE_KEEPALIVE_INTERVAL);
                     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -452,10 +457,8 @@ pub async fn run_profile(
         ProfileAction::Apply { json } => {
             client.ensure_writable(json_mode)?;
             validate_json_payload_mode(json, json_mode)?;
-            if let Ok(val) = serde_json::from_str::<Value>(json) {
-                if let Err(err) = ucc_contracts::validate_profile_pump_safety(&val) {
-                    return Err(err_json(&err.message, json_mode, 1));
-                }
+            if let Err(err) = ucc_dbus::validate_profile_json(json) {
+                return Err(err_json(&err, json_mode, 1));
             }
             client
                 .run_write_rpc(client.proxy().apply_profile(json), json_mode)
@@ -464,10 +467,8 @@ pub async fn run_profile(
         ProfileAction::Save { json } => {
             client.ensure_writable(json_mode)?;
             validate_json_payload_mode(json, json_mode)?;
-            if let Ok(val) = serde_json::from_str::<Value>(json) {
-                if let Err(err) = ucc_contracts::validate_profile_pump_safety(&val) {
-                    return Err(err_json(&err.message, json_mode, 1));
-                }
+            if let Err(err) = ucc_dbus::validate_profile_json(json) {
+                return Err(err_json(&err, json_mode, 1));
             }
             client
                 .run_write_rpc(client.proxy().save_custom_profile(json), json_mode)

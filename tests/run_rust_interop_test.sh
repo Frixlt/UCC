@@ -37,6 +37,11 @@ if [[ -n "${UCC_INTEROP_DAEMON_BIN:-}" ]]; then
 else
   DAEMON_BIN="$TARGET_DIR${TRIPLE_SUB}/debug/examples/interop_daemon"
   if [[ ! -f "$DAEMON_BIN" || ! -x "$DAEMON_BIN" ]]; then
+    if [[ -f "$TARGET_DIR${TRIPLE_SUB}/release/examples/interop_daemon" && -x "$TARGET_DIR${TRIPLE_SUB}/release/examples/interop_daemon" ]]; then
+      DAEMON_BIN="$TARGET_DIR${TRIPLE_SUB}/release/examples/interop_daemon"
+    fi
+  fi
+  if [[ ! -f "$DAEMON_BIN" || ! -x "$DAEMON_BIN" ]]; then
     if command -v cargo >/dev/null 2>&1; then
       mkdir -p "$TARGET_DIR"
       build_daemon() {

@@ -6,12 +6,11 @@ pub mod phase3_check;
 pub mod release;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Error, ErrorKind, Read as _, Write as _};
+use std::io::{self, Error, ErrorKind, Read as _};
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 pub const MAX_REGULAR_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) fn cargo_bin() -> std::ffi::OsString {
     std::env::var_os("CARGO")
@@ -120,118 +119,11 @@ pub fn walk_files_sorted(dir: &Path, ext: &str, skip_hidden: bool) -> Result<Vec
     out.sort();
     Ok(out)
 }
-fn random_suffix() -> u64 {
-    use std::hash::{BuildHasher, Hasher};
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    hasher.write_u64(nanos);
-    hasher.write_u32(std::process::id());
-    hasher.finish()
-}
-fn tmp_path(dest: &Path) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let b = dest.file_name().and_then(|n| n.to_str()).unwrap_or("ucc");
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let r = random_suffix();
-    dest.with_file_name(format!(".{b}.tmp.{}.{n}.{r:016x}", std::process::id()))
-}
 pub fn atomic_write_bytes(dest: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
-    if let Some(p) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(p)?;
-    }
-    let mut o = OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    o.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    let mut tmp = PathBuf::new();
-    let mut file_opt = None;
-    let mut last_err = None;
-    for _ in 0..16 {
-        let candidate = tmp_path(dest);
-        match o.open(&candidate) {
-            Ok(f) => {
-                tmp = candidate;
-                file_opt = Some(f);
-                break;
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => last_err = Some(e),
-            Err(e) => return Err(e),
-        }
-    }
-    let mut file = file_opt.ok_or_else(|| {
-        last_err.unwrap_or_else(|| Error::new(ErrorKind::AlreadyExists, "temp file collision"))
-    })?;
-    let res = file.write_all(data).and_then(|()| {
-        #[cfg(unix)]
-        if let Some(m) = mode.or_else(|| {
-            fs::symlink_metadata(dest)
-                .ok()
-                .filter(|x| x.is_file())
-                .map(|x| x.permissions().mode())
-        }) {
-            file.set_permissions(fs::Permissions::from_mode(m & 0o777))?;
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        file.sync_all()
-    });
-    drop(file);
-    res.and_then(|()| {
-        #[cfg(unix)]
-        let parent_dir = match dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(parent) => Some(
-                OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
-                    .open(parent)?,
-            ),
-            None => None,
-        };
-        fs::rename(&tmp, dest)?;
-        #[cfg(unix)]
-        if let Some(dir) = parent_dir {
-            let _ = dir.sync_all();
-        }
-        Ok(())
-    })
-    .inspect_err(|_| drop(fs::remove_file(&tmp)))
+    ucc_config::persistence::atomic_write_bytes_nofollow(dest, data, mode)
 }
 pub fn atomic_symlink(target: &Path, link_path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        if let Some(p) = link_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(p)?;
-        }
-        let mut tmp = PathBuf::new();
-        let mut created = false;
-        let mut last_err = None;
-        for _ in 0..16 {
-            let candidate = tmp_path(link_path);
-            match std::os::unix::fs::symlink(target, &candidate) {
-                Ok(()) => {
-                    tmp = candidate;
-                    created = true;
-                    break;
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => last_err = Some(e),
-                Err(e) => return Err(e),
-            }
-        }
-        if !created {
-            return Err(last_err.unwrap_or_else(|| {
-                Error::new(ErrorKind::AlreadyExists, "temp symlink collision")
-            }));
-        }
-        fs::rename(&tmp, link_path).inspect_err(|_| drop(fs::remove_file(&tmp)))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (target, link_path);
-        Err(Error::new(ErrorKind::Unsupported, "symlinks unsupported"))
-    }
+    ucc_config::persistence::atomic_symlink_nofollow(target, link_path)
 }
 fn tget<'a>(doc: &'a toml_edit::DocumentMut, path: &[&str]) -> Option<&'a toml_edit::Item> {
     let mut it = doc.as_item();

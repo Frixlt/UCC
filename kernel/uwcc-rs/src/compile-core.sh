@@ -48,7 +48,7 @@ printf '%s\n' '#![no_std]' '#![allow(internal_features)]' '#![feature(compiler_b
 "$RUSTC" "$@" --extern "compiler_builtins=$work/libcompiler_builtins.rmeta" \
 	--emit=obj --crate-name uwcc_rs "$src" -o "$work/core.o"
 nm -u "$work/core.o" > "$work/undefined"
-if ! awk '/ U (uwcc_[a-z0-9_]+|__x86_return_thunk|memcpy|memset|memmove)$/ {next}
+if ! awk '/ U (uwcc_[a-z0-9_]+|__x86_return_thunk|__x86_indirect_thunk_[a-z0-9]+|memcpy|memset|memmove)$/ {next}
 	{print; failed=1} END {exit failed}' "$work/undefined" >&2; then
 	echo "uwcc-rs: unexpected runtime dependency in Rust object" >&2
 	exit 1

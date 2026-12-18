@@ -142,12 +142,23 @@ int main( int argc, char *argv[] )
         break;
       if ( status == ucc::DeviceSupportStatus::Unsupported )
       {
-        QMessageBox::critical(
-          nullptr, "Unsupported Device",
-          "This laptop model is not supported by UCC.\n\n"
-          "Running UCC on untested hardware may cause\n"
-          "unexpected behavior, even damage." );
-        return 1;
+        QMessageBox box(
+          QMessageBox::Critical,
+          QStringLiteral( "Unsupported Device" ),
+          QStringLiteral(
+            "This laptop model is not supported by UCC.\n\n"
+            "Running UCC on untested hardware may cause\n"
+            "unexpected behavior, even damage." ) );
+        box.setTextFormat( Qt::PlainText );
+        if ( !detail.isEmpty() )
+          box.setInformativeText( detail );
+        auto *retryBtn = box.addButton( QMessageBox::Retry );
+        box.addButton( QMessageBox::Close );
+        box.setDefaultButton( retryBtn );
+        box.exec();
+        if ( box.clickedButton() != retryBtn )
+          return 1;
+        continue;
       }
       const QString title = ( status == ucc::DeviceSupportStatus::Timeout )
         ? QStringLiteral( "UCC Daemon Timed Out" )
@@ -156,6 +167,7 @@ int main( int argc, char *argv[] )
         ? QStringLiteral( "Timed out waiting for uccd while checking device support." )
         : QStringLiteral( "Could not connect to the uccd background service (com.uniwill.uccd)." );
       QMessageBox box( QMessageBox::Warning, title, text );
+      box.setTextFormat( Qt::PlainText );
       box.setInformativeText( detail.isEmpty()
         ? QStringLiteral( "Start or inspect uccd.service and choose Retry." )
         : detail );
@@ -169,6 +181,7 @@ int main( int argc, char *argv[] )
   }
 
   ucc::MainWindow window;
+  instance.setWindow(&window);
   if (startMinimized) {
     auto *bus = QDBusConnection::sessionBus().interface();
     const QString trayService = ucc::readOnlyPreview
@@ -184,7 +197,6 @@ int main( int argc, char *argv[] )
   } else {
     window.show();
   }
-  instance.setWindow(&window);
 
   return app.exec();
 }

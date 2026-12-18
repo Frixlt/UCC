@@ -1292,6 +1292,11 @@ impl UwccBackend {
             & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
 
         let deadman_gen = if next_fan_mode != prev_fan_mode {
+            if !self.capabilities.device.fan_control {
+                return Err(PlatformError::Unsupported(
+                    "EC fan control capability unavailable for 0x1A custom mode UFME latch",
+                ));
+            }
             Some(self.ensure_deadman_claimed()?)
         } else {
             None
@@ -1701,7 +1706,8 @@ fn probe_smrw_limits(
         .and_then(|resp| SmrwPowerLimits::decode(&resp.data))
     {
         if !pl4_doubled {
-            limits.pl4_max_w = limits.pl4_max_w.min(255).max(limits.pl4_min_w);
+            // Cap raw single-byte PL4 at 254 W so it never collides with 0xFF EC bus-fault sentinel.
+            limits.pl4_max_w = limits.pl4_max_w.min(254).max(limits.pl4_min_w);
         }
         merge_ec_factory_tdp_ceilings(transport, flags, pl4_doubled, ramfan_supported, &mut limits);
         return limits;
@@ -2464,6 +2470,11 @@ impl PlatformBackend for UwccBackend {
         };
         let raw = u8::try_from(encoded)
             .map_err(|_| PlatformError::InvalidArgument("Power limit out of byte range"))?;
+        if raw == u8::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "Encoded TDP 0xFF (255) collides with EC bus-fault sentinel",
+            ));
+        }
         let ec_guard = self.lock_ec_rmw();
         if self.is_chassis_0x1a() {
             // On Uniwill 0x1A, custom PL1/PL2/PL4 only take effect in Custom mode (CUME + 0x0726

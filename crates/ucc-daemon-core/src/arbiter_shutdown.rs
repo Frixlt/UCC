@@ -119,17 +119,24 @@ impl HardwareArbiter {
                     }
                     // Fence any active Claimed ownership after marking all queues stopped
                     // so concurrent claim_ownership() cannot race past shutdown fencing.
-                    let (cur_state, _, cur_epoch) =
-                        unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
-                    if matches!(cur_state, OwnershipState::Claimed(_)) {
-                        self.fence.ownership_epoch.store(
-                            pack_ownership_epoch(
-                                OwnershipState::Fenced(cur_epoch),
-                                true,
-                                cur_epoch,
-                            ),
-                            Ordering::SeqCst,
+                    // Hold `ownership_tx` write lock to serialize with claim_ownership /
+                    // release_ownership / engage_p0_fence / mark_domain_poisoned and prevent
+                    // regressing `arbiter_epoch`.
+                    {
+                        let _tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
+                        let (cur_state, _, cur_epoch) = unpack_ownership_epoch(
+                            self.fence.ownership_epoch.load(Ordering::SeqCst),
                         );
+                        if matches!(cur_state, OwnershipState::Claimed(_)) {
+                            self.fence.ownership_epoch.store(
+                                pack_ownership_epoch(
+                                    OwnershipState::Fenced(cur_epoch),
+                                    true,
+                                    cur_epoch,
+                                ),
+                                Ordering::SeqCst,
+                            );
+                        }
                     }
                     Some(to_cancel)
                 }

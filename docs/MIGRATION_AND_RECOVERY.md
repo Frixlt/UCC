@@ -109,7 +109,7 @@ cargo xtask import-offline \
 ```
 
 Что проверяет `ucc-import-check`:
-- ограничение размера каждого входного JSON-файла (`<= 16 MiB`);
+- ограничение размера каждого входного JSON-файла (`<= 8 MiB`);
 - разбор `UccSettings::from_json` и доменную валидацию каждого профиля (`profiles`);
 - валидность секций `powerDevices` (`PowerDeviceController::validate`) и `lightbar` (`LightbarSettings::normalize_json`);
 - соответствие `keyboardBacklightStates` и `customKeyboardProfiles.*.json.states` аппаратным возможностям (`zones` в `1..=1024`, `maxBrightness > 0`, опциональный массив уникальных неотрицательных `ledIds` длины `zones`, каналы RGB `0..=255`);

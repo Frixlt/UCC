@@ -1363,6 +1363,7 @@ impl LiveUccdBackend {
             [
                 PathBuf::from("/usr/bin/prime-select"),
                 PathBuf::from("/sbin/prime-select"),
+                PathBuf::from("/run/current-system/sw/bin/prime-select"),
             ]
             .into_iter()
             .find(|p| p.is_file())
@@ -1371,6 +1372,7 @@ impl LiveUccdBackend {
                 self.sys_root.join("usr/bin/prime-select"),
                 self.sys_root.join("sbin/prime-select"),
                 self.sys_root.join("bin/prime-select"),
+                self.sys_root.join("run/current-system/sw/bin/prime-select"),
             ]
             .into_iter()
             .find(|p| p.is_file())

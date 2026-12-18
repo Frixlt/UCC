@@ -1102,8 +1102,11 @@ fn uwcc_deadman_token_heartbeat_proof_and_tcc_compat_and_drop() {
     no_dm
         .heartbeat_deadman_with_proof(dummy_proof)
         .expect("no-token heartbeat_with_proof is no-op");
-    // set_tdp on 0x1A calls ensure_deadman_claimed() -> hits Ok(0) path when no deadman flags set
-    no_dm.set_tdp(0, 65).expect("set_tdp without deadman flags");
+    // Without DEADMAN_TOKEN, fan_control is false, so 0x1A set_tdp fails closed before latching UFME.
+    assert!(matches!(
+        no_dm.set_tdp(0, 65),
+        Err(PlatformError::Unsupported(_))
+    ));
 
     // 2. With DEADMAN_TOKEN flag: unclaimed proof rejected, heartbeat error invalidates lease
     let transport = Arc::new(ScriptedUwccTransport::new(
