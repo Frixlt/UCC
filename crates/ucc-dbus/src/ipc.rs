@@ -598,55 +598,7 @@ pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bo
             "power device settings JSON exceeds maximum size ({MAX_IPC_FRAME_BYTES} bytes)"
         ));
     }
-    ucc_contracts::check_json_depth(json, ucc_contracts::MAX_ACTION_JSON_DEPTH)
-        .map_err(|e| format!("JSON nesting depth exceeded: {}", e.message))?;
-    let val: Value = serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
-    let Some(obj) = val.as_object() else {
-        return Err("Settings must be a JSON object".to_string());
-    };
-    if let Some(devices) = obj.get("devices").and_then(|v| v.as_array()) {
-        for entry in devices {
-            if let Some(dtype) = entry.get("type").and_then(|v| v.as_str()) {
-                if matches!(dtype, "sys" | "service") || dtype.contains("wakeup") {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    if let Some(cpu_map) = obj.get("cpu").and_then(|v| v.as_object()) {
-        for mode_cfg in cpu_map.values() {
-            if let Some(mode_obj) = mode_cfg.as_object() {
-                if mode_obj
-                    .get("aspm")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty())
-                {
-                    return Ok(true);
-                }
-                if mode_obj.get("noTurbo").is_some_and(|v| !v.is_null()) {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    if let Some(lid) = obj.get("lid").and_then(|v| v.as_object()) {
-        if lid
-            .get("wakeOnlyLidAndKeyboard")
-            .is_some_and(|v| !v.is_null())
-        {
-            return Ok(true);
-        }
-        for mode_key in ["ac", "type_c", "bat"] {
-            if lid
-                .get(mode_key)
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| matches!(s.trim(), "poweroff" | "hibernate" | "suspend"))
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    ucc_contracts::validate_and_classify_power_device_settings_json(json).map_err(|e| e.message)
 }
 
 /// Fail-closed classifier for `SetPowerDeviceSettingsJSON`: returns `true` (`ManageHardware`)

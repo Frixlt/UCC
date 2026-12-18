@@ -39,7 +39,23 @@ fn read_small_regular_file_nofollow(path: &Path, max_bytes: u64) -> Option<Strin
             .open(path)
             .ok()?
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let m = f.metadata().ok()?;
+        if (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+        f
+    };
+    #[cfg(all(not(unix), not(windows)))]
     let file = std::fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > max_bytes {
@@ -222,7 +238,23 @@ impl LiveUccdBackend {
                 .open(path)
                 .ok()?
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .ok()?;
+            let m = f.metadata().ok()?;
+            if (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return None;
+            }
+            f
+        };
+        #[cfg(all(not(unix), not(windows)))]
         let file = std::fs::File::open(path).ok()?;
         if !file.metadata().ok()?.is_file() {
             return None;

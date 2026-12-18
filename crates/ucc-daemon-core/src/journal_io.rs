@@ -21,10 +21,30 @@ const fn o_nonblock_flag() -> i32 {
     libc::O_NONBLOCK
 }
 
+#[cfg(windows)]
+const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
 /// Verifies via `fstat` (`File::metadata`) that an opened handle refers to a regular file
-/// (rejecting FIFOs, symlinks, directories, sockets, and device nodes — `F-36`).
+/// (rejecting FIFOs, symlinks, reparse points, directories, sockets, and device nodes — `F-36`).
 pub(super) fn verify_regular_file(file: &File, path: &Path) -> io::Result<Metadata> {
     let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "TxJournal path '{}' is a Windows reparse point",
+                    path.display()
+                ),
+            ));
+        }
+    }
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -34,7 +54,8 @@ pub(super) fn verify_regular_file(file: &File, path: &Path) -> io::Result<Metada
     Ok(meta)
 }
 
-/// Opens an existing journal file for reading with `O_NOFOLLOW | O_NONBLOCK` + `fstat` check (`F-36`).
+/// Opens an existing journal file for reading with `O_NOFOLLOW | O_NONBLOCK` (Unix) or
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (Windows) + regular-file verification (`F-36`, `W2-P1-13`).
 pub(super) fn open_journal_read(path: &Path) -> io::Result<(File, Metadata)> {
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -43,13 +64,18 @@ pub(super) fn open_journal_read(path: &Path) -> io::Result<(File, Metadata)> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(o_nofollow_flag() | o_nonblock_flag() | libc::O_CLOEXEC);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(path)?;
     let meta = verify_regular_file(&file, path)?;
     Ok((file, meta))
 }
 
-/// Opens or creates a journal file for appending with mode `0600`, `O_NOFOLLOW | O_NONBLOCK`,
-/// and `fstat` regular-file verification (`F-36`).
+/// Opens or creates a journal file for appending with mode `0600`, `O_NOFOLLOW | O_NONBLOCK` (Unix)
+/// or `FILE_FLAG_OPEN_REPARSE_POINT` (Windows), and regular-file verification (`F-36`, `W2-P1-13`).
 pub(super) fn open_journal_append(path: &Path) -> io::Result<(File, Metadata)> {
     let mut opts = OpenOptions::new();
     opts.create(true).write(true).append(true);
@@ -58,6 +84,11 @@ pub(super) fn open_journal_append(path: &Path) -> io::Result<(File, Metadata)> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600)
             .custom_flags(o_nofollow_flag() | o_nonblock_flag());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = match opts.open(path) {
         Ok(f) => f,
@@ -76,7 +107,7 @@ pub(super) fn open_journal_append(path: &Path) -> io::Result<(File, Metadata)> {
 }
 
 /// Opens an existing journal file for in-place `set_len` torn-tail truncation with
-/// `O_NOFOLLOW | O_NONBLOCK` + `fstat` regular-file verification (`F-36`).
+/// `O_NOFOLLOW | O_NONBLOCK` (Unix) or `FILE_FLAG_OPEN_REPARSE_POINT` (Windows) (`F-36`).
 pub(super) fn open_journal_write_existing(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true);
@@ -85,13 +116,18 @@ pub(super) fn open_journal_write_existing(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(path)?;
     verify_regular_file(&file, path)?;
     Ok(file)
 }
 
 /// Creates a unique sibling temporary file for atomic compaction using `create_new(true)`,
-/// mode `0600`, `O_NOFOLLOW | O_NONBLOCK`, and `fstat` regular-file verification (`F-36`).
+/// mode `0600`, `O_NOFOLLOW | O_NONBLOCK` (Unix) or `FILE_FLAG_OPEN_REPARSE_POINT` (Windows).
 pub(super) fn create_compact_temp(path: &Path) -> io::Result<(PathBuf, File)> {
     static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
     let mut opts = OpenOptions::new();
@@ -101,6 +137,11 @@ pub(super) fn create_compact_temp(path: &Path) -> io::Result<(PathBuf, File)> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600)
             .custom_flags(o_nofollow_flag() | o_nonblock_flag());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
     }
     for _ in 0..64 {
         let seq = COMPACT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -122,15 +163,15 @@ pub(super) fn create_compact_temp(path: &Path) -> io::Result<(PathBuf, File)> {
     ))
 }
 
-/// Syncs `path`'s parent directory on Unix, propagating `open` / `fstat` / `sync_all` errors (`F-36`).
+/// Syncs `path`'s parent directory on Unix and Windows, propagating errors (`F-36`, `W2-P2-8`).
 pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let parent = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(
@@ -145,9 +186,29 @@ pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
         }
         dir.sync_all()?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = path;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let dir = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(WIN_FILE_FLAG_BACKUP_SEMANTICS | WIN_FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(parent)?;
+        let meta = dir.metadata()?;
+        if (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "TxJournal parent '{}' is not a regular directory",
+                    parent.display()
+                ),
+            ));
+        }
+        dir.sync_all()?;
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = parent;
     }
     Ok(())
 }

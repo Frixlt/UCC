@@ -328,6 +328,12 @@ impl IdempotencyCache {
             opts.mode(0o600)
                 .custom_flags(o_nofollow_flag() | libc::O_CLOEXEC);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let mut created: Option<(PathBuf, File)> = None;
         let mut last_err: Option<io::Error> = None;
         for _ in 0..16 {

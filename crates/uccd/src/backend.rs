@@ -916,6 +916,11 @@ pub struct LiveUccdBackend {
     pub(super) sleep_state_pending_clear: AtomicBool,
     pub(super) lightbar_recovery: Mutex<LightbarRecoveryState>,
     pub(super) keyboard_resume_pending: AtomicBool,
+    pub(super) resume_deferred_usb_sleep_charging: AtomicBool,
+    pub(super) resume_deferred_fn_lock: AtomicBool,
+    pub(super) resume_deferred_mode_button_ec: AtomicBool,
+    pub(super) resume_deferred_cooler_replay: AtomicBool,
+    pub(super) resume_deferred_lid_restore: AtomicBool,
     pub(super) client_mutated_keyboard_backlight: AtomicBool,
     pub(super) client_mutated_lightbar: AtomicBool,
     pub(super) client_mutated_power_devices: AtomicBool,
@@ -1396,6 +1401,11 @@ impl LiveUccdBackend {
             sleep_state_pending_clear: AtomicBool::new(false),
             lightbar_recovery: Mutex::new(LightbarRecoveryState::default()),
             keyboard_resume_pending: AtomicBool::new(false),
+            resume_deferred_usb_sleep_charging: AtomicBool::new(false),
+            resume_deferred_fn_lock: AtomicBool::new(false),
+            resume_deferred_mode_button_ec: AtomicBool::new(false),
+            resume_deferred_cooler_replay: AtomicBool::new(false),
+            resume_deferred_lid_restore: AtomicBool::new(false),
             client_mutated_keyboard_backlight: AtomicBool::new(false),
             client_mutated_lightbar: AtomicBool::new(false),
             client_mutated_power_devices: AtomicBool::new(false),
@@ -4705,6 +4715,112 @@ impl LiveUccdBackend {
         self.on_system_resume_epoch_inner(epoch, true);
     }
 
+    /// Recovers daemon lifecycle into a watchdog-recoverable `Resuming` state when
+    /// `PrepareForSleep(false)` times out, panics, or fails to spawn `SleepWorker` (`W2-P0-1`).
+    pub fn recover_from_failed_resume(&self, epoch: u64) {
+        let (act_lock, act_cvar) = &*self.activation_wait;
+        let mut act_pending = self.lock_mutex(act_lock);
+        let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
+        if self.write_aborted_by_shutdown() || self.sleep_epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
+        let lc = self.facade.state_store().load().observed.lifecycle;
+        let needs_recovery = self.cooler_suspending.load(Ordering::SeqCst)
+            || matches!(
+                lc,
+                ucc_contracts::LifecycleState::Suspended
+                    | ucc_contracts::LifecycleState::Suspending
+                    | ucc_contracts::LifecycleState::Resuming
+            )
+            || matches!(
+                self.facade.arbiter().ownership(),
+                ucc_contracts::OwnershipState::Revoking(_)
+                    | ucc_contracts::OwnershipState::Fenced(_)
+            );
+        if !needs_recovery {
+            return;
+        }
+        if matches!(
+            lc,
+            ucc_contracts::LifecycleState::Suspended | ucc_contracts::LifecycleState::Suspending
+        ) {
+            self.facade.mark_resuming();
+        }
+        self.cooler_suspending.store(false, Ordering::SeqCst);
+        self.p0_suspend_handed_off.store(false, Ordering::SeqCst);
+        self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
+        self.mode_reapply_pending.store(true, Ordering::SeqCst);
+        self.resume_deferred_usb_sleep_charging
+            .store(true, Ordering::SeqCst);
+        self.resume_deferred_fn_lock.store(true, Ordering::SeqCst);
+        self.resume_deferred_mode_button_ec
+            .store(true, Ordering::SeqCst);
+        if self.water_cooler_enabled.load(Ordering::SeqCst)
+            && !self.facade.is_profile_journal_blocked()
+        {
+            self.resume_deferred_cooler_replay
+                .store(true, Ordering::SeqCst);
+        }
+        if !self.is_lid_closed() {
+            self.resume_deferred_lid_restore
+                .store(true, Ordering::SeqCst);
+        }
+        self.hardware_activation_pending
+            .store(false, Ordering::SeqCst);
+        *act_pending = false;
+        act_cvar.notify_all();
+        drop(_fence_guard);
+        drop(act_pending);
+        self.notify_power_event();
+        self.wake_lightbar_worker();
+    }
+
+    /// Replays deferred resume hardware restorations once lifecycle is back in `Running` (`W2-P1-10`).
+    pub(super) fn flush_deferred_resume_ops(&self) {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || !self.allows_runtime_mutation()
+        {
+            return;
+        }
+        if self
+            .resume_deferred_usb_sleep_charging
+            .swap(false, Ordering::SeqCst)
+            && !self.restore_usb_sleep_charging_from_settings_arbited()
+        {
+            self.resume_deferred_usb_sleep_charging
+                .store(true, Ordering::SeqCst);
+        }
+        if self.resume_deferred_fn_lock.swap(false, Ordering::SeqCst)
+            && !self.restore_fn_lock_from_settings_arbited()
+        {
+            self.resume_deferred_fn_lock.store(true, Ordering::SeqCst);
+        }
+        if self
+            .resume_deferred_mode_button_ec
+            .swap(false, Ordering::SeqCst)
+            && !self.sync_mode_button_ec_enable_arbited(false)
+        {
+            self.resume_deferred_mode_button_ec
+                .store(true, Ordering::SeqCst);
+        }
+        if self
+            .resume_deferred_cooler_replay
+            .swap(false, Ordering::SeqCst)
+            && !self.is_tx_journal_blocked()
+        {
+            self.replay_active_cooler_profile();
+        }
+        if self
+            .resume_deferred_lid_restore
+            .swap(false, Ordering::SeqCst)
+            && !self.is_lid_closed()
+            && !self.is_ec_poisoned()
+        {
+            self.restore_lid_lighting();
+        }
+    }
+
     fn on_system_resume_epoch_inner(&self, epoch: u64, reconcile_power: bool) {
         let _sleep_guard = self.lock_mutex(&self.sleep_op_lock);
         if self.sleep_epoch.load(Ordering::SeqCst) != epoch || self.write_aborted_by_shutdown() {
@@ -4852,8 +4968,12 @@ impl LiveUccdBackend {
                         {
                             if !self.is_lid_closed() {
                                 self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-                                let _ = kb.on_resume();
+                                let kb_res = kb.on_resume();
                                 self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                                if let Err(err) = kb_res {
+                                    tracing::warn!(%err, "early kb.on_resume failed; keeping keyboard_resume_pending armed");
+                                    self.keyboard_resume_pending.store(true, Ordering::SeqCst);
+                                }
                             } else {
                                 self.keyboard_resume_pending.store(true, Ordering::SeqCst);
                             }
@@ -4896,26 +5016,29 @@ impl LiveUccdBackend {
                 self.keyboard_resume_pending.store(true, Ordering::SeqCst);
             }
         }
-        let mut deferred_usb_sleep_charging = false;
-        let mut deferred_fn_lock = false;
-        let mut deferred_mode_button_ec = false;
+        if deferred_cooler_replay {
+            self.resume_deferred_cooler_replay
+                .store(true, Ordering::SeqCst);
+        }
         if !self.write_aborted_by_shutdown()
             && self.sleep_epoch.load(Ordering::SeqCst) == epoch
             && !self.restore_usb_sleep_charging_from_settings_try_arbited()
         {
-            deferred_usb_sleep_charging = true;
+            self.resume_deferred_usb_sleep_charging
+                .store(true, Ordering::SeqCst);
         }
         if !self.write_aborted_by_shutdown()
             && self.sleep_epoch.load(Ordering::SeqCst) == epoch
             && !self.restore_fn_lock_from_settings_try_arbited()
         {
-            deferred_fn_lock = true;
+            self.resume_deferred_fn_lock.store(true, Ordering::SeqCst);
         }
         if !self.write_aborted_by_shutdown()
             && self.sleep_epoch.load(Ordering::SeqCst) == epoch
             && !self.sync_mode_button_ec_enable_try_arbited(false)
         {
-            deferred_mode_button_ec = true;
+            self.resume_deferred_mode_button_ec
+                .store(true, Ordering::SeqCst);
         }
         // #55: Prune expired power requests and TempProfile leases BEFORE power reconciliation
         // and BEFORE opening external mutations via mark_running().
@@ -5050,7 +5173,16 @@ impl LiveUccdBackend {
                         *act_pending = false;
                         act_cvar.notify_all();
                     }
-                    true
+                    let running_now = self.facade.state_store().load().observed.lifecycle
+                        == ucc_contracts::LifecycleState::Running;
+                    if !running_now {
+                        self.mode_reapply_pending.store(true, Ordering::SeqCst);
+                        if !self.is_lid_closed() {
+                            self.resume_deferred_lid_restore
+                                .store(true, Ordering::SeqCst);
+                        }
+                    }
+                    running_now
                 }
             };
             if !entered_running {
@@ -5175,11 +5307,19 @@ impl LiveUccdBackend {
                                 && !self.cooler_suspending.load(Ordering::SeqCst)
                                 && self.sleep_epoch.load(Ordering::SeqCst) == epoch
                                 && !self.is_lid_closed()
-                                && self.keyboard_resume_pending.swap(false, Ordering::SeqCst)
+                                && self.keyboard_resume_pending.load(Ordering::SeqCst)
                             {
                                 self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-                                let _ = kb.on_resume();
+                                let kb_res = kb.on_resume();
                                 self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                                match kb_res {
+                                    Ok(()) => {
+                                        self.keyboard_resume_pending.store(false, Ordering::SeqCst);
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%err, "post-resume kb.on_resume failed; keeping keyboard_resume_pending armed");
+                                    }
+                                }
                             }
                         },
                     );
@@ -5199,31 +5339,9 @@ impl LiveUccdBackend {
             {
                 self.blank_lid_lighting();
             }
-            if deferred_usb_sleep_charging
-                && !self.write_aborted_by_shutdown()
-                && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+            if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch
             {
-                self.restore_usb_sleep_charging_from_settings_arbited();
-            }
-            if deferred_fn_lock
-                && !self.write_aborted_by_shutdown()
-                && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-            {
-                self.restore_fn_lock_from_settings_arbited();
-            }
-            if deferred_mode_button_ec
-                && !self.write_aborted_by_shutdown()
-                && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-            {
-                self.sync_mode_button_ec_enable_arbited(false);
-            }
-            if deferred_cooler_replay
-                && !self.write_aborted_by_shutdown()
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-                && !self.is_tx_journal_blocked()
-            {
-                self.replay_active_cooler_profile();
+                self.flush_deferred_resume_ops();
             }
             // After mark_running() re-claims Fenced ownership under sleep_op_lock, complete
             // full power-state hardware reconciliation (or expired temp-profile rollback).

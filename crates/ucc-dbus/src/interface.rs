@@ -4451,8 +4451,35 @@ macro_rules! impl_uccd_methods {
                         "requestJson exceeds 256 KiB payload limit",
                     ));
                 }
-                let parsed = match ucc_contracts::ActionRequest::parse_raw_pre_auth(request_json) {
-                    Ok(parsed) => parsed,
+                let owned_request = request_json.to_string();
+                let pre_auth_res = {
+                    let _permit = match pre_auth_classify_semaphore().acquire().await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return reject_json(ucc_contracts::ActionError::retryable(
+                                ucc_contracts::ActionErrorCode::QueueFull,
+                                "pre-auth classification semaphore closed",
+                            ));
+                        }
+                    };
+                    match tokio::task::spawn_blocking(move || {
+                        let parsed = ucc_contracts::ActionRequest::parse_raw_pre_auth(&owned_request)?;
+                        let validation = parsed.validate_pre_auth_and_privilege();
+                        Ok::<_, ucc_contracts::ActionError>((parsed, validation))
+                    })
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => {
+                            return reject_json(ucc_contracts::ActionError::retryable(
+                                ucc_contracts::ActionErrorCode::Unknown,
+                                "pre-auth classification worker failed",
+                            ));
+                        }
+                    }
+                };
+                let (parsed, validation_res) = match pre_auth_res {
+                    Ok(pair) => pair,
                     Err(mut err) => {
                         tracing::debug!(
                             "Rejecting invalid D-Bus JSON payload on ExecuteActionJSON: {}",
@@ -4471,7 +4498,7 @@ macro_rules! impl_uccd_methods {
                 let deadline = parsed.deadline_ms.and_then(|ms| {
                     ingress_now.checked_add(std::time::Duration::from_millis(ms))
                 });
-                let base_required = match parsed.validate_pre_auth_and_privilege() {
+                let base_required = match validation_res {
                     Ok(base_required) => base_required,
                     Err(mut err) => {
                         let required_auth = match parsed.best_effort_required_privilege() {

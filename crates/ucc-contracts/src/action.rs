@@ -1109,6 +1109,14 @@ impl ActionRequest {
                     PrivilegeLevel::Control
                 })
             }
+            ActionPayload::Core(CoreCommand::SetPowerDeviceSettings { settings_json }) => {
+                let privileged = validate_and_classify_power_device_settings_json(settings_json)?;
+                Ok(if privileged {
+                    PrivilegeLevel::ManageHardware
+                } else {
+                    PrivilegeLevel::Control
+                })
+            }
             _ => {
                 self.payload.validate_pre_auth()?;
                 self.payload.validate_safety()?;
@@ -1120,7 +1128,7 @@ impl ActionRequest {
     /// Best-effort privilege classification when `validate_pre_auth_and_privilege()` fails.
     ///
     /// Preserves fail-closed `ManageHardware` escalation for nested JSON payloads
-    /// (`profile_json`, `fan_profiles_json`, and `AcquireLease(TempFanCurves)` `payload`)
+    /// (`profile_json`, `fan_profiles_json`, `settings_json`, and `AcquireLease(TempFanCurves)` `payload`)
     /// without panicking or bypassing size/depth limits.
     #[must_use]
     pub fn best_effort_required_privilege(&self) -> PrivilegeLevel {
@@ -1143,6 +1151,9 @@ impl ActionRequest {
                 payload,
                 ..
             }) => temp_fan_curves_payload_requires_manage_hardware(payload),
+            ActionPayload::Core(CoreCommand::SetPowerDeviceSettings { settings_json }) => {
+                validate_and_classify_power_device_settings_json(settings_json).unwrap_or(true)
+            }
             _ => false,
         };
         if nested_privileged {
@@ -1185,6 +1196,9 @@ impl ActionRequest {
                 payload,
                 ..
             }) => validate_temp_fan_curves_lease_and_parse(*ttl_ms, payload).map(|_| ()),
+            ActionPayload::Core(CoreCommand::SetPowerDeviceSettings { settings_json }) => {
+                validate_and_classify_power_device_settings_json(settings_json).map(|_| ())
+            }
             _ => {
                 self.payload.validate_pre_auth()?;
                 self.payload.validate_safety()
@@ -1597,4 +1611,80 @@ pub fn fan_profile_requires_manage_hardware(fan_json: &str) -> bool {
         return true;
     };
     fan_profile_value_requires_manage_hardware(&val, 0)
+}
+
+/// Validates a `SetPowerDeviceSettings` JSON payload (size, depth, JSON object) and classifies
+/// whether it requests privileged kernel/service/wakeup/power/root-helper mutations (`sys`,
+/// `service`, `*wakeup*`, non-empty `aspm`, `noTurbo`, `keepNvidiaAwake: true`, or `lid`
+/// wakeup/system-power actions) requiring `PrivilegeLevel::ManageHardware` (`W2-P1-1`, `W2-P2-1`).
+pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bool, ActionError> {
+    if json.len() > MAX_ACTION_REQUEST_BYTES {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("settings_json exceeds maximum size ({MAX_ACTION_REQUEST_BYTES} bytes)"),
+        ));
+    }
+    check_json_depth(json, MAX_ACTION_JSON_DEPTH)?;
+    let val: Value = serde_json::from_str(json).map_err(|e| {
+        ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("invalid settings_json: {e}"),
+        )
+    })?;
+    let Some(obj) = val.as_object() else {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            "Settings must be a JSON object",
+        ));
+    };
+    if obj
+        .get("keepNvidiaAwake")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Ok(true);
+    }
+    if let Some(devices) = obj.get("devices").and_then(|v| v.as_array()) {
+        for entry in devices {
+            if let Some(dtype) = entry.get("type").and_then(|v| v.as_str()) {
+                if matches!(dtype, "sys" | "service") || dtype.contains("wakeup") {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if let Some(cpu_map) = obj.get("cpu").and_then(|v| v.as_object()) {
+        for mode_cfg in cpu_map.values() {
+            if let Some(mode_obj) = mode_cfg.as_object() {
+                if mode_obj
+                    .get("aspm")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Ok(true);
+                }
+                if mode_obj.get("noTurbo").is_some_and(|v| !v.is_null()) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    if let Some(lid) = obj.get("lid").and_then(|v| v.as_object()) {
+        if lid
+            .get("wakeOnlyLidAndKeyboard")
+            .is_some_and(|v| !v.is_null())
+        {
+            return Ok(true);
+        }
+        for mode_key in ["ac", "type_c", "bat"] {
+            if lid
+                .get(mode_key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| matches!(s.trim(), "poweroff" | "hibernate" | "suspend"))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }

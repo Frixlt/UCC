@@ -4648,7 +4648,7 @@ impl LiveUccdBackend {
                             && self.detect_physical_power_source() == committed_phys_src
                         {
                             let policy_json = policy_guard
-                                .evaluate(committed_phys_src, wc_connected)
+                                .evaluate_redacted(committed_phys_src, wc_connected)
                                 .status
                                 .to_string();
                             let had_prev = last.is_some();

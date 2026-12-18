@@ -205,6 +205,8 @@ impl LiveUccdBackend {
         };
         entries.sort();
         let mut fallback: Option<PathBuf> = None;
+        let mut fallback_bat: Option<PathBuf> = None;
+        let mut fallback_present_bat: Option<PathBuf> = None;
         for entry in entries {
             let is_device_scope = self
                 .sysfs
@@ -213,23 +215,44 @@ impl LiveUccdBackend {
             if is_device_scope {
                 continue;
             }
-            if entry
+            let is_bat_name = entry
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("BAT"))
-            {
-                return Some(entry);
-            }
-            if fallback.is_none()
-                && self
+                .is_some_and(|n| n.starts_with("BAT"));
+            let is_battery_type = is_bat_name
+                || self
                     .sysfs
                     .read(&entry.join("type"))
-                    .is_ok_and(|t| t.trim() == "Battery")
-            {
+                    .is_ok_and(|t| t.trim() == "Battery");
+            if !is_battery_type {
+                continue;
+            }
+            let is_present = self
+                .sysfs
+                .read(&entry.join("present"))
+                .map(|p| p.trim() != "0")
+                .unwrap_or(true);
+            let has_charge_ctrl = self
+                .sysfs
+                .exists(&entry.join("charge_control_end_threshold"))
+                || self
+                    .sysfs
+                    .exists(&entry.join("charge_control_start_threshold"))
+                || self.sysfs.exists(&entry.join("charge_behaviour"));
+            if is_present && has_charge_ctrl {
+                return Some(entry);
+            }
+            if is_bat_name {
+                if is_present && fallback_present_bat.is_none() {
+                    fallback_present_bat = Some(entry);
+                } else if fallback_bat.is_none() {
+                    fallback_bat = Some(entry);
+                }
+            } else if fallback.is_none() {
                 fallback = Some(entry);
             }
         }
-        fallback
+        fallback_present_bat.or(fallback_bat).or(fallback)
     }
 
     pub(super) fn write_charging_u8_checked_with_seq(

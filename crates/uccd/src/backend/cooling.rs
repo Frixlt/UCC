@@ -1405,6 +1405,8 @@ impl LiveUccdBackend {
             recovered = self.try_recover_watchdog_fence_no_hw(fresh_auto_confirmed_epoch);
         }
         if recovered {
+            self.mode_reapply_pending.store(true, Ordering::SeqCst);
+            self.flush_deferred_resume_ops();
             self.notify_power_event();
             self.wake_lightbar_worker();
         }

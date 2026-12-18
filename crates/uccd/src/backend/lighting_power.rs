@@ -1107,8 +1107,12 @@ impl LiveUccdBackend {
             {
                 let epoch = self.sleep_epoch.load(Ordering::SeqCst);
                 self.schedule_lightbar_recovery(epoch, false, true);
+                self.resume_deferred_lid_restore
+                    .store(true, Ordering::SeqCst);
             } else if closed {
                 self.clear_lightbar_lid_open_recovery();
+                self.resume_deferred_lid_restore
+                    .store(false, Ordering::SeqCst);
             }
             return true;
         }
@@ -1238,11 +1242,19 @@ impl LiveUccdBackend {
                             && !self.cooler_suspending.load(Ordering::SeqCst)
                             && self.allows_runtime_mutation()
                             && !self.is_lid_closed()
-                            && self.keyboard_resume_pending.swap(false, Ordering::SeqCst)
+                            && self.keyboard_resume_pending.load(Ordering::SeqCst)
                         {
                             self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-                            let _ = kb.on_resume();
+                            let kb_res = kb.on_resume();
                             self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                            match kb_res {
+                                Ok(()) => {
+                                    self.keyboard_resume_pending.store(false, Ordering::SeqCst);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "lid-open kb.on_resume failed; keeping keyboard_resume_pending armed");
+                                }
+                            }
                         }
                     },
                 );
@@ -1481,7 +1493,15 @@ impl LiveUccdBackend {
                     && !self.cooler_suspending.load(Ordering::SeqCst)
                     && self.allows_runtime_mutation()
                 {
-                    let _ = lb.set_lid_closed(self.is_lid_closed());
+                    let lid_closed = self.is_lid_closed();
+                    if let Err(err) = lb.set_lid_closed(lid_closed) {
+                        tracing::warn!(%err, lid_closed, "restore_lid_lighting: lightbar set_lid_closed failed");
+                        if !lid_closed {
+                            let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+                            self.schedule_lightbar_recovery(epoch, false, true);
+                            self.wake_lightbar_worker();
+                        }
+                    }
                     self.set_lightbar_animating(lb.is_animating());
                 }
             },
@@ -2586,73 +2606,101 @@ impl LiveUccdBackend {
         if self.is_tx_journal_blocked() {
             return false;
         }
-        if !self.is_vendor_unsupported()
-            && !self.write_aborted_by_shutdown()
-            && !self.cooler_suspending.load(Ordering::SeqCst)
-            && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
-            && self.allows_runtime_mutation()
-            && !self.is_tx_journal_blocked()
-            && self.power_devices.revision() == committed_pd_rev
-        {
-            let _ = self.run_arbited_write(
-                ucc_daemon_core::HardwareDomain::SysfsDevice,
-                ucc_daemon_core::ArbiterPriority::P2Interactive,
-                || {
-                    let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-                    if !self.is_vendor_unsupported()
-                        && !self.write_aborted_by_shutdown()
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
-                        && self.allows_runtime_mutation()
-                        && !self.is_tx_journal_blocked()
-                        && self.power_devices.revision() == committed_pd_rev
-                    {
-                        let effective_mode = self.current_decision().effective;
-                        self.power_devices.apply(effective_mode.mode_name());
-                        if self.power_devices.revision() == committed_pd_rev
-                            && self.current_decision().effective == effective_mode
-                        {
-                            self.apply_wakeup_policy_from_settings(&val);
-                            let mut last_rev = self.lock_mutex(&self.last_power_device_revision);
-                            if self.power_devices.revision() == committed_pd_rev {
-                                *last_rev = Some(committed_pd_rev);
-                            }
-                        }
-                    }
-                },
-            );
-        }
-        if self.in_flight_profile_txs.load(Ordering::SeqCst) == 0 {
-            let _ = self.run_arbited_write(
-                ucc_daemon_core::HardwareDomain::SysfsCpu,
-                ucc_daemon_core::ArbiterPriority::P2Interactive,
-                || {
-                    let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-                    if !self.write_aborted_by_shutdown()
-                        && !self.cooler_suspending.load(Ordering::SeqCst)
-                        && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
-                        && self.allows_runtime_mutation()
-                        && !self.is_tx_journal_blocked()
-                        && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
-                        && self.power_devices.revision() == committed_pd_rev
-                    {
-                        let active = self.read_rw(&self.active_profile).clone();
-                        let locked_mode = self.current_decision().effective;
-                        match self.apply_cpu_settings(&active) {
-                            Ok(res) if res.fully_applied => {
-                                if self.power_devices.revision() == committed_pd_rev {
-                                    *self.lock_mutex(&self.cpu_policy_applied_rev) =
-                                        Some((committed_pd_rev, locked_mode));
+        let mut dev_applied = true;
+        if !self.is_vendor_unsupported() {
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+                || !self.allows_runtime_mutation()
+                || self.is_tx_journal_blocked()
+            {
+                dev_applied = false;
+            } else if self.power_devices.revision() == committed_pd_rev {
+                dev_applied = self
+                    .run_arbited_write(
+                        ucc_daemon_core::HardwareDomain::SysfsDevice,
+                        ucc_daemon_core::ArbiterPriority::P2Interactive,
+                        || {
+                            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                            if !self.is_vendor_unsupported()
+                                && !self.write_aborted_by_shutdown()
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                                && !self.is_domain_poisoned(
+                                    ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                )
+                                && self.allows_runtime_mutation()
+                                && !self.is_tx_journal_blocked()
+                                && self.power_devices.revision() == committed_pd_rev
+                            {
+                                let effective_mode = self.current_decision().effective;
+                                self.power_devices.apply(effective_mode.mode_name());
+                                if self.power_devices.revision() == committed_pd_rev
+                                    && self.current_decision().effective == effective_mode
+                                {
+                                    self.apply_wakeup_policy_from_settings(&val);
+                                    let mut last_rev =
+                                        self.lock_mutex(&self.last_power_device_revision);
+                                    if self.power_devices.revision() == committed_pd_rev {
+                                        *last_rev = Some(committed_pd_rev);
+                                    }
                                 }
+                                true
+                            } else {
+                                false
                             }
-                            _ => {
-                                *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+                        },
+                    )
+                    .unwrap_or(false);
+            }
+        }
+        let mut cpu_applied = true;
+        if !self.is_vendor_unsupported() && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0 {
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+                || !self.allows_runtime_mutation()
+                || self.is_tx_journal_blocked()
+            {
+                cpu_applied = false;
+            } else if self.power_devices.revision() == committed_pd_rev {
+                cpu_applied = self
+                    .run_arbited_write(
+                        ucc_daemon_core::HardwareDomain::SysfsCpu,
+                        ucc_daemon_core::ArbiterPriority::P2Interactive,
+                        || {
+                            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                            if !self.write_aborted_by_shutdown()
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                                && !self
+                                    .is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+                                && self.allows_runtime_mutation()
+                                && !self.is_tx_journal_blocked()
+                                && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
+                                && self.power_devices.revision() == committed_pd_rev
+                            {
+                                let active = self.read_rw(&self.active_profile).clone();
+                                let locked_mode = self.current_decision().effective;
+                                match self.apply_cpu_settings(&active) {
+                                    Ok(res) if res.fully_applied => {
+                                        if self.power_devices.revision() == committed_pd_rev {
+                                            *self.lock_mutex(&self.cpu_policy_applied_rev) =
+                                                Some((committed_pd_rev, locked_mode));
+                                        }
+                                        true
+                                    }
+                                    _ => {
+                                        *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
                             }
-                        }
-                    }
-                },
-            );
-            self.flush_pending_facade_partial_degraded();
+                        },
+                    )
+                    .unwrap_or(false);
+                self.flush_pending_facade_partial_degraded();
+            }
         }
         if self.is_tx_journal_blocked() {
             return false;
@@ -2660,7 +2708,10 @@ impl LiveUccdBackend {
         self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
             json: self.power_devices.status().to_string(),
         });
-        true
+        if !dev_applied || !cpu_applied {
+            self.mode_reapply_pending.store(true, Ordering::SeqCst);
+        }
+        dev_applied || cpu_applied
     }
 
     pub(super) fn scan_power_devices_impl(&self) -> bool {

@@ -2874,6 +2874,9 @@ impl SleepWorker {
                                     panic = %panic_msg,
                                     "uccd-sleep-hw panicked while handling PrepareForSleep epoch"
                                 );
+                                if !op.sleeping {
+                                    b.recover_from_failed_resume(op.epoch);
+                                }
                             }
                         }
                         let _ = op.done_tx.send(());
@@ -3198,6 +3201,9 @@ async fn run_logind_monitor_session(
                                     backend.begin_sleep_epoch();
                                     backend.mark_suspending_immediate();
                                     sleep_inhibitor_fd = None;
+                                } else {
+                                    let recovery_epoch = backend.begin_sleep_epoch();
+                                    backend.recover_from_failed_resume(recovery_epoch);
                                 }
                                 continue;
                             }
@@ -3275,22 +3281,24 @@ async fn run_logind_monitor_session(
                                     Ok(Ok(())) => {}
                                     Ok(Err(_)) => {
                                         *sleep_worker = None;
+                                        let recovery_epoch = b.begin_sleep_epoch();
+                                        b.recover_from_failed_resume(recovery_epoch);
                                         error!(
                                             epoch,
-                                            "PrepareForSleep(false) hardware resume worker channel closed"
+                                            "PrepareForSleep(false) hardware resume worker channel closed; armed watchdog resume recovery"
                                         );
                                     }
                                     Err(_) => {
-                                        // R8-P1-2: Invalidate the timed-out epoch and cancel any unstarted
-                                        // pending op so a stalled worker acquiring `sleep_op_lock` late
-                                        // cannot execute stale resume transitions after timeout.
+                                        // R8-P1-2 / W2-P0-1: Invalidate the timed-out epoch, cancel any unstarted
+                                        // pending op, and arm watchdog resume recovery so uccd cannot stay locked.
                                         if let Some(ref w) = *sleep_worker {
                                             w.cancel_pending(epoch);
                                         }
-                                        b.begin_sleep_epoch();
+                                        let recovery_epoch = b.begin_sleep_epoch();
+                                        b.recover_from_failed_resume(recovery_epoch);
                                         warn!(
                                             epoch,
-                                            "PrepareForSleep(false) hardware resume worker timed out after 4s"
+                                            "PrepareForSleep(false) hardware resume worker timed out after 4s; armed watchdog resume recovery"
                                         );
                                     }
                                 }
