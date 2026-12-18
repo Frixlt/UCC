@@ -303,7 +303,7 @@ pub fn validate_settings_json(settings: &Value) -> Result<(), String> {
 
     if let Some(devices_val) = obj.get("devices") {
         let devices = devices_val.as_array().ok_or("Invalid device list")?;
-        if devices.len() > 2048 {
+        if devices.len() > 64 {
             return Err("Invalid device list".to_string());
         }
 

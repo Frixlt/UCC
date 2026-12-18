@@ -378,16 +378,31 @@ impl CpuWorker {
             .read_intel_pstate_no_turbo()
             .is_some_and(|cur| cur != cpu.no_turbo)
         {
-            let _ = self.cpu_ctrl.write_intel_pstate_no_turbo(cpu.no_turbo);
+            if let Err(e) = self.cpu_ctrl.write_intel_pstate_no_turbo(cpu.no_turbo) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        "CpuWorker: failed to reapply intel_pstate no_turbo={}: {e}",
+                        cpu.no_turbo
+                    );
+                }
+            }
         }
         if self
             .cpu_ctrl
             .read_intel_hwp_dynamic_boost()
             .is_some_and(|cur| cur != cpu.hwp_dynamic_boost)
         {
-            let _ = self
+            if let Err(e) = self
                 .cpu_ctrl
-                .write_intel_hwp_dynamic_boost(cpu.hwp_dynamic_boost);
+                .write_intel_hwp_dynamic_boost(cpu.hwp_dynamic_boost)
+            {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        "CpuWorker: failed to reapply intel_hwp_dynamic_boost={}: {e}",
+                        cpu.hwp_dynamic_boost
+                    );
+                }
+            }
         }
 
         Ok(())
@@ -721,7 +736,12 @@ impl CpuWorker {
                                 .and_then(|v| v.iter().copied().max())
                                 .unwrap_or(max_freq)
                         };
-                        req > max_avail as i64
+                        if req < 0 {
+                            // Sentinel (e.g. -2 = max non-turbo frequency): boost must be off.
+                            false
+                        } else {
+                            req > max_avail as i64
+                        }
                     } else {
                         true
                     }

@@ -609,11 +609,12 @@ pub fn set_clevo_fan_speed(
                 2 => requests::R_CL_FANINFO3,
                 _ => unreachable!(),
             };
-            let info = hw.read_i32(req)?;
-            if info < 0 {
-                return Err(IoctlError::DeviceUnavailable);
-            }
-            *slot = info & 0xff;
+            // On 1- or 2-fan Clevo chassis, non-target slots may be unpopulated and
+            // return an error or negative sentinel; encode them as 0 instead of failing.
+            *slot = match hw.read_i32(req) {
+                Ok(info) if info >= 0 => info & 0xff,
+                _ => 0,
+            };
         }
     }
 

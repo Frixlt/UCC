@@ -481,18 +481,22 @@ static void uwcc_hwmon_cache_update_from_ec_byte(u16 addr, u8 raw)
 
 	case UWCC_EC_REG_PWM1:
 		slot = UWCC_CACHE_PWM0;
-		if (raw > UWCC_EC_PWM_MAX_RAW)
-			raw = UWCC_EC_PWM_MAX_RAW;
-		/* Scale Uniwill 0..=200 duty cycle to standard Linux hwmon 0..=255 */
-		computed = ((long)raw * 255L + 100L) / (long)UWCC_EC_PWM_MAX_RAW;
+		if (raw > UWCC_EC_PWM_MAX_RAW) {
+			err = -ENODATA;
+		} else {
+			/* Scale Uniwill 0..=200 duty cycle to standard Linux hwmon 0..=255 */
+			computed = ((long)raw * 255L + 100L) / (long)UWCC_EC_PWM_MAX_RAW;
+		}
 		break;
 
 	case UWCC_EC_REG_PWM2:
 		slot = UWCC_CACHE_PWM1;
-		if (raw > UWCC_EC_PWM_MAX_RAW)
-			raw = UWCC_EC_PWM_MAX_RAW;
-		/* Scale Uniwill 0..=200 duty cycle to standard Linux hwmon 0..=255 */
-		computed = ((long)raw * 255L + 100L) / (long)UWCC_EC_PWM_MAX_RAW;
+		if (raw > UWCC_EC_PWM_MAX_RAW) {
+			err = -ENODATA;
+		} else {
+			/* Scale Uniwill 0..=200 duty cycle to standard Linux hwmon 0..=255 */
+			computed = ((long)raw * 255L + 100L) / (long)UWCC_EC_PWM_MAX_RAW;
+		}
 		break;
 
 	case UWCC_EC_REG_FAN1_RPM_HI:
@@ -2372,10 +2376,12 @@ static int uwcc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		ret = uwcc_ec_read_locked(channel == 0 ? UWCC_EC_REG_PWM1 : UWCC_EC_REG_PWM2,
 					  &raw);
 		if (!ret) {
-			if (raw > UWCC_EC_PWM_MAX_RAW)
-				raw = UWCC_EC_PWM_MAX_RAW;
-			/* Scale Uniwill 0..=200 duty cycle to standard Linux hwmon 0..=255 */
-			computed = ((long)raw * 255L + 100L) / (long)UWCC_EC_PWM_MAX_RAW;
+			if (raw > UWCC_EC_PWM_MAX_RAW) {
+				ret = -ENODATA;
+			} else {
+				/* Scale Uniwill 0..=200 duty cycle to standard Linux hwmon 0..=255 */
+				computed = ((long)raw * 255L + 100L) / (long)UWCC_EC_PWM_MAX_RAW;
+			}
 		}
 		break;
 

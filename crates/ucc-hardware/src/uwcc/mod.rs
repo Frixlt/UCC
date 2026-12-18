@@ -379,6 +379,24 @@ impl SmrwPowerLimits {
         }
     }
 
+    /// Conservative fallback bounds for non-`0x1A` Uniwill chassis when `SMRW` is unavailable.
+    pub const fn conservative_generic_default() -> Self {
+        Self {
+            pl1_min_w: 15,
+            pl1_max_w: 100,
+            pl2_min_w: 20,
+            pl2_max_w: 120,
+            pl4_min_w: 25,
+            pl4_max_w: 150,
+            base_tgp_w: 0,
+            ctgp_min_w: 0,
+            ctgp_max_w: 0,
+            dynamic_boost_min_w: 0,
+            dynamic_boost_max_w: 0,
+            tcc_max_offset_c: 0,
+        }
+    }
+
     /// Encodes the limits table into a 64-byte `UwccSmrw::data` buffer (little-endian `u16` pairs).
     pub fn encode(&self) -> [u8; UWCC_SMRW_MAX_LEN] {
         let mut buf = [0u8; UWCC_SMRW_MAX_LEN];
@@ -533,6 +551,7 @@ pub struct UwccBackend {
     ramfan: RamFanController,
     webcam: Option<UsbWebcamController>,
     has_ec_lightbar_power_reg: bool,
+    has_charge_start_reg: bool,
     info: UwccInfo,
     pl4_doubled: bool,
     ramfan_supported: bool,
@@ -593,12 +612,20 @@ impl UwccBackend {
             probe_smrw_limits(
                 transport.as_ref(),
                 info.flags,
+                info.project_id,
                 pl4_doubled,
                 ramfan_supported,
             )
         } else {
             SmrwPowerLimits::chassis_0x1a_default()
         };
+        let cpu_vendor = sysfs
+            .as_deref()
+            .map(crate::detection::CpuVendor::read_from_sysfs)
+            .unwrap_or(crate::detection::CpuVendor::Unknown);
+        let chassis_profile = dmi.map(|d| {
+            crate::detection::disambiguate_chassis_profile(d, cpu_vendor, Some(info.project_id))
+        });
         let webcam = sysfs.map(UsbWebcamController::new);
         let has_webcam_sysfs = webcam.is_some();
 
@@ -623,7 +650,7 @@ impl UwccBackend {
                 fan_control: has_ec && (info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0,
                 tdp_control: has_ec,
                 charging_thresholds: has_ec,
-                ctgp_supported: has_ec,
+                ctgp_supported: has_ec && smrw_limits.ctgp_max_w > 0,
                 water_cooler_supported,
                 webcam_switch: api_version_valid && has_webcam_sysfs,
                 ..DeviceCapabilities::default()
@@ -640,7 +667,8 @@ impl UwccBackend {
             transport,
             ramfan,
             webcam,
-            has_ec_lightbar_power_reg: dmi.is_none_or(DmiInfo::has_ec_lightbar_power_reg),
+            has_ec_lightbar_power_reg: chassis_profile.is_none_or(|p| p.has_ec_lightbar_power_reg),
+            has_charge_start_reg: chassis_profile.is_none_or(|p| p.has_charge_start_reg),
             info,
             pl4_doubled,
             ramfan_supported,
@@ -1657,15 +1685,31 @@ fn merge_ec_factory_tdp_ceilings(
 fn probe_smrw_limits(
     transport: &dyn UwccTransport,
     flags: u32,
+    project_id: u32,
     pl4_doubled: bool,
     ramfan_supported: bool,
 ) -> SmrwPowerLimits {
-    let fallback_default = || {
-        let mut limits = SmrwPowerLimits::chassis_0x1a_default();
+    let normalize_pl4 = |limits: &mut SmrwPowerLimits| {
         if pl4_doubled {
-            limits.pl4_max_w = 500;
+            // 2 W/LSB encoding: cap pl4_max_w at 508 W (0xFE * 2) so encoded raw never hits 0xFF.
+            limits.pl4_max_w = (limits.pl4_max_w.min(508) & !1).max(limits.pl4_min_w);
+        }
+    };
+    let fallback_default = || {
+        let mut limits = if project_id == CHASSIS_PROJECT_0X1A {
+            SmrwPowerLimits::chassis_0x1a_default()
+        } else {
+            SmrwPowerLimits::conservative_generic_default()
+        };
+        if pl4_doubled {
+            limits.pl4_max_w = if project_id == CHASSIS_PROJECT_0X1A {
+                500
+            } else {
+                300
+            };
         }
         merge_ec_factory_tdp_ceilings(transport, flags, pl4_doubled, ramfan_supported, &mut limits);
+        normalize_pl4(&mut limits);
         limits
     };
 
@@ -1690,11 +1734,12 @@ fn probe_smrw_limits(
                 ramfan_supported,
                 &mut limits,
             );
+            normalize_pl4(&mut limits);
             return limits;
         }
     }
 
-    // 2. Fall back to legacy 20-byte u16-pair SMRW layout, then chassis 0x1A defaults.
+    // 2. Fall back to legacy 20-byte u16-pair SMRW layout, then chassis defaults.
     let req20 = UwccSmrw {
         offset: SMRW_POWER_LIMITS_OFFSET,
         len: SMRW_POWER_LIMITS_LEN,
@@ -1710,6 +1755,7 @@ fn probe_smrw_limits(
             limits.pl4_max_w = limits.pl4_max_w.min(254).max(limits.pl4_min_w);
         }
         merge_ec_factory_tdp_ceilings(transport, flags, pl4_doubled, ramfan_supported, &mut limits);
+        normalize_pl4(&mut limits);
         return limits;
     }
 
@@ -3244,16 +3290,23 @@ impl PlatformBackend for UwccBackend {
                 "EC reported invalid charge threshold",
             ));
         }
-        let raw_start = self.read_ec_ctrl(uwcc_ec_reg::CHARGE_LIMIT_DOWN)?;
-        let start = if (MIN_CHARGE_THRESHOLD_PCT..end).contains(&raw_start) {
-            raw_start
-        } else {
+        let fallback_start = || {
             let fallback = end.saturating_sub(5).max(MIN_CHARGE_THRESHOLD_PCT);
             if fallback >= end {
                 end.saturating_sub(1)
             } else {
                 fallback
             }
+        };
+        let start = if self.has_charge_start_reg {
+            let raw_start = self.read_ec_ctrl(uwcc_ec_reg::CHARGE_LIMIT_DOWN)?;
+            if (MIN_CHARGE_THRESHOLD_PCT..end).contains(&raw_start) {
+                raw_start
+            } else {
+                fallback_start()
+            }
+        } else {
+            fallback_start()
         };
         Ok((start, end))
     }
@@ -3270,13 +3323,19 @@ impl PlatformBackend for UwccBackend {
             ));
         }
         let _ec_guard = self.lock_ec_rmw();
-        let prev_start = self.read_ec_ctrl(uwcc_ec_reg::CHARGE_LIMIT_DOWN)?;
         let prev_end = self.read_ec_ctrl(uwcc_ec_reg::CHARGE_CTRL)?;
         // NEVER write back BIT(7) (CHARGE_CTRL_REACHED); write literal 100 (0x64) for 100%.
         // Skip unchanged writes to avoid wearing the external I2C EEPROM (0xA0:0xF3).
         let prev_end_masked = prev_end & uwcc_ec_reg::CHARGE_CTRL_MASK;
         let end_raw = end & uwcc_ec_reg::CHARGE_CTRL_MASK;
         let end_needs_write = prev_end_masked != end_raw;
+        if !self.has_charge_start_reg {
+            if end_needs_write {
+                self.transport.ec_write(uwcc_ec_reg::CHARGE_CTRL, end_raw)?;
+            }
+            return Ok(());
+        }
+        let prev_start = self.read_ec_ctrl(uwcc_ec_reg::CHARGE_LIMIT_DOWN)?;
         let current_end = match prev_end_masked {
             0 => MAX_CHARGE_THRESHOLD_PCT,
             other => other,

@@ -348,8 +348,8 @@ impl MetricsHistoryStore {
         let write_slice = |out: &mut Vec<u8>, pts: &[MetricDataPoint]| {
             let mut rec = [0u8; 16];
             for pt in pts {
-                rec[..8].copy_from_slice(&pt.timestamp_ms.to_ne_bytes());
-                rec[8..].copy_from_slice(&pt.value.to_ne_bytes());
+                rec[..8].copy_from_slice(&pt.timestamp_ms.to_le_bytes());
+                rec[8..].copy_from_slice(&pt.value.to_le_bytes());
                 out.extend_from_slice(&rec);
             }
         };
@@ -361,7 +361,7 @@ impl MetricsHistoryStore {
             }
             let buf = &inner.buffers[idx];
             out.push(id as u8);
-            out.extend_from_slice(&(count as u32).to_ne_bytes());
+            out.extend_from_slice(&(count as u32).to_le_bytes());
             let (front, back) = buf.as_slices();
             if slice_start < front.len() {
                 write_slice(&mut out, &front[slice_start..]);
@@ -401,7 +401,7 @@ pub fn decode_history_binary(
         let count_bytes: [u8; 4] = bytes[offset + 1..offset + 5]
             .try_into()
             .map_err(|_| HistoryCodecError::TruncatedHeader)?;
-        let count_u32 = u32::from_ne_bytes(count_bytes);
+        let count_u32 = u32::from_le_bytes(count_bytes);
         offset += 5;
 
         let count = count_u32 as usize;
@@ -433,10 +433,10 @@ pub fn decode_history_binary(
             .iter()
             .enumerate()
         {
-            let ts = i64::from_ne_bytes([
+            let ts = i64::from_le_bytes([
                 chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
             ]);
-            let val = f64::from_ne_bytes([
+            let val = f64::from_le_bytes([
                 chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
                 chunk[15],
             ]);

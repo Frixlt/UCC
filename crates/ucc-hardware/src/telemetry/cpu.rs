@@ -436,12 +436,17 @@ impl CpuTelemetryReader {
             found
         };
         if let Some(ref path) = cached_path {
+            let name_still_valid = path
+                .parent()
+                .and_then(|dir| sysfs.read(&dir.join("name")).ok())
+                .is_some_and(|n| matches!(n.trim(), "coretemp" | "k10temp" | "zenpower"));
             let mut parsed: Option<i64> = None;
-            if sysfs
-                .read_with_str(path, &mut |milli_c| {
-                    parsed = milli_c.trim().parse::<i64>().ok();
-                })
-                .is_ok()
+            if name_still_valid
+                && sysfs
+                    .read_with_str(path, &mut |milli_c| {
+                        parsed = milli_c.trim().parse::<i64>().ok();
+                    })
+                    .is_ok()
             {
                 if let Some(val) = parsed {
                     if (1..=150_000).contains(&val) {

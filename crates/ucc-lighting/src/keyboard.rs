@@ -403,6 +403,13 @@ impl KeyboardBacklightController {
             })
             .collect();
 
+        let prev_colors: Option<Vec<RgbColor>> =
+            if caps.max_red > 0 && !self.current_states.is_empty() {
+                Some(map_states_by_led_id(caps, &self.current_states))
+            } else {
+                None
+            };
+
         let write_res = (|| -> Result<(), LightingError> {
             self.transport
                 .write_keyboard_brightness(target_brightness)?;
@@ -410,6 +417,9 @@ impl KeyboardBacklightController {
             if caps.max_red > 0 {
                 let zone_colors = map_states_by_led_id(caps, &clamped_states);
                 if let Err(err) = self.transport.write_keyboard_zones(&zone_colors) {
+                    if let Some(ref prev_z) = prev_colors {
+                        let _ = self.transport.write_keyboard_zones(prev_z);
+                    }
                     if let Some(prev_b) = prev_brightness {
                         let _ = self
                             .transport

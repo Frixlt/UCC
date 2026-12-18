@@ -784,12 +784,13 @@ impl PumpStabilizer {
                 } else {
                     (self.config.alpha_down, PUMP_TEMP_ALPHA_DOWN)
                 };
+                const MIN_ALPHA: f64 = 1e-4;
                 let alpha = if raw_alpha.is_finite() {
                     raw_alpha
                 } else {
                     fallback
                 }
-                .clamp(0.0, 1.0);
+                .clamp(MIN_ALPHA, 1.0);
                 prev + alpha * (raw_f - prev)
             }
         };

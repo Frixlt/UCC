@@ -460,11 +460,12 @@ impl PowerDeviceController {
                 }
             }
 
-            // 3. Apply individual device policies
+            // 3. Apply individual device policies (bounded count & subprocess budget)
             let mut device_results = Vec::new();
+            let subprocess_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
 
             if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
-                for dev in devices {
+                for dev in devices.iter().take(64) {
                     let dev_type = dev.get("type").and_then(|t| t.as_str()).unwrap_or_default();
                     let raw_path = dev.get("path").and_then(|p| p.as_str()).unwrap_or_default();
                     let path = normalize_device_path(dev_type, raw_path);
@@ -474,10 +475,18 @@ impl PowerDeviceController {
                     let mut guarded = false;
 
                     let ok = if dev_type == "wifi" {
-                        self.run_command("iw", &["dev", path_str, "set", "power_save", value])
+                        if std::time::Instant::now() > subprocess_deadline {
+                            false
+                        } else {
+                            self.run_command("iw", &["dev", path_str, "set", "power_save", value])
+                        }
                     } else if dev_type == "service" {
-                        let action = if value == "active" { "start" } else { "stop" };
-                        self.run_command("systemctl", &[action, "nvidia-powerd.service"])
+                        if std::time::Instant::now() > subprocess_deadline {
+                            false
+                        } else {
+                            let action = if value == "active" { "start" } else { "stop" };
+                            self.run_command("systemctl", &[action, "nvidia-powerd.service"])
+                        }
                     } else if let Some(&wake_res) = (dev_type == "pci")
                         .then(|| nvidia_gpus.get(path_str))
                         .flatten()

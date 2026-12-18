@@ -2112,7 +2112,15 @@ impl LightingTransport for UniwillHidTransport {
                     self.protocol_delay(ITE_CE00_STOP_RESET_DELAY);
                     for (idx, c) in effective.iter().take(4).enumerate() {
                         let pkt = [0x14, 0x00, (idx + 1) as u8, c.r, c.g, c.b, 0x00, 0x00];
-                        self.hid.send_feature_report(&dev.path, &pkt)?;
+                        if let Err(err) = self.hid.send_feature_report(&dev.path, &pkt) {
+                            // Best-effort recovery: re-apply static effect so keyboard is not left dark
+                            // after stop_fx + reset_fx if a palette report fails mid-update.
+                            if level > 0 {
+                                let apply = [0x08, 0x02, 0x01, 0x00, level, 0x08, 0x00, 0x00];
+                                let _ = self.hid.send_feature_report(&dev.path, &apply);
+                            }
+                            return Err(err);
+                        }
                     }
                     if level > 0 {
                         let apply = [0x08, 0x02, 0x01, 0x00, level, 0x08, 0x00, 0x00];

@@ -376,6 +376,7 @@ pub fn try_write_uniwill_oem_mux_mode_with_root(
     let Some(entry) = read_uniwill_oem_magic_bytes_with_root(root)? else {
         return Ok(UniwillOemMuxWriteOutcome::NotApplicable);
     };
+    let orig_buf = entry.buf;
     let mut buf = entry.buf;
     let current_oem_mode = entry.mode;
     let Some(boot_mode) = current_boot_mode else {
@@ -400,7 +401,7 @@ pub fn try_write_uniwill_oem_mux_mode_with_root(
     let mut flag_guard =
         immutable_guard::ImmutableFlagGuard::clear_if_set(root, &path, entry.dev_ino)?;
 
-    let write_res: io::Result<()> = (|| {
+    let write_buf = |payload: &[u8]| -> io::Result<()> {
         let mut file = open_write_nofollow(root, &path)?;
         #[cfg(target_os = "linux")]
         {
@@ -415,7 +416,7 @@ pub fn try_write_uniwill_oem_mux_mode_with_root(
         }
         let written =
             crate::traits::retry_eintr_bounded(crate::traits::DEFAULT_MAX_EINTR_RETRIES, || {
-                file.write(&buf)
+                file.write(payload)
             })?;
         if written != UNIWILL_OEM_MAGIC_EFIVAR_LEN {
             return Err(io::Error::new(
@@ -426,7 +427,9 @@ pub fn try_write_uniwill_oem_mux_mode_with_root(
             ));
         }
         Ok(())
-    })();
+    };
+
+    let write_res = write_buf(&buf);
 
     root.journal().record(
         &path,
@@ -435,12 +438,20 @@ pub fn try_write_uniwill_oem_mux_mode_with_root(
     );
     write_res?;
 
-    #[cfg(target_os = "linux")]
-    flag_guard.restore()?;
-
     if read_uniwill_oem_mux_mode_with_root(root) != Some(target) {
+        let rollback_res = write_buf(&orig_buf);
+        root.journal().record(
+            &path,
+            "mux_boot_mode=rollback_on_readback_mismatch",
+            rollback_res.is_ok(),
+        );
+        #[cfg(target_os = "linux")]
+        let _ = flag_guard.restore();
         return Err(io::Error::other("OemMagicVariable readback mismatch"));
     }
+
+    #[cfg(target_os = "linux")]
+    flag_guard.restore()?;
 
     Ok(UniwillOemMuxWriteOutcome::Written)
 }

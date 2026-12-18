@@ -304,6 +304,8 @@ impl FanController {
             if self.was_control_enabled && !is_cancelled() && backend.set_fans_auto().is_ok() {
                 self.was_control_enabled = false;
                 self.in_failsafe_auto = false;
+                self.last_deadman_owner_gen = None;
+                self.thermal_handoff = false;
             }
             let mut speeds_percent = Vec::with_capacity(count);
             for (i, temp) in temps_c.iter().enumerate() {
@@ -577,7 +579,9 @@ impl FanController {
     ) -> bool {
         self.fan_logics.iter().enumerate().all(|(i, logic)| {
             let Some(temp) = temps[i] else {
-                return false;
+                // Skip unpopulated secondary channels (never reported a valid sensor),
+                // matching `has_failed_sensor` above.
+                return i > 0 && !self.seen_valid_sensor.get(i).copied().unwrap_or(false);
             };
             // Use the same raw-temperature floor as the speed controller.
             // At 90 °C the default policy requires full duty, even if EWMA lags.
