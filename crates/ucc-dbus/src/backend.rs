@@ -429,6 +429,14 @@ pub trait UccdBackend: Send + Sync + 'static {
     fn set_hotkey_action(&self, _key: String, _action: String) -> bool {
         false
     }
+
+    fn get_lightbar_power_limit_percent(&self) -> i32 {
+        i32::from(ucc_core::DEFAULT_LIGHTBAR_POWER_LIMIT_PERCENT)
+    }
+
+    fn set_lightbar_power_limit_percent(&self, _percent: i32) -> bool {
+        false
+    }
     fn on_client_disconnected(&self, _sender: &str) {}
 
     /// Lock-only fast eviction of in-memory session leases and power requests for a departed

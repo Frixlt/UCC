@@ -363,10 +363,10 @@ fn select_platform_backend_with_info(
                 };
                 let transport = Arc::new(Win32WmiEcTransport::new());
                 if transport.is_available() {
-                    let backend: Arc<dyn PlatformBackend> = Arc::new(WindowsWmiEcBackend::new(
-                        transport,
-                        WmiPlatformLimits::default(),
-                    ));
+                    let backend: Arc<dyn PlatformBackend> = Arc::new(
+                        WindowsWmiEcBackend::new(transport, WmiPlatformLimits::default())
+                            .with_dmi(dmi),
+                    );
                     Some(backend)
                 } else {
                     tracing::warn!(
@@ -1149,6 +1149,8 @@ impl LiveUccdBackend {
         telemetry_collector.set_dgpu_d0_metrics(initial_dgpu_d0_metrics);
         let telemetry = Arc::new(Mutex::new(telemetry_collector));
 
+        deps.lighting_transport
+            .set_lightbar_power_limit_percent(settings.experimental.lightbar_power_limit_percent);
         let keyboard_ctrl = KeyboardBacklightController::new(Arc::clone(&deps.lighting_transport));
         let mut lightbar_ctrl = LightbarController::new(Arc::clone(&deps.lighting_transport));
         if let Some(ref lb_val) = settings.lightbar {

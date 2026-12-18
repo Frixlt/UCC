@@ -549,6 +549,7 @@ export component Shell inherits Window {
     in property <[Choice]> mux-choices;
     in property <string> mux-confirm-mode;
     in property <[PolicyTripleRow]> hotkey-rows;
+    in property <int> lightbar-power-limit: 39;
     in property <string> gate-status;
     in property <[DiagPair]> hw-left;
     in property <[DiagPair]> hw-right;
@@ -1483,6 +1484,7 @@ export component Shell inherits Window {
                             mux-choices: root.mux-choices;
                             mux-confirm-mode: root.mux-confirm-mode;
                             hotkey-rows: root.hotkey-rows;
+                            lightbar-power-limit: root.lightbar-power-limit;
                             action(a) => { root.action(a); }
                             edit(k, v) => { root.edit(k, v); }
                         }

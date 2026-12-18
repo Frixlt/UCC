@@ -611,7 +611,8 @@ pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
         | "TurnOffWaterCoolerPump"
         | "SetMuxBootMode"
         | "SetModeButtonAction"
-        | "SetHotkeyAction" => Some(PrivilegeLevel::ManageHardware),
+        | "SetHotkeyAction"
+        | "SetLightbarPowerLimitPercent" => Some(PrivilegeLevel::ManageHardware),
 
         // Payload-classified methods (fail closed to ManageHardware without payload) (13)
         "ApplyProfile"
@@ -738,6 +739,7 @@ pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
         | "FanHwmonAvailable"
         | "GetModeButtonAction"
         | "GetHotkeyActionsJSON"
+        | "GetLightbarPowerLimitPercent"
         | "GetCapabilitiesJSON"
         | "GetActiveLeasesJSON"
         | "GetDiagnosticsJSON" => Some(PrivilegeLevel::Read),
@@ -1490,6 +1492,10 @@ fn dispatch_inner(
         "GetHotkeyActionsJSON" => {
             IpcResponse::success(req.id, Value::String(backend.get_hotkey_actions_json()))
         }
+        "GetLightbarPowerLimitPercent" => IpcResponse::success(
+            req.id,
+            Value::Number(backend.get_lightbar_power_limit_percent().into()),
+        ),
         "GetCapabilitiesJSON" => {
             IpcResponse::success(req.id, Value::String(backend.get_capabilities_json()))
         }
@@ -2301,6 +2307,25 @@ fn dispatch_inner(
             IpcResponse::success(
                 req.id,
                 Value::Bool(backend.set_mode_button_action(action.to_string())),
+            )
+        }
+        "SetLightbarPowerLimitPercent" => {
+            let Some(percent) = i32_param(p, "percent") else {
+                return IpcResponse::failure(req.id, "missing integer param 'percent'");
+            };
+            let min_pct = i32::from(ucc_core::MIN_LIGHTBAR_POWER_LIMIT_PERCENT);
+            let max_pct = i32::from(ucc_core::MAX_LIGHTBAR_POWER_LIMIT_PERCENT);
+            if !(min_pct..=max_pct).contains(&percent) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!(
+                        "invalid lightbar power limit percent {percent}; expected {min_pct}..={max_pct}"
+                    ),
+                );
+            }
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.set_lightbar_power_limit_percent(percent)),
             )
         }
         "SetHotkeyAction" => {

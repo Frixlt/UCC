@@ -4215,6 +4215,62 @@ macro_rules! impl_uccd_methods {
                 .await
             }
 
+            #[zbus(name = "GetLightbarPowerLimitPercent")]
+            pub async fn get_lightbar_power_limit_percent(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) -> i32 {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return 0;
+                }
+                self.offload_or(
+                    OffloadLane::Read,
+                    || i32::from(ucc_core::DEFAULT_LIGHTBAR_POWER_LIMIT_PERCENT),
+                    |b| b.get_lightbar_power_limit_percent(),
+                )
+                .await
+            }
+
+            #[zbus(name = "SetLightbarPowerLimitPercent")]
+            pub async fn set_lightbar_power_limit_percent(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+                percent: i32,
+            ) -> bool {
+                let min_pct = i32::from(ucc_core::MIN_LIGHTBAR_POWER_LIMIT_PERCENT);
+                let max_pct = i32::from(ucc_core::MAX_LIGHTBAR_POWER_LIMIT_PERCENT);
+                if !(min_pct..=max_pct).contains(&percent) {
+                    tracing::debug!(
+                        percent,
+                        "Rejecting out-of-range lightbar power limit percent on D-Bus"
+                    );
+                    return false;
+                }
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::ManageHardware)
+                    .await
+                {
+                    return false;
+                }
+                self.offload_or_checked(
+                    OffloadLane::Misc,
+                    conn,
+                    sender,
+                    || false,
+                    move |b| b.set_lightbar_power_limit_percent(percent),
+                )
+                .await
+            }
+
             #[zbus(name = "GetHotkeyActionsJSON")]
             pub async fn get_hotkey_actions_json(
                 &self,

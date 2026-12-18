@@ -14,7 +14,7 @@ use crate::transport::{
 };
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,6 +67,18 @@ pub const ITE_7000_BASE_REPEAT_DELAY: Duration = Duration::from_millis(500);
 pub const ITE_7001_STOP_FX_DELAY: Duration = Duration::from_millis(20);
 /// Additional flash-commit delay after `0x14` with `save = 1` on `048D:7001` / `048D:600B`.
 pub const ITE_7001_SAVE_DELAY: Duration = Duration::from_millis(100);
+/// Default `048D:7001` RGB power limit percentage (`10..=100`, `100` = uncapped).
+pub const ITE_7001_DEFAULT_POWER_LIMIT_PERCENT: u8 = 39;
+/// Minimum configurable `048D:7001` RGB power limit percentage.
+pub const ITE_7001_MIN_POWER_LIMIT_PERCENT: u8 = 10;
+/// Maximum configurable `048D:7001` RGB power limit percentage (`100` = uncapped).
+pub const ITE_7001_MAX_POWER_LIMIT_PERCENT: u8 = 100;
+/// Default safe `lb_level * avg(r + g + b)` power budget for ITE `048D:7001` (`bMaxPower = 100mA`).
+///
+/// `39 * 765 = 29_835`: keeps single-channel colors (`sum = 255`) at full `lb_level = 100`
+/// (`25_500 <= 29_835`), while capping pure white (`[255, 255, 255]`, `sum = 765`) at `lb_level = 39`
+/// (~`100/255`) to prevent USB brownout / disconnect loops on the ITE 8233 controller.
+pub const ITE_7001_MAX_POWER_BUDGET: u32 = (ITE_7001_DEFAULT_POWER_LIMIT_PERCENT as u32) * 765;
 
 /// Optional protocol delay hook invoked for inter-packet waits (e.g. `30 ms` on `048D:CE00`
 /// and `500 ms` `Base` repeat on `048D:7000`), allowing deterministic fast testing.
@@ -814,6 +826,7 @@ pub struct UniwillHidTransport {
     last_enumeration: Mutex<(u64, Vec<HidDeviceInfo>)>,
     keyboard: Mutex<KeyboardHidState>,
     lightbar: Mutex<LightbarHidState>,
+    lightbar_7001_power_limit_percent: AtomicU8,
     ec_lightbar_power_hook: Option<EcLightbarPowerHook>,
     ec_lid_logo_hook: Option<EcLidLogoHook>,
     delay_hook: Option<HidDelayHook>,
@@ -827,10 +840,31 @@ impl UniwillHidTransport {
             last_enumeration: Mutex::new((0, Vec::new())),
             keyboard: Mutex::new(KeyboardHidState::default()),
             lightbar: Mutex::new(LightbarHidState::default()),
+            lightbar_7001_power_limit_percent: AtomicU8::new(ITE_7001_DEFAULT_POWER_LIMIT_PERCENT),
             ec_lightbar_power_hook: None,
             ec_lid_logo_hook: None,
             delay_hook: None,
         }
+    }
+
+    /// Updates the ITE `048D:7001` Zone 2 RGB power budget limit percentage (`10..=100`, `100` = uncapped).
+    pub fn set_lightbar_power_limit_percent(&self, percent: u8) {
+        let clamped = percent.clamp(
+            ITE_7001_MIN_POWER_LIMIT_PERCENT,
+            ITE_7001_MAX_POWER_LIMIT_PERCENT,
+        );
+        self.lightbar_7001_power_limit_percent
+            .store(clamped, Ordering::Relaxed);
+    }
+
+    /// Returns the active ITE `048D:7001` Zone 2 RGB power budget limit percentage (`10..=100`).
+    pub fn lightbar_power_limit_percent(&self) -> u8 {
+        self.lightbar_7001_power_limit_percent
+            .load(Ordering::Relaxed)
+            .clamp(
+                ITE_7001_MIN_POWER_LIMIT_PERCENT,
+                ITE_7001_MAX_POWER_LIMIT_PERCENT,
+            )
     }
 
     /// Attaches an optional EC power-rail hook (`0x0748`) for Lightbar / chassis LEDs.
@@ -882,6 +916,44 @@ impl UniwillHidTransport {
             return 0;
         }
         (((brightness.min(255) * 100) + 127) / 255).clamp(1, 100) as u8
+    }
+
+    /// Clamps ITE `048D:7001` Zone 2 hardware brightness (`0..=100`) to stay within
+    /// the configured power limit percentage (`10..=100`, `100` = uncapped) for the active RGB colors.
+    pub fn limit_lightbar_7001_brightness_with_percent(
+        lb_level: u8,
+        colors: &[RgbColor],
+        limit_percent: u8,
+    ) -> u8 {
+        let clamped_percent = limit_percent.clamp(
+            ITE_7001_MIN_POWER_LIMIT_PERCENT,
+            ITE_7001_MAX_POWER_LIMIT_PERCENT,
+        );
+        if lb_level == 0 || colors.is_empty() || clamped_percent >= ITE_7001_MAX_POWER_LIMIT_PERCENT
+        {
+            return lb_level;
+        }
+        let total_rgb: u32 = colors
+            .iter()
+            .map(|c| u32::from(c.r) + u32::from(c.g) + u32::from(c.b))
+            .sum();
+        let avg_rgb = total_rgb / (colors.len() as u32);
+        if avg_rgb == 0 {
+            return lb_level;
+        }
+        let budget = u32::from(clamped_percent) * 765;
+        let max_safe = (budget / avg_rgb).clamp(1, 100) as u8;
+        lb_level.min(max_safe)
+    }
+
+    /// Clamps ITE `048D:7001` Zone 2 hardware brightness (`0..=100`) to stay within
+    /// [`ITE_7001_MAX_POWER_BUDGET`] for the active RGB colors.
+    pub fn limit_lightbar_7001_brightness(lb_level: u8, colors: &[RgbColor]) -> u8 {
+        Self::limit_lightbar_7001_brightness_with_percent(
+            lb_level,
+            colors,
+            ITE_7001_DEFAULT_POWER_LIMIT_PERCENT,
+        )
     }
 
     /// Classifies an enumerated ITE keyboard HID device into per-key (126 LEDs) vs 4-zone (`0xFF12`).
@@ -1149,12 +1221,21 @@ impl UniwillHidTransport {
                     }
                     return retry_res;
                 }
-                let transient = is_transient_io_error(&first_err);
+                // A failed 7001 transfer can leave the controller busy. Never
+                // immediately re-power it and replay the same frame on EPROTO.
+                #[cfg(target_os = "linux")]
+                let busy_7001 = dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_4ZONE
+                    && matches!(&first_err, LightingError::Io(e) if e.raw_os_error() == Some(libc::EPROTO));
+                #[cfg(not(target_os = "linux"))]
+                let busy_7001 = false;
+                let transient = busy_7001 || is_transient_io_error(&first_err);
                 if !was_cached && !transient {
                     state.invalidate();
                     return Err(first_err);
                 }
-                if transient {
+                if busy_7001 {
+                    self.protocol_delay(Duration::from_millis(100));
+                } else if transient {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 let (fresh_opt, new_epoch) = match self.find_device(S::PRODUCT_IDS) {
@@ -1615,9 +1696,13 @@ impl UniwillHidTransport {
                 if eff_brightness.is_none_or(|b| b > 0) && was_z2_powered {
                     if let Some(z2_colors) = z2_colors_opt {
                         if z2_colors.iter().any(|&c| c != RgbColor::BLACK) {
-                            let lb_level = eff_brightness
-                                .map(Self::scale_lightbar_7001_brightness)
-                                .unwrap_or(100);
+                            let lb_level = Self::limit_lightbar_7001_brightness_with_percent(
+                                eff_brightness
+                                    .map(Self::scale_lightbar_7001_brightness)
+                                    .unwrap_or(100),
+                                &z2_colors,
+                                self.lightbar_power_limit_percent(),
+                            );
                             if lb_level > 0 {
                                 if let Err(err) = self.ensure_lightbar_ec_power_on(state) {
                                     return Err(match hook_err {
@@ -1694,10 +1779,14 @@ impl UniwillHidTransport {
                 if any_non_black {
                     self.ensure_lightbar_ec_power_on(state)?;
                 }
-                let lb_level = state
-                    .cached_brightness
-                    .map(Self::scale_lightbar_7001_brightness)
-                    .unwrap_or(100);
+                let lb_level = Self::limit_lightbar_7001_brightness_with_percent(
+                    state
+                        .cached_brightness
+                        .map(Self::scale_lightbar_7001_brightness)
+                        .unwrap_or(100),
+                    zone_colors,
+                    self.lightbar_power_limit_percent(),
+                );
                 let io_res = (|| -> Result<(), LightingError> {
                     if any_non_black {
                         self.ensure_7001_zone2_power_on(state, dev)?;
@@ -2123,7 +2212,16 @@ impl LightingTransport for UniwillHidTransport {
         let saved_brightness = state.cached_brightness;
         self.with_cached_device_retry(&mut *state, |state, dev| {
             if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_4ZONE {
-                let lb_level = Self::scale_lightbar_7001_brightness(brightness);
+                let raw_level = Self::scale_lightbar_7001_brightness(brightness);
+                let effective_colors = state
+                    .cached_7001_zone2_colors
+                    .or(saved_7001_zone2_colors)
+                    .unwrap_or([RgbColor::WHITE; LIGHTBAR_FRONT_ZONES]);
+                let lb_level = Self::limit_lightbar_7001_brightness_with_percent(
+                    raw_level,
+                    &effective_colors,
+                    self.lightbar_power_limit_percent(),
+                );
                 if lb_level > 0 {
                     let turned_on_ec = state.last_ec_lightbar_power != Some(true);
                     let was_7001_powered = state.lightbar_7001_powered;
@@ -2281,10 +2379,14 @@ impl LightingTransport for UniwillHidTransport {
                     }
                     let color_pkt = [0x14, 0x02, 0x01, rgb.r, rgb.g, rgb.b, 0x00, 0x00];
                     self.hid.send_feature_report(&dev.path, &color_pkt)?;
-                    let lb_level = state
-                        .cached_brightness
-                        .map(Self::scale_lightbar_7001_brightness)
-                        .unwrap_or(100);
+                    let lb_level = Self::limit_lightbar_7001_brightness_with_percent(
+                        state
+                            .cached_brightness
+                            .map(Self::scale_lightbar_7001_brightness)
+                            .unwrap_or(100),
+                        &[rgb],
+                        self.lightbar_power_limit_percent(),
+                    );
                     if lb_level > 0
                         && (rgb != RgbColor::BLACK
                             || state.lightbar_7001_powered
@@ -2407,6 +2509,18 @@ impl LightingTransport for UniwillHidTransport {
 
     fn has_lid_logo(&self) -> Result<bool, LightingError> {
         UniwillHidTransport::has_lid_logo(self)
+    }
+
+    fn needs_held_lightbar_pulse(&self) -> bool {
+        let state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(
+            state.last_device_identity,
+            Some((_, ITE_LIGHTBAR_PRODUCT_ID_4ZONE))
+        )
+    }
+
+    fn set_lightbar_power_limit_percent(&self, percent: u8) {
+        UniwillHidTransport::set_lightbar_power_limit_percent(self, percent);
     }
 
     fn lid_logo_off_extinguishes_front(&self) -> bool {
@@ -2920,6 +3034,63 @@ mod tests {
         assert!(
             !state.lightbar_7001_zone2_active,
             "RC-030: write_lid_logo(true) must not promote hardware lightbar_7001_powered into logical lightbar_7001_zone2_active when Zone 2 is staged dark at br=0"
+        );
+    }
+
+    #[test]
+    fn ite_7001_power_limiter_respects_percent_and_keeps_single_channel_uncapped() {
+        // Default 39% (budget = 29_835): single-channel red at full 100 stays uncapped.
+        assert_eq!(
+            UniwillHidTransport::limit_lightbar_7001_brightness_with_percent(
+                100,
+                &[RgbColor::new(255, 0, 0)],
+                39,
+            ),
+            100
+        );
+        // Pure white (sum = 765) at default 39% is capped at lb_level = 39.
+        assert_eq!(
+            UniwillHidTransport::limit_lightbar_7001_brightness_with_percent(
+                100,
+                &[RgbColor::WHITE],
+                39,
+            ),
+            39
+        );
+        // Custom 50% caps pure white at lb_level = 50.
+        assert_eq!(
+            UniwillHidTransport::limit_lightbar_7001_brightness_with_percent(
+                100,
+                &[RgbColor::WHITE],
+                50,
+            ),
+            50
+        );
+        // 100% disables capping.
+        assert_eq!(
+            UniwillHidTransport::limit_lightbar_7001_brightness_with_percent(
+                100,
+                &[RgbColor::WHITE],
+                100,
+            ),
+            100
+        );
+        // Zero brightness or black stays unchanged.
+        assert_eq!(
+            UniwillHidTransport::limit_lightbar_7001_brightness_with_percent(
+                0,
+                &[RgbColor::WHITE],
+                39,
+            ),
+            0
+        );
+        assert_eq!(
+            UniwillHidTransport::limit_lightbar_7001_brightness_with_percent(
+                100,
+                &[RgbColor::BLACK],
+                39,
+            ),
+            100
         );
     }
 }

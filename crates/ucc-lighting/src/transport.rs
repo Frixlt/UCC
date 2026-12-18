@@ -94,6 +94,16 @@ pub trait LightingTransport: Send + Sync {
         Ok(false)
     }
 
+    /// Use a single held pulse on controllers that restart their static
+    /// effect on every color update.
+    fn needs_held_lightbar_pulse(&self) -> bool {
+        false
+    }
+
+    /// Updates the RGB power budget limit percentage (`10..=100`, `100` = uncapped)
+    /// for controllers with USB power constraints (e.g., ITE `048D:7001`).
+    fn set_lightbar_power_limit_percent(&self, _percent: u8) {}
+
     /// Returns `true` when turning off the lid logo (`write_lid_logo(false, ...)`)
     /// extinguishes the front lightbar (e.g., `048D:7001` global `stop_fx` `0x08 0x05`).
     /// Returns `false` for independent/shared-zone topologies such as `048D:7000`.

@@ -693,6 +693,44 @@ void MainWindow::setupUI()
   m_modeButtonStatusLabel->setWordWrap(true);
   modeButtonLayout->addWidget(m_modeButtonStatusLabel);
   experimentalLayout->addWidget(m_modeButtonCard);
+
+  m_lightbarPowerLimitCard = FluentTheme::createCard();
+  m_lightbarPowerLimitCard->setProperty("role", "lightbarPowerLimitCard");
+  auto *lbPowerLayout = new QVBoxLayout(m_lightbarPowerLimitCard);
+  lbPowerLayout->setContentsMargins(20, 18, 20, 18);
+  lbPowerLayout->setSpacing(12);
+  auto *lbPowerTitle = new QLabel("Lightbar Power Limit (ITE 048D:7001)");
+  lbPowerTitle->setObjectName("cardTitle");
+  lbPowerLayout->addWidget(lbPowerTitle);
+  auto *lbPowerDesc = new QLabel(
+      "Caps combined RGB power on white/multi-channel colors to prevent USB brownouts on ITE 8233 (39% = safe default, 100% = uncapped).");
+  lbPowerDesc->setObjectName("muted");
+  lbPowerDesc->setWordWrap(true);
+  lbPowerLayout->addWidget(lbPowerDesc);
+  auto *lbPowerRow = new QHBoxLayout();
+  lbPowerRow->setSpacing(12);
+  m_lightbarPowerLimitSlider = new QSlider(Qt::Horizontal);
+  m_lightbarPowerLimitSlider->setObjectName("lightbarPowerLimitSlider");
+  m_lightbarPowerLimitSlider->setRange(10, 100);
+  m_lightbarPowerLimitSlider->setValue(m_lastLightbarPowerLimit);
+  m_lightbarPowerLimitValueLabel = new QLabel(QStringLiteral("%1%").arg(m_lastLightbarPowerLimit));
+  m_lightbarPowerLimitValueLabel->setMinimumWidth(42);
+  lbPowerRow->addWidget(m_lightbarPowerLimitSlider, 1);
+  lbPowerRow->addWidget(m_lightbarPowerLimitValueLabel);
+  lbPowerLayout->addLayout(lbPowerRow);
+  m_lightbarPowerLimitStatusLabel = new QLabel("Waiting for daemon…");
+  m_lightbarPowerLimitStatusLabel->setObjectName("lightbarPowerLimitStatusLabel");
+  m_lightbarPowerLimitStatusLabel->setWordWrap(true);
+  lbPowerLayout->addWidget(m_lightbarPowerLimitStatusLabel);
+  connect(m_lightbarPowerLimitSlider, &QSlider::valueChanged, this, [this](int val) {
+    if (m_lightbarPowerLimitValueLabel)
+      m_lightbarPowerLimitValueLabel->setText(QStringLiteral("%1%").arg(val));
+  });
+  connect(m_lightbarPowerLimitSlider, &QSlider::sliderReleased, this, [this]() {
+    if (m_lightbarPowerLimitSlider)
+      applyLightbarPowerLimit(m_lightbarPowerLimitSlider->value());
+  });
+  experimentalLayout->addWidget(m_lightbarPowerLimitCard);
   experimentalLayout->addStretch(1);
   experimentalScroll->setWidget(experimentalContent);
   m_experimentalPage = experimentalScroll;
@@ -1985,6 +2023,8 @@ void MainWindow::onTabChanged( int index )
   {
     refreshMuxState();
     refreshModeButtonAction();
+  refreshLightbarPowerLimit();
+    refreshLightbarPowerLimit();
     updateExperimentalLockState();
     if ( !m_experimentalRisksAccepted && !m_experimentalPromptOpen )
     {
@@ -2020,6 +2060,11 @@ void MainWindow::updateExperimentalLockState()
     m_muxReloadButton->setEnabled( m_experimentalRisksAccepted && !m_muxOp.busy && connected );
   if ( m_modeButtonCard )
     m_modeButtonCard->setEnabled( m_experimentalRisksAccepted );
+  if ( m_lightbarPowerLimitCard )
+    m_lightbarPowerLimitCard->setEnabled( m_experimentalRisksAccepted );
+  if ( m_lightbarPowerLimitSlider )
+    m_lightbarPowerLimitSlider->setEnabled(
+      m_experimentalRisksAccepted && !readOnlyPreview && !m_lightbarPowerLimitOp.busy && connected );
   const bool hotkeysEnabled = m_experimentalRisksAccepted && !readOnlyPreview && !m_modeButtonOp.busy && connected;
   for ( auto *combo : std::as_const( m_hotkeyActionCombos ) )
   {
@@ -2390,6 +2435,96 @@ void MainWindow::applyHotkeyAction( const QString &key )
           : QStringLiteral( "Failed to update hotkey '%1': %2" ).arg( key, error );
         if ( m_modeButtonStatusLabel )
           m_modeButtonStatusLabel->setText( msg );
+        statusBar()->showMessage( msg, 5000 );
+      }
+      updateExperimentalLockState();
+    } );
+}
+
+void MainWindow::refreshLightbarPowerLimit()
+{
+  if ( !m_UccdClient || !m_UccdClient->isConnected() )
+  {
+    if ( m_lightbarPowerLimitStatusLabel )
+      m_lightbarPowerLimitStatusLabel->setText( QStringLiteral( "UCC daemon unavailable." ) );
+    return;
+  }
+  if ( m_lightbarPowerLimitOp.busy )
+    return;
+  const quint64 gen = m_lightbarPowerLimitOp.begin();
+  updateExperimentalLockState();
+  m_UccdClient->getLightbarPowerLimitPercentAsync( this,
+    [this, gen]( const std::optional< int > &val, const QString &error ) {
+      if ( m_closing || !m_lightbarPowerLimitOp.isCurrent( gen ) )
+        return;
+      m_lightbarPowerLimitOp.finish( gen );
+      if ( val.has_value() )
+      {
+        const int clamped = qBound( 10, *val, 100 );
+        m_lastLightbarPowerLimit = clamped;
+        if ( m_lightbarPowerLimitSlider )
+        {
+          const QSignalBlocker blocked( m_lightbarPowerLimitSlider );
+          m_lightbarPowerLimitSlider->setValue( clamped );
+        }
+        if ( m_lightbarPowerLimitValueLabel )
+          m_lightbarPowerLimitValueLabel->setText( QStringLiteral( "%1%" ).arg( clamped ) );
+        if ( m_lightbarPowerLimitStatusLabel )
+          m_lightbarPowerLimitStatusLabel->setText(
+            clamped >= 100
+              ? QStringLiteral( "Power limit disabled (100% uncapped)." )
+              : QStringLiteral( "Active RGB power budget: %1%." ).arg( clamped ) );
+      }
+      else if ( m_lightbarPowerLimitStatusLabel )
+      {
+        m_lightbarPowerLimitStatusLabel->setText(
+          error.isEmpty() ? QStringLiteral( "Failed to read lightbar power limit." ) : error );
+      }
+      updateExperimentalLockState();
+    } );
+}
+
+void MainWindow::applyLightbarPowerLimit( int percent )
+{
+  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_UccdClient || m_lightbarPowerLimitOp.busy )
+    return;
+  const int clamped = qBound( 10, percent, 100 );
+  if ( clamped == m_lastLightbarPowerLimit )
+    return;
+  const int previous = m_lastLightbarPowerLimit;
+  const quint64 gen = m_lightbarPowerLimitOp.begin();
+  updateExperimentalLockState();
+  if ( m_lightbarPowerLimitStatusLabel )
+    m_lightbarPowerLimitStatusLabel->setText( QStringLiteral( "Applying %1%…" ).arg( clamped ) );
+  m_UccdClient->setLightbarPowerLimitPercentAsync( clamped, this,
+    [this, gen, clamped, previous]( bool ok, const QString &error ) {
+      if ( m_closing || !m_lightbarPowerLimitOp.isCurrent( gen ) )
+        return;
+      m_lightbarPowerLimitOp.finish( gen );
+      if ( ok )
+      {
+        m_lastLightbarPowerLimit = clamped;
+        const QString msg = clamped >= 100
+          ? QStringLiteral( "Lightbar power limit disabled (100% uncapped)." )
+          : QStringLiteral( "Lightbar power budget updated: %1%." ).arg( clamped );
+        if ( m_lightbarPowerLimitStatusLabel )
+          m_lightbarPowerLimitStatusLabel->setText( msg );
+        statusBar()->showMessage( msg, 4000 );
+      }
+      else
+      {
+        if ( m_lightbarPowerLimitSlider )
+        {
+          const QSignalBlocker blocked( m_lightbarPowerLimitSlider );
+          m_lightbarPowerLimitSlider->setValue( previous );
+        }
+        if ( m_lightbarPowerLimitValueLabel )
+          m_lightbarPowerLimitValueLabel->setText( QStringLiteral( "%1%" ).arg( previous ) );
+        const QString msg = error.isEmpty()
+          ? QStringLiteral( "Failed to update lightbar power limit." )
+          : QStringLiteral( "Failed to update lightbar power limit: %1" ).arg( error );
+        if ( m_lightbarPowerLimitStatusLabel )
+          m_lightbarPowerLimitStatusLabel->setText( msg );
         statusBar()->showMessage( msg, 5000 );
       }
       updateExperimentalLockState();

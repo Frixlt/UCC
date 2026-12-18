@@ -362,6 +362,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetMuxStateJSON",
                 "GetHotkeyActionsJSON",
                 "GetModeButtonAction",
+                "GetLightbarPowerLimitPercent",
             ]),
             7 | 8 => gets.extend(["GetDiagnosticsJSON", "GetSystemInfoJSON", "UccdVersion"]),
             _ => {}

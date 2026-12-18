@@ -356,6 +356,13 @@ impl Vm {
                 let val = num()?.min(100) as i32;
                 *call = Some(Call::Int("SetDisplayBrightness", "brightness", val));
             }
+            "lb-power-limit" => {
+                let val = (num()? as i32).clamp(
+                    i32::from(ucc_core::MIN_LIGHTBAR_POWER_LIMIT_PERCENT),
+                    i32::from(ucc_core::MAX_LIGHTBAR_POWER_LIMIT_PERCENT),
+                );
+                *call = Some(Call::Int("SetLightbarPowerLimitPercent", "percent", val));
+            }
             "record" => self.recorder = !self.recorder,
             "default-key" => {
                 self.recorder = false;

@@ -1023,6 +1023,76 @@ QDBusPendingCallWatcher *UccdClient::setHotkeyActionAsync(
     std::move( callback ) );
 }
 
+QDBusPendingCallWatcher *UccdClient::getLightbarPowerLimitPercentAsync(
+  QObject *context,
+  std::function< void( const std::optional< int > &, const QString & ) > callback )
+{
+  const QString method = QStringLiteral( "GetLightbarPowerLimitPercent" );
+  if ( !mayDispatchUccdMethod( method ) )
+  {
+    if ( callback )
+      callback( std::nullopt, QStringLiteral( "Blocked in read-only preview mode" ) );
+    return nullptr;
+  }
+  if ( !isConnected() )
+    connectToDaemon();
+  if ( !isConnected() )
+  {
+    if ( callback )
+      callback( std::nullopt, QStringLiteral( "UCC daemon is unavailable" ) );
+    return nullptr;
+  }
+  auto message = QDBusMessage::createMethodCall(
+    m_destination, dbusPath(), dbusInterface(), method );
+  message.setAutoStartService( false );
+  QDBusPendingCall pending = currentBus().asyncCall( message, methodTimeoutMs( method ) );
+  QObject *owner = context ? context : this;
+  auto *watcher = new QDBusPendingCallWatcher( pending, owner );
+  QPointer< QObject > guard( owner );
+  connectWatcherOnce(
+    watcher,
+    owner,
+    [guard, cb = std::move( callback ), method]( QDBusPendingCallWatcher *finished ) {
+      const QDBusMessage reply = finished->reply();
+      finished->deleteLater();
+      if ( !guard || !cb )
+        return;
+      if ( finished->isError() || reply.type() != QDBusMessage::ReplyMessage )
+      {
+        const QString errMsg = finished->error().isValid() ? finished->error().message() : reply.errorMessage();
+        cb( std::nullopt, errMsg );
+        return;
+      }
+      const QVariantList replyArgs = reply.arguments();
+      if ( replyArgs.isEmpty() )
+      {
+        cb( std::nullopt, QStringLiteral( "Empty reply for %1" ).arg( method ) );
+        return;
+      }
+      bool ok = false;
+      const int val = replyArgs.front().toInt( &ok );
+      if ( !ok )
+      {
+        cb( std::nullopt, QStringLiteral( "Unexpected non-integer reply for %1" ).arg( method ) );
+        return;
+      }
+      cb( val, QString() );
+    } );
+  return watcher;
+}
+
+QDBusPendingCallWatcher *UccdClient::setLightbarPowerLimitPercentAsync(
+  int percent,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetLightbarPowerLimitPercent" ),
+    { QVariant::fromValue< qint32 >( percent ) },
+    context,
+    std::move( callback ) );
+}
+
 QDBusPendingCallWatcher *UccdClient::setWebcamEnabledAsync(
   bool enabled,
   QObject *context,

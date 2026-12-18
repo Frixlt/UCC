@@ -3644,6 +3644,58 @@ impl UccdBackend for LiveUccdBackend {
         self.get_hotkey_actions_json_impl()
     }
 
+    fn get_lightbar_power_limit_percent(&self) -> i32 {
+        i32::from(
+            self.read_rw(&self.settings)
+                .experimental
+                .lightbar_power_limit_percent,
+        )
+    }
+
+    fn set_lightbar_power_limit_percent(&self, percent: i32) -> bool {
+        let min_pct = i32::from(ucc_core::MIN_LIGHTBAR_POWER_LIMIT_PERCENT);
+        let max_pct = i32::from(ucc_core::MAX_LIGHTBAR_POWER_LIMIT_PERCENT);
+        if !(min_pct..=max_pct).contains(&percent) {
+            return false;
+        }
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+        {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
+        let pct = percent as u8;
+        let (persisted_opt, durability_unknown) = self.update_settings_with_commit_deferred(
+            |s| {
+                if !self.allows_runtime_mutation() || self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    return None;
+                }
+                s.experimental.lightbar_power_limit_percent = pct;
+                Some(())
+            },
+            || {},
+        );
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
+        }
+        if persisted_opt.is_none() || self.is_tx_journal_blocked() {
+            return false;
+        }
+        let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+        if let Err(err) = lb.set_power_limit_percent(pct) {
+            tracing::warn!(
+                percent = pct,
+                error = %err,
+                "set_lightbar_power_limit_percent: live lightbar re-apply failed"
+            );
+        }
+        true
+    }
+
     fn set_hotkey_action(&self, key: String, action: String) -> bool {
         if self
             .check_mutation_gate(MutationGatePolicy::PreLock)

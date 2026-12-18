@@ -76,8 +76,8 @@ async fn export_introspection() {
         let legacy_signals = extract_names(legacy_block, "signal");
         assert_eq!(
             primary_methods.len(),
-            135,
-            "{path} com.uniwill.uccd must expose 130 legacy + 4 additive M16 + 1 notification DND methods (135 total)"
+            137,
+            "{path} com.uniwill.uccd must expose 130 legacy + 4 additive M16 + 1 notification DND + 2 lightbar power limit methods (137 total)"
         );
         for additive in [
             "GetCapabilitiesJSON",
@@ -85,6 +85,8 @@ async fn export_introspection() {
             "GetActiveLeasesJSON",
             "GetDiagnosticsJSON",
             "TriggerLightbarNotification",
+            "GetLightbarPowerLimitPercent",
+            "SetLightbarPowerLimitPercent",
         ] {
             assert!(
                 primary_methods.contains(additive),
@@ -161,7 +163,7 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
     let xml = proxy.introspect().await.unwrap();
     let primary_block = extract_iface(&xml, "com.uniwill.uccd");
     let primary_methods = extract_names(primary_block, "method");
-    assert_eq!(primary_methods.len(), 135);
+    assert_eq!(primary_methods.len(), 137);
 
     for method in &primary_methods {
         let priv_level = method_privilege(method).unwrap_or_else(|| {

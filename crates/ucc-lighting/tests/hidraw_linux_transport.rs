@@ -460,9 +460,10 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
     assert_eq!(reports_7001[2].1, vec![0x14, 0x02, 2, 0, 255, 0, 0, 0]);
     assert_eq!(reports_7001[3].1, vec![0x14, 0x02, 3, 0, 0, 255, 0, 0]);
     assert_eq!(reports_7001[4].1, vec![0x14, 0x02, 4, 255, 255, 0, 0, 0]);
+    // Default 048D:7001 power limit (39% -> budget 29_835) caps 4-zone avg sum 318 to lb_level 93.
     assert_eq!(
         reports_7001[5].1,
-        vec![0x08, 0x22, 0x01, 0x01, 100, 0x01, 0, 0]
+        vec![0x08, 0x22, 0x01, 0x01, 93, 0x01, 0, 0]
     );
 
     // Passing 5 zones to a 4-zone controller must be rejected
@@ -1044,19 +1045,20 @@ fn ite8291_zero_and_dim_brightness_partial_zones_and_8233_16slot_lightbar() {
     assert_eq!(lb_reports[0].0, "/dev/hidraw0");
     assert_eq!(lb_reports[0].1, vec![0x1A, 0x02, 0x01, 0x04, 0, 0, 0, 0x01]);
     assert_eq!(lb_reports[1].1, vec![0x14, 0x02, 0x01, 0, 128, 255, 0, 0]);
+    // Default 048D:7001 power limit (39% -> budget 29_835) caps RGB(0,128,255) (sum=383) to lb_level 77.
     assert_eq!(
         lb_reports[2].1,
-        vec![0x08, 0x22, 0x01, 0x01, 100, 0x01, 0, 0]
+        vec![0x08, 0x22, 0x01, 0x01, 77, 0x01, 0, 0]
     );
 
-    // ITE 8233 brightness sends 0x08 0x22 with real lb_level (0..=100).
+    // ITE 8233 brightness sends 0x08 0x22 with power-limited lb_level (77 for RGB(0,128,255) at 39% limit).
     mock_hid.clear_reports();
     transport.write_lightbar_brightness(255).expect("8233 br");
     let br_reports = mock_hid.recorded_reports();
     assert_eq!(br_reports.len(), 1);
     assert_eq!(
         br_reports[0].1,
-        vec![0x08, 0x22, 0x01, 0x01, 100, 0x01, 0, 0]
+        vec![0x08, 0x22, 0x01, 0x01, 77, 0x01, 0, 0]
     );
 }
 

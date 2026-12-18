@@ -163,6 +163,8 @@ namespace ucc
     void applyMuxStateJson( const QJsonObject &obj );
     void applyMuxBootMode();
     void refreshModeButtonAction();
+    void refreshLightbarPowerLimit();
+    void applyLightbarPowerLimit( int percent );
     void applyHotkeyAction( const QString &key );
     Q_INVOKABLE void updateSidebarConnectionStatus( bool connected );
 
@@ -190,6 +192,12 @@ namespace ucc
     QLabel *m_modeButtonStatusLabel = nullptr;
     AsyncOpSlot m_modeButtonOp;
     QSet< QString > m_syncedHotkeyKeys;
+    QWidget *m_lightbarPowerLimitCard = nullptr;
+    QSlider *m_lightbarPowerLimitSlider = nullptr;
+    QLabel *m_lightbarPowerLimitValueLabel = nullptr;
+    QLabel *m_lightbarPowerLimitStatusLabel = nullptr;
+    AsyncOpSlot m_lightbarPowerLimitOp;
+    int m_lastLightbarPowerLimit = 39;
     bool m_experimentalRisksAccepted = false;
     QPointer< QDialog > m_experimentalRiskDialog;
     bool m_experimentalPromptOpen = false;

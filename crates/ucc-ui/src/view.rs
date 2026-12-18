@@ -3082,6 +3082,15 @@ fn update_settings(ui: &Shell, v: &Vm, backend: &str, opaque: bool, side_eff: i3
         })
         .collect();
     set_model(ui.get_hotkey_rows(), |m| ui.set_hotkey_rows(m), hk_rows);
+    let lb_limit = v
+        .get("GetLightbarPowerLimitPercent")
+        .as_i64()
+        .unwrap_or(i64::from(ucc_core::DEFAULT_LIGHTBAR_POWER_LIMIT_PERCENT))
+        .clamp(
+            i64::from(ucc_core::MIN_LIGHTBAR_POWER_LIMIT_PERCENT),
+            i64::from(ucc_core::MAX_LIGHTBAR_POWER_LIMIT_PERCENT),
+        ) as i32;
+    ui.set_lightbar_power_limit(lb_limit);
 }
 
 fn update_diagnostics(ui: &Shell, v: &Vm) {

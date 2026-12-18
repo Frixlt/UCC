@@ -50,6 +50,7 @@ export component SettingsPage inherits VerticalLayout {
     in property <[Choice]> mux-choices;
     in property <string> mux-confirm-mode;
     in property <[PolicyTripleRow]> hotkey-rows;
+    in property <int> lightbar-power-limit: 39;
 
     callback action(string);
     callback edit(string, string);
@@ -542,6 +543,33 @@ export component SettingsPage inherits VerticalLayout {
                         disabled: !root.online;
                         clicked => { root.action(hk.cmd-ac); }
 
+                    }
+                }
+            }
+        }
+
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                Text { text: "Lightbar Power Limit (ITE 048D:7001)"; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+                Text {
+                    text: "Caps combined RGB power on white/multi-channel colors to prevent USB brownouts (39% = safe default, 100% = uncapped).";
+                    font-size: 12px;
+                    color: Style.p.sub;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    Text { text: "Power budget"; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    RangeSlider {
+                        label: "Lightbar power limit";
+                        low: 10;
+                        high: 100;
+                        value: root.lightbar-power-limit;
+                        suffix: "%";
+                        disabled: !root.online;
+                        changed(v) => { root.action("lb-power-limit:" + v); }
                     }
                 }
             }

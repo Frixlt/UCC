@@ -168,6 +168,13 @@ public:
     const std::string &action,
     QObject *context,
     std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *getLightbarPowerLimitPercentAsync(
+    QObject *context,
+    std::function< void( const std::optional< int > &, const QString & ) > callback );
+  QDBusPendingCallWatcher *setLightbarPowerLimitPercentAsync(
+    int percent,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
   QDBusPendingCallWatcher *setWebcamEnabledAsync(
     bool enabled,
     QObject *context,
