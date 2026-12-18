@@ -228,6 +228,12 @@ pub struct DmiInfo {
 }
 
 impl DmiInfo {
+    /// Project 0x1A is shared by Intel and AMD boards. Only skip the legacy
+    /// switch when DMI identifies a chassis without that register.
+    pub(crate) fn has_ec_lightbar_power_reg(&self) -> bool {
+        disambiguate_chassis_profile(self, CpuVendor::Unknown, None).has_ec_lightbar_power_reg
+    }
+
     /// Read DMI tables from sysfs using the provided `Sysfs` abstraction.
     pub fn read_from_sysfs(sysfs: &dyn Sysfs) -> Self {
         let base = Path::new("/sys/class/dmi/id");

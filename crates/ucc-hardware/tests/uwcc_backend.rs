@@ -390,6 +390,49 @@ fn ramfan_15_real_96byte_layout_protocol_and_drop_cleanup() {
 }
 
 #[test]
+fn lightbar_switch_follows_board_not_shared_project_id() {
+    use ucc_hardware::{MockWmiEcTransport, WindowsWmiEcBackend, WmiPlatformLimits};
+
+    for (board, legacy) in [("YAOSHI Series-X6AR55xY", false), ("X6FR559Y", true)] {
+        let dmi = DmiInfo {
+            board_name: board.into(),
+            ..Default::default()
+        };
+        let uwcc = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        let wmi = Arc::new(MockWmiEcTransport::new(true));
+        let linux = UwccBackend::new(Arc::clone(&uwcc) as _, Some(&dmi), None);
+        let windows = WindowsWmiEcBackend::new(Arc::clone(&wmi) as _, WmiPlatformLimits::default())
+            .with_dmi(&dmi);
+        let reg = uwcc_ec_reg::LIGHTBAR_AC_CTRL;
+        uwcc.set_reg(reg, 0x81);
+        wmi.set_reg(reg, 0x81);
+        uwcc.clear_journal();
+        wmi.clear_ops();
+        for enabled in [false, true] {
+            for backend in [&linux as &dyn PlatformBackend, &windows] {
+                let result = backend.set_lightbar_power(enabled);
+                if legacy {
+                    result.unwrap();
+                } else {
+                    assert!(matches!(result, Err(PlatformError::Unsupported(_))));
+                }
+            }
+            let expected = if legacy && !enabled { 0x85 } else { 0x81 };
+            assert_eq!(uwcc.get_reg(reg), Some(expected));
+            assert_eq!(wmi.get_reg(reg), Some(expected));
+        }
+        if !legacy {
+            assert!(matches!(
+                windows.read_lightbar_power(),
+                Err(PlatformError::Unsupported(_))
+            ));
+            assert!(uwcc.journal().is_empty());
+            assert!(wmi.ops().is_empty());
+        }
+    }
+}
+
+#[test]
 fn uwcc_backend_charge_thresholds_ec_switches_and_lightbar_power() {
     let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
     let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);

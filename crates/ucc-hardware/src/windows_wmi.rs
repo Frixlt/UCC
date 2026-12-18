@@ -7,7 +7,7 @@
 //! so Windows builds can manage performance modes, fans, temperatures, TDP, cTGP/Dynamic Boost,
 //! charge thresholds, and hardware switches without requiring a custom signed KMDF driver.
 
-use crate::detection::{DeviceCapabilities, DeviceVendor};
+use crate::detection::{DeviceCapabilities, DeviceVendor, DmiInfo};
 use crate::platform::{PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformError};
 #[cfg(test)]
 use crate::uwcc::ramfan::reg as ramfan_reg;
@@ -428,6 +428,7 @@ struct CustomMode0x1aSnapshot {
 /// [`PlatformBackend`] driven over [`WmiEcTransport`] (Windows driverless `wmiacpi.sys` path).
 pub struct WindowsWmiEcBackend {
     transport: Arc<dyn WmiEcTransport>,
+    has_ec_lightbar_power_reg: bool,
     limits: WmiPlatformLimits,
     caps: PlatformCapabilities,
     /// Serializes EC read-modify-write and multi-register read/write/rollback critical sections.
@@ -463,6 +464,7 @@ impl WindowsWmiEcBackend {
         };
         Self {
             transport,
+            has_ec_lightbar_power_reg: true,
             limits,
             caps,
             ec_lock: Mutex::new(()),
@@ -470,6 +472,12 @@ impl WindowsWmiEcBackend {
             project_id_cache: AtomicU16::new(PROJECT_ID_UNSET),
             explicit_fan_boost: AtomicBool::new(false),
         }
+    }
+
+    /// Apply the board-specific EC register map before installing the backend.
+    pub fn with_dmi(mut self, dmi: &DmiInfo) -> Self {
+        self.has_ec_lightbar_power_reg = dmi.has_ec_lightbar_power_reg();
+        self
     }
 
     fn lock_ec(&self) -> MutexGuard<'_, ()> {
@@ -893,6 +901,9 @@ impl WindowsWmiEcBackend {
 
     /// Reads the chassis lightbar power rail switch (`0x0748`, active-low `BIT(2)` `LIGHTBAR_S0_OFF`).
     pub fn read_lightbar_power(&self) -> Result<bool, PlatformError> {
+        if !self.has_ec_lightbar_power_reg {
+            return Err(PlatformError::Unsupported("No legacy lightbar EC switch"));
+        }
         let raw = self.transport.read_ec_byte(ec_reg::LIGHTBAR_POWER)?;
         if raw == u8::MAX {
             return Err(PlatformError::Unavailable);
@@ -903,6 +914,9 @@ impl WindowsWmiEcBackend {
     /// Enables or disables the chassis lightbar power rail (`0x0748`), keeping `BIT(0)` set and
     /// toggling `BIT(2)` (`LIGHTBAR_S0_OFF`: `0` = on, `1` = off) while preserving other bits.
     pub fn set_lightbar_power(&self, enabled: bool) -> Result<(), PlatformError> {
+        if !self.has_ec_lightbar_power_reg {
+            return Err(PlatformError::Unsupported("No legacy lightbar EC switch"));
+        }
         let guard = self.lock_ec();
         if enabled {
             self.rmw_ec_bits_locked(

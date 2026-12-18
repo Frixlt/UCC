@@ -964,10 +964,10 @@ fn charging_apply_for_profile_rollback_and_unmanaged_baseline_restore() {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+        let r2 = t2.join().unwrap();
         release.wait();
 
         let _r1 = t1.join().unwrap();
-        let r2 = t2.join().unwrap();
         assert!(
             fired.load(Ordering::SeqCst),
             "write hook must have paused profile A so profile B could supersede it"

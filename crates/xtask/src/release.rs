@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Version checking and release bumping across repository manifests.
 use crate::arch_check::VERSIONED_MANIFEST_REL_PATHS as MANIFESTS;
-const STANDALONE_CARGO: &[&str] = &["crates/ucc-ui/Cargo.toml", "crates/ucc-i18n/Cargo.toml"];
+const STANDALONE_CARGO: &[&str] = &[];
 fn all_manifests() -> impl Iterator<Item = &'static str> {
     MANIFESTS.iter().chain(STANDALONE_CARGO).copied()
 }
@@ -373,21 +373,9 @@ mod tests {
             "libucc-dbus",
             "kernel/uwcc-rs/packaging/arch",
             "debian",
-            "crates/ucc-ui",
-            "crates/ucc-i18n",
         ] {
             fs::create_dir_all(r.join(d)).unwrap();
         }
-        fs::write(
-            r.join("crates/ucc-ui/Cargo.toml"),
-            "[package]\nname = \"ucc-ui\"\nversion = \"1.2.0\"\n",
-        )
-        .unwrap();
-        fs::write(
-            r.join("crates/ucc-i18n/Cargo.toml"),
-            "[package]\nname = \"ucc-i18n\"\nversion = \"1.2.0\"\n",
-        )
-        .unwrap();
         fs::write(
             r.join("Cargo.toml"),
             "[workspace.package]\nversion = \"1.2.0\"\n",
@@ -426,7 +414,7 @@ mod tests {
             "PACKAGE_VERSION=\"1.2.0\"\n",
         )
         .unwrap();
-        assert_eq!(check_versions_in_root(r).unwrap().len(), 12);
+        assert_eq!(check_versions_in_root(r).unwrap().len(), 10);
         // Same-version SHA-256 stamp must preserve pkgrel=2 and report zero version changes.
         let (changed_same, sha_updated_same) =
             execute_release(r, "1.2.0", false, Some(SHA_A)).unwrap();
@@ -453,7 +441,7 @@ mod tests {
         );
         // Version bump must reset pkgrel=1 across both PKGBUILDs.
         let (changed, sha_updated) = execute_release(r, "1.3.0", false, Some(SHA_A)).unwrap();
-        assert_eq!(changed.len(), 12);
+        assert_eq!(changed.len(), 10);
         assert!(!sha_updated);
         assert!(check_versions_in_root(r)
             .unwrap()

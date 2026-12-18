@@ -44,6 +44,7 @@ pub struct FanController {
     write_failsafe_retry_after_ms: Option<i64>,
     thermal_cycle_seq: u64,
     last_deadman_owner_gen: Option<u64>,
+    thermal_handoff: bool,
     write_failsafe_backoff_level: u32,
 }
 
@@ -101,6 +102,7 @@ impl FanController {
             write_failsafe_retry_after_ms: None,
             thermal_cycle_seq: 0,
             last_deadman_owner_gen: None,
+            thermal_handoff: false,
             write_failsafe_backoff_level: 0,
         }
     }
@@ -364,6 +366,70 @@ impl FanController {
             }
         }
 
+        let effective_policy = if matches!(policy, crate::platform::ThermalPolicyVerdict::Normal) {
+            let mut derived = crate::platform::ThermalPolicyVerdict::Normal;
+            for (temp_opt, logic) in temps_c.iter().zip(self.fan_logics.iter()) {
+                if let Some(t) = *temp_opt {
+                    let sp = logic.safety_policy();
+                    if t >= sp.emergency_temp_c {
+                        derived = crate::platform::ThermalPolicyVerdict::Emergency;
+                        break;
+                    }
+                    if t >= sp.critical_temp_c {
+                        derived = crate::platform::ThermalPolicyVerdict::Warning;
+                    }
+                }
+            }
+            derived
+        } else {
+            policy
+        };
+
+        // Once the kernel has revoked manual control during sustained heat, a new
+        // CLAIM on every timeout would fight the firmware. Keep sampling the EC
+        // until all monitored channels clear their normal hysteresis bands.
+        if self.last_deadman_owner_gen.is_some()
+            && backend.deadman_owner_generation().is_none()
+            && effective_policy != crate::platform::ThermalPolicyVerdict::Normal
+            && !self.thermal_handoff
+        {
+            tracing::warn!(
+                ?temps_c,
+                "Fan lease lost during thermal warning, waiting for cooldown"
+            );
+            self.thermal_handoff = true;
+        }
+        if self.thermal_handoff {
+            let cooled = effective_policy == crate::platform::ThermalPolicyVerdict::Normal
+                && sample_age_ms <= max_sample_age_ms
+                && temps_c.iter().zip(&self.fan_logics).all(|(temp, logic)| {
+                    let sp = logic.safety_policy();
+                    temp.is_none_or(|t| t < sp.critical_temp_c.saturating_sub(sp.hysteresis_deg))
+                });
+            if !cooled {
+                let speeds_percent = temps_c
+                    .iter()
+                    .enumerate()
+                    .map(|(i, temp)| {
+                        if temp.is_some() && !is_cancelled() {
+                            backend.read_fan_speed_percent(i).ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                return FanTickSnapshot {
+                    timestamp_ms,
+                    temps_c,
+                    speeds_percent,
+                    calculated_speeds,
+                    fallback_auto: true,
+                };
+            }
+            self.thermal_handoff = false;
+            tracing::info!(?temps_c, "Fan channels cooled, resuming profile control");
+        }
+
         let probing_recovery = if self.write_failsafe_active {
             let recovery_due = self.write_failsafe_retry_after_ms.is_some_and(|retry_at| {
                 timestamp_ms >= retry_at
@@ -463,28 +529,6 @@ impl FanController {
                         .thermal_cycle_seq
                         .max(backend.deadman_last_proof_cycle_seq());
                     if let Some(next_seq) = base_seq.checked_add(1) {
-                        let effective_policy =
-                            if matches!(policy, crate::platform::ThermalPolicyVerdict::Normal) {
-                                let mut derived = crate::platform::ThermalPolicyVerdict::Normal;
-                                for (temp_opt, logic) in temps_c.iter().zip(self.fan_logics.iter())
-                                {
-                                    if let Some(t) = *temp_opt {
-                                        let sp = logic.safety_policy();
-                                        if t >= sp.emergency_temp_c {
-                                            derived =
-                                                crate::platform::ThermalPolicyVerdict::Emergency;
-                                            break;
-                                        }
-                                        if t >= sp.critical_temp_c {
-                                            derived =
-                                                crate::platform::ThermalPolicyVerdict::Warning;
-                                        }
-                                    }
-                                }
-                                derived
-                            } else {
-                                policy
-                            };
                         let evidence = crate::platform::ThermalCycleEvidence {
                             owner_generation: owner_gen,
                             cycle_seq: next_seq,

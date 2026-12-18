@@ -532,6 +532,7 @@ pub struct UwccBackend {
     transport: Arc<dyn UwccTransport>,
     ramfan: RamFanController,
     webcam: Option<UsbWebcamController>,
+    has_ec_lightbar_power_reg: bool,
     info: UwccInfo,
     pl4_doubled: bool,
     ramfan_supported: bool,
@@ -639,6 +640,7 @@ impl UwccBackend {
             transport,
             ramfan,
             webcam,
+            has_ec_lightbar_power_reg: dmi.is_none_or(DmiInfo::has_ec_lightbar_power_reg),
             info,
             pl4_doubled,
             ramfan_supported,
@@ -3113,6 +3115,9 @@ impl PlatformBackend for UwccBackend {
     }
 
     fn set_lightbar_power(&self, enabled: bool) -> Result<(), PlatformError> {
+        if !self.has_ec_lightbar_power_reg {
+            return Err(PlatformError::Unsupported("No legacy lightbar EC switch"));
+        }
         self.require_ec()?;
         // Always keep BIT(0) (LIGHTBAR_APP_EXISTS) set; toggle BIT(2) (S0_OFF: 0 = on, 1 = off).
         if enabled {

@@ -818,3 +818,30 @@ fn rc013_heartbeat_seq_validation_and_mock_deadman_saturation_parity() {
         "MockPlatformBackend must release deadman lease after cycle_seq == u64::MAX - 1"
     );
 }
+
+#[test]
+fn revoked_fan_lease_waits_for_cooldown_without_claim_loop() {
+    use ucc_hardware::{
+        uwcc_ec_reg, FanController, MockUwccTransport, PlatformBackend, UwccBackend,
+    };
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    let mut fc = FanController::new(&backend, test_profile(), false);
+    fc.tick(&backend, true, 0);
+    assert!(backend.deadman_owner_generation().is_some());
+    transport.set_reg(uwcc_ec_reg::CPU_TEMP_C, 85);
+    fc.tick(&backend, true, 1000);
+    backend.reset_deadman_lease();
+    transport.clear_journal();
+    for (time, temp) in [(16000, 85), (32000, 84), (33000, 79), (34000, 78)] {
+        transport.set_reg(uwcc_ec_reg::CPU_TEMP_C, temp);
+        let snap = fc.tick(&backend, true, time);
+        assert!(snap.fallback_auto);
+        assert_eq!(snap.speeds_percent, [Some(40), Some(35)]);
+        assert!(backend.deadman_owner_generation().is_none());
+        assert!(transport.journal().is_empty());
+    }
+    transport.set_reg(uwcc_ec_reg::CPU_TEMP_C, 70);
+    assert!(!fc.tick(&backend, true, 35000).fallback_auto);
+    assert!(backend.deadman_owner_generation().is_some());
+}

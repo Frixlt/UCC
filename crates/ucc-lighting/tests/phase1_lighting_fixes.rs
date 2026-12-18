@@ -242,6 +242,58 @@ fn ite7001_zone2_power_on_off_and_resume_force_power_on() {
 }
 
 #[test]
+fn ite7001_notification_preserves_front_brightness_and_power() {
+    let api = Arc::new(MockWinHidSysApi::new(vec![WinHidDeviceRecord {
+        path: r"\\?\hid#vid_048d&pid_7001&col03".into(),
+        vendor_id: ITE_VENDOR_ID,
+        product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+        version_number: 0,
+        usage_page: ITE_USAGE_PAGE_PER_KEY,
+        usage: 2,
+        feature_report_byte_length: 9,
+        output_report_byte_length: 0,
+    }]));
+    let hid = Arc::new(WindowsHidTransport::new(Arc::clone(&api) as _));
+    let power = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&power);
+    let transport =
+        UniwillHidTransport::new(hid).with_ec_lightbar_power_hook(Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+    let mut lb = LightbarController::new(Arc::new(transport));
+    lb.configure(&json!({
+        "managed": true, "welcome_anim": false,
+        "lid_logo": {"enabled": false},
+        "power_settings": {"ac": {
+            "enabled": true, "brightness_val": 76,
+            "mode": "Pulse (stays on)", "color_mode": [255, 255, 255]
+        }}
+    }))
+    .unwrap();
+    let start = api.sent_reports().len();
+    power.store(0, Ordering::SeqCst);
+    assert!(lb.trigger_notification().unwrap());
+    let end = LightbarAnimation::Pulse.duration_ms();
+    for ms in (33..end).step_by(33).chain([end]) {
+        lb.advance_result(ms).unwrap();
+    }
+    assert!(!lb.is_animating());
+    assert_eq!(power.load(Ordering::SeqCst), 0);
+    let packets = api.sent_reports();
+    let mut colors = Vec::new();
+    for (_, packet) in &packets[start..] {
+        match packet.as_slice() {
+            [0, 0x14, 2, 1, r, g, b, 0, 0] => colors.push([*r, *g, *b]),
+            [0, 0x08, 0x22, 1, 1, 30, 1, 0, 0] => {}
+            other => panic!("unexpected notification command: {other:?}"),
+        }
+    }
+    assert_eq!(colors, [[64; 3], [255; 3]]);
+    assert_eq!(packets.len() - start, 2 * colors.len());
+}
+
+#[test]
 fn ite7000_a2_topology_probe_and_fallback() {
     assert_eq!(decode_ite7000_topology(0), Some(vec![Ite7000Zone::Hinge]));
     assert_eq!(
@@ -389,17 +441,24 @@ fn framing_transient_retry_windows_cache_invalidation_and_resume() {
     // 2. Transient EAGAIN/WouldBlock retries once even on cold cache (!was_cached).
     struct TransientOnceHid {
         attempts: AtomicUsize,
+        product_id: u16,
     }
     impl HidDeviceTransport for TransientOnceHid {
         fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
             Ok(vec![HidDeviceInfo {
                 vendor_id: ITE_VENDOR_ID,
-                product_id: ITE_KEYBOARD_PRODUCT_ID,
+                product_id: self.product_id,
                 path: "/dev/hidraw0".to_string(),
             }])
         }
         fn send_feature_report(&self, _path: &str, _report: &[u8]) -> Result<(), LightingError> {
             let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+            #[cfg(target_os = "linux")]
+            if self.product_id == ITE_LIGHTBAR_PRODUCT_ID_4ZONE {
+                return Err(LightingError::Io(std::io::Error::from_raw_os_error(
+                    libc::EPROTO,
+                )));
+            }
             if n == 0 {
                 return Err(LightingError::Io(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
@@ -414,11 +473,31 @@ fn framing_transient_retry_windows_cache_invalidation_and_resume() {
     }
     let transient = Arc::new(TransientOnceHid {
         attempts: AtomicUsize::new(0),
+        product_id: ITE_KEYBOARD_PRODUCT_ID,
     });
     let t_transient = UniwillHidTransport::new(Arc::clone(&transient) as _);
     // Cold cache (detect_keyboard not called beforehand): must retry once and succeed!
     t_transient.write_keyboard_brightness(128).unwrap();
     assert_eq!(transient.attempts.load(Ordering::SeqCst), 2);
+
+    #[cfg(target_os = "linux")]
+    {
+        let busy = Arc::new(TransientOnceHid {
+            attempts: AtomicUsize::new(0),
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+        });
+        let delays = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&delays);
+        let transport = UniwillHidTransport::new(Arc::clone(&busy) as _).with_delay_hook(Arc::new(
+            move |delay| {
+                assert_eq!(delay, Duration::from_millis(100));
+                count.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+        assert!(transport.write_lightbar_brightness(76).is_err());
+        assert_eq!(busy.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(delays.load(Ordering::SeqCst), 1);
+    }
 
     // 3. WindowsHidTransport invalidates device_cache on write error.
     struct CountingWinApi {

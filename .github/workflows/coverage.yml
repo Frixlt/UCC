@@ -64,16 +64,12 @@ jobs:
           shared-key: rust-coverage-1.99.1
           workspaces: |
             . -> target/llvm-cov-target
-            crates/ucc-ui -> crates/ucc-ui/target/llvm-cov-target
-            crates/ucc-i18n -> crates/ucc-i18n/target/llvm-cov-target
 
       - name: Generate LCOV coverage report
         run: |
           set -euo pipefail
           cargo fetch --manifest-path tools/Cargo.toml --locked
           dbus-run-session -- cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
-          cargo llvm-cov --manifest-path crates/ucc-ui/Cargo.toml --locked --lcov --output-path lcov-ui.info
-          cargo llvm-cov --manifest-path crates/ucc-i18n/Cargo.toml --lcov --output-path lcov-i18n.info
           printf '{"check":"coverage","status":"SCENARIO_TESTED","kind":"line_function_lcov","mcdc_status":"BLOCKED","reason":"llvm_mcdc_counters_not_enabled"}\n' > coverage-status.json
 
       - name: Record failed coverage assurance status
