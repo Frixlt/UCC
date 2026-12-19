@@ -2654,8 +2654,9 @@ impl LiveUccdBackend {
             }
         }
         let mut cpu_applied = true;
-        if !self.is_vendor_unsupported() && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0 {
-            if self.write_aborted_by_shutdown()
+        if !self.is_vendor_unsupported() {
+            if self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
+                || self.write_aborted_by_shutdown()
                 || self.cooler_suspending.load(Ordering::SeqCst)
                 || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
                 || !self.allows_runtime_mutation()
@@ -2676,8 +2677,11 @@ impl LiveUccdBackend {
                                 && self.allows_runtime_mutation()
                                 && !self.is_tx_journal_blocked()
                                 && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
-                                && self.power_devices.revision() == committed_pd_rev
                             {
+                                if self.power_devices.revision() != committed_pd_rev {
+                                    // Superseded by a newer revision; no reapply needed for this one.
+                                    return true;
+                                }
                                 let active = self.read_rw(&self.active_profile).clone();
                                 let locked_mode = self.current_decision().effective;
                                 match self.apply_cpu_settings(&active) {
@@ -2709,7 +2713,7 @@ impl LiveUccdBackend {
             json: self.power_devices.status().to_string(),
         });
         if !dev_applied || !cpu_applied {
-            self.mode_reapply_pending.store(true, Ordering::SeqCst);
+            self.set_mode_reapply_pending(true);
         }
         dev_applied || cpu_applied
     }

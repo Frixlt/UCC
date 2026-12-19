@@ -1171,7 +1171,18 @@ where
                     }
                 } => {
                     let _ = child.start_kill();
-                    break child.wait().await;
+                    break match tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        child.wait(),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out waiting for killed child process",
+                        )),
+                    };
                 }
                 _ = async {
                     if let Some(ref mut s) = sigint {
@@ -1182,7 +1193,18 @@ where
                 } => {
                     if interrupted_code.is_some() {
                         let _ = child.start_kill();
-                        break child.wait().await;
+                        break match tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            child.wait(),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "timed out waiting for killed child process",
+                            )),
+                        };
                     }
                     match forward_signal(&mut child, "INT").await {
                         ForwardOutcome::Sent => {
@@ -1195,7 +1217,18 @@ where
                         ForwardOutcome::Failed => {
                             interrupted_code = Some(130);
                             let _ = child.start_kill();
-                            break child.wait().await;
+                            break match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                child.wait(),
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "timed out waiting for killed child process",
+                                )),
+                            };
                         }
                     }
                 }
@@ -1208,7 +1241,18 @@ where
                 } => {
                     if interrupted_code.is_some() {
                         let _ = child.start_kill();
-                        break child.wait().await;
+                        break match tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            child.wait(),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "timed out waiting for killed child process",
+                            )),
+                        };
                     }
                     match forward_signal(&mut child, "TERM").await {
                         ForwardOutcome::Sent => {
@@ -1221,7 +1265,18 @@ where
                         ForwardOutcome::Failed => {
                             interrupted_code = Some(143);
                             let _ = child.start_kill();
-                            break child.wait().await;
+                            break match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                child.wait(),
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "timed out waiting for killed child process",
+                                )),
+                            };
                         }
                     }
                 }
@@ -1234,7 +1289,18 @@ where
                 } => {
                     if interrupted_code.is_some() {
                         let _ = child.start_kill();
-                        break child.wait().await;
+                        break match tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            child.wait(),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "timed out waiting for killed child process",
+                            )),
+                        };
                     }
                     match forward_signal(&mut child, "HUP").await {
                         ForwardOutcome::Sent => {
@@ -1247,7 +1313,18 @@ where
                         ForwardOutcome::Failed => {
                             interrupted_code = Some(129);
                             let _ = child.start_kill();
-                            break child.wait().await;
+                            break match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                child.wait(),
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "timed out waiting for killed child process",
+                                )),
+                            };
                         }
                     }
                 }

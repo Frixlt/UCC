@@ -466,7 +466,7 @@ impl PowerDeviceController {
             let mut subprocess_calls: usize = 0;
 
             if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
-                for dev in devices.iter().take(64) {
+                for dev in devices.iter().take(super::whitelist::MAX_POWER_DEVICES) {
                     let dev_type = dev.get("type").and_then(|t| t.as_str()).unwrap_or_default();
                     let raw_path = dev.get("path").and_then(|p| p.as_str()).unwrap_or_default();
                     let path = normalize_device_path(dev_type, raw_path);

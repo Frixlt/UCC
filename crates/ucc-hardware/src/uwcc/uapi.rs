@@ -18,8 +18,6 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-#[cfg(unix)]
-use std::sync::OnceLock;
 
 /// Canonical `/dev/uwcc` character device path.
 pub const UWCC_DEVICE_PATH: &str = "/dev/uwcc";
@@ -445,8 +443,6 @@ pub struct UwccDevice {
     #[cfg(unix)]
     file: File,
     path: PathBuf,
-    #[cfg(unix)]
-    cached_info: OnceLock<UwccInfo>,
 }
 
 impl UwccDevice {
@@ -489,7 +485,6 @@ impl UwccDevice {
             }
         }
         Ok(Self {
-            cached_info: OnceLock::new(),
             file,
             path: path_buf,
         })
@@ -554,13 +549,9 @@ impl UwccTransport for UwccDevice {
     }
 
     fn get_info(&self) -> Result<UwccInfo, PlatformError> {
-        if let Some(info) = self.cached_info.get() {
-            return Ok(*info);
-        }
         let mut info = UwccInfo::default();
         // SAFETY: `UWCC_IOC_GET_INFO` expects a valid `*mut UwccInfo` per `uapi/uwcc.h`.
         unsafe { self.ioctl_ptr(UWCC_IOC_GET_INFO, &mut info)? };
-        let _ = self.cached_info.set(info);
         Ok(info)
     }
 
@@ -1193,7 +1184,6 @@ mod tests {
             .open(&path_buf)
             .expect("open test file");
         UwccDevice {
-            cached_info: OnceLock::new(),
             file,
             path: path_buf,
         }

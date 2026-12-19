@@ -49,7 +49,7 @@
    - **Профили (`ApplyProfile`, `AddCustomProfile`, `SaveCustomProfile`, `UpdateCustomProfile`)** (`validate_and_classify_profile_json`): невалидный, слишком глубоко вложенный или превышающий 256 KiB JSON (как и запрещённый код напряжения помпы `1 = 12V` или не-объектные секции `fan`/`charging`/`cpu`/`nvidiaPowerCTRLProfile`) отклоняется **до Polkit** с возвратом `false` (без эскалации в `manage-hardware`). Валидные профили эскалируются до `com.uniwill.uccd.manage-hardware`, если заданы: непустой `odmPowerLimits` (`tdpValues`), `fan.useControl == false`, небулевый `fan.enableWaterCooler`, `fan.manualFanSpeed == 0` (или нецелое значение), непустой `fan.tablePump`, нулевая скорость (`<= 0`) в `fan.tableWaterCoolerFan`, `fan.tableCPU` или `fan.tableGPU` (безусловно требует `ManageHardware`, `F-07`), активные поля зарядки (`chargingProfile`, `chargingPriority`, `chargeStartThreshold`, `chargeEndThreshold`, `chargeType` или `charging.*`), ненулевой/не-`null` NVIDIA cTGP offset (`nvidiaPowerCTRLProfile.cTGPOffset`, `ctgpOffset`, `nvidiaCTGPOffset`), ручное напряжение помпы (`fan.manualPumpVoltage != -1`), `nvidiaDynamicBoostW` или `cpu.maxTempC`.
    - **Кривые и профили вентиляторов (`SetFanProfile`, `ApplyFanProfiles`, `SaveCustomFanProfile`, `SetFanProfileCPU`, `SetFanProfileDGPU`)** (`validate_and_classify_fan_profile_json`, `fan_points_require_manage_hardware`): JSON свыше 256 KiB отклоняется **до Polkit** (`false`) во всех пяти методах; в `SetFanProfile`, `ApplyFanProfiles` и `SaveCustomFanProfile` невалидный/слишком глубоко вложенный JSON и запрещённые параметры помпы также отклоняются **до Polkit** (`false`), не эскалируясь в `manage-hardware` (в `SetFanProfileCPU` / `SetFanProfileDGPU` некорректный JSON массива точек fail-closed эскалируется в `ManageHardware`). Валидные кривые эскалируются до `ManageHardware` при наличии непустого `tablePump`/`pump` либо любой точки со скоростью `<= 0` в `tableWaterCoolerFan`/`waterCoolerFan`, `tableCPU`/`cpu` или `tableGPU`/`gpu` (безусловно требует `ManageHardware`, `F-07`).
    - **СЖО (`EnableWaterCooler`, `SetWaterCoolerFanSpeed`, `SetWaterCoolerAutoControl`)**: `EnableWaterCooler(true)`, `SetWaterCoolerFanSpeed(1..=100)` и `SetWaterCoolerAutoControl(true)` требуют `Control`; отключение (`EnableWaterCooler(false)`, `SetWaterCoolerAutoControl(false)`) и нулевая скорость (`SetWaterCoolerFanSpeed(0)`) эскалируются до `ManageHardware`.
-   - **Устройства питания (`SetPowerDeviceSettingsJSON`)** (`validate_and_classify_power_device_settings_json`): синтаксически невалидный или превышающий 256 KiB / лимит глубины JSON отклоняется **до Polkit** (`false`). Валидный JSON эскалируется до `ManageHardware` (симметрично в D-Bus и Named Pipe IPC), если содержит `devices` с `type` в `{"sys", "service"}` / `*wakeup*` либо `cpu.*` с непустым `aspm` или `noTurbo`; обычные PCI/USB/governor/EPP настройки требуют `Control`.
+   - **Устройства питания (`SetPowerDeviceSettingsJSON`)** (`validate_and_classify_power_device_settings_json`): синтаксически невалидный, превышающий 256 KiB / лимит глубины или содержащий неверные типы полей JSON отклоняется **до Polkit** (`false`). Валидный JSON эскалируется до `ManageHardware` (симметрично в D-Bus и Named Pipe IPC), если содержит не-`null` `keepNvidiaAwake`, `devices` с `type` в `{"sys", "service", "pci", "wifi"}` / `*wakeup*`, `lid` с `wakeup`/`poweroff`/`hibernate`/`suspend` либо `cpu.*` с непустым `aspm` или `noTurbo`; обычные USB/governor/EPP настройки требуют `Control`.
 6. **Лимиты размера полезной нагрузки и идентификаторов**:
    - `MAX_DBUS_JSON_PAYLOAD_BYTES = 262144` байт (256 KiB, отметка `[256KB]` в таблицах) — проверяется на строковых и JSON-параметрах (`payload_within_limit`, а также `validate_and_classify_profile_json`).
    - `MAX_DBUS_IDENTIFIER_BYTES = 64` байта (отметка `[64B]` в таблицах) — проверяется на коротких идентификаторах (`SetDisplayRefreshRate`, `SetMuxBootMode`, `SetManualPowerMode`, `RegisterPowerRequest`, `UnregisterPowerRequest`, `SetStateMap(state)`, `SetChargingProfile`, `SetChargingPriority`, `SetChargeType`, `SetModeButtonAction`, `SetHotkeyAction`).
@@ -87,7 +87,7 @@
 - `Read` = `com.uniwill.uccd.read`
 - `Control` = `com.uniwill.uccd.control`
 - `ManageHardware` = `com.uniwill.uccd.manage-hardware`
-- `Control | ManageHardware*` = динамическая эскалация с `Control` до `ManageHardware` по правилам раздела 2 (профили с привилегированными параметрами, кривые вентиляторов с помпой или нулевой скоростью (CPU/GPU/WC), `SetPowerDeviceSettingsJSON` с `sys`/`service`/`*wakeup*`/`aspm`/`noTurbo`/`lid` wakeup или `poweroff`/`hibernate`/`suspend`, `EnableWaterCooler(false)`, `SetWaterCoolerFanSpeed(0)`, `SetWaterCoolerAutoControl(false)`).
+- `Control | ManageHardware*` = динамическая эскалация с `Control` до `ManageHardware` по правилам раздела 2 (профили с привилегированными параметрами, кривые вентиляторов с помпой или нулевой скоростью (CPU/GPU/WC), `SetPowerDeviceSettingsJSON` с `keepNvidiaAwake`/`pci`/`wifi`/`sys`/`service`/`*wakeup*`/`aspm`/`noTurbo`/`lid` wakeup или `poweroff`/`hibernate`/`suspend`, `EnableWaterCooler(false)`, `SetWaterCoolerFanSpeed(0)`, `SetWaterCoolerAutoControl(false)`).
 
 ### 3.1. Система, информация об устройстве и диагностика (10 методов)
 
@@ -184,7 +184,7 @@
 | 69 | `UnregisterPowerRequest` | `(s) -> (b)` | `(name: &str) -> bool` | `Control` | `PowerGpu` `[64B]` | Снимает ранее зарегистрированный запрос питания приложения по `name`. |
 | 70 | `GetPowerDeviceSettingsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON настроек управления питанием периферийных устройств (PCI/USB/крышка/NVIDIA wake). |
 | 71 | `GetPowerDeviceStatusJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON актуального статуса обнаруженных и управляемых устройств питания. |
-| 72 | `SetPowerDeviceSettingsJSON` | `(s) -> (b)` | `(json: &str) -> bool` | `Control \| ManageHardware*` | `PowerGpu` `[256KB]` | Валидирует, сохраняет и применяет настройки `powerDevices` (`sys`/`service`/`*wakeup*`/`aspm`/`noTurbo` → `ManageHardware`). |
+| 72 | `SetPowerDeviceSettingsJSON` | `(s) -> (b)` | `(json: &str) -> bool` | `Control \| ManageHardware*` | `PowerGpu` `[256KB]` | Валидирует, сохраняет и применяет настройки `powerDevices` (`keepNvidiaAwake`/`pci`/`wifi`/`sys`/`service`/`*wakeup*`/`aspm`/`noTurbo` → `ManageHardware`). |
 | 73 | `ScanPowerDevices` | `() -> (b)` | `() -> bool` | `Control` | `PowerGpu` | Запускает повторное сканирование sysfs-устройств питания и обновляет статус. |
 
 ### 3.6. Профили и кривые вентиляторов (13 методов)
@@ -536,16 +536,16 @@
 
 ### 5.9. Бинарный формат `GetMonitorDataSince`
 
-Метод `GetMonitorDataSince(since_timestamp_ms: i64) -> Vec<u8>` возвращает последовательность блоков в **native-endian** порядке байт (`crates/ucc-hardware/src/telemetry/history.rs`). Пустые серии опускаются.
+Метод `GetMonitorDataSince(since_timestamp_ms: i64) -> Vec<u8>` возвращает последовательность блоков в **little-endian** порядке байт (`crates/ucc-hardware/src/telemetry/history.rs`). Пустые серии опускаются.
 
 Структура одного блока серии:
 
 | Смещение | Размер | Тип | Поле |
 |---|---|---|---|
 | `0` | 1 байт | `u8` | `metric_id` (`0..=9`) |
-| `1` | 4 байта | `u32` (native-endian) | `count` (число точек в серии) |
-| `5 + k*16` | 8 байт | `i64` (native-endian) | `timestamp_ms` (Unix timestamp в миллисекундах) |
-| `13 + k*16` | 8 байт | `f64` (native-endian) | `value` (значение метрики) |
+| `1` | 4 байта | `u32` (little-endian) | `count` (число точек в серии) |
+| `5 + k*16` | 8 байт | `i64` (little-endian) | `timestamp_ms` (Unix timestamp в миллисекундах) |
+| `13 + k*16` | 8 байт | `f64` (little-endian) | `value` (значение метрики) |
 
 Таблица идентификаторов `MetricId`:
 

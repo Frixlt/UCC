@@ -13,6 +13,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QStringList>
+#include <QThread>
 #include <QVariantMap>
 #include <cstdint>
 #include <deque>
@@ -102,6 +103,7 @@ struct AsyncReadScheduler {
 
   void dispatch(PendingAsyncRead req)
   {
+    Q_ASSERT(!req.consumer || req.consumer->thread() == QThread::currentThread());
     if (req.hasConsumer && !req.consumer) {
       if (!QCoreApplication::closingDown()) pump();
       return;

@@ -292,7 +292,7 @@ void MainWindow::setupUI()
   auto *sideLayout=new QVBoxLayout(sidebar);sideLayout->setContentsMargins(12,28,12,20);
   auto *brand=new QLabel("ucc-rusted",sidebar);brand->setObjectName("brand");
   sideLayout->addWidget(brand);sideLayout->addSpacing(12);
-  m_sidebarDeviceLabel=new QLabel("ucc-rusted",sidebar);m_sidebarDeviceLabel->setWordWrap(true);m_sidebarDeviceLabel->setObjectName("muted");
+  m_sidebarDeviceLabel=new QLabel("ucc-rusted",sidebar);m_sidebarDeviceLabel->setTextFormat(Qt::PlainText);m_sidebarDeviceLabel->setWordWrap(true);m_sidebarDeviceLabel->setObjectName("muted");
   sideLayout->addWidget(m_sidebarDeviceLabel);sideLayout->addSpacing(20);
   auto *navigation=new QListWidget(sidebar);navigation->setObjectName("navigation");
   navigation->setIconSize(QSize(24,24));
@@ -621,6 +621,7 @@ void MainWindow::setupUI()
   experimentalOptionsLayout->addLayout(muxButtons);
   m_muxStatusLabel = new QLabel("Waiting for daemon…");
   m_muxStatusLabel->setObjectName("muxStatusLabel");
+  m_muxStatusLabel->setTextFormat(Qt::PlainText);
   m_muxStatusLabel->setWordWrap(true);
   experimentalOptionsLayout->addWidget(m_muxStatusLabel);
   connect(m_muxReloadButton, &QPushButton::clicked, this, &MainWindow::refreshMuxState);
@@ -690,6 +691,7 @@ void MainWindow::setupUI()
   modeButtonLayout->addLayout(modeBtnForm);
   m_modeButtonStatusLabel = new QLabel("Waiting for daemon…");
   m_modeButtonStatusLabel->setObjectName("modeButtonStatusLabel");
+  m_modeButtonStatusLabel->setTextFormat(Qt::PlainText);
   m_modeButtonStatusLabel->setWordWrap(true);
   modeButtonLayout->addWidget(m_modeButtonStatusLabel);
   experimentalLayout->addWidget(m_modeButtonCard);
@@ -720,6 +722,7 @@ void MainWindow::setupUI()
   lbPowerLayout->addLayout(lbPowerRow);
   m_lightbarPowerLimitStatusLabel = new QLabel("Waiting for daemon…");
   m_lightbarPowerLimitStatusLabel->setObjectName("lightbarPowerLimitStatusLabel");
+  m_lightbarPowerLimitStatusLabel->setTextFormat(Qt::PlainText);
   m_lightbarPowerLimitStatusLabel->setWordWrap(true);
   lbPowerLayout->addWidget(m_lightbarPowerLimitStatusLabel);
   connect(m_lightbarPowerLimitSlider, &QSlider::valueChanged, this, [this](int val) {
@@ -4671,7 +4674,9 @@ void MainWindow::onCopyProfileClicked()
     if (!ok) {
       const QString msg = err.isEmpty() ? QStringLiteral("Failed to copy profile.") : err;
       statusBar()->showMessage( msg, 5000 );
-      QMessageBox::warning(this, "Error", msg);
+      QMessageBox warnBox(QMessageBox::Warning, "Error", msg, QMessageBox::Ok, this);
+      warnBox.setTextFormat(Qt::PlainText);
+      warnBox.exec();
       return;
     }
     if (!m_profileChanged) {
@@ -4724,7 +4729,9 @@ void MainWindow::onRemoveProfileClicked()
         } else {
           const QString msg = err.isEmpty() ? QStringLiteral("Failed to remove profile.") : err;
           statusBar()->showMessage( msg, 5000 );
-          QMessageBox::warning(this, "Error", msg);
+          QMessageBox warnBox(QMessageBox::Warning, "Error", msg, QMessageBox::Ok, this);
+          warnBox.setTextFormat(Qt::PlainText);
+          warnBox.exec();
         }
       });
   }
@@ -4978,7 +4985,12 @@ void MainWindow::onRemoveFanProfileClicked()
           statusBar()->showMessage( QString("Fan profile '%1' removed").arg(currentProfile) );
         } else {
           qWarning() << "Delete fan profile failed:" << errMsg;
-          QMessageBox::warning(this, "Remove Failed", errMsg.isEmpty() ? QStringLiteral("Failed to remove custom fan profile.") : QStringLiteral("Failed to remove custom fan profile: %1").arg(errMsg));
+          QMessageBox warnBox(
+            QMessageBox::Warning, "Remove Failed",
+            errMsg.isEmpty() ? QStringLiteral("Failed to remove custom fan profile.") : QStringLiteral("Failed to remove custom fan profile: %1").arg(errMsg),
+            QMessageBox::Ok, this);
+          warnBox.setTextFormat(Qt::PlainText);
+          warnBox.exec();
         }
       } );
   }
@@ -4998,15 +5010,19 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
       // Load CPU points
       if (obj.contains("tableCPU")) {
         const auto cpuPoints = parseFanCurvePoints(obj["tableCPU"].toArray());
-        if (m_fanControlTab->cpuEditor() && !cpuPoints.isEmpty())
+        if (m_fanControlTab->cpuEditor() && !cpuPoints.isEmpty()) {
+          QSignalBlocker block(m_fanControlTab->cpuEditor());
           m_fanControlTab->cpuEditor()->setPoints(cpuPoints);
+        }
       }
 
       // Load GPU points
       if (obj.contains("tableGPU")) {
         const auto gpuPoints = parseFanCurvePoints(obj["tableGPU"].toArray());
-        if (m_fanControlTab->gpuEditor() && !gpuPoints.isEmpty())
+        if (m_fanControlTab->gpuEditor() && !gpuPoints.isEmpty()) {
+          QSignalBlocker block(m_fanControlTab->gpuEditor());
           m_fanControlTab->gpuEditor()->setPoints(gpuPoints);
+        }
       }
 
       // Load water cooler fan points
@@ -5014,8 +5030,10 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
         const auto wcFanPoints = parseFanCurvePoints(obj["tableWaterCoolerFan"].toArray());
         if (!wcFanPoints.isEmpty()) {
           hasWcFan = true;
-          if (m_fanControlTab->wcFanEditor())
+          if (m_fanControlTab->wcFanEditor()) {
+            QSignalBlocker block(m_fanControlTab->wcFanEditor());
             m_fanControlTab->wcFanEditor()->setPoints(wcFanPoints);
+          }
         }
       }
 
@@ -5032,6 +5050,7 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
         if (!pumpPoints.isEmpty()) {
           hasPump = true;
           if (m_fanControlTab->pumpEditor()) {
+            QSignalBlocker block(m_fanControlTab->pumpEditor());
             m_fanControlTab->pumpEditor()->setPoints(pumpPoints);
           }
         }
@@ -5380,7 +5399,12 @@ void MainWindow::onCopyFanProfileClicked()
         statusBar()->showMessage( QString("Copied fan profile to '%1'").arg(profileName) );
       } else {
         qWarning() << "Copy fan profile failed:" << errMsg;
-        QMessageBox::warning(this, "Error", errMsg.isEmpty() ? QStringLiteral("Failed to copy profile to new custom profile.") : QStringLiteral("Failed to copy profile to new custom profile: %1").arg(errMsg));
+        QMessageBox warnBox(
+          QMessageBox::Warning, "Error",
+          errMsg.isEmpty() ? QStringLiteral("Failed to copy profile to new custom profile.") : QStringLiteral("Failed to copy profile to new custom profile: %1").arg(errMsg),
+          QMessageBox::Ok, this);
+        warnBox.setTextFormat(Qt::PlainText);
+        warnBox.exec();
       }
     } );
   };
@@ -5448,7 +5472,12 @@ void MainWindow::onApplyFanProfilesClicked()
       {
         qWarning() << "ApplyFanProfiles failed:" << errMsg;
         statusBar()->showMessage( "Failed to apply fan profiles", 4000 );
-        QMessageBox::warning( this, "Apply Failed", errMsg.isEmpty() ? QStringLiteral( "Failed to apply fan profiles. Check service logs or connection." ) : QStringLiteral( "Failed to apply fan profiles: %1" ).arg( errMsg ) );
+        QMessageBox warnBox(
+          QMessageBox::Warning, "Apply Failed",
+          errMsg.isEmpty() ? QStringLiteral( "Failed to apply fan profiles. Check service logs or connection." ) : QStringLiteral( "Failed to apply fan profiles: %1" ).arg( errMsg ),
+          QMessageBox::Ok, this );
+        warnBox.setTextFormat( Qt::PlainText );
+        warnBox.exec();
       }
     } );
 }

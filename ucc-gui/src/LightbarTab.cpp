@@ -95,7 +95,7 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
   m_save=new QPushButton("Save and apply");m_save->setObjectName("saveLightbar");m_save->setProperty("primary",true);buttons->addWidget(m_save);layout->addLayout(buttons);
   auto *hint=new QLabel("Test uses the saved settings for the current effective power mode and bypasses Silent mode. A disabled mode stays off. Flash and Pulse (stays off) end off; the other animations restore the selected color.");
   hint->setWordWrap(true);hint->setObjectName("muted");layout->addWidget(hint);
-  m_status=new QLabel;m_status->setObjectName("lightbarStatus");m_status->setWordWrap(true);layout->addWidget(m_status);layout->addStretch();
+  m_status=new QLabel;m_status->setObjectName("lightbarStatus");m_status->setTextFormat(Qt::PlainText);m_status->setWordWrap(true);layout->addWidget(m_status);layout->addStretch();
   setControlsEnabled(false);
   auto markDirty=[this]{if(!m_updatingUi) m_dirty=true;};
   connect(m_managed,&QCheckBox::toggled,this,markDirty);
@@ -366,7 +366,7 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
   m_save=new QPushButton("Save and apply");m_save->setObjectName("saveLidLogo");m_save->setProperty("primary",true);buttons->addWidget(m_save);
   layout->addLayout(buttons);
 
-  m_status=new QLabel;m_status->setObjectName("lidLogoStatus");m_status->setWordWrap(true);layout->addWidget(m_status);
+  m_status=new QLabel;m_status->setObjectName("lidLogoStatus");m_status->setTextFormat(Qt::PlainText);m_status->setWordWrap(true);layout->addWidget(m_status);
   layout->addStretch(1);
 
   setControlsEnabled(false);

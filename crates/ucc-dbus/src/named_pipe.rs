@@ -1946,6 +1946,16 @@ mod win32 {
         fn IsValidSid(p_sid: *const c_void) -> i32;
         fn GetSidSubAuthorityCount(p_sid: *const c_void) -> *mut u8;
         fn GetSidSubAuthority(p_sid: *const c_void, n_sub_authority: u32) -> *mut u32;
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut c_void,
+            pp_sacl: *mut *mut c_void,
+            pp_security_descriptor: *mut *mut c_void,
+        ) -> u32;
     }
 
     use crate::encode_wide;
@@ -3284,6 +3294,78 @@ mod win32 {
     }
 
     const FILE_TYPE_PIPE: u32 = 0x0003;
+    const READ_CONTROL: u32 = 1 << 17;
+    const SE_KERNEL_OBJECT: u32 = 6;
+    const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+
+    /// Verifies that the connected Named Pipe server object is owned by `LOCAL SYSTEM` or
+    /// `BUILTIN\Administrators`, rejecting unprivileged pipe-squatters (`W3-P2-9`).
+    fn verify_pipe_server_owner(
+        handle: &Win32Handle,
+        pipe_path: &str,
+    ) -> Result<(), NamedPipeError> {
+        struct LocalSdGuard(*mut c_void);
+        impl Drop for LocalSdGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was allocated by `GetSecurityInfo`.
+                    unsafe {
+                        let _ = LocalFree(self.0);
+                    }
+                }
+            }
+        }
+
+        let mut owner_sid: *mut c_void = ptr::null_mut();
+        let mut sd: *mut c_void = ptr::null_mut();
+        // SAFETY: `handle` is an open pipe handle opened with `READ_CONTROL`.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle.as_raw(),
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        let _sd_guard = LocalSdGuard(sd);
+        if status != 0 {
+            return Err(NamedPipeError::Io(format!(
+                "GetSecurityInfo(OWNER) failed for '{}' (Win32 error {status})",
+                pipe_path
+            )));
+        }
+        // SAFETY: `owner_sid` points into `sd`, which stays alive for `_sd_guard`.
+        if owner_sid.is_null() || unsafe { IsValidSid(owner_sid) } == 0 {
+            return Err(NamedPipeError::Io(format!(
+                "Invalid owner SID on Named Pipe '{}'",
+                pipe_path
+            )));
+        }
+
+        let matches_well_known = |sid_type: u32| -> bool {
+            let mut buf = [0u8; 68];
+            let mut cb = buf.len() as u32;
+            // SAFETY: `buf` is a 68-byte aligned-enough SID buffer (`SECURITY_MAX_SID_SIZE`).
+            let ok = unsafe {
+                CreateWellKnownSid(sid_type, ptr::null(), buf.as_mut_ptr().cast(), &mut cb)
+            };
+            ok != 0 && unsafe { EqualSid(owner_sid, buf.as_ptr().cast()) } != 0
+        };
+
+        if !matches_well_known(WIN_LOCAL_SYSTEM_SID)
+            && !matches_well_known(WIN_BUILTIN_ADMINISTRATORS_SID)
+        {
+            return Err(NamedPipeError::Io(format!(
+                "Refusing Named Pipe '{}': server owner is neither SYSTEM nor Administrators",
+                pipe_path
+            )));
+        }
+        Ok(())
+    }
 
     impl Win32NamedPipeClient {
         /// Connects to a local Windows Named Pipe endpoint (e.g. `\\.\pipe\ucc-rusted`).
@@ -3296,7 +3378,7 @@ mod win32 {
                 let raw_handle = unsafe {
                     CreateFileW(
                         wide_name.as_ptr(),
-                        PIPE_CLIENT_ACCESS,
+                        PIPE_CLIENT_ACCESS | READ_CONTROL,
                         0,
                         ptr::null(),
                         OPEN_EXISTING,
@@ -3312,6 +3394,7 @@ mod win32 {
                             pipe_path
                         )));
                     }
+                    verify_pipe_server_owner(&handle, pipe_path)?;
                     let read_mode = PIPE_READMODE_MESSAGE;
                     // SAFETY: `handle` is a verified local pipe handle opened with FILE_WRITE_ATTRIBUTES.
                     if unsafe {

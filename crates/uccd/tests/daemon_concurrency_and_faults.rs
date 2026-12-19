@@ -833,7 +833,7 @@ async fn stress_4_dbus_owner_disconnect_evicts_override_and_restores_power_state
     let proxy_a = build_proxy(&client_a_conn, bus_name.clone()).await;
 
     let client_b_conn = daemon.connect().await;
-    let client_b_owner = client_b_conn.unique_name().unwrap().as_str().to_string();
+    let _client_b_owner = client_b_conn.unique_name().unwrap().as_str().to_string();
     let proxy_b = build_proxy(&client_b_conn, bus_name.clone()).await;
 
     assert!(proxy_a
@@ -852,10 +852,9 @@ async fn stress_4_dbus_owner_disconnect_evicts_override_and_restores_power_state
     assert_eq!(active_apps.len(), 2);
     assert!(active_apps
         .iter()
-        .any(|r| r["owner"] == client_a_owner && r["name"] == "render-job"));
-    assert!(active_apps
-        .iter()
-        .any(|r| r["owner"] == client_b_owner && r["name"] == "sync-job"));
+        .all(|r| r["owner"] == "redacted" && r["name"] == "redacted" && r["reason"] == ""));
+    assert!(active_apps.iter().any(|r| r["force_mode"] == "ac"));
+    assert!(active_apps.iter().any(|r| r["force_mode"] == "type_c"));
 
     // Disconnect Client A while Client B stays connected: effective state must step down to type_c.
     drop(proxy_a);
@@ -870,8 +869,8 @@ async fn stress_4_dbus_owner_disconnect_evicts_override_and_restores_power_state
         let apps = policy["registered_apps"].as_array().unwrap();
         if state == "power_type_c"
             && apps.len() == 1
-            && apps[0]["owner"] == client_b_owner
-            && !apps.iter().any(|r| r["owner"] == client_a_owner)
+            && apps[0]["force_mode"] == "type_c"
+            && apps[0]["owner"] == "redacted"
         {
             stepped_down = true;
             break;

@@ -401,6 +401,15 @@ impl ActionPayload {
                     PrivilegeLevel::ManageHardware
                 }
                 CoreCommand::ManagePluginReserved { .. } => PrivilegeLevel::ManagePlugins,
+                CoreCommand::SetPowerDeviceSettings { settings_json } => {
+                    if validate_and_classify_power_device_settings_json(settings_json)
+                        .unwrap_or(true)
+                    {
+                        PrivilegeLevel::ManageHardware
+                    } else {
+                        PrivilegeLevel::Control
+                    }
+                }
                 CoreCommand::SetActiveProfile { .. }
                 | CoreCommand::SetTempProfile { .. }
                 | CoreCommand::ClearTempProfile
@@ -412,7 +421,6 @@ impl ActionPayload {
                 | CoreCommand::SetDisplayBrightness { .. }
                 | CoreCommand::SetWebcam { .. }
                 | CoreCommand::SetFnLockStatus { .. }
-                | CoreCommand::SetPowerDeviceSettings { .. }
                 | CoreCommand::SetKeyboardBacklightStates { .. }
                 | CoreCommand::SetLightbarSettings { .. }
                 | CoreCommand::SetWaterCoolerFanSpeed { .. }
@@ -1615,8 +1623,8 @@ pub fn fan_profile_requires_manage_hardware(fan_json: &str) -> bool {
 
 /// Validates a `SetPowerDeviceSettings` JSON payload (size, depth, JSON object) and classifies
 /// whether it requests privileged kernel/service/wakeup/power/root-helper mutations (`sys`,
-/// `service`, `*wakeup*`, non-empty `aspm`, `noTurbo`, `keepNvidiaAwake: true`, or `lid`
-/// wakeup/system-power actions) requiring `PrivilegeLevel::ManageHardware` (`W2-P1-1`, `W2-P2-1`).
+/// `service`, `pci`, `wifi`, `*wakeup*`, non-empty `aspm`, `noTurbo`, non-null `keepNvidiaAwake`,
+/// or `lid` wakeup/system-power actions) requiring `PrivilegeLevel::ManageHardware` (`W2-P1-1`, `W2-P2-1`, `W3-P1-3`).
 pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bool, ActionError> {
     if json.len() > MAX_ACTION_REQUEST_BYTES {
         return Err(ActionError::non_retryable(
@@ -1637,54 +1645,116 @@ pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bo
             "Settings must be a JSON object",
         ));
     };
-    if obj
-        .get("keepNvidiaAwake")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return Ok(true);
+    let mut requires_manage_hardware = false;
+    if let Some(v) = obj.get("keepNvidiaAwake") {
+        if !v.is_null() {
+            if !v.is_boolean() {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "keepNvidiaAwake must be a boolean",
+                ));
+            }
+            requires_manage_hardware = true;
+        }
     }
-    if let Some(devices) = obj.get("devices").and_then(|v| v.as_array()) {
-        for entry in devices {
-            if let Some(dtype) = entry.get("type").and_then(|v| v.as_str()) {
-                if matches!(dtype, "sys" | "service") || dtype.contains("wakeup") {
-                    return Ok(true);
+    if let Some(devices_val) = obj.get("devices") {
+        if !devices_val.is_null() {
+            let Some(devices) = devices_val.as_array() else {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "devices must be a JSON array",
+                ));
+            };
+            for entry in devices {
+                let Some(entry_obj) = entry.as_object() else {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "each devices entry must be a JSON object",
+                    ));
+                };
+                if let Some(dtype_val) = entry_obj.get("type") {
+                    let Some(dtype) = dtype_val.as_str() else {
+                        return Err(ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            "devices[].type must be a string",
+                        ));
+                    };
+                    if matches!(dtype, "sys" | "service" | "pci" | "wifi")
+                        || dtype.contains("wakeup")
+                    {
+                        requires_manage_hardware = true;
+                    }
                 }
             }
         }
     }
-    if let Some(cpu_map) = obj.get("cpu").and_then(|v| v.as_object()) {
-        for mode_cfg in cpu_map.values() {
-            if let Some(mode_obj) = mode_cfg.as_object() {
-                if mode_obj
-                    .get("aspm")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty())
-                {
-                    return Ok(true);
+    if let Some(cpu_val) = obj.get("cpu") {
+        if !cpu_val.is_null() {
+            let Some(cpu_map) = cpu_val.as_object() else {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "cpu must be a JSON object",
+                ));
+            };
+            for mode_cfg in cpu_map.values() {
+                if mode_cfg.is_null() {
+                    continue;
+                }
+                let Some(mode_obj) = mode_cfg.as_object() else {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "cpu mode entry must be a JSON object",
+                    ));
+                };
+                if let Some(aspm_val) = mode_obj.get("aspm") {
+                    if !aspm_val.is_null() {
+                        let Some(s) = aspm_val.as_str() else {
+                            return Err(ActionError::non_retryable(
+                                ActionErrorCode::ValidationError,
+                                "cpu.*.aspm must be a string",
+                            ));
+                        };
+                        if !s.trim().is_empty() {
+                            requires_manage_hardware = true;
+                        }
+                    }
                 }
                 if mode_obj.get("noTurbo").is_some_and(|v| !v.is_null()) {
-                    return Ok(true);
+                    requires_manage_hardware = true;
                 }
             }
         }
     }
-    if let Some(lid) = obj.get("lid").and_then(|v| v.as_object()) {
-        if lid
-            .get("wakeOnlyLidAndKeyboard")
-            .is_some_and(|v| !v.is_null())
-        {
-            return Ok(true);
-        }
-        for mode_key in ["ac", "type_c", "bat"] {
+    if let Some(lid_val) = obj.get("lid") {
+        if !lid_val.is_null() {
+            let Some(lid) = lid_val.as_object() else {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "lid must be a JSON object",
+                ));
+            };
             if lid
-                .get(mode_key)
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| matches!(s.trim(), "poweroff" | "hibernate" | "suspend"))
+                .get("wakeOnlyLidAndKeyboard")
+                .is_some_and(|v| !v.is_null())
             {
-                return Ok(true);
+                requires_manage_hardware = true;
+            }
+            for mode_key in ["ac", "type_c", "bat"] {
+                if let Some(v) = lid.get(mode_key) {
+                    if !v.is_null() {
+                        let Some(s) = v.as_str() else {
+                            return Err(ActionError::non_retryable(
+                                ActionErrorCode::ValidationError,
+                                format!("lid.{mode_key} must be a string"),
+                            ));
+                        };
+                        if matches!(s.trim(), "poweroff" | "hibernate" | "suspend") {
+                            requires_manage_hardware = true;
+                        }
+                    }
+                }
             }
         }
     }
-    Ok(false)
+    Ok(requires_manage_hardware)
 }

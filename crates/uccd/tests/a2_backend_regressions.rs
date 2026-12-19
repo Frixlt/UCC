@@ -2172,13 +2172,16 @@ fn f35_read_getters_are_strictly_read_only_without_hardware_mutations() {
         temp_resp.outcome
     );
 
-    // Verify both entries are active before advancing the clock.
+    // Verify both entries are active before advancing the clock (public GetPowerPolicyJSON redacts owner/name/reason).
     let policy_before: Value = serde_json::from_str(&backend.get_power_policy_json()).unwrap();
     assert!(
         policy_before["registered_apps"]
             .as_array()
-            .is_some_and(|apps| apps.iter().any(|r| r["name"] == "short-ttl-app")),
-        "short-ttl-app must be present in registered_apps before TTL expiry: {policy_before}"
+            .is_some_and(|apps| apps.len() == 1
+                && apps[0]["force_mode"] == "bat"
+                && apps[0]["name"] == "redacted"
+                && apps[0]["owner"] == "redacted"),
+        "redacted power request must be present in registered_apps before TTL expiry: {policy_before}"
     );
     let leases_before: ucc_contracts::GetActiveLeasesResponseDto =
         serde_json::from_str(&backend.get_active_leases_json(":1.90", Some(1000))).unwrap();

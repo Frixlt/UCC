@@ -208,8 +208,8 @@ void MainWindow::applyKeyboardBacklightInfo( const QString &infoJson )
   }
 
   const QJsonObject caps = doc.object();
-  const int zones = caps["zones"].toInt();
-  const int maxBrightness = caps["maxBrightness"].toInt();
+  const int zones = std::clamp( caps["zones"].toInt(), 0, 256 );
+  const int maxBrightness = std::max( 0, caps["maxBrightness"].toInt() );
   const int maxRed = caps["maxRed"].toInt();
   const int maxGreen = caps["maxGreen"].toInt();
   const int maxBlue = caps["maxBlue"].toInt();
@@ -773,10 +773,13 @@ void MainWindow::onCopyKeyboardProfileClicked()
         else
         {
           updateKeyboardProfileButtonStates();
-          QMessageBox::warning(
-            this, "Copy Failed",
+          QMessageBox warnBox(
+            QMessageBox::Warning, "Copy Failed",
             err.isEmpty() ? QStringLiteral( "Failed to copy keyboard profile." )
-                          : QStringLiteral( "Failed to copy keyboard profile: %1" ).arg( err ) );
+                          : QStringLiteral( "Failed to copy keyboard profile: %1" ).arg( err ),
+            QMessageBox::Ok, this );
+          warnBox.setTextFormat( Qt::PlainText );
+          warnBox.exec();
         }
       } );
   };
@@ -869,10 +872,13 @@ void MainWindow::onSaveKeyboardProfileClicked()
         if ( !ok )
         {
           updateKeyboardProfileButtonStates();
-          QMessageBox::warning(
-            this, "Save Failed",
+          QMessageBox warnBox(
+            QMessageBox::Warning, "Save Failed",
             err.isEmpty() ? QStringLiteral( "Failed to save keyboard profile." )
-                          : QStringLiteral( "Failed to save keyboard profile: %1" ).arg( err ) );
+                          : QStringLiteral( "Failed to save keyboard profile: %1" ).arg( err ),
+            QMessageBox::Ok, this );
+          warnBox.setTextFormat( Qt::PlainText );
+          warnBox.exec();
           return;
         }
         const bool lightingUnchanged = ( m_keyboardLightingGen == lightingGenAtStart );
@@ -1042,10 +1048,13 @@ void MainWindow::onRemoveKeyboardProfileClicked()
         if ( !ok )
         {
           updateKeyboardProfileButtonStates();
-          QMessageBox::warning(
-            this, "Remove Failed",
+          QMessageBox warnBox(
+            QMessageBox::Warning, "Remove Failed",
             err.isEmpty() ? QStringLiteral( "Failed to remove custom keyboard profile." )
-                          : QStringLiteral( "Failed to remove custom keyboard profile: %1" ).arg( err ) );
+                          : QStringLiteral( "Failed to remove custom keyboard profile: %1" ).arg( err ),
+            QMessageBox::Ok, this );
+          warnBox.setTextFormat( Qt::PlainText );
+          warnBox.exec();
           return;
         }
         QString newId = m_keyboardProfileCombo->currentData().toString();

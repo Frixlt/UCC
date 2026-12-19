@@ -487,11 +487,11 @@ impl SmrwPowerLimits {
         let sentinel = i32::from(u16::MAX);
         if pl1_min_w <= 0
             || pl1_min_w > pl1_max_w
-            || pl1_max_w > 255
+            || pl1_max_w > 254
             || pl1_max_w == sentinel
             || pl2_min_w <= 0
             || pl2_min_w > pl2_max_w
-            || pl2_max_w > 255
+            || pl2_max_w > 254
             || pl2_max_w == sentinel
             || pl4_min_w <= 0
             || pl4_min_w > pl4_max_w
@@ -891,6 +891,11 @@ impl UwccBackend {
     /// and notifies `PWBT` when advertised.
     pub fn set_ctgp(&self, watts: i32) -> Result<(), PlatformError> {
         self.require_ec()?;
+        if self.smrw_limits.ctgp_max_w <= 0 {
+            return Err(PlatformError::Unsupported(
+                "cTGP not supported by SMRW hardware limits",
+            ));
+        }
         if !(self.smrw_limits.ctgp_min_w..=self.smrw_limits.ctgp_max_w).contains(&watts) {
             return Err(PlatformError::InvalidArgument(
                 "cTGP wattage outside SMRW hardware limits",
@@ -976,6 +981,11 @@ impl UwccBackend {
     /// RMW `0x0743` (`BIT(0)` apply trigger with `BIT(1)` set when enabling or cleared when 0), and notifies `PWDB` when advertised.
     pub fn set_dynamic_boost(&self, watts: i32) -> Result<(), PlatformError> {
         self.require_ec()?;
+        if self.smrw_limits.dynamic_boost_max_w <= 0 {
+            return Err(PlatformError::Unsupported(
+                "Dynamic Boost not supported by SMRW hardware limits",
+            ));
+        }
         if !(self.smrw_limits.dynamic_boost_min_w..=self.smrw_limits.dynamic_boost_max_w)
             .contains(&watts)
         {

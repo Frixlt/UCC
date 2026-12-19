@@ -1797,6 +1797,17 @@ fn write_atomic_with_gate_inner(
         check_parent_and_target(parent, target_path)?;
 
         let rotate_backup = |src_content: &[u8], dest_path: &Path| -> Result<(), std::io::Error> {
+            if let Ok(dest_meta) = fs::symlink_metadata(dest_path) {
+                if is_reparse_point_or_symlink(&dest_meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Refusing to overwrite symlink/reparse-point backup {}",
+                            dest_path.display()
+                        ),
+                    ));
+                }
+            }
             let bak_parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
             let (b_pid, b_seq, b_nanos) = next_temp_id();
             let bak_tmp_name = bounded_temp_name(
@@ -2392,17 +2403,19 @@ pub fn atomic_write_bytes_nofollow(
             OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
         let create_mode = Mode::from_bits_truncate(effective_mode.unwrap_or(0o600));
 
-        let mut tmp_name = String::new();
+        let mut tmp_name = OsString::new();
         let mut file_opt = None;
         let mut last_err = None;
-        let base = dest_name.to_string_lossy();
         for attempt in 0u64..16 {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let candidate = format!(".{base}.tmp.{}.{attempt}.{nanos:x}", std::process::id());
-            match openat(dir_fd, candidate.as_str(), create_flags, create_mode) {
+            let candidate = bounded_temp_name(
+                dest_name,
+                &format!(".tmp.{}.{attempt}.{nanos:x}", std::process::id()),
+            );
+            match openat(dir_fd, candidate.as_os_str(), create_flags, create_mode) {
                 Ok(owned_fd) => {
                     tmp_name = candidate;
                     file_opt = Some(fs::File::from(owned_fd));
@@ -2430,11 +2443,11 @@ pub fn atomic_write_bytes_nofollow(
         });
         drop(file);
         if let Err(e) = write_res {
-            let _ = unlinkat(dir_fd, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+            let _ = unlinkat(dir_fd, tmp_name.as_os_str(), UnlinkatFlags::NoRemoveDir);
             return Err(e);
         }
-        if let Err(errno) = renameat(dir_fd, tmp_name.as_str(), dir_fd, dest_name) {
-            let _ = unlinkat(dir_fd, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+        if let Err(errno) = renameat(dir_fd, tmp_name.as_os_str(), dir_fd, dest_name) {
+            let _ = unlinkat(dir_fd, tmp_name.as_os_str(), UnlinkatFlags::NoRemoveDir);
             return Err(std::io::Error::from_raw_os_error(errno as i32));
         }
         let _ = unix_io::sync_dir(&dir_handle, parent);
@@ -2444,11 +2457,23 @@ pub fn atomic_write_bytes_nofollow(
     {
         use std::io::Write as _;
 
-        if let Some(p) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(p)?;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if parent != Path::new(".") {
+            fs::create_dir_all(parent)?;
         }
+        let dest_name = dest.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid destination file path {}", dest.display()),
+            )
+        })?;
         let _ = mode;
-        let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
+        let (pid, seq, nanos) = next_temp_id();
+        let tmp_name = bounded_temp_name(dest_name, &format!(".tmp.{pid}.{seq}.{nanos:x}"));
+        let tmp = parent.join(tmp_name);
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -2491,8 +2516,7 @@ pub fn atomic_symlink_nofollow(target: &Path, link_path: &Path) -> std::io::Resu
             other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string()),
         })?;
         let dir_fd = dir_handle.as_fd();
-        let base = link_name.to_string_lossy();
-        let mut tmp_name = String::new();
+        let mut tmp_name = OsString::new();
         let mut created = false;
         let mut last_err = None;
         for attempt in 0u64..16 {
@@ -2500,8 +2524,11 @@ pub fn atomic_symlink_nofollow(target: &Path, link_path: &Path) -> std::io::Resu
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let candidate = format!(".{base}.tmp.{}.{attempt}.{nanos:x}", std::process::id());
-            match symlinkat(target, dir_fd, candidate.as_str()) {
+            let candidate = bounded_temp_name(
+                link_name,
+                &format!(".tmp.{}.{attempt}.{nanos:x}", std::process::id()),
+            );
+            match symlinkat(target, dir_fd, candidate.as_os_str()) {
                 Ok(()) => {
                     tmp_name = candidate;
                     created = true;
@@ -2520,8 +2547,8 @@ pub fn atomic_symlink_nofollow(target: &Path, link_path: &Path) -> std::io::Resu
                 std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp symlink collision")
             }));
         }
-        if let Err(errno) = renameat(dir_fd, tmp_name.as_str(), dir_fd, link_name) {
-            let _ = unlinkat(dir_fd, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+        if let Err(errno) = renameat(dir_fd, tmp_name.as_os_str(), dir_fd, link_name) {
+            let _ = unlinkat(dir_fd, tmp_name.as_os_str(), UnlinkatFlags::NoRemoveDir);
             return Err(std::io::Error::from_raw_os_error(errno as i32));
         }
         let _ = unix_io::sync_dir(&dir_handle, parent);

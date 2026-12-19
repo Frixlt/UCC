@@ -205,6 +205,7 @@ impl LiveUccdBackend {
         };
         entries.sort();
         let mut fallback: Option<PathBuf> = None;
+        let mut fallback_present_other: Option<PathBuf> = None;
         let mut fallback_bat: Option<PathBuf> = None;
         let mut fallback_present_bat: Option<PathBuf> = None;
         for entry in entries {
@@ -248,11 +249,18 @@ impl LiveUccdBackend {
                 } else if fallback_bat.is_none() {
                     fallback_bat = Some(entry);
                 }
+            } else if is_present {
+                if fallback_present_other.is_none() {
+                    fallback_present_other = Some(entry);
+                }
             } else if fallback.is_none() {
                 fallback = Some(entry);
             }
         }
-        fallback_present_bat.or(fallback_bat).or(fallback)
+        fallback_present_bat
+            .or(fallback_present_other)
+            .or(fallback_bat)
+            .or(fallback)
     }
 
     pub(super) fn write_charging_u8_checked_with_seq(

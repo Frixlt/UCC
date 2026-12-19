@@ -2861,7 +2861,7 @@ impl SleepWorker {
                             let res =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     if op.sleeping {
-                                        b.on_system_suspend_epoch(op.epoch);
+                                        b.on_system_suspend_epoch_from_worker(op.epoch);
                                     } else {
                                         b.on_system_resume_epoch(op.epoch);
                                     }
@@ -3176,6 +3176,14 @@ async fn run_logind_monitor_session(
         }
     }
 
+    let mut in_sleep_suspend = false;
+    let mut sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+    let mut sleep_inhibitor_retry_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> =
+        if sleep_inhibitor_fd.is_none() {
+            Some(Box::pin(tokio::time::sleep(sleep_inhibitor_retry_backoff)))
+        } else {
+            None
+        };
     let mut exited_on_stop = false;
     loop {
         if *stop_rx.borrow() {
@@ -3198,12 +3206,21 @@ async fn run_logind_monitor_session(
                             Err(err) => {
                                 error!("{err}");
                                 if sleeping {
+                                    in_sleep_suspend = true;
+                                    sleep_inhibitor_retry_sleep = None;
                                     backend.begin_sleep_epoch();
                                     backend.mark_suspending_immediate();
                                     sleep_inhibitor_fd = None;
                                 } else {
+                                    in_sleep_suspend = false;
                                     let recovery_epoch = backend.begin_sleep_epoch();
                                     backend.recover_from_failed_resume(recovery_epoch);
+                                    if sleep_inhibitor_fd.is_none() {
+                                        sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+                                        sleep_inhibitor_retry_sleep = Some(Box::pin(
+                                            tokio::time::sleep(sleep_inhibitor_retry_backoff),
+                                        ));
+                                    }
                                 }
                                 continue;
                             }
@@ -3215,6 +3232,8 @@ async fn run_logind_monitor_session(
                     let b = Arc::clone(backend);
                     let epoch = b.begin_sleep_epoch();
                     if sleeping {
+                        in_sleep_suspend = true;
+                        sleep_inhibitor_retry_sleep = None;
                         // F-28: Immediately mark suspending and engage the P0 arbiter fence BEFORE
                         // offloading hardware teardown so long-running P1-P4 mutations abort/reject
                         // and P0 fencing is guaranteed active before releasing `sleep_inhibitor_fd`.
@@ -3264,6 +3283,7 @@ async fn run_logind_monitor_session(
                         }
                         sleep_inhibitor_fd = None;
                     } else {
+                        in_sleep_suspend = false;
                         let done_rx = w.submit(epoch, false);
                         let resume = tokio::time::timeout(Duration::from_secs(4), done_rx);
                         tokio::select! {
@@ -3306,7 +3326,18 @@ async fn run_logind_monitor_session(
                         }
                         if sleep_inhibitor_fd.is_none() {
                             match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {
-                                Some(fd) => sleep_inhibitor_fd = fd,
+                                Some(fd) => {
+                                    sleep_inhibitor_fd = fd;
+                                    if sleep_inhibitor_fd.is_some() {
+                                        sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+                                        sleep_inhibitor_retry_sleep = None;
+                                    } else {
+                                        sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+                                        sleep_inhibitor_retry_sleep = Some(Box::pin(
+                                            tokio::time::sleep(sleep_inhibitor_retry_backoff),
+                                        ));
+                                    }
+                                }
                                 None => {
                                     exited_on_stop = true;
                                     break;
@@ -3355,11 +3386,24 @@ async fn run_logind_monitor_session(
                                 tracing::debug!(error = %err, "Failed reading login1 LidClosed after NameOwnerChanged");
                             }
                         }
-                        match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {
-                            Some(fd) => sleep_inhibitor_fd = fd,
-                            None => {
-                                exited_on_stop = true;
-                                break;
+                        if !in_sleep_suspend {
+                            match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {
+                                Some(fd) => {
+                                    sleep_inhibitor_fd = fd;
+                                    if sleep_inhibitor_fd.is_some() {
+                                        sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+                                        sleep_inhibitor_retry_sleep = None;
+                                    } else {
+                                        sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+                                        sleep_inhibitor_retry_sleep = Some(Box::pin(
+                                            tokio::time::sleep(sleep_inhibitor_retry_backoff),
+                                        ));
+                                    }
+                                }
+                                None => {
+                                    exited_on_stop = true;
+                                    break;
+                                }
                             }
                         }
                         if (login_props_stream.is_some() || upower_props_stream.is_some())
@@ -3371,6 +3415,35 @@ async fn run_logind_monitor_session(
                             )
                             .await
                         {
+                            exited_on_stop = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = async {
+                match sleep_inhibitor_retry_sleep.as_mut() {
+                    Some(sleep) => sleep.as_mut().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                sleep_inhibitor_retry_sleep = None;
+                if !in_sleep_suspend && sleep_inhibitor_fd.is_none() {
+                    match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {
+                        Some(fd) => {
+                            sleep_inhibitor_fd = fd;
+                            if sleep_inhibitor_fd.is_some() {
+                                sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+                                sleep_inhibitor_retry_sleep = None;
+                            } else {
+                                sleep_inhibitor_retry_backoff =
+                                    (sleep_inhibitor_retry_backoff * 2).min(Duration::from_secs(60));
+                                sleep_inhibitor_retry_sleep = Some(Box::pin(
+                                    tokio::time::sleep(sleep_inhibitor_retry_backoff),
+                                ));
+                            }
+                        }
+                        None => {
                             exited_on_stop = true;
                             break;
                         }

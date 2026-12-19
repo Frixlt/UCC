@@ -219,9 +219,13 @@ void DashboardTab::setSystemInfo( const QString &cpuModel, const QString &dGpuMo
   m_dGpuModel = dGpuModel;
   m_iGpuModel = iGpuModel;
   if ( m_cpuModelLabel )
+  {
+    m_cpuModelLabel->setTextFormat( Qt::PlainText );
     m_cpuModelLabel->setText( m_cpuModel.isEmpty() ? QStringLiteral( "Processor" ) : m_cpuModel );
+  }
   if ( m_gpuHeaderLabel )
   {
+    m_gpuHeaderLabel->setTextFormat( Qt::PlainText );
     if ( m_showingIGpu )
       m_gpuHeaderLabel->setText( m_iGpuModel.isEmpty() ? QStringLiteral( "Integrated GPU" ) : m_iGpuModel );
     else

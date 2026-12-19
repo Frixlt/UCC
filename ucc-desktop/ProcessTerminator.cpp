@@ -36,7 +36,7 @@ void ProcessTerminator::clearTargets() {for(auto &target:m_targets) {if(target->
 ProcessTerminator::~ProcessTerminator() {clearTargets();}
 bool ProcessTerminator::start(const QJsonArray &selected) {
   if(m_running || selected.isEmpty()) return false;
-  if(getuid()==0) {QTimer::singleShot(0,this,[this]{emit finished("Run process management as your desktop user");});return false;}
+  if(getuid()==0 || geteuid()==0) {QTimer::singleShot(0,this,[this]{emit finished("Run process management as your desktop user");});return false;}
   if(readOnlyPreview) {QTimer::singleShot(0,this,[this]{emit finished("Process termination is disabled in read-only preview");});return false;}
   clearTargets();m_errors.clear();m_terminated=0;m_killed=0;m_running=true;m_starting=true;
   QSet<qint64> seen;

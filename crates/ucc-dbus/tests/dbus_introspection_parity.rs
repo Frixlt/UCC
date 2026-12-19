@@ -241,10 +241,20 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
             id: 390,
             method: "SetPowerDeviceSettingsJSON".to_string(),
             params: serde_json::json!({
-                "json": r#"{"enabled":true,"devices":[{"type":"pci","path":"/sys/bus/pci/devices/0000:00:00.0/power/control","name":"PCI","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
+                "json": r#"{"enabled":true,"devices":[{"type":"usb","path":"/sys/bus/usb/devices/1-1/power/control","name":"USB","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
             }),
         }),
         Some(IpcAccessLevel::Control)
+    );
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 3901,
+            method: "SetPowerDeviceSettingsJSON".to_string(),
+            params: serde_json::json!({
+                "json": r#"{"enabled":true,"devices":[{"type":"pci","path":"/sys/bus/pci/devices/0000:00:00.0/power/control","name":"PCI","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
+            }),
+        }),
+        Some(IpcAccessLevel::ManageHardware)
     );
     assert_eq!(
         required_access_level(&IpcRequest {

@@ -1102,6 +1102,7 @@ impl LiveUccdBackend {
                 ucc_contracts::LifecycleState::Starting
                     | ucc_contracts::LifecycleState::Running
                     | ucc_contracts::LifecycleState::Resuming
+                    | ucc_contracts::LifecycleState::Suspended
             );
         let require_claimed = !watchdog_fenced_recovery
             && self.was_hardware_activated()

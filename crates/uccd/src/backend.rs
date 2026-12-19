@@ -1917,8 +1917,7 @@ impl LiveUccdBackend {
                 let Some(_op_guard) = op_guard else {
                     return false;
                 };
-                self.sync_mode_button_ec_enable_inner(force_write_disable, true);
-                true
+                self.sync_mode_button_ec_enable_inner(force_write_disable, true)
             },
         )
         .unwrap_or(false)
@@ -1928,12 +1927,12 @@ impl LiveUccdBackend {
         &self,
         force_write_disable: bool,
         require_runtime_mutation: bool,
-    ) {
-        if ucc_config::is_read_only_preview()
-            || self.is_vendor_unsupported()
-            || self.write_aborted_by_shutdown()
-        {
-            return;
+    ) -> bool {
+        if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
+            return true;
+        }
+        if self.write_aborted_by_shutdown() {
+            return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let lifecycle_ok = if require_runtime_mutation {
@@ -1947,7 +1946,7 @@ impl LiveUccdBackend {
             || !lifecycle_ok
             || self.is_tx_journal_blocked()
         {
-            return;
+            return false;
         }
         let mode_act = self.hotkey_action_for("mode_button");
         let enable = mode_act != "firmware" && mode_act != "default";
@@ -1957,9 +1956,11 @@ impl LiveUccdBackend {
                     tracing::warn!(
                         "Failed to set EC mode-enable (0x0741 BIT(0)) to {enable}: {err}"
                     );
+                    return false;
                 }
             }
         }
+        true
     }
 
     /// Returns `true` when the active profile uses Custom ODM mode (`0x0741.0` held by EC),
@@ -2200,8 +2201,7 @@ impl LiveUccdBackend {
                 let Some(_op_guard) = op_guard else {
                     return false;
                 };
-                self.restore_usb_sleep_charging_from_settings_inner(false, true);
-                true
+                self.restore_usb_sleep_charging_from_settings_inner(false, true)
             },
         )
         .unwrap_or(false)
@@ -2211,17 +2211,19 @@ impl LiveUccdBackend {
         &self,
         skip_if_client_mutated: bool,
         require_runtime_mutation: bool,
-    ) {
+    ) -> bool {
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
-            || self.write_aborted_by_shutdown()
             || !self.platform.is_available()
             || (skip_if_client_mutated
                 && self
                     .client_mutated_usb_sleep_charging
                     .load(Ordering::SeqCst))
         {
-            return;
+            return true;
+        }
+        if self.write_aborted_by_shutdown() {
+            return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let lifecycle_ok = if require_runtime_mutation {
@@ -2234,12 +2236,15 @@ impl LiveUccdBackend {
             || self.is_ec_poisoned()
             || !lifecycle_ok
             || self.is_tx_journal_blocked()
-            || (skip_if_client_mutated
-                && self
-                    .client_mutated_usb_sleep_charging
-                    .load(Ordering::SeqCst))
         {
-            return;
+            return false;
+        }
+        if skip_if_client_mutated
+            && self
+                .client_mutated_usb_sleep_charging
+                .load(Ordering::SeqCst)
+        {
+            return true;
         }
         let Some(enabled) = self
             .read_rw(&self.settings)
@@ -2247,7 +2252,7 @@ impl LiveUccdBackend {
             .get("usbSleepCharging")
             .and_then(serde_json::Value::as_bool)
         else {
-            return;
+            return true;
         };
         if let Err(err) = self.platform.set_usb_sleep_charging(enabled) {
             if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
@@ -2255,8 +2260,10 @@ impl LiveUccdBackend {
                     enabled,
                     "Failed restoring USB Sleep Charging (0x0767.4): {err}"
                 );
+                return false;
             }
         }
+        true
     }
 
     /// Executes the configured `0x00B0` mode-button action off the 50ms WMI polling thread.
@@ -2947,8 +2954,7 @@ impl LiveUccdBackend {
                     if !self.is_vendor_unsupported() {
                         let _ = self
                             .facade
-                            .arbiter()
-                            .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                            .engage_p0_fence_and_sync(ucc_contracts::OwnershipState::Fenced(0));
                     }
                     self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                 }
@@ -2992,8 +2998,7 @@ impl LiveUccdBackend {
                     if !self.is_vendor_unsupported() {
                         let _ = self
                             .facade
-                            .arbiter()
-                            .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                            .engage_p0_fence_and_sync(ucc_contracts::OwnershipState::Fenced(0));
                     }
                     self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                 }
@@ -3131,12 +3136,18 @@ impl LiveUccdBackend {
     pub fn collect_resync_signal_events(&self) -> Vec<DbusSignalEvent> {
         let profile = self.read_rw(&self.active_profile).clone();
         let pending = self.mode_reapply_pending.load(Ordering::SeqCst);
+        let phys_src = self.detect_physical_power_source();
         let power_state = self
-            .current_decision_state_for(self.detect_physical_power_source())
+            .current_decision_state_for(phys_src)
             .profile_state
             .as_str()
             .to_string();
-        let power_policy_json = self.current_decision().status.to_string();
+        let wc_connected = self.water_cooler_connected.load(Ordering::SeqCst);
+        let power_policy_json = self
+            .read_rw(&self.power_policy)
+            .evaluate_redacted(phys_src, wc_connected)
+            .status
+            .to_string();
         let power_device_json = self.power_devices.status().to_string();
         let lightbar_val = self.lock_mutex(&self.lightbar_ctrl).settings_json();
         let lightbar_json = lightbar_val.to_string();
@@ -3499,10 +3510,9 @@ impl LiveUccdBackend {
                                 == ucc_contracts::LifecycleState::Starting
                         {
                             if !self.is_vendor_unsupported() {
-                                let _ = self
-                                    .facade
-                                    .arbiter()
-                                    .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                                let _ = self.facade.engage_p0_fence_and_sync(
+                                    ucc_contracts::OwnershipState::Fenced(0),
+                                );
                             }
                             self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                         }
@@ -3692,8 +3702,7 @@ impl LiveUccdBackend {
                         {
                             let _ = self
                                 .facade
-                                .arbiter()
-                                .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                                .engage_p0_fence_and_sync(ucc_contracts::OwnershipState::Fenced(0));
                             self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                         }
                     }
@@ -4564,8 +4573,7 @@ impl LiveUccdBackend {
         self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
         let _ = self
             .facade
-            .arbiter()
-            .engage_p0_fence(ucc_contracts::OwnershipState::Revoking(0));
+            .engage_p0_fence_and_sync(ucc_contracts::OwnershipState::Revoking(0));
     }
 
     /// Tears down transient BLE cooler state and hands EC control cleanly back to firmware
@@ -4575,8 +4583,49 @@ impl LiveUccdBackend {
         self.on_system_suspend_epoch(epoch);
     }
 
+    fn wait_in_flight_hw_ops_at_most(&self, max_allowed: usize, deadline: Instant) -> bool {
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let (lock, cvar) = &*self.in_flight_ops_wait;
+        let mut count = self.lock_mutex(lock);
+        if *count <= max_allowed {
+            return true;
+        }
+        self.in_flight_ops_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiter_guard = WaiterGuard(&self.in_flight_ops_waiters);
+        while *count > max_allowed {
+            let now = self.clock.now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, timeout_res) = cvar
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            count = guard;
+            if timeout_res.timed_out() && *count > max_allowed && self.clock.now() >= deadline {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Epoch-guarded serialized suspend handler (`R6`).
     pub fn on_system_suspend_epoch(&self, epoch: u64) {
+        self.on_system_suspend_epoch_inner(epoch, 0);
+    }
+
+    /// Epoch-guarded serialized suspend handler invoked from `SleepWorker` while holding
+    /// its own `enter_worker_hw_op()` guard (`W3-P1-6`).
+    pub(crate) fn on_system_suspend_epoch_from_worker(&self, epoch: u64) {
+        self.on_system_suspend_epoch_inner(epoch, 1);
+    }
+
+    fn on_system_suspend_epoch_inner(&self, epoch: u64, self_hw_op_guards: usize) {
         let _sleep_guard = self.lock_mutex(&self.sleep_op_lock);
         if self.sleep_epoch.load(Ordering::SeqCst) != epoch || self.write_aborted_by_shutdown() {
             return;
@@ -4597,10 +4646,13 @@ impl LiveUccdBackend {
             self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
             let _ = self
                 .facade
-                .arbiter()
-                .engage_p0_fence(ucc_contracts::OwnershipState::Revoking(0));
+                .engage_p0_fence_and_sync(ucc_contracts::OwnershipState::Revoking(0));
         }
         self.platform.reset_deadman_lease();
+        let _ = self.wait_in_flight_hw_ops_at_most(
+            self_hw_op_guards,
+            self.clock.now() + std::time::Duration::from_millis(1500),
+        );
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(true);
         if self.water_cooler_connected.swap(false, Ordering::SeqCst) {
@@ -4638,6 +4690,8 @@ impl LiveUccdBackend {
         // R3-W3-1: Drop `hw_reconcile_lock` before `suspend_with_platform` so a mutator holding
         // `PhysicalBus::EcAcpi` and waiting on `hw_reconcile_lock` cannot AB-BA deadlock with
         // `suspend_with_platform -> execute_lifecycle_handoff(Ec)`.
+        // W3-P1-6: Drain any in-flight deadman heartbeat before running the P0 triad.
+        drop(self.lock_mutex(&self.deadman_heartbeat_lock));
         self.clear_lightbar_recovery();
         let lc_before = self.facade.state_store().snapshot().observed.lifecycle;
         let (suspend_res, ran_p0_triad) = self.facade.suspend_with_platform_and_handoff(
@@ -4716,7 +4770,7 @@ impl LiveUccdBackend {
     }
 
     /// Recovers daemon lifecycle into a watchdog-recoverable `Resuming` state when
-    /// `PrepareForSleep(false)` times out, panics, or fails to spawn `SleepWorker` (`W2-P0-1`).
+    /// `PrepareForSleep(false)` times out, panics, or fails to spawn `SleepWorker` (`W2-P0-1`, `W3-P1-5`).
     pub fn recover_from_failed_resume(&self, epoch: u64) {
         let (act_lock, act_cvar) = &*self.activation_wait;
         let mut act_pending = self.lock_mutex(act_lock);
@@ -4749,7 +4803,7 @@ impl LiveUccdBackend {
         self.cooler_suspending.store(false, Ordering::SeqCst);
         self.p0_suspend_handed_off.store(false, Ordering::SeqCst);
         self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
-        self.mode_reapply_pending.store(true, Ordering::SeqCst);
+        self.keyboard_resume_pending.store(true, Ordering::SeqCst);
         self.resume_deferred_usb_sleep_charging
             .store(true, Ordering::SeqCst);
         self.resume_deferred_fn_lock.store(true, Ordering::SeqCst);
@@ -4761,7 +4815,8 @@ impl LiveUccdBackend {
             self.resume_deferred_cooler_replay
                 .store(true, Ordering::SeqCst);
         }
-        if !self.is_lid_closed() {
+        let lid_open = !self.is_lid_closed();
+        if lid_open {
             self.resume_deferred_lid_restore
                 .store(true, Ordering::SeqCst);
         }
@@ -4771,11 +4826,15 @@ impl LiveUccdBackend {
         act_cvar.notify_all();
         drop(_fence_guard);
         drop(act_pending);
+        self.platform.reset_deadman_lease();
+        self.lock_mutex(&self.cooler_controller)
+            .on_prepare_for_sleep(false);
+        self.set_mode_reapply_pending(true);
+        self.schedule_lightbar_recovery(epoch, true, lid_open);
         self.notify_power_event();
-        self.wake_lightbar_worker();
     }
 
-    /// Replays deferred resume hardware restorations once lifecycle is back in `Running` (`W2-P1-10`).
+    /// Replays deferred resume hardware restorations once lifecycle is back in `Running` (`W2-P1-10`, `W3-P1-5`).
     pub(super) fn flush_deferred_resume_ops(&self) {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
@@ -4804,20 +4863,53 @@ impl LiveUccdBackend {
             self.resume_deferred_mode_button_ec
                 .store(true, Ordering::SeqCst);
         }
-        if self
-            .resume_deferred_cooler_replay
-            .swap(false, Ordering::SeqCst)
-            && !self.is_tx_journal_blocked()
+        if !self.is_tx_journal_blocked()
+            && self
+                .resume_deferred_cooler_replay
+                .swap(false, Ordering::SeqCst)
         {
             self.replay_active_cooler_profile();
         }
-        if self
-            .resume_deferred_lid_restore
-            .swap(false, Ordering::SeqCst)
-            && !self.is_lid_closed()
+        if !self.is_lid_closed()
             && !self.is_ec_poisoned()
+            && self
+                .resume_deferred_lid_restore
+                .swap(false, Ordering::SeqCst)
         {
             self.restore_lid_lighting();
+        }
+        if self.keyboard_resume_pending.load(Ordering::SeqCst)
+            && !ucc_config::is_read_only_preview()
+            && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::HidLighting)
+        {
+            let _ = self.run_arbited_write(
+                ucc_daemon_core::HardwareDomain::HidLighting,
+                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                || {
+                    let Some(_op_guard) = self.try_enter_hardware_op() else {
+                        return;
+                    };
+                    if self.write_aborted_by_shutdown()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || !self.allows_runtime_mutation()
+                        || !self.keyboard_resume_pending.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    let mut kb = self.lock_mutex(&self.keyboard_ctrl);
+                    match kb.on_resume() {
+                        Ok(()) => {
+                            self.keyboard_resume_pending.store(false, Ordering::SeqCst);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                %err,
+                                "deferred kb.on_resume failed; keeping keyboard_resume_pending armed"
+                            );
+                        }
+                    }
+                },
+            );
         }
     }
 
@@ -5129,7 +5221,7 @@ impl LiveUccdBackend {
                             && safety_check
                                 != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
                         {
-                            if self.facade.arbiter().claim_ownership().is_ok() {
+                            if self.facade.claim_ownership_and_sync().is_ok() {
                                 self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
                             } else {
                                 self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
@@ -5174,7 +5266,8 @@ impl LiveUccdBackend {
                         act_cvar.notify_all();
                     }
                     let running_now = self.facade.state_store().load().observed.lifecycle
-                        == ucc_contracts::LifecycleState::Running;
+                        == ucc_contracts::LifecycleState::Running
+                        && !self.thermal_watchdog_fenced.load(Ordering::SeqCst);
                     if !running_now {
                         self.mode_reapply_pending.store(true, Ordering::SeqCst);
                         if !self.is_lid_closed() {
@@ -5388,9 +5481,7 @@ impl LiveUccdBackend {
     }
 
     fn restore_fn_lock_from_settings_arbited_impl(&self, non_blocking: bool) -> bool {
-        if self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
-        {
+        if self.cooler_suspending.load(Ordering::SeqCst) {
             return false;
         }
         let bound_path = self.discover_fn_lock_path();
@@ -5399,6 +5490,9 @@ impl LiveUccdBackend {
         } else {
             ucc_daemon_core::HardwareDomain::Ec
         };
+        if self.is_domain_poisoned(domain) {
+            return false;
+        }
         self.run_arbited_write(
             domain,
             ucc_daemon_core::ArbiterPriority::P2Interactive,
@@ -5411,8 +5505,7 @@ impl LiveUccdBackend {
                 let Some(_op_guard) = op_guard else {
                     return false;
                 };
-                self.restore_fn_lock_from_settings_inner(false, true, Some(bound_path));
-                true
+                self.restore_fn_lock_from_settings_inner(false, true, Some(bound_path))
             },
         )
         .unwrap_or(false)
@@ -5423,13 +5516,15 @@ impl LiveUccdBackend {
         skip_if_client_mutated: bool,
         require_runtime_mutation: bool,
         bound_sysfs_path: Option<Option<PathBuf>>,
-    ) {
+    ) -> bool {
         if ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
-            || self.write_aborted_by_shutdown()
             || (skip_if_client_mutated && self.client_mutated_fn_lock.load(Ordering::SeqCst))
         {
-            return;
+            return true;
+        }
+        if self.write_aborted_by_shutdown() {
+            return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let lifecycle_ok = if require_runtime_mutation {
@@ -5439,35 +5534,44 @@ impl LiveUccdBackend {
         };
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
-            || self.is_ec_poisoned()
-            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
             || !lifecycle_ok
             || self.is_tx_journal_blocked()
-            || (skip_if_client_mutated && self.client_mutated_fn_lock.load(Ordering::SeqCst))
         {
-            return;
+            return false;
+        }
+        if skip_if_client_mutated && self.client_mutated_fn_lock.load(Ordering::SeqCst) {
+            return true;
         }
         let Some(fn_lock) = self.read_rw(&self.settings).fn_lock_enabled else {
-            return;
+            return true;
         };
         let target_path = match bound_sysfs_path {
             Some(path) => path,
             None => self.discover_fn_lock_path(),
         };
         if let Some(path) = target_path {
+            if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice) {
+                return false;
+            }
             if let Err(err) = self.sysfs.write(&path, if fn_lock { "1" } else { "0" }) {
                 tracing::warn!(
                     "Failed restoring fn_lock via sysfs ({}): {err}",
                     path.display()
                 );
+                return false;
             }
         } else if self.platform.is_available() {
+            if self.is_ec_poisoned() {
+                return false;
+            }
             if let Err(err) = self.platform.set_fn_lock(fn_lock) {
                 if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
                     tracing::warn!("Failed restoring fn_lock via platform backend: {err}");
+                    return false;
                 }
             }
         }
+        true
     }
 
     pub fn config_recovered_at_startup(&self) -> bool {

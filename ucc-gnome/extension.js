@@ -995,7 +995,7 @@ class UccIndicator extends PanelMenu.Button {
                 if (!Array.isArray(src.tablePump)) return false;
                 for (const point of src.tablePump) {
                     const speed = point?.speed;
-                    if (!Number.isInteger(speed) || (speed !== 0 && speed !== 2 && speed !== 3 && speed !== 4))
+                    if (!Number.isInteger(speed) || speed < 0 || speed > 3)
                         return false;
                 }
                 dst.pump = src.tablePump;

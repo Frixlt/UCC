@@ -366,6 +366,12 @@ evidence = "E5"
 notes = "Resetting TCC offset 0x0786 to 0x00 is always safe without an active dead-man lease"
 
 [[safe_fan_auto_rule]]
+addr = 0x0787
+clear_mask = 0xFF
+evidence = "E5"
+notes = "Resetting FAN_SWITCH_SPEED 0x0787 to 0x00 restores EC auto fan switching safely"
+
+[[safe_fan_auto_rule]]
 addr = 0x07C6
 clear_mask = 0x07
 evidence = "E6"

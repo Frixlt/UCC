@@ -7,6 +7,10 @@ use std::collections::{HashMap, HashSet};
 /// Allowed operational power modes for device policies.
 pub const VALID_MODES: &[&str] = &["ac", "type_c", "bat"];
 
+/// Maximum number of entries allowed in `PowerDeviceSettings.devices` across `scan()`,
+/// `validate_settings_json()`, and `apply()`.
+pub const MAX_POWER_DEVICES: usize = 64;
+
 /// Allowed CPU governors.
 pub const VALID_GOVERNORS: &[&str] = &[
     "",
@@ -303,7 +307,7 @@ pub fn validate_settings_json(settings: &Value) -> Result<(), String> {
 
     if let Some(devices_val) = obj.get("devices") {
         let devices = devices_val.as_array().ok_or("Invalid device list")?;
-        if devices.len() > 64 {
+        if devices.len() > MAX_POWER_DEVICES {
             return Err("Invalid device list".to_string());
         }
 

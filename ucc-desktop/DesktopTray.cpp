@@ -231,16 +231,17 @@ void DesktopTray::updateIcon() {
   const auto batteries=m_snapshot["batteries"].toArray();
   const auto batState=batteries.isEmpty() ? QString() : batteries[0].toObject()["status"].toString();
   const auto iconKey=m_policy["manual_mode"].toString("auto")+'\n'+m_policy["current_mode"].toString()+'\n'+m_profile+'\n'+batState;
-  const auto tooltip=QString("UCC · %1\n%2\n%3\ndGPU: %4").arg(m_policy["current_mode"].toString("unknown").toHtmlEscaped(),m_profile.toHtmlEscaped(),batterySummary(m_snapshot).toHtmlEscaped(),m_snapshot["gpuState"].toString("unknown").toHtmlEscaped());
+  const auto plainTooltip=QString("UCC · %1\n%2\n%3\ndGPU: %4").arg(m_policy["current_mode"].toString("unknown"),m_profile,batterySummary(m_snapshot),m_snapshot["gpuState"].toString("unknown"));
+  const auto htmlTooltip=QString("UCC · %1\n%2\n%3\ndGPU: %4").arg(m_policy["current_mode"].toString("unknown").toHtmlEscaped(),m_profile.toHtmlEscaped(),batterySummary(m_snapshot).toHtmlEscaped(),m_snapshot["gpuState"].toString("unknown").toHtmlEscaped());
   const bool iconChanged=(iconKey!=m_lastIconKey);
-  const bool tipChanged=(tooltip!=m_lastTooltip);
+  const bool tipChanged=(plainTooltip!=m_lastTooltip);
   if(!iconChanged && !tipChanged) return;
-  m_lastIconKey=iconKey;m_lastTooltip=tooltip;
+  m_lastIconKey=iconKey;m_lastTooltip=plainTooltip;
   const QIcon icon=iconChanged ? statusIcon(m_policy,m_snapshot,m_profile) : QIcon();
 #ifdef UCC_HAVE_KSTATUSNOTIFIERITEM
-  if(m_nativeIcon) {if(iconChanged) m_nativeIcon->setIconByPixmap(icon);if(tipChanged) m_nativeIcon->setToolTip("ucc-gui","ucc-rusted",tooltip);return;}
+  if(m_nativeIcon) {if(iconChanged) m_nativeIcon->setIconByPixmap(icon);if(tipChanged) m_nativeIcon->setToolTip("ucc-gui","ucc-rusted",htmlTooltip);return;}
 #endif
   if(iconChanged) m_icon.setIcon(icon);
-  if(tipChanged) m_icon.setToolTip(tooltip);
+  if(tipChanged) m_icon.setToolTip(plainTooltip);
 }
 }

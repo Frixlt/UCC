@@ -2169,8 +2169,8 @@ mod win32_wmi {
             })
         }
 
-        fn exec_get_set_ulong(&mut self, arg: u64) -> Result<u64, PlatformError> {
-            let data_val = VariantGuard::from_wmi_u64(arg)?;
+        fn exec_get_set_ulong(&mut self, arg: u64) -> Result<u64, (PlatformError, bool)> {
+            let data_val = VariantGuard::from_wmi_u64(arg).map_err(|err| (err, false))?;
             // SAFETY: `in_params` is valid, `PROP_DATA_UTF16` is NUL-terminated UTF-16, and `data_val` is valid.
             let hr = unsafe {
                 let vtbl = (*self.in_params.as_ptr()).vtbl;

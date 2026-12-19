@@ -95,7 +95,17 @@ pub(super) fn open_journal_append(path: &Path) -> io::Result<(File, Metadata)> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        let mut b = fs::DirBuilder::new();
+                        b.recursive(true).mode(0o700);
+                        b.create(parent)?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        fs::create_dir_all(parent)?;
+                    }
                 }
             }
             opts.open(path)?

@@ -12,6 +12,7 @@ pub struct LidDisplayHandler {
     profile_lid_action: Option<String>,
     lid_closed: bool,
     initialized: bool,
+    started_with_lid_closed: bool,
     disabled_monitors: Vec<String>,
 }
 
@@ -24,6 +25,7 @@ impl LidDisplayHandler {
             profile_lid_action: None,
             lid_closed: false,
             initialized: false,
+            started_with_lid_closed: false,
             disabled_monitors: Vec::new(),
         }
     }
@@ -104,6 +106,7 @@ impl LidDisplayHandler {
         if !self.initialized {
             self.initialized = true;
             self.lid_closed = closed;
+            self.started_with_lid_closed = closed;
             return Vec::new();
         }
         if closed == self.lid_closed {
@@ -112,6 +115,7 @@ impl LidDisplayHandler {
         self.lid_closed = closed;
 
         if self.backend == RefreshBackend::Unsupported {
+            self.started_with_lid_closed = false;
             self.disabled_monitors.clear();
             return Vec::new();
         }
@@ -140,6 +144,7 @@ impl LidDisplayHandler {
         };
 
         if closed {
+            self.started_with_lid_closed = false;
             let act = self.action_for_source_str(self.source);
             if act != "screen_off" && act != "lock" {
                 self.disabled_monitors.clear();
@@ -157,8 +162,13 @@ impl LidDisplayHandler {
                 .filter_map(|mon| build_cmd(mon, false))
                 .collect()
         } else {
+            let was_started_closed = std::mem::take(&mut self.started_with_lid_closed);
             let act = self.action_for_source_str(self.source);
-            if self.disabled_monitors.is_empty() && act != "screen_off" && act != "lock" {
+            if !was_started_closed
+                && self.disabled_monitors.is_empty()
+                && act != "screen_off"
+                && act != "lock"
+            {
                 return Vec::new();
             }
             let mut targets = std::mem::take(&mut self.disabled_monitors);

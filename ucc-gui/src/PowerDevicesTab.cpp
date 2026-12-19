@@ -173,7 +173,7 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
   m_devices->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
   for(int column=1;column<5;++column) m_devices->horizontalHeader()->setSectionResizeMode(column,QHeaderView::ResizeToContents);
   layout->addWidget(m_devices,1);
-  m_status=new QLabel;m_status->setObjectName("powerDevicesStatus");m_status->setWordWrap(true);layout->addWidget(m_status);
+  m_status=new QLabel;m_status->setObjectName("powerDevicesStatus");m_status->setTextFormat(Qt::PlainText);m_status->setWordWrap(true);layout->addWidget(m_status);
 
   setControlsEnabled(false);
 

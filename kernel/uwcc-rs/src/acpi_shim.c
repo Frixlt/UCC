@@ -300,14 +300,14 @@ static bool uwcc_ec_write_is_manual_fan(u16 addr, u8 val)
 
 /*
  * Safe auto-fan reset writes (clearing manual/boost bits on 0x0751, resetting
- * TCC offset 0x0786 to 0x00, or clearing custom curve latch on 0x07C6) remain
- * permitted even when tripped or unclaimed (C03 / F-14).
+ * TCC offset 0x0786 or FAN_SWITCH_SPEED 0x0787 to 0x00, or clearing custom
+ * curve latch on 0x07C6) remain permitted even when tripped or unclaimed (C03 / F-14).
  */
 static bool uwcc_ec_write_is_safe_fan_auto(u16 addr, u8 val)
 {
 	if (addr == 0x0751U)
 		return (val & 0xF0U) == 0U;
-	if (addr == 0x0786U)
+	if (addr == 0x0786U || addr == 0x0787U)
 		return val == 0U;
 	if (addr == 0x07C6U)
 		return (val & 0x07U) == 0U;
@@ -641,7 +641,7 @@ int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
 
 static int uwcc_ec_restore_fan_auto_locked(void)
 {
-	int ret1, ret2;
+	int ret1, ret2, ret3;
 	bool clear_legacy_bit7;
 	u8 reg751_mask;
 
@@ -649,7 +649,8 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 		return -ENODEV;
 
 	/*
-	 * Clear 0x07C6 BIT(2..0) (mask 0x07) and 0x0751 manual/boost bits via RMW.
+	 * Clear 0x07C6 BIT(2..0) (mask 0x07), 0x0751 manual/boost bits via RMW,
+	 * and reset FAN_SWITCH_SPEED (0x0787) to 0x00.
 	 * On 0x1A with pure RamFan 1.5 (legacy_pwm_active == false), clear only
 	 * BIT(6) (0x40) to preserve performance-mode bits (F-14). On non-0x1A
 	 * legacy chassis or whenever legacy PWM (0x1804/0x1809) was written,
@@ -662,10 +663,11 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 
 	ret1 = uwcc_ec_rmw_locked(NULL, 0x07C6U, 0x07U, 0x07U, 0x00U);
 	ret2 = uwcc_ec_rmw_locked(NULL, 0x0751U, reg751_mask, reg751_mask, 0x00U);
+	ret3 = uwcc_ec_rmw_locked(NULL, 0x0787U, 0xFFU, 0xFFU, 0x00U);
 
 	uwcc_invalidate_fan_cache_locked();
 
-	if (!ret1 && !ret2) {
+	if (!ret1 && !ret2 && !ret3) {
 		u64 cleared;
 
 		spin_lock(&uwcc_deadman_lock);
@@ -678,7 +680,7 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 					    (unsigned long long)cleared);
 	}
 
-	return ret1 ? ret1 : ret2;
+	return ret1 ? ret1 : (ret2 ? ret2 : ret3);
 }
 
 static int uwcc_acpi_restore_fan_auto(void)
@@ -885,8 +887,8 @@ static DECLARE_WORK(uwcc_bounded_restore_work, uwcc_bounded_restore_work_fn);
 
 /*
  * Bounded-wait restore helper for PM suspend/hibernation and reboot notifiers:
- * offloads the synchronous ACPI EC restore onto `system_wq` and waits at most
- * `max_retries * 10 ms` via `wait_event_timeout()`, ensuring that a
+ * offloads the synchronous ACPI EC restore onto `system_freezable_wq` and waits
+ * at most `max_retries * 10 ms` via `wait_event_timeout()`, ensuring that a
  * wedged ACPICA evaluator can never hang a reboot or suspend notifier.
  */
 static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
@@ -918,7 +920,7 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 		spin_unlock(&uwcc_deadman_lock);
 
 		if (queued)
-			queue_work(UWCC_SYSTEM_WQ, &uwcc_bounded_restore_work);
+			queue_work(system_freezable_wq, &uwcc_bounded_restore_work);
 
 		now = jiffies;
 		if (time_after_eq(now, deadline)) {
@@ -942,6 +944,13 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 
 	spin_lock(&uwcc_deadman_lock);
 	if (uwcc_deadman.restore_pending) {
+		if (uwcc_deadman.suspending) {
+			/*
+			 * Invalidate the in-flight bounded worker epoch while suspending so
+			 * it exits promptly instead of racing with suspend or early resume.
+			 */
+			uwcc_deadman.restore_epoch++;
+		}
 		spin_unlock(&uwcc_deadman_lock);
 		pr_warn_ratelimited("uwcc_rs: bounded fan auto-restore incomplete after %lu ms (pending=1)\n",
 				    timeout_ms);
@@ -2711,6 +2720,14 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 	if (uwcc_pwbt_handle || uwcc_pwdb_handle)
 		flags |= UWCC_FLAG_GPU_POWER_EIGHTH_WATTS;
 
+	if (uwcc_ec_read_locked(UWCC_EC_REG_PROJECT_ID, &proj) == 0) {
+		out_caps->project_id = proj;
+		WRITE_ONCE(uwcc_project_id, proj);
+	}
+	if (uwcc_ec_read_locked(UWCC_EC_REG_EC_VER_HI, &ver_hi) == 0 &&
+	    uwcc_ec_read_locked(UWCC_EC_REG_EC_VER_LO, &ver_lo) == 0)
+		out_caps->ec_version = ((u32)ver_hi << 8) | (u32)ver_lo;
+
 	/* Discover NVIDIA DDS / Parade PS8461E MUX device (MXDS + MXDM) */
 	uwcc_mux_handle = NULL;
 	uwcc_mxds_handle = NULL;
@@ -2751,16 +2768,15 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 #ifdef CONFIG_X86
 		/*
 		 * Fallback when AMI BIOS omits the NvDDSN20 SSDT (MXDS/MXDM) in dGPU-only:
-		 * validate root DSDT TPNV (\TPNB, \TPNL, \VEND, \DPMF, \SDMF, \SSMP).
+		 * validate root DSDT TPNV (\TPNB, \TPNL, \VEND, \DPMF, \SDMF, \SSMP) before
+		 * checking kernel lockdown so systems without TPNV do not log spurious audit denials.
 		 */
 		acpi_handle h_tpnb = NULL, h_tpnl = NULL, h_ssmp = NULL;
 		acpi_handle h_vend = NULL, h_dpmf = NULL, h_sdmf = NULL, h_blsc = NULL;
 		unsigned long long tpnb = 0, tpnl = 0, vend = 0, dpmf = 0, sdmf = 0;
 		acpi_object_type ssmp_type = ACPI_TYPE_ANY;
 
-		if (!security_locked_down(LOCKDOWN_DEV_MEM) &&
-		    !security_locked_down(LOCKDOWN_IOPORT) &&
-		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\TPNB", &h_tpnb)) &&
+		if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\TPNB", &h_tpnb)) &&
 		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\TPNL", &h_tpnl)) &&
 		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\VEND", &h_vend)) &&
 		    ACPI_SUCCESS(acpi_get_handle(NULL, "\\DPMF", &h_dpmf)) &&
@@ -2776,7 +2792,9 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 		    tpnb != 0ULL && tpnl >= UWCC_TPNV_MIN_LEN && tpnl <= UWCC_TPNV_MAX_LEN &&
 		    tpnb <= (u64)PHYS_ADDR_MAX && tpnb <= (u64)PHYS_ADDR_MAX - tpnl &&
 		    dpmf >= UWCC_MUX_MODE_IGPU_ONLY && dpmf <= UWCC_MUX_MODE_DYNAMIC &&
-		    sdmf <= 0xFFULL) {
+		    sdmf <= 0xFFULL &&
+		    !security_locked_down(LOCKDOWN_DEV_MEM) &&
+		    !security_locked_down(LOCKDOWN_IOPORT)) {
 			void __iomem *tpnv = acpi_os_map_iomem((phys_addr_t)tpnb, (size_t)tpnl);
 
 			if (tpnv) {
@@ -2811,14 +2829,6 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 		}
 #endif
 	}
-
-	if (uwcc_ec_read_locked(UWCC_EC_REG_PROJECT_ID, &proj) == 0) {
-		out_caps->project_id = proj;
-		WRITE_ONCE(uwcc_project_id, proj);
-	}
-	if (uwcc_ec_read_locked(UWCC_EC_REG_EC_VER_HI, &ver_hi) == 0 &&
-	    uwcc_ec_read_locked(UWCC_EC_REG_EC_VER_LO, &ver_lo) == 0)
-		out_caps->ec_version = ((u32)ver_hi << 8) | (u32)ver_lo;
 
 	mutex_unlock(&uwcc_ec_lock);
 

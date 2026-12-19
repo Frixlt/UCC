@@ -1716,8 +1716,9 @@ fn non_controlled_fan_wmi_events_mode_button_fallback_and_lease_reconcile() {
     rig.backend.reconcile_expired_temp_profile_leases();
     let policy_val: Value = serde_json::from_str(&rig.backend.get_power_policy_json()).unwrap();
     let apps = policy_val["registered_apps"].as_array().unwrap();
-    assert!(apps.iter().any(|a| a["name"] == "long-app"));
-    assert!(!apps.iter().any(|a| a["name"] == "short-app"));
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0]["name"], "redacted");
+    assert_eq!(apps[0]["owner"], "redacted");
 }
 
 // ============================================================================

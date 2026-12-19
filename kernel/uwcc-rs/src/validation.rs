@@ -139,6 +139,10 @@ pub(crate) const fn validate_ec_write(
 #[inline]
 pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), ValidationError> {
     match addr {
+        0x0744 if val == 0xFF => Err(ValidationError::InvalidArgument),
+        0x0746 if val > 100 => Err(ValidationError::InvalidArgument),
+        0x0783..=0x0785 if val == 0 || val == 0xFF => Err(ValidationError::InvalidArgument),
+        0x0786 if (val & 0x7F) > 50 => Err(ValidationError::InvalidArgument),
         0x07A6 if (val & 0x30) == 0x30 => Err(ValidationError::InvalidArgument),
         0x07B9 if (val & 0x7F) != 0 && ((val & 0x7F) < 20 || (val & 0x7F) > 100) => {
             Err(ValidationError::InvalidArgument)

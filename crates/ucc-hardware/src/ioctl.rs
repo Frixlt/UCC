@@ -609,11 +609,42 @@ pub fn set_clevo_fan_speed(
                 2 => requests::R_CL_FANINFO3,
                 _ => unreachable!(),
             };
-            // On 1- or 2-fan Clevo chassis, non-target slots may be unpopulated and
-            // return an error or negative sentinel; encode them as 0 instead of failing.
+            // On 1- or 2-fan Clevo chassis, non-target slots 1..=2 may be unpopulated and
+            // return a negative sentinel or ENODEV/ENXIO/EOPNOTSUPP. Never swallow errors on
+            // slot 0 (primary CPU fan) or transient EC errors on slots 1..=2, which would write
+            // 0% PWM to an active fan.
             *slot = match hw.read_i32(req) {
                 Ok(info) if info >= 0 => info & 0xff,
-                _ => 0,
+                Ok(_) if i > 0 => 0,
+                Ok(_) => {
+                    return Err(IoctlError::PreconditionFailed(
+                        "Clevo primary fan slot returned negative sentinel",
+                    ));
+                }
+                Err(IoctlError::IoctlFailed { ref source, .. }) if i > 0 => {
+                    let is_unpopulated = {
+                        #[cfg(unix)]
+                        {
+                            matches!(
+                                source.raw_os_error(),
+                                Some(libc::ENODEV | libc::ENXIO | libc::EOPNOTSUPP)
+                            )
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            source.kind() == std::io::ErrorKind::Unsupported
+                        }
+                    };
+                    if is_unpopulated {
+                        0
+                    } else {
+                        return Err(IoctlError::IoctlFailed {
+                            request: req,
+                            source: std::io::Error::new(source.kind(), source.to_string()),
+                        });
+                    }
+                }
+                Err(err) => return Err(err),
             };
         }
     }

@@ -1305,7 +1305,9 @@ impl CoolerController {
             next_queue.enqueue(cmd)?;
             self.queue = next_queue;
             self.mode = CoolerMode::Manual;
-            self.manual_pump = pump;
+            if !self.overheat_override {
+                self.manual_pump = pump;
+            }
             self.manual_fan = target;
             return Ok(());
         }
@@ -1330,7 +1332,9 @@ impl CoolerController {
             next_queue.enqueue(cmd)?;
             self.queue = next_queue;
             self.mode = CoolerMode::Manual;
-            self.manual_fan = fan;
+            if !self.overheat_override {
+                self.manual_fan = fan;
+            }
             self.manual_pump = target;
             return Ok(());
         }

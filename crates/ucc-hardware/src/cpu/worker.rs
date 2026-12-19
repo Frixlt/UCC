@@ -116,19 +116,12 @@ impl CpuWorker {
             }
         };
 
-        // 1. Validate and configure online cores
-        if let Some(ref enabled) = cpu.enabled_cores {
-            self.cpu_ctrl
-                .set_enabled_cores(enabled, |core, val| core.write_online(val).is_ok())?;
-        } else {
-            self.cpu_ctrl.use_cores(cpu.online_cores)?;
-        }
-
         let prev_no_turbo = self.cpu_ctrl.read_intel_pstate_no_turbo();
         let prev_hwp_boost = self.cpu_ctrl.read_intel_hwp_dynamic_boost();
         let prev_boost = self.cpu_ctrl.read_boost();
-        // Snapshot governor/EPP and frequency bounds in a single pass over online cores before
-        // toggling intel_pstate/no_turbo, which can immediately clamp scaling_max_freq down to base_frequency.
+        // Snapshot governor/EPP and frequency bounds in a single pass over all currently online
+        // cores BEFORE offlining cores or toggling intel_pstate/no_turbo (which can immediately
+        // clamp scaling_max_freq down to base_frequency).
         let mut prev_gov: Option<String> = None;
         let mut prev_epp: Option<String> = None;
         let mut found_first_online = false;
@@ -166,6 +159,14 @@ impl CpuWorker {
             }
         };
 
+        // 1. Validate and configure online cores
+        if let Some(ref enabled) = cpu.enabled_cores {
+            self.cpu_ctrl
+                .set_enabled_cores(enabled, |core, val| core.write_online(val).is_ok())?;
+        } else {
+            self.cpu_ctrl.use_cores(cpu.online_cores)?;
+        }
+
         // 2. Set intel_pstate flags before frequency bounds
         if let Err(e) = self.cpu_ctrl.write_intel_pstate_no_turbo(cpu.no_turbo) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -178,11 +179,11 @@ impl CpuWorker {
             .write_intel_hwp_dynamic_boost(cpu.hwp_dynamic_boost)
         {
             if e.kind() != std::io::ErrorKind::NotFound {
+                rollback_online_cores(&self.cpu_ctrl);
                 if let Some(prev) = prev_no_turbo {
                     let _ = self.cpu_ctrl.write_intel_pstate_no_turbo(prev);
                 }
                 rollback_freqs(&self.cpu_ctrl);
-                rollback_online_cores(&self.cpu_ctrl);
                 return Err(format!(
                     "Failed to write intel_pstate/hwp_dynamic_boost: {e}"
                 ));
@@ -229,9 +230,9 @@ impl CpuWorker {
         if let Some(gov) = desired_governor {
             if self.is_governor_available(gov) {
                 if let Err(e) = self.cpu_ctrl.set_governor(Some(gov)) {
+                    rollback_online_cores(&self.cpu_ctrl);
                     rollback_pstate(&self.cpu_ctrl);
                     rollback_freqs(&self.cpu_ctrl);
-                    rollback_online_cores(&self.cpu_ctrl);
                     return Err(format!("Failed to apply CPU governor '{gov}': {e}"));
                 }
             } else if self.warned_governors.len() < 64
@@ -271,6 +272,7 @@ impl CpuWorker {
                             epp_write_ok = false;
                             debug!("CpuWorker: EPP write returned transient EBUSY; keeping EPP management enabled");
                         } else if e.kind() != std::io::ErrorKind::NotFound && is_explicit_epp {
+                            rollback_online_cores(&self.cpu_ctrl);
                             rollback_pstate(&self.cpu_ctrl);
                             rollback_freqs(&self.cpu_ctrl);
                             if let Some(ref g) = prev_gov {
@@ -279,7 +281,6 @@ impl CpuWorker {
                             if let Some(ref prev) = prev_epp {
                                 let _ = self.cpu_ctrl.set_energy_performance_preference(Some(prev));
                             }
-                            rollback_online_cores(&self.cpu_ctrl);
                             return Err(format!("Failed to apply CPU EPP '{epp}': {e}"));
                         } else {
                             epp_write_ok = false;
@@ -326,6 +327,7 @@ impl CpuWorker {
 
         // 6. Write requested scaling frequencies
         let rollback_on_freq_err = |ctrl: &CpuController| {
+            rollback_online_cores(ctrl);
             rollback_pstate(ctrl);
             rollback_freqs(ctrl);
             if let Some(ref g) = prev_gov {
@@ -334,7 +336,6 @@ impl CpuWorker {
             if let Some(ref epp) = prev_epp {
                 let _ = ctrl.set_energy_performance_preference(Some(epp));
             }
-            rollback_online_cores(ctrl);
         };
         if req_min_freq == Some(-2) && req_max_freq.is_some() {
             if let Err(e) = self.cpu_ctrl.set_governor_scaling_max_frequency_cached(

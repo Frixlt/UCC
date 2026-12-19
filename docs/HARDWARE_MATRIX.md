@@ -239,7 +239,7 @@
 - **Ограниченное чтение sysfs `hidraw` (`hidraw_linux.rs`)**: атрибуты `report_descriptor`, `uevent`, `bcdDevice` и `bInterfaceNumber` читаются через `read_sysfs_attr_bounded` / `read_sysfs_attr_string_bounded` с флагами `O_NOFOLLOW | O_CLOEXEC`, проверкой `is_file()`, проверкой `/proc/self/fd` в `/sys/` для `/sys/class/hidraw` и лимитами размера (`MAX_SYSFS_DESCRIPTOR_BYTES = 4096`, `MAX_SYSFS_UEVENT_BYTES = 4096`, `MAX_SYSFS_SHORT_ATTR_BYTES = 64`).
 - **Калибровка физической раскладки Mechrevo / Uniwill `0x1A` (`keyboard.rs`)**: `MECHREVO_EXPECTED_ZONES = 126`, `MECHREVO_PHYSICAL_KEY_COUNT = 101`, якорные `led_id`: `LCtrl = 0`, `LShift = 21`, `Enter = 56`. Функция `map_states_by_led_id` при `states.len() > caps.zones` индексирует цвета строго по `caps.led_ids`, исключая сдвиг клавиш.
 
-### 5.2. Передняя полоса Lightbar, логотип крышки и 5 анимаций (`lightbar.rs`, `hid_transport.rs`)
+### 5.2. Передняя полоса Lightbar, логотип крышки и 6 анимаций (`lightbar.rs`, `hid_transport.rs`)
 
 | Транспорт | Пути / USB VID:PID | Зоны / протокол |
 |---|---|---|

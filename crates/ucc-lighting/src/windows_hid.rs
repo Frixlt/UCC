@@ -842,7 +842,11 @@ mod win_hid_ffi {
     unsafe impl Send for WinHandleGuard {}
 
     impl WinHandleGuard {
-        fn open_wide(wide_nul: &[u16], desired_access: u32) -> Result<Self, LightingError> {
+        fn open_wide(
+            wide_nul: &[u16],
+            desired_access: u32,
+            flags_and_attributes: u32,
+        ) -> Result<Self, LightingError> {
             let handle = unsafe {
                 CreateFileW(
                     wide_nul.as_ptr(),
@@ -850,7 +854,7 @@ mod win_hid_ffi {
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     ptr::null(),
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    flags_and_attributes,
                     ptr::null_mut(),
                 )
             };
@@ -860,7 +864,11 @@ mod win_hid_ffi {
             Ok(Self { handle })
         }
 
-        fn open(path: &str, desired_access: u32) -> Result<Self, LightingError> {
+        fn open(
+            path: &str,
+            desired_access: u32,
+            flags_and_attributes: u32,
+        ) -> Result<Self, LightingError> {
             validate_windows_hid_device_path(path)?;
             const STACK_WIDE_CAP: usize = 260;
             let mut stack_buf = [0u16; STACK_WIDE_CAP];
@@ -868,13 +876,13 @@ mod win_hid_ffi {
             for unit in path.encode_utf16() {
                 if len + 1 >= STACK_WIDE_CAP {
                     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-                    return Self::open_wide(&wide, desired_access);
+                    return Self::open_wide(&wide, desired_access, flags_and_attributes);
                 }
                 stack_buf[len] = unit;
                 len += 1;
             }
             stack_buf[len] = 0;
-            Self::open_wide(&stack_buf[..=len], desired_access)
+            Self::open_wide(&stack_buf[..=len], desired_access, flags_and_attributes)
         }
 
         fn as_raw(&self) -> Handle {
@@ -988,7 +996,13 @@ mod win_hid_ffi {
                         &self.known_ids,
                         path,
                         key.as_ref(),
-                        |p| WinHandleGuard::open(p, GENERIC_READ | GENERIC_WRITE),
+                        |p| {
+                            WinHandleGuard::open(
+                                p,
+                                GENERIC_READ | GENERIC_WRITE,
+                                FILE_FLAG_OVERLAPPED,
+                            )
+                        },
                         |handle| {
                             let mut attrs = HiddAttributes {
                                 size: size_of::<HiddAttributes>() as u32,
@@ -1074,8 +1088,9 @@ mod win_hid_ffi {
         }
 
         fn query_device_record(wide_nul: &[u16]) -> Option<WinHidDeviceRecord> {
-            // Opening with desired_access = 0 permits metadata queries even on exclusive devices.
-            let guard = WinHandleGuard::open_wide(wide_nul, 0).ok()?;
+            // Opening with desired_access = 0 and flags = 0 permits synchronous metadata queries
+            // even on exclusive devices without FILE_FLAG_OVERLAPPED.
+            let guard = WinHandleGuard::open_wide(wide_nul, 0, 0).ok()?;
             let mut attrs = HiddAttributes {
                 size: size_of::<HiddAttributes>() as u32,
                 vendor_id: 0,

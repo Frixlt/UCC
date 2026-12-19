@@ -312,7 +312,11 @@ pub fn prepare_deployment_cli(
     dry: bool,
 ) -> Res<Value> {
     let fl = "--build --data --tcc-dir --tcc-archive --normal-tests --preview-tests --sysfs-leds --capabilities --package";
-    let (kv, bs, p) = crate::parse_kv(args, fl, "--allow-gui-audit-failure")?;
+    let (kv, bs, p) = crate::parse_kv(
+        args,
+        fl,
+        "--allow-gui-audit-failure --allow-runtime-only-pkg",
+    )?;
     let out = PathBuf::from(
         p.first()
             .filter(|_| p.len() == 1)
@@ -410,7 +414,7 @@ pub fn prepare_deployment_cli(
         }
         copy_p(src, &pkg)?;
     } else if !dry {
-        if !kv.contains_key("--allow-runtime-only-pkg") {
+        if !bs.contains("--allow-runtime-only-pkg") {
             return Err(
                 "building a full Arch package requires a prebuilt makepkg artifact via --package <path.pkg.tar.zst>; \
                  prepare-deployment staging only contains Rust runtime binaries (missing ucc-gui, .desktop, icons, GNOME extension, and docs). \

@@ -310,9 +310,9 @@ fn json_depth_within_limit(method: &str, payload: &str) -> bool {
 const PRE_AUTH_CLASSIFY_OFFLOAD_BYTES: usize = 4 * 1024;
 const MAX_CONCURRENT_PRE_AUTH_CLASSIFY: usize = 8;
 
-fn pre_auth_classify_semaphore() -> &'static Semaphore {
-    static SEM: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
-    SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_PRE_AUTH_CLASSIFY))
+fn pre_auth_classify_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PRE_AUTH_CLASSIFY)))
 }
 
 async fn classify_profile_json_async(profile_json: &str) -> Result<bool, String> {
@@ -325,9 +325,9 @@ async fn classify_profile_json_async(profile_json: &str) -> Result<bool, String>
     if profile_json.len() <= PRE_AUTH_CLASSIFY_OFFLOAD_BYTES {
         return validate_and_classify_profile_json(profile_json).map(|(_, req)| req);
     }
-    let _permit = match tokio::time::timeout(
+    let permit = match tokio::time::timeout(
         Duration::from_millis(250),
-        pre_auth_classify_semaphore().acquire(),
+        Arc::clone(pre_auth_classify_semaphore()).acquire_owned(),
     )
     .await
     {
@@ -336,6 +336,7 @@ async fn classify_profile_json_async(profile_json: &str) -> Result<bool, String>
     };
     let owned = profile_json.to_owned();
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         validate_and_classify_profile_json(&owned).map(|(_, req)| req)
     })
     .await
@@ -352,9 +353,9 @@ async fn classify_fan_profile_json_async(fan_json: &str) -> (Result<(), String>,
     if fan_json.len() <= PRE_AUTH_CLASSIFY_OFFLOAD_BYTES {
         return crate::ipc::validate_and_classify_fan_profile_json(fan_json);
     }
-    let _permit = match tokio::time::timeout(
+    let permit = match tokio::time::timeout(
         Duration::from_millis(250),
-        pre_auth_classify_semaphore().acquire(),
+        Arc::clone(pre_auth_classify_semaphore()).acquire_owned(),
     )
     .await
     {
@@ -368,6 +369,7 @@ async fn classify_fan_profile_json_async(fan_json: &str) -> (Result<(), String>,
     };
     let owned = fan_json.to_owned();
     match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         crate::ipc::validate_and_classify_fan_profile_json(&owned)
     })
     .await
@@ -389,9 +391,9 @@ async fn classify_power_device_settings_json_async(json: &str) -> Result<bool, S
     if json.len() <= PRE_AUTH_CLASSIFY_OFFLOAD_BYTES {
         return crate::ipc::validate_and_classify_power_device_settings_json(json);
     }
-    let _permit = match tokio::time::timeout(
+    let permit = match tokio::time::timeout(
         Duration::from_millis(250),
-        pre_auth_classify_semaphore().acquire(),
+        Arc::clone(pre_auth_classify_semaphore()).acquire_owned(),
     )
     .await
     {
@@ -400,6 +402,7 @@ async fn classify_power_device_settings_json_async(json: &str) -> Result<bool, S
     };
     let owned = json.to_owned();
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         crate::ipc::validate_and_classify_power_device_settings_json(&owned)
     })
     .await
@@ -413,9 +416,9 @@ async fn classify_fan_points_json_async(points_json: &str) -> Result<bool, Strin
     if points_json.len() <= PRE_AUTH_CLASSIFY_OFFLOAD_BYTES {
         return validate_and_classify_fan_points_json(points_json);
     }
-    let _permit = match tokio::time::timeout(
+    let permit = match tokio::time::timeout(
         Duration::from_millis(250),
-        pre_auth_classify_semaphore().acquire(),
+        Arc::clone(pre_auth_classify_semaphore()).acquire_owned(),
     )
     .await
     {
@@ -423,9 +426,12 @@ async fn classify_fan_points_json_async(points_json: &str) -> Result<bool, Strin
         _ => return Err("pre-auth fan points classification busy".to_string()),
     };
     let owned = points_json.to_owned();
-    tokio::task::spawn_blocking(move || validate_and_classify_fan_points_json(&owned))
-        .await
-        .map_err(|e| format!("pre-auth fan points classification join error: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        validate_and_classify_fan_points_json(&owned)
+    })
+    .await
+    .map_err(|e| format!("pre-auth fan points classification join error: {e}"))?
 }
 
 fn sanitize_log_arg(s: &str) -> String {
@@ -4453,18 +4459,28 @@ macro_rules! impl_uccd_methods {
                 }
                 let owned_request = request_json.to_string();
                 let pre_auth_res = {
-                    let _permit = match pre_auth_classify_semaphore().acquire().await {
-                        Ok(p) => p,
-                        Err(_) => {
+                    let permit = match tokio::time::timeout(
+                        Duration::from_millis(250),
+                        Arc::clone(pre_auth_classify_semaphore()).acquire_owned(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(p)) => p,
+                        _ => {
                             return reject_json(ucc_contracts::ActionError::retryable(
                                 ucc_contracts::ActionErrorCode::QueueFull,
-                                "pre-auth classification semaphore closed",
+                                "pre-auth classification busy",
                             ));
                         }
                     };
                     match tokio::task::spawn_blocking(move || {
-                        let parsed = ucc_contracts::ActionRequest::parse_raw_pre_auth(&owned_request)?;
-                        let validation = parsed.validate_pre_auth_and_privilege();
+                        let _permit = permit;
+                        let parsed =
+                            ucc_contracts::ActionRequest::parse_raw_pre_auth(&owned_request)?;
+                        let validation = match parsed.validate_pre_auth_and_privilege() {
+                            Ok(priv_lvl) => Ok(priv_lvl),
+                            Err(err) => Err((err, parsed.best_effort_required_privilege())),
+                        };
                         Ok::<_, ucc_contracts::ActionError>((parsed, validation))
                     })
                     .await
@@ -4500,8 +4516,8 @@ macro_rules! impl_uccd_methods {
                 });
                 let base_required = match validation_res {
                     Ok(base_required) => base_required,
-                    Err(mut err) => {
-                        let required_auth = match parsed.best_effort_required_privilege() {
+                    Err((mut err, best_effort_priv)) => {
+                        let required_auth = match best_effort_priv {
                             ucc_contracts::PrivilegeLevel::Control => Some(AuthAction::Control),
                             ucc_contracts::PrivilegeLevel::ManageHardware => {
                                 Some(AuthAction::ManageHardware)
@@ -4951,8 +4967,14 @@ mod p2_power_device_auth_tests {
         assert!(power_device_settings_requires_manage_hardware(
             r#"{"enabled":true,"cpu":{"bat":{"noTurbo":true}}}"#
         ));
-        assert!(!power_device_settings_requires_manage_hardware(
+        assert!(power_device_settings_requires_manage_hardware(
             r#"{"enabled":true,"cpu":{"ac":{"governor":"schedutil","epp":"balance_performance","aspm":""}},"devices":[{"type":"pci","path":"/sys/bus/pci/devices/0000:00:00.0/power/control","name":"PCI","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
+        ));
+        assert!(power_device_settings_requires_manage_hardware(
+            r#"{"enabled":true,"devices":[{"type":"wifi","path":"wlan0","name":"WiFi","ac_val":"off","type_c_val":"on","bat_val":"on"}]}"#
+        ));
+        assert!(!power_device_settings_requires_manage_hardware(
+            r#"{"enabled":true,"cpu":{"ac":{"governor":"schedutil","epp":"balance_performance","aspm":""}},"devices":[{"type":"usb","path":"/sys/bus/usb/devices/1-1/power/control","name":"USB","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
         ));
         // P1-1: lid wakeup & system-power actions escalate to ManageHardware.
         assert!(power_device_settings_requires_manage_hardware(

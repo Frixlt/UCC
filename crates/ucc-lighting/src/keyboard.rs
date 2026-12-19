@@ -276,6 +276,23 @@ impl KeyboardBacklightController {
         } else {
             None
         };
+        let prev_colors = if max_red > 0 {
+            self.transport
+                .read_keyboard_colors()
+                .ok()
+                .filter(|c| !c.is_empty())
+                .or_else(|| {
+                    if !self.current_states.is_empty() {
+                        self.capabilities
+                            .as_ref()
+                            .map(|caps| map_states_by_led_id(caps, &self.current_states))
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         let buffer_guard = BufferInputGuard::acquire(Arc::clone(&self.transport))?;
         let write_res = (|| -> Result<(), LightingError> {
             if let Some(brightness) = snapshot.brightness {
@@ -297,6 +314,9 @@ impl KeyboardBacklightController {
                                 .transport
                                 .write_keyboard_brightness(prev_b.min(max_brightness));
                         }
+                    }
+                    if let Some(ref prev_z) = prev_colors {
+                        let _ = self.transport.write_keyboard_zones(prev_z);
                     }
                     return Err(err);
                 }
@@ -417,13 +437,13 @@ impl KeyboardBacklightController {
             if caps.max_red > 0 {
                 let zone_colors = map_states_by_led_id(caps, &clamped_states);
                 if let Err(err) = self.transport.write_keyboard_zones(&zone_colors) {
-                    if let Some(ref prev_z) = prev_colors {
-                        let _ = self.transport.write_keyboard_zones(prev_z);
-                    }
                     if let Some(prev_b) = prev_brightness {
                         let _ = self
                             .transport
                             .write_keyboard_brightness(prev_b.min(caps.max_brightness));
+                    }
+                    if let Some(ref prev_z) = prev_colors {
+                        let _ = self.transport.write_keyboard_zones(prev_z);
                     }
                     return Err(err);
                 }

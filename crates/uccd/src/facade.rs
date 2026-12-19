@@ -2051,6 +2051,51 @@ impl UccdFacade {
         res
     }
 
+    /// Engages a P0 arbiter fence, synchronizes `(observed.ownership, observed.arbiter_epoch)`
+    /// into [`StateStore`], and publishes a [`SafetyLatchSnapshot`] on [`EventBus`] (`W3-P2-6`).
+    pub fn engage_p0_fence_and_sync(
+        &self,
+        target: ucc_contracts::OwnershipState,
+    ) -> Result<u64, ucc_daemon_core::ArbiterError> {
+        let epoch = self.arbiter.engage_p0_fence(target);
+        let ownership = self.arbiter.ownership();
+        let thermal_safety = self.thermal_safety_state();
+        let (rev, _) = self.state_store.commit_transition(|state| {
+            state.observed.ownership = ownership;
+            state.observed.arbiter_epoch = state.observed.arbiter_epoch.max(epoch);
+        });
+        let snap = self.state_store.load();
+        self.event_bus
+            .publish_safety(ucc_daemon_core::SafetyLatchSnapshot {
+                thermal_safety,
+                lifecycle: snap.observed.lifecycle,
+                arbiter_epoch: snap.observed.arbiter_epoch,
+            });
+        self.event_bus.notify_stream(rev);
+        Ok(epoch)
+    }
+
+    /// Reclaims arbiter ownership, synchronizes `(observed.ownership, observed.arbiter_epoch)`
+    /// into [`StateStore`], and publishes a [`SafetyLatchSnapshot`] on [`EventBus`] (`W3-P2-6`).
+    pub fn claim_ownership_and_sync(&self) -> Result<u64, ucc_daemon_core::ArbiterError> {
+        let epoch = self.arbiter.claim_ownership()?;
+        let ownership = self.arbiter.ownership();
+        let thermal_safety = self.thermal_safety_state();
+        let (rev, _) = self.state_store.commit_transition(|state| {
+            state.observed.ownership = ownership;
+            state.observed.arbiter_epoch = state.observed.arbiter_epoch.max(epoch);
+        });
+        let snap = self.state_store.load();
+        self.event_bus
+            .publish_safety(ucc_daemon_core::SafetyLatchSnapshot {
+                thermal_safety,
+                lifecycle: snap.observed.lifecycle,
+                arbiter_epoch: snap.observed.arbiter_epoch,
+            });
+        self.event_bus.notify_stream(rev);
+        Ok(epoch)
+    }
+
     /// Transitions the core lifecycle to `Suspended` via the real `PlatformP0SafetyPort` (`#37`, `#64`).
     ///
     /// Returns `(lifecycle_result, ran_p0_triad)` so callers can execute a single safe fallback

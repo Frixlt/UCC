@@ -1351,14 +1351,23 @@ mod win32_scm {
     extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let reporter = Win32ServiceStatusReporter::new_unbound();
-            let (config, runner) = {
+            let (config, runner, lifecycle) = {
                 let mut guard = active_service_slot()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let Some(slot) = guard.as_mut() else {
                     return;
                 };
-                (slot.config.clone(), slot.runner.take())
+                let cfg = slot.config.clone();
+                let run = slot.runner.take();
+                let lc = Arc::new(Mutex::new(ServiceLifecycle::new(
+                    cfg.clone(),
+                    reporter.clone(),
+                )));
+                // Publish lifecycle BEFORE RegisterServiceCtrlHandlerExW so an immediate
+                // SCM control callback never sees `None`; clear it below if registration fails.
+                slot.lifecycle = Some(Arc::clone(&lc));
+                (cfg, run, lc)
             };
 
             let wide_name = encode_wide(&config.service_name);
@@ -1372,22 +1381,13 @@ mod win32_scm {
                 )
             };
             if !reporter.bind_raw(raw_handle) {
-                return;
-            }
-
-            let lifecycle = Arc::new(Mutex::new(ServiceLifecycle::new(
-                config.clone(),
-                reporter.clone(),
-            )));
-            {
                 let mut guard = active_service_slot()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = guard.as_mut() {
-                    slot.lifecycle = Some(Arc::clone(&lifecycle));
-                } else {
-                    return;
+                    slot.lifecycle = None;
                 }
+                return;
             }
 
             let stop_flag = {

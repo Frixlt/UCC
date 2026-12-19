@@ -345,6 +345,8 @@ mod immutable_guard {
                 if err.kind() == io::ErrorKind::Interrupted && attempt < MAX_EINTR_RETRIES {
                     continue;
                 }
+                self.need_restore = false;
+                self.file = None;
                 return Err(err);
             }
             self.need_restore = false;
@@ -445,13 +447,29 @@ pub fn try_write_uniwill_oem_mux_mode_with_root(
             "mux_boot_mode=rollback_on_readback_mismatch",
             rollback_res.is_ok(),
         );
+        if let Err(err) = rollback_res {
+            tracing::warn!(
+                error = %err,
+                "failed to roll back OemMagicVariable after readback mismatch"
+            );
+        }
         #[cfg(target_os = "linux")]
-        let _ = flag_guard.restore();
+        if let Err(err) = flag_guard.restore() {
+            tracing::warn!(
+                error = %err,
+                "failed to restore immutable flag on OemMagicVariable after readback mismatch"
+            );
+        }
         return Err(io::Error::other("OemMagicVariable readback mismatch"));
     }
 
     #[cfg(target_os = "linux")]
-    flag_guard.restore()?;
+    if let Err(err) = flag_guard.restore() {
+        tracing::warn!(
+            error = %err,
+            "OemMagicVariable was written and verified, but restoring immutable flag failed"
+        );
+    }
 
     Ok(UniwillOemMuxWriteOutcome::Written)
 }

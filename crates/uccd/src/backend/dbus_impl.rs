@@ -979,12 +979,17 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_power_policy_json(&self) -> String {
-        // F-35: Strictly read-only on OffloadLane::Read; prune expired requests in memory and
-        // signal the background power worker instead of mutating hardware synchronously.
+        // F-35 / W3-P2-10: Strictly read-only on OffloadLane::Read and redacted so
+        // unprivileged Read callers cannot see other users' owner/name/reason strings.
         if self.expire_due_power_requests() {
             self.notify_power_event();
         }
-        self.current_decision().status.to_string()
+        let phys_src = self.detect_physical_power_source();
+        let wc_connected = self.water_cooler_connected.load(Ordering::SeqCst);
+        self.read_rw(&self.power_policy)
+            .evaluate_redacted(phys_src, wc_connected)
+            .status
+            .to_string()
     }
 
     fn get_power_device_settings_json(&self) -> String {

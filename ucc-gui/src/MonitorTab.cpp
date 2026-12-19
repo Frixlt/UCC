@@ -37,6 +37,7 @@
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QtEndian>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -2693,8 +2694,7 @@ void MonitorTab::applyBinaryData( const QByteArray &data )
 
     const uint8_t metricId = *p++;
 
-    uint32_t count = 0;
-    std::memcpy( &count, p, sizeof( count ) );
+    const uint32_t count = qFromLittleEndian<quint32>( p );
     p += sizeof( count );
 
     if ( count > static_cast<size_t>(end - p) / kPointSize )
@@ -2712,10 +2712,10 @@ void MonitorTab::applyBinaryData( const QByteArray &data )
 
     for ( uint32_t j = 0; j < count; ++j )
     {
-      int64_t ts  = 0;
-      double  val = 0.0;
-      std::memcpy( &ts,  p,             sizeof( ts ) );
-      std::memcpy( &val, p + sizeof(ts), sizeof( val ) );
+      const int64_t ts = qFromLittleEndian<qint64>( p );
+      const uint64_t rawVal = qFromLittleEndian<quint64>( p + sizeof( ts ) );
+      double val = 0.0;
+      std::memcpy( &val, &rawVal, sizeof( val ) );
       p += kPointSize;
 
       if ( std::isfinite( val ) )

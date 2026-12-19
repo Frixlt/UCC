@@ -301,7 +301,10 @@ async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reco
         serde_json::from_str(&eph_proxy.get_power_policy_json().await.unwrap()).unwrap();
     assert!(registered_policy["registered_apps"]
         .as_array()
-        .is_some_and(|a| a.iter().any(|r| r["name"] == "transient-game")));
+        .is_some_and(|a| a.len() == 1
+            && a[0]["force_mode"] == "ac"
+            && a[0]["name"] == "redacted"
+            && a[0]["owner"] == "redacted"));
     drop(eph_proxy);
     drop(ephemeral_conn);
 

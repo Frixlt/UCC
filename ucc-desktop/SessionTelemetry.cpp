@@ -46,6 +46,7 @@ std::optional<quint64> readStartTime(const QString &procRoot,qint64 pid,uid_t ui
 }
 }
 QJsonObject SessionReader::processIdentity(qint64 pid) const {
+  if(geteuid()==0) return {};
   const auto start=readStartTime(m_paths.proc,pid,getuid(),getpid());
   if(!start) return {};
   const auto name=read(m_paths.proc+"/"+QString::number(pid)+"/comm").left(256);
@@ -99,9 +100,9 @@ QJsonObject SessionReader::snapshot(bool includeProcesses) const {
   const QString state=cards.isEmpty() ? "unavailable" : anyActive ? "active" : anyUnknown ? "unknown" : "suspended";
   bool truncated=false;
   if(includeProcesses && (anyActive || anyUnknown)) {
-    const uid_t uid=getuid();const pid_t self=getpid();
+    const uid_t uid=getuid();const uid_t euid=geteuid();const pid_t self=getpid();
     const QByteArray procPath=QFile::encodeName(m_paths.proc);
-    if(DIR *dir=opendir(procPath.constData())) {
+    if(uid!=0 && euid!=0) if(DIR *dir=opendir(procPath.constData())) {
       while(const dirent *entry=readdir(dir)) {
         if(QThread::currentThread()->isInterruptionRequested()) break;
         if(entry->d_name[0]<'0' || entry->d_name[0]>'9') continue;

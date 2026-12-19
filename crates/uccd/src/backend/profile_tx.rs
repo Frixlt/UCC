@@ -5294,7 +5294,7 @@ impl LiveUccdBackend {
                 && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
             {
                 let policy_json = policy_guard
-                    .evaluate(phys_src, wc_connected)
+                    .evaluate_redacted(phys_src, wc_connected)
                     .status
                     .to_string();
                 let had_prev = last.is_some();
