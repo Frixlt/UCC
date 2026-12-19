@@ -1050,6 +1050,10 @@ fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
     assert_eq!(transport.acl_policy().sddl(), WINDOWS_PIPE_SDDL);
 
     let server = NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()));
+    server
+        .transport()
+        .prepare_first_instance()
+        .expect("prepare_first_instance should bind the test pipe");
     let server_handle = thread::spawn(move || {
         let mut conn = server
             .transport()
