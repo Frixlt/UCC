@@ -13,8 +13,8 @@
 mod common;
 
 use common::{
-    cli_async_command_on_bus, connect_on_bus, run_cli_on_bus, run_cli_on_bus_timeout,
-    unique_service_name, PrivateDbusDaemon,
+    cli_async_command_on_bus, connect_and_serve_on_bus, connect_on_bus, run_cli_on_bus,
+    run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -485,11 +485,8 @@ impl MonitorAllRpcFailService {
 async fn monitor_exits_nonzero_when_all_rpcs_fail() {
     let daemon = PrivateDbusDaemon::spawn().await;
     let svc = unique_service_name("monitor_fail");
-    let conn = connect_on_bus(&daemon.address, &svc).await;
-    conn.object_server()
-        .at(DBUS_PATH, MonitorAllRpcFailService)
-        .await
-        .unwrap();
+    let _conn =
+        connect_and_serve_on_bus(&daemon.address, &svc, DBUS_PATH, MonitorAllRpcFailService).await;
 
     let out = run_cli_on_bus_timeout(&daemon.address, &svc, "5s", &["monitor", "-n", "1"]).await;
     assert!(

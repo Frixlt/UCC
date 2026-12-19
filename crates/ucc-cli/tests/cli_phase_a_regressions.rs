@@ -14,8 +14,8 @@
 mod common;
 
 use common::{
-    cli_async_command_on_bus, connect_on_bus, run_cli_on_bus_timeout, unique_service_name,
-    PrivateDbusDaemon,
+    cli_async_command_on_bus, connect_and_serve_on_bus, connect_on_bus, run_cli_on_bus_timeout,
+    unique_service_name, PrivateDbusDaemon,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -607,19 +607,17 @@ async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
     ] {
         // 1. Standard faulty backend for hardware, cooler, fan, profile, and charging (end-then-start)
         let svc = unique_service_name(&format!("r2_{tag}"));
-        let _conn = connect_on_bus(&daemon.address, &svc).await;
-        _conn
-            .object_server()
-            .at(
-                DBUS_PATH,
-                MockFaultyUccd {
-                    mode,
-                    wc_ok_false: false,
-                    charging_fail_end: false,
-                },
-            )
-            .await
-            .unwrap();
+        let _conn = connect_and_serve_on_bus(
+            &daemon.address,
+            &svc,
+            DBUS_PATH,
+            MockFaultyUccd {
+                mode,
+                wc_ok_false: false,
+                charging_fail_end: false,
+            },
+        )
+        .await;
 
         let cases: &[&[&str]] = &[
             &["brightness", "get"],
@@ -652,19 +650,17 @@ async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
 
         // 2. Charging start-then-end (lowering end threshold from 80 to 70 -> second write fails)
         let ch_svc = unique_service_name(&format!("r2_ch_end_{tag}"));
-        let _ch_conn = connect_on_bus(&daemon.address, &ch_svc).await;
-        _ch_conn
-            .object_server()
-            .at(
-                DBUS_PATH,
-                MockFaultyUccd {
-                    mode,
-                    wc_ok_false: false,
-                    charging_fail_end: true,
-                },
-            )
-            .await
-            .unwrap();
+        let _ch_conn = connect_and_serve_on_bus(
+            &daemon.address,
+            &ch_svc,
+            DBUS_PATH,
+            MockFaultyUccd {
+                mode,
+                wc_ok_false: false,
+                charging_fail_end: true,
+            },
+        )
+        .await;
         let ch_out = run_cli_on_bus_timeout(
             &daemon.address,
             &ch_svc,
@@ -687,19 +683,17 @@ async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
 
         // 3. Status with GetWaterCoolerSupported=Ok(false) while all other status RPCs fail
         let st_svc = unique_service_name(&format!("r2_status_{tag}"));
-        let _st_conn = connect_on_bus(&daemon.address, &st_svc).await;
-        _st_conn
-            .object_server()
-            .at(
-                DBUS_PATH,
-                MockFaultyUccd {
-                    mode,
-                    wc_ok_false: true,
-                    charging_fail_end: false,
-                },
-            )
-            .await
-            .unwrap();
+        let _st_conn = connect_and_serve_on_bus(
+            &daemon.address,
+            &st_svc,
+            DBUS_PATH,
+            MockFaultyUccd {
+                mode,
+                wc_ok_false: true,
+                charging_fail_end: false,
+            },
+        )
+        .await;
         let st_out = run_cli_on_bus_timeout(&daemon.address, &st_svc, "10s", &["status"]).await;
         assert_eq!(
             st_out.status.code(),

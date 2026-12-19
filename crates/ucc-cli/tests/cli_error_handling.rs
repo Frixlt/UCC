@@ -3,7 +3,7 @@
 #![cfg(unix)]
 mod common;
 
-use common::{connect_on_bus, run_cli_on_bus_timeout, PrivateDbusDaemon};
+use common::{connect_and_serve_on_bus, connect_on_bus, run_cli_on_bus_timeout, PrivateDbusDaemon};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -232,12 +232,13 @@ impl Unrelated {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_bus_name_without_api_is_not_connected_status() {
     let daemon = PrivateDbusDaemon::spawn().await;
-    let _conn = connect_on_bus(&daemon.address, DBUS_SERVICE).await;
-    _conn
-        .object_server()
-        .at(ucc_dbus::DBUS_PATH, Unrelated)
-        .await
-        .unwrap();
+    let _conn = connect_and_serve_on_bus(
+        &daemon.address,
+        DBUS_SERVICE,
+        ucc_dbus::DBUS_PATH,
+        Unrelated,
+    )
+    .await;
     let output = rust(&daemon, &["status", "--json"]).await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

@@ -101,6 +101,27 @@ pub async fn connect_on_bus(address: &str, bus_name: &str) -> zbus::Connection {
 }
 
 #[allow(dead_code)]
+pub async fn connect_and_serve_on_bus<I>(
+    address: &str,
+    bus_name: &str,
+    path: &str,
+    iface: I,
+) -> zbus::Connection
+where
+    I: zbus::object_server::Interface,
+{
+    Builder::address(address)
+        .expect("dbus address builder")
+        .serve_at(path, iface)
+        .expect("dbus serve_at")
+        .name(bus_name)
+        .expect("dbus service name")
+        .build()
+        .await
+        .expect("dbus connection")
+}
+
+#[allow(dead_code)]
 pub fn cli_command_on_bus(address: &str, bus_name: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ucc-cli"));
     cmd.env("DBUS_SESSION_BUS_ADDRESS", address)

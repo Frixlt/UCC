@@ -25,7 +25,7 @@ mod common;
 use clap::Parser;
 #[cfg(unix)]
 use common::{
-    cli_async_command_on_bus, cli_command_on_bus, connect_on_bus, run_cli_on_bus,
+    cli_async_command_on_bus, cli_command_on_bus, connect_and_serve_on_bus, run_cli_on_bus,
     unique_service_name, ChildGuard, PrivateDbusDaemon,
 };
 use serde_json::json;
@@ -481,16 +481,15 @@ async fn start_mock_daemon(
 ) -> (String, Arc<Wave3MockState>, zbus::Connection) {
     let svc_name = unique_service_name(tag);
     let state = Arc::new(Wave3MockState::new());
-    let conn = connect_on_bus(&bus.address, &svc_name).await;
-    conn.object_server()
-        .at(
-            DBUS_PATH,
-            Wave3MockUccd {
-                state: Arc::clone(&state),
-            },
-        )
-        .await
-        .expect("register mock uccd");
+    let conn = connect_and_serve_on_bus(
+        &bus.address,
+        &svc_name,
+        DBUS_PATH,
+        Wave3MockUccd {
+            state: Arc::clone(&state),
+        },
+    )
+    .await;
     (svc_name, state, conn)
 }
 

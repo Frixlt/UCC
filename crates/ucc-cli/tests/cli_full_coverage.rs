@@ -10,7 +10,7 @@ mod common;
 
 #[cfg(unix)]
 use common::{
-    cli_command_on_bus, connect_on_bus, run_cli_on_bus, unique_service_name, ChildGuard,
+    cli_command_on_bus, connect_and_serve_on_bus, run_cli_on_bus, unique_service_name, ChildGuard,
     PrivateDbusDaemon,
 };
 use serde_json::json;
@@ -667,16 +667,15 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
     let daemon = PrivateDbusDaemon::spawn().await;
     let state = Arc::new(MockDbusState::new());
     let svc = unique_service_name("cli_full_inproc");
-    let conn = connect_on_bus(&daemon.address, &svc).await;
-    conn.object_server()
-        .at(
-            DBUS_PATH,
-            ErrorInjectingUccd {
-                state: Arc::clone(&state),
-            },
-        )
-        .await
-        .expect("register mock dbus interface");
+    let _conn = connect_and_serve_on_bus(
+        &daemon.address,
+        &svc,
+        DBUS_PATH,
+        ErrorInjectingUccd {
+            state: Arc::clone(&state),
+        },
+    )
+    .await;
 
     // 1. Connect client directly to the isolated bus without mutating process env vars.
     let client = CliClient::connect_with_bus_and_service(&daemon.address, &svc, true)
@@ -857,16 +856,15 @@ async fn profile_command_error_paths_and_signal_interrupts() {
     let daemon = PrivateDbusDaemon::spawn().await;
     let state = Arc::new(MockDbusState::new());
     let svc = unique_service_name("cli_full_prof");
-    let conn = connect_on_bus(&daemon.address, &svc).await;
-    conn.object_server()
-        .at(
-            DBUS_PATH,
-            ErrorInjectingUccd {
-                state: Arc::clone(&state),
-            },
-        )
-        .await
-        .expect("register mock dbus interface");
+    let _conn = connect_and_serve_on_bus(
+        &daemon.address,
+        &svc,
+        DBUS_PATH,
+        ErrorInjectingUccd {
+            state: Arc::clone(&state),
+        },
+    )
+    .await;
 
     // 1. Non-array JSON responses for profile get, list, defaults, customs
     *state.default_profiles_json.lock().unwrap() = "{}".to_string();

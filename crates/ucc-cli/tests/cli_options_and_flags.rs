@@ -3,7 +3,10 @@
 #![cfg(unix)]
 mod common;
 
-use common::{connect_on_bus, run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon};
+use common::{
+    connect_and_serve_on_bus, connect_on_bus, run_cli_on_bus_timeout, unique_service_name,
+    PrivateDbusDaemon,
+};
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend, DBUS_PATH};
@@ -53,11 +56,7 @@ async fn status_does_not_wrap_out_of_range_dbus_fan_sample() {
 async fn post_handshake_status_rpc_has_a_deadline() {
     let daemon = PrivateDbusDaemon::spawn().await;
     let bus_name = unique_service_name("deadline");
-    let conn = connect_on_bus(&daemon.address, &bus_name).await;
-    conn.object_server()
-        .at(DBUS_PATH, SlowService)
-        .await
-        .unwrap();
+    let _conn = connect_and_serve_on_bus(&daemon.address, &bus_name, DBUS_PATH, SlowService).await;
     let output =
         run_cli_on_bus_timeout(&daemon.address, &bus_name, "20s", &["status", "--json"]).await;
     assert_ne!(

@@ -14,7 +14,10 @@
 mod common;
 
 use clap::Parser;
-use common::{connect_on_bus, run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon};
+use common::{
+    connect_and_serve_on_bus, connect_on_bus, run_cli_on_bus_timeout, unique_service_name,
+    PrivateDbusDaemon,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -241,11 +244,13 @@ impl PartialRpcFailureService {
 async fn dbus_rpc_errors_exit_nonzero_with_stderr_and_distinguish_from_unsupported() {
     let daemon = PrivateDbusDaemon::spawn().await;
     let bus_name = unique_service_name("rpc_err");
-    let conn = connect_on_bus(&daemon.address, &bus_name).await;
-    conn.object_server()
-        .at(DBUS_PATH, PartialRpcFailureService)
-        .await
-        .unwrap();
+    let _conn = connect_and_serve_on_bus(
+        &daemon.address,
+        &bus_name,
+        DBUS_PATH,
+        PartialRpcFailureService,
+    )
+    .await;
 
     // Commands whose underlying D-Bus methods are missing (UnknownMethod RPC error)
     // must exit non-zero and print a specific D-Bus error to stderr rather than

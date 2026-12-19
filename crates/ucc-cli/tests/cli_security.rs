@@ -4,7 +4,10 @@
 
 mod common;
 
-use common::{connect_on_bus, run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon};
+use common::{
+    connect_and_serve_on_bus, connect_on_bus, run_cli_on_bus_timeout, unique_service_name,
+    PrivateDbusDaemon,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -418,11 +421,13 @@ impl HangingProfilesService {
 async fn t_cli_07_rpc_deadline_applies_to_non_status_subcommands() {
     let daemon = PrivateDbusDaemon::spawn().await;
     let bus_name = unique_service_name("hang_prof");
-    let conn = connect_on_bus(&daemon.address, &bus_name).await;
-    conn.object_server()
-        .at(DBUS_PATH, HangingProfilesService)
-        .await
-        .unwrap();
+    let _conn = connect_and_serve_on_bus(
+        &daemon.address,
+        &bus_name,
+        DBUS_PATH,
+        HangingProfilesService,
+    )
+    .await;
 
     let out = run_cli_on_bus_timeout(&daemon.address, &bus_name, "20s", &["profile", "list"]).await;
     assert!(

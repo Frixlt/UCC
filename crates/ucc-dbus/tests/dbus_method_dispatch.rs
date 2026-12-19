@@ -89,13 +89,11 @@ async fn primary_polkit_denial_does_not_fall_back_to_legacy_allow() {
     let bus = PrivateDbusDaemon::start().await;
     let conn = Builder::address(bus.address.as_str())
         .unwrap()
+        .serve_at("/org/freedesktop/PolicyKit1/Authority", Rules)
+        .unwrap()
         .name("org.freedesktop.PolicyKit1")
         .unwrap()
         .build()
-        .await
-        .unwrap();
-    conn.object_server()
-        .at("/org/freedesktop/PolicyKit1/Authority", Rules)
         .await
         .unwrap();
     let client = Builder::address(bus.address.as_str())
