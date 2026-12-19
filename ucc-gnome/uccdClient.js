@@ -310,8 +310,10 @@ export class UccdClient {
         if (!outer) return null;
         const inner = outer[key];
         if (!inner) return null;
-        // Treat timestamp==0 as missing data (daemon not yet populated)
-        if (inner.timestamp === 0 || inner.timestamp === 0n) return null;
+        // Treat timestamp<=0 as missing/invalid data (daemon not yet populated)
+        if (typeof inner.timestamp === 'bigint' ? inner.timestamp <= 0n : inner.timestamp <= 0) {
+            return null;
+        }
         if (inner.data === null || inner.data === undefined ||
             typeof inner.data === 'boolean' || inner.data === '') {
             return null;
@@ -330,7 +332,7 @@ export class UccdClient {
         if (!raw) return null;
         try {
             const parsed = JSON.parse(raw);
-            return parsed && typeof parsed === 'object' ? parsed : null;
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
         } catch { return null; }
     }
 

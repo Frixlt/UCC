@@ -102,7 +102,19 @@ fn entry_exists(p: &Path) -> bool {
 fn entry_present_or_denied(p: &Path) -> bool {
     match std::fs::symlink_metadata(p) {
         Ok(_) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return true;
+            }
+            #[cfg(unix)]
+            if matches!(
+                e.raw_os_error(),
+                Some(nix::libc::ELOOP) | Some(nix::libc::ENOTDIR)
+            ) {
+                return true;
+            }
+            false
+        }
     }
 }
 

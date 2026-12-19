@@ -24,7 +24,7 @@ SessionProcessesWidget::SessionProcessesWidget(SessionPaths paths,DesktopMonitor
   connect(m_refresh,&QPushButton::clicked,m_monitor,&DesktopMonitor::refresh);
   connect(m_table,&QTableWidget::itemSelectionChanged,this,&SessionProcessesWidget::updateActions);
   connect(m_selected,&QPushButton::clicked,this,[this]{confirmTermination(selected());});
-  connect(m_all,&QPushButton::clicked,this,[this]{QJsonArray all;for(int row=0;row<m_table->rowCount();++row) all.append(m_table->item(row,0)->data(Qt::UserRole).toJsonObject());confirmTermination(all);});
+  connect(m_all,&QPushButton::clicked,this,[this]{QJsonArray all;for(int row=0;row<m_table->rowCount();++row) if(auto *item=m_table->item(row,0)) all.append(item->data(Qt::UserRole).toJsonObject());confirmTermination(all);});
   connect(m_job,&ProcessTerminator::finished,this,[this](const QString &text){m_status->setText(text);emit message(text);m_table->setEnabled(true);updateActions();m_monitor->refresh();});
   updateActions();if(!m_monitor->snapshot().isEmpty()) setSnapshot(m_monitor->snapshot());
 }
@@ -35,8 +35,9 @@ void SessionProcessesWidget::setSnapshot(const QJsonObject &snapshot) {
   if(m_hasSampledProcesses && processes==m_lastProcesses && truncated==m_lastTruncated) return;
   m_hasSampledProcesses=true;m_lastProcesses=processes;m_lastTruncated=truncated;
   QSet<QString> selection;for(const auto &item:selected()) {const auto p=item.toObject();selection.insert(QString::number(p["pid"].toInteger())+":"+p["startTime"].toString());}
-  const QSignalBlocker blocker(m_table);m_table->setRowCount(0);m_table->setRowCount(static_cast<int>(processes.size()));
-  for(int row=0;row<processes.size();++row) {
+  const int rowCount=static_cast<int>(std::min<qsizetype>(processes.size(),512));
+  const QSignalBlocker blocker(m_table);m_table->setRowCount(0);m_table->setRowCount(rowCount);
+  for(int row=0;row<rowCount;++row) {
     const auto p=processes[row].toObject();auto *pid=new QTableWidgetItem(QString::number(p["pid"].toInteger()));pid->setData(Qt::UserRole,p);m_table->setItem(row,0,pid);m_table->setItem(row,1,new QTableWidgetItem(p["name"].toString()));
     if(selection.contains(pid->text()+":"+p["startTime"].toString())) for(int column=0;column<2;++column) m_table->item(row,column)->setSelected(true);
   }

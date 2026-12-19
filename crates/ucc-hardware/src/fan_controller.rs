@@ -470,14 +470,26 @@ impl FanController {
                     Ok(measured) => {
                         speeds_percent.push(temps_c[i].map(|_| measured));
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            fan = i,
+                            target,
+                            "fan speed readback failed; blocking deadman renewal for this cycle"
+                        );
                         // UCC-02: Never substitute commanded `target` when actuator readback fails;
                         // report `None` and block dead-man renewal for this unverified cycle.
                         speeds_percent.push(None);
                         any_readback_failed = true;
                     }
                 },
-                Err(_) => {
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        fan = i,
+                        target,
+                        "fan speed write failed"
+                    );
                     speeds_percent.push(None);
                     any_write_failed = true;
                     if i == 0 {

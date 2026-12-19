@@ -186,7 +186,12 @@ impl Win32IpcProxy {
         timeout_ms: u32,
         allow_reconnect_retry: bool,
     ) -> zbus::Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = loop {
+            let candidate = self.next_id.fetch_add(1, Ordering::Relaxed);
+            if candidate != 0 {
+                break candidate;
+            }
+        };
         let req = IpcRequest {
             id,
             method: method.to_string(),
@@ -202,9 +207,10 @@ impl Win32IpcProxy {
                 .saturating_duration_since(std::time::Instant::now())
                 .is_zero()
             {
-                return Err(zbus::Error::Failure(
-                    "RPC call deadline exceeded".to_string(),
-                ));
+                return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "RPC call deadline exceeded",
+                ))));
             }
             if guard.is_none() && allow_reconnect_retry {
                 if let Some(path) = pipe_path.as_deref() {
@@ -218,9 +224,10 @@ impl Win32IpcProxy {
             }
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
             if rem.is_zero() {
-                return Err(zbus::Error::Failure(
-                    "RPC call deadline exceeded".to_string(),
-                ));
+                return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "RPC call deadline exceeded",
+                ))));
             }
             let remaining_ms = rem.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
             let Some(pipe) = guard.as_mut() else {

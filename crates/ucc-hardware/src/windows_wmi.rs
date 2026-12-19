@@ -1274,7 +1274,19 @@ impl PlatformBackend for WindowsWmiEcBackend {
         } else {
             false
         };
-        let encoded = if pl4_doubled { watts / 2 } else { watts };
+        let encoded = if pl4_doubled {
+            let half = watts / 2;
+            if watts % 2 != 0 {
+                tracing::warn!(
+                    requested_watts = watts,
+                    applied_watts = half * 2,
+                    "PL4 register uses 2W units; truncating odd watt value"
+                );
+            }
+            half
+        } else {
+            watts
+        };
         let watts_u8 = u8::try_from(encoded).map_err(|_| {
             PlatformError::InvalidArgument("TDP watts exceeds 8-bit EC register range")
         })?;

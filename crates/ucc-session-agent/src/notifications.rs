@@ -266,10 +266,13 @@ async fn run_compositor_command(
         let read_fut = async move {
             let mut buf = Vec::with_capacity(8192);
             if let Some(pipe) = stdout_pipe {
-                let _ = pipe
+                if let Err(err) = pipe
                     .take(MAX_COMPOSITOR_STDOUT_BYTES)
                     .read_to_end(&mut buf)
-                    .await;
+                    .await
+                {
+                    warn!(%err, "Failed to read compositor helper stdout");
+                }
             }
             buf
         };
@@ -312,22 +315,10 @@ async fn run_compositor_command(
                 "Compositor helper `{prog} {:?}` timed out after {:?} and was killed",
                 args, timeout
             );
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                Ok(std::process::Output {
-                    status: std::process::ExitStatus::from_raw(9),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                })
-            }
-            #[cfg(not(unix))]
-            {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("Compositor helper `{prog}` timed out"),
-                ))
-            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("Compositor helper `{prog}` timed out"),
+            ))
         }
     }
 }

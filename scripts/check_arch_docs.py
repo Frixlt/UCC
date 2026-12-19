@@ -4268,8 +4268,7 @@ def _list_tracked_files(repo_root: Path) -> list[str]:
             full = os.path.join(dirpath, fname)
             if os.path.isfile(full):
                 rel = f"{rel_dir_prefix}{fname}"
-                if not rel.startswith("build-"):
-                    rels.append(rel)
+                rels.append(rel)
     return rels
 
 

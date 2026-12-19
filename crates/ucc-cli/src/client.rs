@@ -154,9 +154,9 @@ async fn with_timeout<T>(
 ) -> zbus::Result<T> {
     match tokio::time::timeout(timeout, fut).await {
         Ok(res) => res,
-        Err(_) => Err(zbus::Error::Failure(
-            "RPC call deadline exceeded".to_string(),
-        )),
+        Err(_) => Err(zbus::Error::InputOutput(std::sync::Arc::new(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "RPC call deadline exceeded"),
+        ))),
     }
 }
 

@@ -425,7 +425,9 @@ impl Drop for WindowsLidMonitor {
     fn drop(&mut self) {
         let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = handle {
-            let _ = self.transport.unregister_lid_notification(handle);
+            if let Err(err) = self.transport.unregister_lid_notification(handle) {
+                tracing::warn!(%err, "failed to unregister Windows lid notification");
+            }
         }
     }
 }
