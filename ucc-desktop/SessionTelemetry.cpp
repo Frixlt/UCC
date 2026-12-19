@@ -102,31 +102,33 @@ QJsonObject SessionReader::snapshot(bool includeProcesses) const {
   }
   const QString state=cards.isEmpty() ? "unavailable" : anyActive ? "active" : anyUnknown ? "unknown" : "suspended";
   bool truncated=false;
-  bool processesSampled=false;
+  bool processesSampled=includeProcesses;
   if(includeProcesses && (anyActive || anyUnknown)) {
     const uid_t uid=getuid();const uid_t euid=geteuid();const pid_t self=getpid();
     const QByteArray procPath=QFile::encodeName(m_paths.proc);
-    if(uid!=0 && euid!=0) {
+    if(uid==0 || euid==0) {
+      processesSampled=false;
+    } else {
       const int procFd=open(procPath.constData(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-      if(procFd>=0) {
-        if(DIR *dir=fdopendir(procFd)) {
-          processesSampled=true;
-          while(const dirent *entry=readdir(dir)) {
-            if(QThread::currentThread()->isInterruptionRequested()) break;
-            if(entry->d_name[0]<'0' || entry->d_name[0]>'9') continue;
-            char *end=nullptr;const qint64 pid=std::strtoll(entry->d_name,&end,10);
-            if(!end || *end!='\0') continue;
-            const auto beforeStart=readStartTime(m_paths.proc,pid,uid,self);
-            if(!beforeStart || !holdsNvidiaDevice(pid)) continue;
-            const auto after=processIdentity(pid);
-            if(after.isEmpty() || after["startTime"]!=QString::number(*beforeStart)) continue;
-            if(processes.size()>=512) {truncated=true;break;}
-            processes.append(after);
-          }
-          closedir(dir);
-        } else {
-          close(procFd);
+      if(procFd<0) {
+        processesSampled=false;
+      } else if(DIR *dir=fdopendir(procFd)) {
+        while(const dirent *entry=readdir(dir)) {
+          if(QThread::currentThread()->isInterruptionRequested()) break;
+          if(entry->d_name[0]<'0' || entry->d_name[0]>'9') continue;
+          char *end=nullptr;const qint64 pid=std::strtoll(entry->d_name,&end,10);
+          if(!end || *end!='\0') continue;
+          const auto beforeStart=readStartTime(m_paths.proc,pid,uid,self);
+          if(!beforeStart || !holdsNvidiaDevice(pid)) continue;
+          const auto after=processIdentity(pid);
+          if(after.isEmpty() || after["startTime"]!=QString::number(*beforeStart)) continue;
+          if(processes.size()>=512) {truncated=true;break;}
+          processes.append(after);
         }
+        closedir(dir);
+      } else {
+        close(procFd);
+        processesSampled=false;
       }
     }
   }

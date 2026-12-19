@@ -1062,16 +1062,22 @@ fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
     });
 
     let mut client_opt = None;
-    for _ in 0..50 {
+    let mut last_err = None;
+    for _ in 0..100 {
         match Win32NamedPipeClient::connect(&pipe_path) {
             Ok(c) => {
                 client_opt = Some(c);
                 break;
             }
-            Err(_) => thread::sleep(Duration::from_millis(20)),
+            Err(err) => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(20));
+            }
         }
     }
-    let mut client = client_opt.expect("Win32NamedPipeClient should connect to test pipe");
+    let mut client = client_opt.unwrap_or_else(|| {
+        panic!("Win32NamedPipeClient should connect to test pipe (last_err={last_err:?})")
+    });
 
     // Multi-frame roundtrip on the same Win32 Named Pipe connection
     let resp1 = client

@@ -1840,7 +1840,7 @@ impl LiveUccdBackend {
             }
             return 0;
         }
-        0
+        50
     }
 
     fn effective_fan_profile_for_ucc_profile(&self, profile: &UccProfile) -> FanProfile {
