@@ -4705,8 +4705,12 @@ def check_repo_consistency(
                                         git_cache={},
                                         artifact_sha_cache=design_sha_cache,
                                         verify_revision=False,
-                                        verify_signature=False,
-                                        prefix_label="Design evidence check",
+                                        verify_signature=(mode == "rc-gate"),
+                                        prefix_label=(
+                                            "RC-gate evidence check"
+                                            if mode == "rc-gate"
+                                            else "Design evidence check"
+                                        ),
                                         evidence_dir=evidence_dir,
                                     )
                                 )

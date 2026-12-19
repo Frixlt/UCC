@@ -11,7 +11,7 @@ use std::io::Read as _;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -167,16 +167,77 @@ impl SessionReader {
     }
 
     #[cfg(unix)]
-    fn process_start_time_at(pid_dir: &mut PathBuf, buf: &mut String, euid: u32) -> Option<u64> {
-        let meta = fs::metadata(&*pid_dir).ok()?;
-        if meta.uid() != euid {
+    fn open_pid_dir(pid_dir: &Path, euid: u32) -> Option<OwnedFd> {
+        let c_path = CString::new(pid_dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: c_path is a valid NUL-terminated path.
+        let fd = unsafe {
+            nix::libc::open(
+                c_path.as_ptr(),
+                nix::libc::O_RDONLY
+                    | nix::libc::O_DIRECTORY
+                    | nix::libc::O_NOFOLLOW
+                    | nix::libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
             return None;
         }
+        // SAFETY: fd is a valid freshly opened file descriptor owned by us.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut st: nix::libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: owned is a valid open fd and st is valid writable storage.
+        if unsafe { nix::libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+            return None;
+        }
+        if st.st_uid != euid {
+            return None;
+        }
+        Some(owned)
+    }
 
-        pid_dir.push("stat");
-        let stat = Self::read_trimmed_into(pid_dir, buf);
-        pid_dir.pop();
+    #[cfg(unix)]
+    fn read_trimmed_at_into<'a>(
+        dir_fd: &OwnedFd,
+        name: &std::ffi::CStr,
+        buf: &'a mut String,
+    ) -> &'a str {
+        buf.clear();
+        // SAFETY: dir_fd is a valid open directory fd and name is a valid NUL-terminated C string.
+        let fd = unsafe {
+            nix::libc::openat(
+                dir_fd.as_raw_fd(),
+                name.as_ptr(),
+                nix::libc::O_RDONLY
+                    | nix::libc::O_NONBLOCK
+                    | nix::libc::O_CLOEXEC
+                    | nix::libc::O_NOFOLLOW
+                    | nix::libc::O_NOCTTY,
+            )
+        };
+        if fd < 0 {
+            return "";
+        }
+        // SAFETY: fd is a valid freshly opened file descriptor owned by us.
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            return "";
+        }
+        let mut raw = Vec::new();
+        if file
+            .take(MAX_TELEMETRY_READ_BYTES)
+            .read_to_end(&mut raw)
+            .is_err()
+        {
+            buf.clear();
+            return "";
+        }
+        buf.push_str(&String::from_utf8_lossy(&raw));
+        buf.trim()
+    }
 
+    #[cfg(unix)]
+    fn parse_start_time_from_dir(dir_fd: &OwnedFd, buf: &mut String) -> Option<u64> {
+        let stat = Self::read_trimmed_at_into(dir_fd, c"stat", buf);
         let close_paren = stat.rfind(')')?;
         let mut fields = stat[close_paren + 1..].split_whitespace();
         let state = fields.next()?;
@@ -190,28 +251,32 @@ impl SessionReader {
         Some(start_time)
     }
 
+    #[cfg(unix)]
+    fn process_start_time_at(pid_dir: &Path, buf: &mut String, euid: u32) -> Option<u64> {
+        let dir_fd = Self::open_pid_dir(pid_dir, euid)?;
+        Self::parse_start_time_from_dir(&dir_fd, buf)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn process_start_time(&self, pid: i64, euid: u32, self_pid: i64) -> Option<u64> {
         if euid == 0 || pid <= 1 || pid == self_pid {
             return None;
         }
-        let mut dir = self.paths.proc.join(pid.to_string());
+        let dir = self.paths.proc.join(pid.to_string());
         let mut buf = String::new();
-        Self::process_start_time_at(&mut dir, &mut buf, euid)
+        Self::process_start_time_at(&dir, &mut buf, euid)
     }
 
     #[cfg(unix)]
     fn process_identity_at(
-        pid_dir: &mut PathBuf,
+        pid_dir: &Path,
         buf: &mut String,
         pid: i64,
         euid: u32,
     ) -> Option<ProcessIdentity> {
-        let start_time = Self::process_start_time_at(pid_dir, buf, euid)?;
-
-        pid_dir.push("comm");
-        let comm = Self::read_trimmed_into(pid_dir, buf);
-        pid_dir.pop();
+        let dir_fd = Self::open_pid_dir(pid_dir, euid)?;
+        let start_time = Self::parse_start_time_from_dir(&dir_fd, buf)?;
+        let comm = Self::read_trimmed_at_into(&dir_fd, c"comm", buf);
 
         let name = if comm.is_empty() {
             "unknown".to_string()
@@ -242,9 +307,9 @@ impl SessionReader {
         if euid == 0 || pid <= 1 || pid == self_pid {
             return None;
         }
-        let mut dir = self.paths.proc.join(pid.to_string());
+        let dir = self.paths.proc.join(pid.to_string());
         let mut buf = String::new();
-        Self::process_identity_at(&mut dir, &mut buf, pid, euid)
+        Self::process_identity_at(&dir, &mut buf, pid, euid)
     }
 
     #[cfg(unix)]
@@ -531,7 +596,7 @@ impl SessionReader {
                         continue;
                     }
                     let Some(before_start_time) =
-                        Self::process_start_time_at(&mut path_buf, &mut text_buf, euid)
+                        Self::process_start_time_at(&path_buf, &mut text_buf, euid)
                     else {
                         continue;
                     };
@@ -539,7 +604,7 @@ impl SessionReader {
                         continue;
                     }
                     let Some(after) =
-                        Self::process_identity_at(&mut path_buf, &mut text_buf, pid, euid)
+                        Self::process_identity_at(&path_buf, &mut text_buf, pid, euid)
                     else {
                         continue;
                     };

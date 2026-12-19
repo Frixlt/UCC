@@ -1080,4 +1080,97 @@ mod tests {
             "must not write manual PWM to fan 0 when probed fan 1 sensor fails on first tick"
         );
     }
+
+    struct DeadmanFailingBackend {
+        inner: ScriptedFanBackend,
+        fail_heartbeat: std::sync::atomic::AtomicBool,
+        heartbeat_calls: AtomicUsize,
+    }
+
+    impl DeadmanFailingBackend {
+        fn new(temps: [Option<i32>; 2]) -> Self {
+            Self {
+                inner: ScriptedFanBackend::new(temps, false),
+                fail_heartbeat: std::sync::atomic::AtomicBool::new(true),
+                heartbeat_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl PlatformBackend for DeadmanFailingBackend {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, _fan_idx: usize) -> Result<u8, PlatformError> {
+            Ok(50)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn deadman_owner_generation(&self) -> Option<u64> {
+            Some(7)
+        }
+        fn heartbeat_deadman_with_proof(
+            &self,
+            _proof: crate::platform::ThermalCycleProof,
+        ) -> Result<(), PlatformError> {
+            self.heartbeat_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_heartbeat.load(Ordering::SeqCst) {
+                Err(PlatformError::Unavailable)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn wave11_deadman_heartbeat_failure_does_not_advance_thermal_cycle_seq() {
+        let backend = DeadmanFailingBackend::new([Some(50), Some(50)]);
+        let mut controller = FanController::new(&backend, test_profile(), false);
+
+        let _ = controller.tick(&backend, true, 1_000);
+        assert_eq!(backend.heartbeat_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            controller.thermal_cycle_seq, 0,
+            "thermal_cycle_seq must not advance when heartbeat_deadman_with_proof returns Err"
+        );
+
+        backend.fail_heartbeat.store(false, Ordering::SeqCst);
+        let _ = controller.tick(&backend, true, 2_000);
+        assert_eq!(backend.heartbeat_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            controller.thermal_cycle_seq, 1,
+            "thermal_cycle_seq must advance to 1 only after heartbeat_deadman_with_proof returns Ok"
+        );
+    }
 }
