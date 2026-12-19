@@ -674,7 +674,7 @@ fn read_refresh_rate_notifications_pref(path: &Path) -> bool {
     ) else {
         return true;
     };
-    let file = std::fs::File::from(fd);
+    let mut file = std::fs::File::from(fd);
     let Ok(meta) = file.metadata() else {
         return true;
     };
@@ -682,13 +682,36 @@ fn read_refresh_rate_notifications_pref(path: &Path) -> bool {
         return true;
     }
     let mut buf = Vec::new();
-    if std::io::Read::read_to_end(
-        &mut std::io::Read::take(file, MAX_DESKTOP_CONF_BYTES),
-        &mut buf,
-    )
-    .is_err()
-    {
-        return true;
+    let max_len = usize::try_from(MAX_DESKTOP_CONF_BYTES).unwrap_or(usize::MAX);
+    let mut chunk = [0u8; 4096];
+    let mut eagain_retries = 0u8;
+    while buf.len() < max_len {
+        let to_read = (max_len - buf.len()).min(chunk.len());
+        match std::io::Read::read(&mut file, &mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if eagain_retries < 3 {
+                    eagain_retries += 1;
+                    let mut pfd = nix::libc::pollfd {
+                        fd: std::os::unix::io::AsRawFd::as_raw_fd(&file),
+                        events: nix::libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` is valid writable storage for a single open fd.
+                    unsafe {
+                        let _ = nix::libc::poll(&mut pfd, 1, 10);
+                    }
+                    continue;
+                }
+                if !buf.is_empty() {
+                    break;
+                }
+                return true;
+            }
+            Err(_) => return true,
+        }
     }
     let content = String::from_utf8_lossy(&buf);
     parse_refresh_rate_notifications_ini(&content)
@@ -1566,37 +1589,6 @@ async fn main() {
         }};
     }
 
-    macro_rules! disconnect_notifications {
-        ($reason:expr, $drop_conn:expr) => {{
-            if notif_proxy.is_some() {
-                warn!("{}; scheduling notifications reconnect", $reason);
-            }
-            if notif_connected_at
-                .take()
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
-            {
-                notif_backoff.reset();
-            }
-            notif_proxy = None;
-            action_stream = None;
-            closed_stream = None;
-            notif_owner_stream = None;
-            notif_owner = None;
-            if $drop_conn {
-                session_conn = None;
-                parser.set_own_bus_name(None);
-                if use_lid_session {
-                    lid_conn = None;
-                }
-            }
-            driver_alert.reset_notifications();
-            state.pending_refresh = None;
-            state.last_notified_refresh = None;
-            let delay = notif_backoff.next_delay();
-            notif_reconnect_at = Some(tokio::time::Instant::now() + delay);
-        }};
-    }
-
     // login1 and UPower D-Bus service states + owner-change reconnect tracking.
     let mut login_proxy: Option<LoginManagerProxy<'static>> = None;
     let mut lid_closed_stream = None;
@@ -1776,38 +1768,6 @@ async fn main() {
         }};
     }
 
-    macro_rules! disconnect_login1 {
-        ($reason:expr, $drop_conn:expr) => {{
-            if login_proxy.is_some() {
-                warn!("{}; scheduling login1 reconnect", $reason);
-            }
-            if login_connected_at
-                .take()
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
-            {
-                login_backoff.reset();
-            }
-            login1_active = false;
-            login_proxy = None;
-            lid_closed_stream = None;
-            sleep_stream = None;
-            login_owner_stream = None;
-            login_owner = None;
-            if $drop_conn {
-                lid_conn = None;
-                if use_lid_session {
-                    session_conn = None;
-                    parser.set_own_bus_name(None);
-                }
-            }
-            if upower_proxy.is_none() && upower_reconnect_at.is_none() {
-                upower_reconnect_at = Some(tokio::time::Instant::now());
-            }
-            let delay = login_backoff.next_delay();
-            login_reconnect_at = Some(tokio::time::Instant::now() + delay);
-        }};
-    }
-
     macro_rules! connect_upower {
         ($on_shutdown:expr) => {{
             ensure_lid_conn!($on_shutdown);
@@ -1914,33 +1874,6 @@ async fn main() {
         }};
     }
 
-    macro_rules! disconnect_upower {
-        ($reason:expr, $drop_conn:expr) => {{
-            if upower_proxy.is_some() {
-                warn!("{}; scheduling UPower reconnect", $reason);
-            }
-            if upower_connected_at
-                .take()
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
-            {
-                upower_backoff.reset();
-            }
-            upower_proxy = None;
-            upower_lid_stream = None;
-            upower_owner_stream = None;
-            upower_owner = None;
-            if $drop_conn {
-                lid_conn = None;
-                if use_lid_session {
-                    session_conn = None;
-                    parser.set_own_bus_name(None);
-                }
-            }
-            let delay = upower_backoff.next_delay();
-            upower_reconnect_at = Some(tokio::time::Instant::now() + delay);
-        }};
-    }
-
     connect_notifications!({
         shutdown_task.abort();
         return;
@@ -1983,11 +1916,56 @@ async fn main() {
             if uccd_use_session {
                 session_conn = None;
                 parser.set_own_bus_name(None);
+                notif_proxy = None;
+                action_stream = None;
+                closed_stream = None;
+                notif_owner_stream = None;
+                notif_owner = None;
+                if notif_reconnect_at.is_none() {
+                    notif_reconnect_at =
+                        Some(tokio::time::Instant::now() + notif_backoff.next_delay());
+                }
                 if use_lid_session {
                     lid_conn = None;
+                    login1_active = false;
+                    login_proxy = None;
+                    lid_closed_stream = None;
+                    sleep_stream = None;
+                    login_owner_stream = None;
+                    login_owner = None;
+                    upower_proxy = None;
+                    upower_lid_stream = None;
+                    upower_owner_stream = None;
+                    upower_owner = None;
+                    if login_reconnect_at.is_none() {
+                        login_reconnect_at =
+                            Some(tokio::time::Instant::now() + login_backoff.next_delay());
+                    }
+                    if upower_reconnect_at.is_none() {
+                        upower_reconnect_at =
+                            Some(tokio::time::Instant::now() + upower_backoff.next_delay());
+                    }
                 }
             } else if !use_lid_session {
                 lid_conn = None;
+                login1_active = false;
+                login_proxy = None;
+                lid_closed_stream = None;
+                sleep_stream = None;
+                login_owner_stream = None;
+                login_owner = None;
+                upower_proxy = None;
+                upower_lid_stream = None;
+                upower_owner_stream = None;
+                upower_owner = None;
+                if login_reconnect_at.is_none() {
+                    login_reconnect_at =
+                        Some(tokio::time::Instant::now() + login_backoff.next_delay());
+                }
+                if upower_reconnect_at.is_none() {
+                    upower_reconnect_at =
+                        Some(tokio::time::Instant::now() + upower_backoff.next_delay());
+                }
             }
         }};
     }
@@ -2222,6 +2200,156 @@ async fn main() {
     };
     let mut buf = [0u8; 4096];
     let mut lightbar_task: Option<tokio::task::JoinHandle<()>> = None;
+    type RpcPollItem = Option<Result<String, RpcCallError<zbus::Error>>>;
+    type StatePollTuple = (
+        Option<RpcPollItem>,
+        Option<RpcPollItem>,
+        Option<RpcPollItem>,
+        Option<RpcPollItem>,
+    );
+    let mut health_task: Option<tokio::task::JoinHandle<RpcPollItem>> = None;
+    let mut alert_notify_task: Option<tokio::task::JoinHandle<(u64, Option<u32>)>> = None;
+    let mut state_poll_task: Option<tokio::task::JoinHandle<StatePollTuple>> = None;
+
+    macro_rules! disconnect_notifications {
+        ($reason:expr, $drop_conn:expr) => {{
+            if notif_proxy.is_some() {
+                warn!("{}; scheduling notifications reconnect", $reason);
+            }
+            if notif_connected_at
+                .take()
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                notif_backoff.reset();
+            }
+            notif_proxy = None;
+            action_stream = None;
+            closed_stream = None;
+            notif_owner_stream = None;
+            notif_owner = None;
+            if $drop_conn {
+                session_conn = None;
+                parser.set_own_bus_name(None);
+                if use_lid_session {
+                    lid_conn = None;
+                    login1_active = false;
+                    login_proxy = None;
+                    lid_closed_stream = None;
+                    sleep_stream = None;
+                    login_owner_stream = None;
+                    login_owner = None;
+                    if login_reconnect_at.is_none() {
+                        login_reconnect_at =
+                            Some(tokio::time::Instant::now() + login_backoff.next_delay());
+                    }
+                    upower_proxy = None;
+                    upower_lid_stream = None;
+                    upower_owner_stream = None;
+                    upower_owner = None;
+                    if upower_reconnect_at.is_none() {
+                        upower_reconnect_at =
+                            Some(tokio::time::Instant::now() + upower_backoff.next_delay());
+                    }
+                }
+            }
+            driver_alert.reset_notifications();
+            state.pending_refresh = None;
+            state.last_notified_refresh = None;
+            let delay = notif_backoff.next_delay();
+            notif_reconnect_at = Some(tokio::time::Instant::now() + delay);
+        }};
+    }
+
+    macro_rules! disconnect_login1 {
+        ($reason:expr, $drop_conn:expr) => {{
+            if login_proxy.is_some() {
+                warn!("{}; scheduling login1 reconnect", $reason);
+            }
+            if login_connected_at
+                .take()
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                login_backoff.reset();
+            }
+            login1_active = false;
+            login_proxy = None;
+            lid_closed_stream = None;
+            sleep_stream = None;
+            login_owner_stream = None;
+            login_owner = None;
+            if $drop_conn {
+                lid_conn = None;
+                upower_proxy = None;
+                upower_lid_stream = None;
+                upower_owner_stream = None;
+                upower_owner = None;
+                if use_lid_session {
+                    session_conn = None;
+                    parser.set_own_bus_name(None);
+                    notif_proxy = None;
+                    action_stream = None;
+                    closed_stream = None;
+                    notif_owner_stream = None;
+                    notif_owner = None;
+                    if notif_reconnect_at.is_none() {
+                        notif_reconnect_at =
+                            Some(tokio::time::Instant::now() + notif_backoff.next_delay());
+                    }
+                }
+            }
+            if upower_proxy.is_none() && upower_reconnect_at.is_none() {
+                upower_reconnect_at = Some(tokio::time::Instant::now());
+            }
+            let delay = login_backoff.next_delay();
+            login_reconnect_at = Some(tokio::time::Instant::now() + delay);
+        }};
+    }
+
+    macro_rules! disconnect_upower {
+        ($reason:expr, $drop_conn:expr) => {{
+            if upower_proxy.is_some() {
+                warn!("{}; scheduling UPower reconnect", $reason);
+            }
+            if upower_connected_at
+                .take()
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                upower_backoff.reset();
+            }
+            upower_proxy = None;
+            upower_lid_stream = None;
+            upower_owner_stream = None;
+            upower_owner = None;
+            if $drop_conn {
+                lid_conn = None;
+                login1_active = false;
+                login_proxy = None;
+                lid_closed_stream = None;
+                sleep_stream = None;
+                login_owner_stream = None;
+                login_owner = None;
+                if login_reconnect_at.is_none() {
+                    login_reconnect_at =
+                        Some(tokio::time::Instant::now() + login_backoff.next_delay());
+                }
+                if use_lid_session {
+                    session_conn = None;
+                    parser.set_own_bus_name(None);
+                    notif_proxy = None;
+                    action_stream = None;
+                    closed_stream = None;
+                    notif_owner_stream = None;
+                    notif_owner = None;
+                    if notif_reconnect_at.is_none() {
+                        notif_reconnect_at =
+                            Some(tokio::time::Instant::now() + notif_backoff.next_delay());
+                    }
+                }
+            }
+            let delay = upower_backoff.next_delay();
+            upower_reconnect_at = Some(tokio::time::Instant::now() + delay);
+        }};
+    }
 
     macro_rules! disconnect_uccd {
         ($reason:expr, $drop_conn:expr) => {{
@@ -2249,12 +2377,30 @@ async fn main() {
             power_notice_deadline = None;
             power_alert.reset();
             state.policy_mode = None;
+            state.policy_source.clear();
+            state.requested_hz = 0;
             state.lightbar_notify = None;
             if $drop_conn {
                 drop_shared_uccd_conn!();
             }
             let delay = uccd_backoff.next_delay();
             uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
+            if let Some(t) = health_task.take() {
+                t.abort();
+                if let Err(err) = t.await {
+                    if err.is_panic() {
+                        warn!("health_task panicked on disconnect: {err}");
+                    }
+                }
+            }
+            if let Some(t) = state_poll_task.take() {
+                t.abort();
+                if let Err(err) = t.await {
+                    if err.is_panic() {
+                        warn!("state_poll_task panicked on disconnect: {err}");
+                    }
+                }
+            }
             if let Some(t) = state.refresh_task.take() {
                 t.abort();
                 if let Err(err) = t.await {
@@ -2269,6 +2415,14 @@ async fn main() {
                 if let Err(err) = t.await {
                     if err.is_panic() {
                         warn!("lightbar_task panicked on disconnect: {err}");
+                    }
+                }
+            }
+            bg_tasks.abort_all();
+            while let Some(res) = bg_tasks.join_next().await {
+                if let Err(err) = res {
+                    if err.is_panic() {
+                        warn!("bg_task panicked on disconnect: {err}");
                     }
                 }
             }
@@ -2576,7 +2730,7 @@ async fn main() {
                     }
                 }
             }
-            _ = health_tick.tick(), if uccd_conn.is_some() => {
+            _ = health_tick.tick(), if uccd_conn.is_some() && health_task.is_none() => {
                 let Some((_, ref proxy)) = uccd_conn else {
                     continue;
                 };
@@ -2585,7 +2739,27 @@ async fn main() {
                 {
                     uccd_backoff.reset();
                 }
-                let raw = match run_rpc_or_shutdown(&shutdown_rx, proxy.get_driver_health_json()).await {
+                let task_proxy = proxy.clone();
+                let task_shutdown = shutdown_rx.clone();
+                health_task = Some(tokio::spawn(async move {
+                    run_rpc_or_shutdown(&task_shutdown, task_proxy.get_driver_health_json()).await
+                }));
+            }
+            res = async {
+                match health_task.as_mut() {
+                    Some(t) => t.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                health_task = None;
+                let raw_opt = match res {
+                    Ok(raw_opt) => raw_opt,
+                    Err(err) => {
+                        warn!("health_task join failed: {err}");
+                        continue;
+                    }
+                };
+                let raw = match raw_opt {
                     None => break,
                     Some(Ok(r)) => {
                         consecutive_rpc_errors = 0;
@@ -2628,41 +2802,72 @@ async fn main() {
                 match action {
                     DriverAlertAction::Notify(msg) => {
                         warn!("UCC driver health alert: {msg}");
-                        let id = send_notify(
-                            notif_proxy.as_ref(),
-                            Some(&shutdown_rx),
-                            "dialog-warning",
-                            "UCC Driver Alert",
-                            &msg,
-                            &[],
-                            0,
-                        )
-                        .await;
-                        if let Some(stale) = driver_alert.on_notify_finished(gen, id) {
-                            close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), stale).await;
+                        if let Some(prev) = alert_notify_task.take() {
+                            prev.abort();
                         }
+                        let task_notif = notif_proxy.clone();
+                        let task_shutdown = shutdown_rx.clone();
+                        alert_notify_task = Some(tokio::spawn(async move {
+                            let id = send_notify(
+                                task_notif.as_ref(),
+                                Some(&task_shutdown),
+                                "dialog-warning",
+                                "UCC Driver Alert",
+                                &msg,
+                                &[],
+                                0,
+                            )
+                            .await;
+                            (gen, id)
+                        }));
                     }
                     DriverAlertAction::Replace { close_id, problem } => {
                         warn!("UCC driver health alert: {problem}");
-                        close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), close_id).await;
-                        let id = send_notify(
-                            notif_proxy.as_ref(),
-                            Some(&shutdown_rx),
-                            "dialog-warning",
-                            "UCC Driver Alert",
-                            &problem,
-                            &[],
-                            0,
-                        )
-                        .await;
-                        if let Some(stale) = driver_alert.on_notify_finished(gen, id) {
-                            close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), stale).await;
+                        if let Some(prev) = alert_notify_task.take() {
+                            prev.abort();
                         }
+                        let task_notif = notif_proxy.clone();
+                        let task_shutdown = shutdown_rx.clone();
+                        alert_notify_task = Some(tokio::spawn(async move {
+                            close_notify(task_notif.as_ref(), Some(&task_shutdown), close_id).await;
+                            let id = send_notify(
+                                task_notif.as_ref(),
+                                Some(&task_shutdown),
+                                "dialog-warning",
+                                "UCC Driver Alert",
+                                &problem,
+                                &[],
+                                0,
+                            )
+                            .await;
+                            (gen, id)
+                        }));
                     }
                     DriverAlertAction::Close(id) => {
-                        close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), id).await;
+                        let task_notif = notif_proxy.clone();
+                        let task_shutdown = shutdown_rx.clone();
+                        bg_tasks.spawn(async move {
+                            close_notify(task_notif.as_ref(), Some(&task_shutdown), id).await;
+                        });
                     }
                     DriverAlertAction::None => {}
+                }
+            }
+            res = async {
+                match alert_notify_task.as_mut() {
+                    Some(t) => t.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                alert_notify_task = None;
+                if let Ok((gen, id)) = res {
+                    if let Some(stale) = driver_alert.on_notify_finished(gen, id) {
+                        let task_notif = notif_proxy.clone();
+                        let task_shutdown = shutdown_rx.clone();
+                        bg_tasks.spawn(async move {
+                            close_notify(task_notif.as_ref(), Some(&task_shutdown), stale).await;
+                        });
+                    }
                 }
             }
             sig_opt = next_optional_status(&mut policy_stream) => {
@@ -2713,47 +2918,93 @@ async fn main() {
                 }
             }
             _ = state_tick.tick(), if uccd_conn.is_some()
+                && state_poll_task.is_none()
                 && (policy_dirty || profile_dirty || dev_settings_dirty || lightbar_dirty) =>
             {
                 let Some((_, ref proxy)) = uccd_conn else {
                     continue;
                 };
-                let proxy = proxy.clone();
                 if uccd_connected_at
                     .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
                 {
                     uccd_backoff.reset();
                 }
-                let policy_fut = async {
-                    if policy_dirty {
-                        Some(run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_policy_json()).await)
-                    } else {
-                        None
+                let task_proxy = proxy.clone();
+                let task_shutdown = shutdown_rx.clone();
+                let want_policy = policy_dirty;
+                let want_profile = profile_dirty;
+                let want_dev = dev_settings_dirty;
+                let want_lb = lightbar_dirty;
+                state_poll_task = Some(tokio::spawn(async move {
+                    let policy_fut = async {
+                        if want_policy {
+                            Some(
+                                run_rpc_or_shutdown(
+                                    &task_shutdown,
+                                    task_proxy.get_power_policy_json(),
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    let profile_fut = async {
+                        if want_profile {
+                            Some(
+                                run_rpc_or_shutdown(
+                                    &task_shutdown,
+                                    task_proxy.get_active_profile_json(),
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    let dev_fut = async {
+                        if want_dev {
+                            Some(
+                                run_rpc_or_shutdown(
+                                    &task_shutdown,
+                                    task_proxy.get_power_device_settings_json(),
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    let lb_fut = async {
+                        if want_lb {
+                            Some(
+                                run_rpc_or_shutdown(
+                                    &task_shutdown,
+                                    task_proxy.get_lightbar_settings_json(),
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        }
+                    };
+                    tokio::join!(policy_fut, profile_fut, dev_fut, lb_fut)
+                }));
+            }
+            res = async {
+                match state_poll_task.as_mut() {
+                    Some(t) => t.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                state_poll_task = None;
+                let (policy_res, profile_res, dev_res, lb_res) = match res {
+                    Ok(tuple) => tuple,
+                    Err(err) => {
+                        warn!("state_poll_task join failed: {err}");
+                        continue;
                     }
                 };
-                let profile_fut = async {
-                    if profile_dirty {
-                        Some(run_rpc_or_shutdown(&shutdown_rx, proxy.get_active_profile_json()).await)
-                    } else {
-                        None
-                    }
-                };
-                let dev_fut = async {
-                    if dev_settings_dirty {
-                        Some(run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_device_settings_json()).await)
-                    } else {
-                        None
-                    }
-                };
-                let lb_fut = async {
-                    if lightbar_dirty {
-                        Some(run_rpc_or_shutdown(&shutdown_rx, proxy.get_lightbar_settings_json()).await)
-                    } else {
-                        None
-                    }
-                };
-                let (policy_res, profile_res, dev_res, lb_res) =
-                    tokio::join!(policy_fut, profile_fut, dev_fut, lb_fut);
 
                 if matches!(policy_res, Some(None))
                     || matches!(profile_res, Some(None))
@@ -3326,6 +3577,30 @@ async fn main() {
         if let Err(err) = t.await {
             if !err.is_cancelled() {
                 warn!("Lightbar task failed during shutdown: {err}");
+            }
+        }
+    }
+    if let Some(t) = health_task.take() {
+        t.abort();
+        if let Err(err) = t.await {
+            if !err.is_cancelled() {
+                warn!("Health task failed during shutdown: {err}");
+            }
+        }
+    }
+    if let Some(t) = alert_notify_task.take() {
+        t.abort();
+        if let Err(err) = t.await {
+            if !err.is_cancelled() {
+                warn!("Alert notify task failed during shutdown: {err}");
+            }
+        }
+    }
+    if let Some(t) = state_poll_task.take() {
+        t.abort();
+        if let Err(err) = t.await {
+            if !err.is_cancelled() {
+                warn!("State poll task failed during shutdown: {err}");
             }
         }
     }

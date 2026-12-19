@@ -90,35 +90,13 @@ std::optional<quint64> parseStatStartTime(const QString &stat) {
   }
   return std::nullopt;
 }
-std::optional<quint64> readStartTime(const QString &procRoot,qint64 pid,uid_t uid,pid_t self) {
-  const int dirfd=openOwnedProcDir(procRoot,pid,uid,self);
-  if(dirfd<0) return std::nullopt;
-  const QString statText=readAt(dirfd,"stat");
-  close(dirfd);
-  return parseStatStartTime(statText);
-}
-}
-QJsonObject SessionReader::processIdentity(qint64 pid) const {
-  if(geteuid()==0) return {};
-  const int dirfd=openOwnedProcDir(m_paths.proc,pid,getuid(),getpid());
-  if(dirfd<0) return {};
-  const auto start=parseStatStartTime(readAt(dirfd,"stat"));
-  if(!start) {close(dirfd);return {};}
-  const auto name=readAt(dirfd,"comm").left(256);
-  close(dirfd);
-  return {{"pid",pid},{"startTime",QString::number(*start)},{"name",name.isEmpty() ? QString("unknown") : name}};
-}
-bool SessionReader::holdsNvidiaDevice(qint64 pid) const {
-  if(geteuid()==0) return false;
-  const int procDirFd=openOwnedProcDir(m_paths.proc,pid,getuid(),getpid());
-  if(procDirFd<0) return false;
+bool holdsNvidiaDeviceFromDir(int procDirFd,const QString &nvidiaPrefix) {
   const int rawFd=openat(procDirFd,"fd",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-  close(procDirFd);
   if(rawFd<0) return false;
   DIR *dir=fdopendir(rawFd);
   if(!dir) {close(rawFd);return false;}
   const int dfd=dirfd(dir);
-  const QByteArray prefixBytes=QFile::encodeName(m_paths.nvidiaPrefix);
+  const QByteArray prefixBytes=QFile::encodeName(nvidiaPrefix);
   const std::string_view prefix(prefixBytes.constData(),static_cast<size_t>(prefixBytes.size()));
   char buffer[4096];
   bool found=false;
@@ -136,6 +114,25 @@ bool SessionReader::holdsNvidiaDevice(qint64 pid) const {
     }
   }
   closedir(dir);
+  return found;
+}
+}
+QJsonObject SessionReader::processIdentity(qint64 pid) const {
+  if(getuid()==0 || geteuid()==0) return {};
+  const int dirfd=openOwnedProcDir(m_paths.proc,pid,getuid(),getpid());
+  if(dirfd<0) return {};
+  const auto start=parseStatStartTime(readAt(dirfd,"stat"));
+  if(!start) {close(dirfd);return {};}
+  const auto name=readAt(dirfd,"comm").left(256);
+  close(dirfd);
+  return {{"pid",pid},{"startTime",QString::number(*start)},{"name",name.isEmpty() ? QString("unknown") : name}};
+}
+bool SessionReader::holdsNvidiaDevice(qint64 pid) const {
+  if(getuid()==0 || geteuid()==0) return false;
+  const int procDirFd=openOwnedProcDir(m_paths.proc,pid,getuid(),getpid());
+  if(procDirFd<0) return false;
+  const bool found=holdsNvidiaDeviceFromDir(procDirFd,m_paths.nvidiaPrefix);
+  close(procDirFd);
   return found;
 }
 QJsonObject SessionReader::snapshot(bool includeProcesses) const {
@@ -176,10 +173,17 @@ QJsonObject SessionReader::snapshot(bool includeProcesses) const {
           if(entry->d_name[0]<'0' || entry->d_name[0]>'9') continue;
           char *end=nullptr;const qint64 pid=std::strtoll(entry->d_name,&end,10);
           if(!end || *end!='\0') continue;
-          const auto beforeStart=readStartTime(m_paths.proc,pid,uid,self);
-          if(!beforeStart || !holdsNvidiaDevice(pid)) continue;
-          const auto after=processIdentity(pid);
-          if(after.isEmpty() || after["startTime"]!=QString::number(*beforeStart)) continue;
+          const int pidDirFd=openOwnedProcDir(m_paths.proc,pid,uid,self);
+          if(pidDirFd<0) continue;
+          const bool heldBefore=holdsNvidiaDeviceFromDir(pidDirFd,m_paths.nvidiaPrefix);
+          if(!heldBefore) {close(pidDirFd);continue;}
+          const auto beforeStart=parseStatStartTime(readAt(pidDirFd,"stat"));
+          if(!beforeStart || !holdsNvidiaDeviceFromDir(pidDirFd,m_paths.nvidiaPrefix)) {close(pidDirFd);continue;}
+          const auto afterStart=parseStatStartTime(readAt(pidDirFd,"stat"));
+          if(!afterStart || *afterStart!=*beforeStart) {close(pidDirFd);continue;}
+          const auto name=readAt(pidDirFd,"comm").left(256);
+          close(pidDirFd);
+          const QJsonObject after{{"pid",pid},{"startTime",QString::number(*afterStart)},{"name",name.isEmpty() ? QString("unknown") : name}};
           if(processes.size()>=512) {truncated=true;break;}
           processes.append(after);
         }

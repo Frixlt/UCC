@@ -106,6 +106,48 @@ pub struct SessionReader {
     paths: SessionPaths,
 }
 
+fn read_bounded_retry_wouldblock(
+    file: &mut fs::File,
+    max_bytes: u64,
+    raw: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    raw.clear();
+    let max_len = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut chunk = [0u8; 4096];
+    let mut eagain_retries = 0u8;
+    while raw.len() < max_len {
+        let to_read = (max_len - raw.len()).min(chunk.len());
+        match file.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                #[cfg(unix)]
+                if eagain_retries < 3 {
+                    eagain_retries += 1;
+                    let mut pfd = nix::libc::pollfd {
+                        fd: file.as_raw_fd(),
+                        events: nix::libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` is valid writable storage for a single open fd.
+                    unsafe {
+                        let _ = nix::libc::poll(&mut pfd, 1, 10);
+                    }
+                    continue;
+                }
+                let _ = &mut eagain_retries;
+                if !raw.is_empty() {
+                    break;
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 impl SessionReader {
     pub fn new(paths: SessionPaths) -> Self {
         Self { paths }
@@ -141,18 +183,14 @@ impl SessionReader {
 
     fn read_trimmed_into<'a>(path: &Path, buf: &'a mut String) -> &'a str {
         buf.clear();
-        let Ok(file) = Self::open_telemetry_file(path) else {
+        let Ok(mut file) = Self::open_telemetry_file(path) else {
             return "";
         };
         if !file.metadata().is_ok_and(|m| m.is_file()) {
             return "";
         }
         let mut raw = Vec::new();
-        if file
-            .take(MAX_TELEMETRY_READ_BYTES)
-            .read_to_end(&mut raw)
-            .is_err()
-        {
+        if read_bounded_retry_wouldblock(&mut file, MAX_TELEMETRY_READ_BYTES, &mut raw).is_err() {
             buf.clear();
             return "";
         }
@@ -218,16 +256,12 @@ impl SessionReader {
             return "";
         }
         // SAFETY: fd is a valid freshly opened file descriptor owned by us.
-        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let mut file = unsafe { fs::File::from_raw_fd(fd) };
         if !file.metadata().is_ok_and(|m| m.is_file()) {
             return "";
         }
         let mut raw = Vec::new();
-        if file
-            .take(MAX_TELEMETRY_READ_BYTES)
-            .read_to_end(&mut raw)
-            .is_err()
-        {
+        if read_bounded_retry_wouldblock(&mut file, MAX_TELEMETRY_READ_BYTES, &mut raw).is_err() {
             buf.clear();
             return "";
         }
@@ -252,31 +286,13 @@ impl SessionReader {
     }
 
     #[cfg(unix)]
-    fn process_start_time_at(pid_dir: &Path, buf: &mut String, euid: u32) -> Option<u64> {
-        let dir_fd = Self::open_pid_dir(pid_dir, euid)?;
-        Self::parse_start_time_from_dir(&dir_fd, buf)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn process_start_time(&self, pid: i64, euid: u32, self_pid: i64) -> Option<u64> {
-        if euid == 0 || pid <= 1 || pid == self_pid {
-            return None;
-        }
-        let dir = self.paths.proc.join(pid.to_string());
-        let mut buf = String::new();
-        Self::process_start_time_at(&dir, &mut buf, euid)
-    }
-
-    #[cfg(unix)]
-    fn process_identity_at(
-        pid_dir: &Path,
+    fn process_identity_from_dir(
+        dir_fd: &OwnedFd,
         buf: &mut String,
         pid: i64,
-        euid: u32,
     ) -> Option<ProcessIdentity> {
-        let dir_fd = Self::open_pid_dir(pid_dir, euid)?;
-        let start_time = Self::parse_start_time_from_dir(&dir_fd, buf)?;
-        let comm = Self::read_trimmed_at_into(&dir_fd, c"comm", buf);
+        let start_time = Self::parse_start_time_from_dir(dir_fd, buf)?;
+        let comm = Self::read_trimmed_at_into(dir_fd, c"comm", buf);
 
         let name = if comm.is_empty() {
             "unknown".to_string()
@@ -293,6 +309,17 @@ impl SessionReader {
         })
     }
 
+    #[cfg(unix)]
+    fn process_identity_at(
+        pid_dir: &Path,
+        buf: &mut String,
+        pid: i64,
+        euid: u32,
+    ) -> Option<ProcessIdentity> {
+        let dir_fd = Self::open_pid_dir(pid_dir, euid)?;
+        Self::process_identity_from_dir(&dir_fd, buf, pid)
+    }
+
     /// Inspects `/proc/<pid>` ownership, state, start_time (field 19 after `')'`), and comm.
     #[cfg(not(unix))]
     pub fn process_identity(&self, _pid: i64) -> Option<ProcessIdentity> {
@@ -301,10 +328,11 @@ impl SessionReader {
 
     #[cfg(unix)]
     pub fn process_identity(&self, pid: i64) -> Option<ProcessIdentity> {
-        // SAFETY: `geteuid` takes no pointers and is always safe to call.
+        // SAFETY: `getuid`/`geteuid` take no pointers and are always safe to call.
+        let uid = unsafe { nix::libc::getuid() };
         let euid = unsafe { nix::libc::geteuid() };
         let self_pid = i64::from(std::process::id());
-        if euid == 0 || pid <= 1 || pid == self_pid {
+        if uid == 0 || euid == 0 || pid <= 1 || pid == self_pid {
             return None;
         }
         let dir = self.paths.proc.join(pid.to_string());
@@ -313,11 +341,7 @@ impl SessionReader {
     }
 
     #[cfg(unix)]
-    fn holds_nvidia_device_at(&self, pid_dir: &Path, euid: u32) -> bool {
-        let Some(dir_fd) = Self::open_pid_dir(pid_dir, euid) else {
-            return false;
-        };
-
+    fn holds_nvidia_device_from_dir(&self, dir_fd: &OwnedFd) -> bool {
         // SAFETY: dir_fd is a valid open directory descriptor verified to be owned by `euid`.
         let fd = unsafe {
             nix::libc::openat(
@@ -418,14 +442,41 @@ impl SessionReader {
     /// Checks `/proc/<pid>/fd/*` symlink targets for NVIDIA device nodes.
     #[cfg(unix)]
     pub fn holds_nvidia_device(&self, pid: i64) -> bool {
-        // SAFETY: `geteuid` takes no pointers and is always safe to call.
+        // SAFETY: `getuid`/`geteuid` take no pointers and are always safe to call.
+        let uid = unsafe { nix::libc::getuid() };
         let euid = unsafe { nix::libc::geteuid() };
         let self_pid = i64::from(std::process::id());
-        if euid == 0 || pid <= 1 || pid == self_pid {
+        if uid == 0 || euid == 0 || pid <= 1 || pid == self_pid {
             return false;
         }
         let dir = self.paths.proc.join(pid.to_string());
-        self.holds_nvidia_device_at(&dir, euid)
+        let Some(dir_fd) = Self::open_pid_dir(&dir, euid) else {
+            return false;
+        };
+        self.holds_nvidia_device_from_dir(&dir_fd)
+    }
+
+    /// Pins a single `/proc/<pid>` directory descriptor to verify ownership,
+    /// NVIDIA fd presence, and `start_time` atomically without reopening by path.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_pid_nvidia_start_time(
+        &self,
+        pid: i64,
+        euid: u32,
+        self_pid: i64,
+    ) -> Option<u64> {
+        // SAFETY: `getuid` takes no pointers and is always safe to call.
+        let uid = unsafe { nix::libc::getuid() };
+        if uid == 0 || euid == 0 || pid <= 1 || pid == self_pid {
+            return None;
+        }
+        let dir = self.paths.proc.join(pid.to_string());
+        let dir_fd = Self::open_pid_dir(&dir, euid)?;
+        if !self.holds_nvidia_device_from_dir(&dir_fd) {
+            return None;
+        }
+        let mut buf = String::new();
+        Self::parse_start_time_from_dir(&dir_fd, &mut buf)
     }
 
     pub fn snapshot(&self, include_processes: bool) -> TelemetrySnapshot {
@@ -573,9 +624,10 @@ impl SessionReader {
         let mut processes_sampled = cfg!(unix) && include_processes;
         #[cfg(unix)]
         if include_processes && (any_active || any_unknown) {
-            // SAFETY: `geteuid` takes no pointers and is always safe to call.
+            // SAFETY: `getuid`/`geteuid` take no pointers and are always safe to call.
+            let uid = unsafe { nix::libc::getuid() };
             let euid = unsafe { nix::libc::geteuid() };
-            if euid == 0 {
+            if uid == 0 || euid == 0 {
                 processes_sampled = false;
             } else if let Ok(entries) = fs::read_dir(&self.paths.proc) {
                 let mut pids: Vec<i64> = entries
@@ -596,19 +648,21 @@ impl SessionReader {
                     path_buf.push(&self.paths.proc);
                     path_buf.push(&pid_str);
 
-                    if !self.holds_nvidia_device_at(&path_buf, euid) {
+                    let Some(dir_fd) = Self::open_pid_dir(&path_buf, euid) else {
+                        continue;
+                    };
+                    if !self.holds_nvidia_device_from_dir(&dir_fd) {
                         continue;
                     }
                     let Some(before_start_time) =
-                        Self::process_start_time_at(&path_buf, &mut text_buf, euid)
+                        Self::parse_start_time_from_dir(&dir_fd, &mut text_buf)
                     else {
                         continue;
                     };
-                    if !self.holds_nvidia_device_at(&path_buf, euid) {
+                    if !self.holds_nvidia_device_from_dir(&dir_fd) {
                         continue;
                     }
-                    let Some(after) =
-                        Self::process_identity_at(&path_buf, &mut text_buf, pid, euid)
+                    let Some(after) = Self::process_identity_from_dir(&dir_fd, &mut text_buf, pid)
                     else {
                         continue;
                     };

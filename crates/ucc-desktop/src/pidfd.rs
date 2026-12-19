@@ -165,9 +165,10 @@ impl ProcessTerminator {
         if targets.is_empty() {
             return report;
         }
-        // SAFETY: `geteuid` takes no pointers and is always safe to call.
+        // SAFETY: `getuid`/`geteuid` take no pointers and are always safe to call.
+        let uid = unsafe { nix::libc::getuid() };
         let euid = unsafe { nix::libc::geteuid() };
-        if euid == 0 {
+        if uid == 0 || euid == 0 {
             report
                 .errors
                 .push("Run process management as your desktop user".to_string());
@@ -200,7 +201,7 @@ impl ProcessTerminator {
                         continue;
                     }
                     let Some(before_start_time) =
-                        reader.process_start_time(target.pid, euid, self_pid)
+                        reader.verify_pid_nvidia_start_time(target.pid, euid, self_pid)
                     else {
                         worker_state
                             .lock()
@@ -212,9 +213,7 @@ impl ProcessTerminator {
                             ));
                         continue;
                     };
-                    if before_start_time != target.start_time
-                        || !reader.holds_nvidia_device(target.pid)
-                    {
+                    if before_start_time != target.start_time {
                         worker_state
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -240,7 +239,7 @@ impl ProcessTerminator {
 
                     // Re-verify identity AFTER opening pidfd so reused PIDs cannot be signaled.
                     let Some(after_start_time) =
-                        reader.process_start_time(target.pid, euid, self_pid)
+                        reader.verify_pid_nvidia_start_time(target.pid, euid, self_pid)
                     else {
                         worker_state
                             .lock()
@@ -249,9 +248,7 @@ impl ProcessTerminator {
                             .push(format!("PID {} changed before termination", target.pid));
                         continue;
                     };
-                    if after_start_time != before_start_time
-                        || !reader.holds_nvidia_device(target.pid)
-                    {
+                    if after_start_time != before_start_time {
                         worker_state
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())

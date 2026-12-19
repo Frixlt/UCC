@@ -392,6 +392,7 @@ enum WriteRpcOutcome {
         target: bool,
         res: Option<Result<bool, RpcError>>,
         readback: Option<(bool, bool)>,
+        readback_err: Option<String>,
     },
 }
 
@@ -2230,7 +2231,12 @@ async fn main() {
                             }
                         }
                     }
-                    WriteRpcOutcome::ToggleWaterCooler { target, res, readback } => {
+                    WriteRpcOutcome::ToggleWaterCooler {
+                        target,
+                        res,
+                        readback,
+                        readback_err,
+                    } => {
                         match res {
                             None => break,
                             Some(Ok(true)) => {
@@ -2255,6 +2261,9 @@ async fn main() {
                                         warn!("Timed out updating tray after ToggleWaterCooler");
                                     }
                                     TrayUpdateOutcome::Shutdown => break,
+                                }
+                                if readback_err.is_some() {
+                                    refresh_from_proxy!();
                                 }
                             }
                             Some(Ok(false)) => {
@@ -2521,6 +2530,7 @@ async fn main() {
                                 task_proxy.enable_water_cooler(target),
                             )
                             .await;
+                            let mut readback_err: Option<String> = None;
                             let readback = if matches!(res, Some(Ok(true))) {
                                 let (enabled_res, conn_res) = tokio::join!(
                                     run_read_rpc_or_shutdown(
@@ -2540,11 +2550,13 @@ async fn main() {
                                             target,
                                             res: None,
                                             readback: None,
+                                            readback_err: None,
                                         };
                                     }
                                     Some(Ok(v)) => v,
                                     Some(Err(err)) => {
                                         warn!("Water cooler enabled readback failed: {err}");
+                                        readback_err = Some(err);
                                         target
                                     }
                                 };
@@ -2554,6 +2566,7 @@ async fn main() {
                                             target,
                                             res: None,
                                             readback: None,
+                                            readback_err: None,
                                         };
                                     }
                                     Some(Ok(v)) => v,
@@ -2561,6 +2574,9 @@ async fn main() {
                                         warn!(
                                             "Water cooler state readback failed after toggle: {err}"
                                         );
+                                        if readback_err.is_none() {
+                                            readback_err = Some(err);
+                                        }
                                         fallback_connected
                                     }
                                 };
@@ -2572,6 +2588,7 @@ async fn main() {
                                 target,
                                 res,
                                 readback,
+                                readback_err,
                             }
                         });
                     }
@@ -2922,6 +2939,7 @@ mod tests {
                 target: true,
                 res: Some(Ok(true)),
                 readback: Some((true, false)),
+                readback_err: None,
             }
         });
 
