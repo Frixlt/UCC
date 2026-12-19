@@ -1568,6 +1568,7 @@ mod win32_wmi {
     const S_OK: HResult = 0;
     const S_FALSE: HResult = 1;
     const RPC_E_CHANGED_MODE: HResult = 0x8001_0106u32 as i32;
+    const RPC_S_CALL_FAILED_DNE: HResult = 0x8007_06BFu32 as i32;
     const COINIT_MULTITHREADED: u32 = 0x0;
     const CLSCTX_INPROC_SERVER: u32 = 0x1;
     const RPC_C_AUTHN_WINNT: u32 = 10;
@@ -2183,7 +2184,8 @@ mod win32_wmi {
                 )
             };
             if hr < 0 {
-                return Err((PlatformError::Unavailable, false));
+                let dispatched = hr != RPC_S_CALL_FAILED_DNE;
+                return Err((PlatformError::Unavailable, dispatched));
             }
 
             let mut out_params_raw: *mut IWbemClassObject = ptr::null_mut();

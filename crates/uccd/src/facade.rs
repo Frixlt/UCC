@@ -88,28 +88,43 @@ impl ScopedLiveHardwarePort {
             ));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(M16HardwareEnvelope {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut env = M16HardwareEnvelope {
             req,
             reply: reply_tx,
-        })
-        .map_err(|_| {
-            ActionError::retryable(
+        };
+        loop {
+            match tx.try_send(env) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "hardware dispatch channel closed before execution",
+                    ));
+                }
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(ActionError::retryable(
+                            ActionErrorCode::HardwareUnavailable,
+                            "hardware dispatch channel full; timed out before enqueue",
+                        ));
+                    }
+                    env = returned;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        reply_rx.recv_timeout(remaining).map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
-                "hardware dispatch channel closed before execution",
-            )
-        })?;
-        reply_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .map_err(|err| match err {
-                mpsc::RecvTimeoutError::Timeout => ActionError::retryable(
-                    ActionErrorCode::HardwareUnavailable,
-                    "hardware dispatch worker timed out before replying",
-                ),
-                mpsc::RecvTimeoutError::Disconnected => ActionError::retryable(
-                    ActionErrorCode::HardwareUnavailable,
-                    "hardware dispatch worker dropped before replying",
-                ),
-            })?
+                "hardware dispatch worker timed out before replying",
+            ),
+            mpsc::RecvTimeoutError::Disconnected => ActionError::retryable(
+                ActionErrorCode::HardwareUnavailable,
+                "hardware dispatch worker dropped before replying",
+            ),
+        })?
     }
 }
 
@@ -2063,8 +2078,7 @@ impl UccdFacade {
         &self,
         target: ucc_contracts::OwnershipState,
     ) -> Result<u64, ucc_daemon_core::ArbiterError> {
-        let epoch = self.arbiter.engage_p0_fence(target);
-        let ownership = self.arbiter.ownership();
+        let (ownership, epoch) = self.arbiter.engage_p0_fence_with_state(target);
         let (rev, _) = self.state_store.commit_transition(|state| {
             if epoch >= state.observed.arbiter_epoch {
                 state.observed.ownership = ownership;
@@ -2085,8 +2099,7 @@ impl UccdFacade {
     /// Reclaims arbiter ownership, synchronizes `(observed.ownership, observed.arbiter_epoch)`
     /// into [`StateStore`], and publishes a [`SafetyLatchSnapshot`] on [`EventBus`] (`W3-P2-6`).
     pub fn claim_ownership_and_sync(&self) -> Result<u64, ucc_daemon_core::ArbiterError> {
-        let epoch = self.arbiter.claim_ownership()?;
-        let ownership = self.arbiter.ownership();
+        let (ownership, epoch) = self.arbiter.claim_ownership_with_state()?;
         let (rev, _) = self.state_store.commit_transition(|state| {
             if epoch >= state.observed.arbiter_epoch {
                 state.observed.ownership = ownership;

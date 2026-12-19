@@ -5477,14 +5477,14 @@ impl LiveUccdBackend {
     }
 
     fn restore_fn_lock_from_settings_arbited(&self) -> bool {
-        self.restore_fn_lock_from_settings_arbited_impl(true)
+        self.restore_fn_lock_from_settings_arbited_impl()
     }
 
     fn restore_fn_lock_from_settings_try_arbited(&self) -> bool {
-        self.restore_fn_lock_from_settings_arbited_impl(true)
+        self.restore_fn_lock_from_settings_arbited_impl()
     }
 
-    fn restore_fn_lock_from_settings_arbited_impl(&self, non_blocking: bool) -> bool {
+    fn restore_fn_lock_from_settings_arbited_impl(&self) -> bool {
         if self.cooler_suspending.load(Ordering::SeqCst) {
             return false;
         }
@@ -5501,12 +5501,7 @@ impl LiveUccdBackend {
             domain,
             ucc_daemon_core::ArbiterPriority::P2Interactive,
             || {
-                let op_guard = if non_blocking {
-                    self.try_enter_hardware_op()
-                } else {
-                    self.enter_hardware_op()
-                };
-                let Some(_op_guard) = op_guard else {
+                let Some(_op_guard) = self.try_enter_hardware_op() else {
                     return false;
                 };
                 self.restore_fn_lock_from_settings_inner(false, true, Some(bound_path))

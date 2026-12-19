@@ -2498,16 +2498,20 @@ pub fn atomic_write_bytes_nofollow(
                     ));
                 }
             }
-            if let Ok(meta) = fs::symlink_metadata(dest) {
-                if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "Refusing to write non-regular or reparse-point target {}",
-                            dest.display()
-                        ),
-                    ));
+            match fs::symlink_metadata(dest) {
+                Ok(meta) => {
+                    if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "Refusing to write non-regular or reparse-point target {}",
+                                dest.display()
+                            ),
+                        ));
+                    }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
             Ok(())
         };
@@ -2548,7 +2552,17 @@ pub fn atomic_write_bytes_nofollow(
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        fs::rename(&tmp, dest).inspect_err(|_| drop(fs::remove_file(&tmp)))
+        fs::rename(&tmp, dest).inspect_err(|_| drop(fs::remove_file(&tmp)))?;
+        #[cfg(windows)]
+        {
+            windows_io::sync_parent_dir(parent).map_err(|e| match e {
+                ConfigError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            })?;
+        }
+        Ok(())
     }
 }
 

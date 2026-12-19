@@ -19,6 +19,5 @@ pub mod profile;
 pub mod statemap;
 pub mod status;
 
-#[cfg(not(unix))]
 type KeepaliveFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + 'a>>;

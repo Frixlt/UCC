@@ -399,9 +399,17 @@ impl ActionExecutor {
             (needs_temp, needs_fan)
         };
         let (temp_res, fan_res) = self.reconcile_temp_profile_and_fan_io(needs_temp, needs_fan);
-        let restored = temp_res?;
-        fan_res?;
-        Ok(restored)
+        match (temp_res, fan_res) {
+            (Ok(restored), Ok(())) => Ok(restored),
+            (Err(temp_err), Ok(())) => Err(temp_err),
+            (Ok(_), Err(fan_err)) => Err(fan_err),
+            (Err(temp_err), Err(fan_err)) => {
+                eprintln!(
+                    "ucc-daemon-core: reconcile_expired_leases fan reconcile also failed: {fan_err:?}"
+                );
+                Err(temp_err)
+            }
+        }
     }
 
     /// Revokes all `SessionBound` leases owned by `session` and reconciles `TempProfile` and
@@ -840,24 +848,22 @@ impl ActionExecutor {
                     | ActionOutcome::PartiallyApplied { .. }
                     | ActionOutcome::OutcomeUnknown { .. }
             ) {
-                let (persist_err, notify) = {
+                let (persist_err, err_msg, notify) = {
                     let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
                     let res = cache.commit_completed(
                         Arc::clone(&guard.principal),
                         Arc::clone(&guard.key),
                         outcome.clone(),
                     );
-                    let is_err = match &res {
-                        Ok(()) => false,
-                        Err(err) => {
-                            eprintln!(
-                                "ucc-daemon-core: idempotency commit_completed failed (kind={:?}, correlation_id={}): {err}; promoting to pinned OutcomeUnknown",
-                                err.kind(),
-                                correlation_id,
-                            );
-                            true
-                        }
+                    let err_msg = match &res {
+                        Ok(()) => None,
+                        Err(err) => Some(format!(
+                            "ucc-daemon-core: idempotency commit_completed failed (kind={:?}, correlation_id={}): {err}; promoting to pinned OutcomeUnknown",
+                            err.kind(),
+                            correlation_id,
+                        )),
                     };
+                    let is_err = err_msg.is_some();
                     if is_err {
                         // Promote still-InFlight entry to pinned OutcomeUnknown so waiters fail
                         // fast, the InFlight slot is released, and live retries cannot replay a
@@ -869,8 +875,11 @@ impl ActionExecutor {
                         );
                     }
                     guard.armed = false;
-                    (is_err, cache.has_waiters())
+                    (is_err, err_msg, cache.has_waiters())
                 };
+                if let Some(msg) = err_msg {
+                    eprintln!("{msg}");
+                }
                 if notify {
                     self.idempotency_cv.notify_all();
                 }

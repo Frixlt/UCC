@@ -313,6 +313,23 @@ impl KeyboardBacklightController {
 
         if !snapshot.states.is_empty() || snapshot.colors.is_empty() {
             self.current_states = snapshot.states.clone();
+        } else {
+            let brightness = snapshot
+                .brightness
+                .or(prev_brightness)
+                .unwrap_or(max_brightness)
+                .min(max_brightness)
+                .min(u8::MAX as u32) as u8;
+            self.current_states = snapshot
+                .colors
+                .iter()
+                .map(|c| KeyboardBacklightState {
+                    brightness,
+                    red: c.r,
+                    green: c.g,
+                    blue: c.b,
+                })
+                .collect();
         }
         Ok(())
     }

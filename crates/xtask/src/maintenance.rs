@@ -99,9 +99,12 @@ fn sha256(p: &Path) -> Res<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
     let mut file = opts.open(p).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(format!("not a regular file: {}", p.display()));
+    }
     crate::sha256_reader(&mut file).map_err(err)
 }
 fn copy_p(src: &Path, dst: &Path) -> Res<()> {

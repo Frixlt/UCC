@@ -207,6 +207,7 @@ static phys_addr_t uwcc_tpnv_phys;
 static size_t uwcc_tpnv_len;
 static atomic_t uwcc_mux_cold_reboot_pending = ATOMIC_INIT(0);
 static u32 uwcc_mux_staged_mode; /* Protected by uwcc_ec_lock */
+static bool uwcc_mux_staged_uncertain; /* Protected by uwcc_ec_lock */
 
 static acpi_handle uwcc_resolve_method_handle(acpi_handle parent, const char *name)
 {
@@ -1670,8 +1671,10 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 	 * safe no-ops and preserve the armed transition and cold-reboot flag.
 	 */
 	if (uwcc_mux_staged_mode == boot_mode) {
+		int ret = uwcc_mux_staged_uncertain ? -EIO : 0;
+
 		mutex_unlock(&uwcc_ec_lock);
-		return 0;
+		return ret;
 	}
 
 	(void)uwcc_acpi_mux_get_locked(NULL, &prev_mode);
@@ -1771,6 +1774,7 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 			 * clear TpvSetup[0] (pending-change flag).
 			 */
 			uwcc_mux_staged_mode = boot_mode;
+			uwcc_mux_staged_uncertain = true;
 			atomic_set(&uwcc_mux_cold_reboot_pending, (prev_mode != boot_mode) ? 1 : 0);
 			mutex_unlock(&uwcc_ec_lock);
 			pr_warn("uwcc_rs: SDMF readback mismatch/error after SW SMI 0xB8; staged mode recorded\n");
@@ -1778,6 +1782,7 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 		}
 
 		uwcc_mux_staged_mode = boot_mode;
+		uwcc_mux_staged_uncertain = false;
 		atomic_set(&uwcc_mux_cold_reboot_pending, (prev_mode != boot_mode) ? 1 : 0);
 
 		mutex_unlock(&uwcc_ec_lock);

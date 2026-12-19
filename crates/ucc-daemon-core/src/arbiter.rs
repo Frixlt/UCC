@@ -456,6 +456,12 @@ impl HardwareArbiter {
     /// Refuses to claim if `HardwareDomain::Ec` is `Poisoned`, if shutting down, or if any
     /// domain in `HardwareDomain::ALL` has an in-flight task or live queued work (`F-02`, `C01`).
     pub fn claim_ownership(&self) -> Result<u64, ArbiterError> {
+        self.claim_ownership_with_state().map(|(_, epoch)| epoch)
+    }
+
+    /// Claims hardware ownership and returns `(OwnershipState, arbiter_epoch)` atomically under
+    /// the ownership lock.
+    pub fn claim_ownership_with_state(&self) -> Result<(OwnershipState, u64), ArbiterError> {
         let mut aborted_to_drop = Vec::new();
         let res = {
             let _tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
@@ -503,11 +509,11 @@ impl HardwareArbiter {
                     let (_, _, cur_epoch) =
                         unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
                     if let Some(next) = checked_next_epoch(cur_epoch) {
-                        self.fence.ownership_epoch.store(
-                            pack_ownership_epoch(OwnershipState::Claimed(next), false, next),
-                            Ordering::SeqCst,
-                        );
-                        Ok(next)
+                        let own = OwnershipState::Claimed(next);
+                        self.fence
+                            .ownership_epoch
+                            .store(pack_ownership_epoch(own, false, next), Ordering::SeqCst);
+                        Ok((own, next))
                     } else {
                         self.fence.ownership_epoch.store(
                             pack_ownership_epoch(
@@ -559,15 +565,25 @@ impl HardwareArbiter {
     /// `Revoking` or `Fenced` in a single `AtomicU64` store (`F-02`).
     /// All queued P1–P4 tasks observe `FencingToken::is_cancelled() == true`.
     pub fn engage_p0_fence(&self, target_ownership: OwnershipState) -> u64 {
+        self.engage_p0_fence_with_state(target_ownership).1
+    }
+
+    /// Atomically engages a P0 fence and returns `(OwnershipState, arbiter_epoch)` under the
+    /// ownership lock.
+    pub fn engage_p0_fence_with_state(
+        &self,
+        target_ownership: OwnershipState,
+    ) -> (OwnershipState, u64) {
         let _tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
         let (_, _, cur_epoch) =
             unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
         let Some(next) = checked_next_epoch(cur_epoch) else {
+            let own = OwnershipState::Fenced(EPOCH_MASK);
             self.fence.ownership_epoch.store(
-                pack_ownership_epoch(OwnershipState::Fenced(EPOCH_MASK), true, EPOCH_MASK),
+                pack_ownership_epoch(own, true, EPOCH_MASK),
                 Ordering::SeqCst,
             );
-            return EPOCH_MASK;
+            return (own, EPOCH_MASK);
         };
         let next_own = if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
             OwnershipState::Fenced(next)
@@ -580,7 +596,7 @@ impl HardwareArbiter {
         self.fence
             .ownership_epoch
             .store(pack_ownership_epoch(next_own, true, next), Ordering::SeqCst);
-        next
+        (next_own, next)
     }
 
     /// Marks `domain` as `Poisoned` (draining queued waiters with `DomainPoisoned`).

@@ -1102,7 +1102,6 @@ impl LiveUccdBackend {
                 ucc_contracts::LifecycleState::Starting
                     | ucc_contracts::LifecycleState::Running
                     | ucc_contracts::LifecycleState::Resuming
-                    | ucc_contracts::LifecycleState::Suspended
             );
         let require_claimed = !watchdog_fenced_recovery
             && self.was_hardware_activated()
@@ -1801,7 +1800,7 @@ impl LiveUccdBackend {
                         .iter()
                         .flatten()
                         .copied()
-                        .filter(|t| *t >= 1)
+                        .filter(|t| (1..=150).contains(t))
                         .max(),
                 ),
                 None => (false, false, None),
@@ -1824,7 +1823,11 @@ impl LiveUccdBackend {
                     || self.cooler_suspending.load(Ordering::SeqCst)
             };
             if !ec_blocked() {
-                let Some(mut max_temp) = self.platform.read_fan_temp(0).ok().filter(|t| *t >= 1)
+                let Some(mut max_temp) = self
+                    .platform
+                    .read_fan_temp(0)
+                    .ok()
+                    .filter(|t| (1..=150).contains(t))
                 else {
                     return 0;
                 };
@@ -1832,7 +1835,12 @@ impl LiveUccdBackend {
                     if ec_blocked() {
                         return 0;
                     }
-                    if let Some(t) = self.platform.read_fan_temp(i).ok().filter(|t| *t >= 1) {
+                    if let Some(t) = self
+                        .platform
+                        .read_fan_temp(i)
+                        .ok()
+                        .filter(|t| (1..=150).contains(t))
+                    {
                         max_temp = max_temp.max(t);
                     }
                 }
@@ -3072,19 +3080,24 @@ impl LiveUccdBackend {
     pub fn set_cooler_connected_state(&self, connected: bool) {
         self.water_cooler_connected
             .store(connected, Ordering::SeqCst);
-        if self.shutting_down.load(Ordering::SeqCst)
-            || self.cooler_suspending.load(Ordering::SeqCst)
-        {
-            return;
-        }
+        let skip_hw = self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst);
         let mut cooler = self.lock_mutex(&self.cooler_controller);
         if connected {
-            self.apply_lid_blank_to_wc_if_closed_locked(&mut cooler);
+            if !skip_hw {
+                self.apply_lid_blank_to_wc_if_closed_locked(&mut cooler);
+            }
             cooler.on_connected();
         } else {
             cooler.on_disconnected();
         }
         drop(cooler);
+        if skip_hw {
+            if !connected {
+                self.pwup_disable_pending.store(true, Ordering::SeqCst);
+            }
+            return;
+        }
         self.sync_water_cooler_pwup(connected);
     }
 

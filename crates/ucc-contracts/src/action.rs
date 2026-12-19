@@ -1672,6 +1672,17 @@ pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bo
                         "each devices entry must be a JSON object",
                     ));
                 };
+                if let Some(path_val) = entry_obj.get("path") {
+                    if !path_val.is_null() {
+                        let path = path_val.as_str().ok_or_else(|| {
+                            ActionError::non_retryable(
+                                ActionErrorCode::ValidationError,
+                                "devices[].path must be a string",
+                            )
+                        })?;
+                        validate_identifier_with_max_len(path, "devices[].path", 512)?;
+                    }
+                }
                 if let Some(dtype_val) = entry_obj.get("type") {
                     let dtype = dtype_val.as_str().ok_or_else(|| {
                         ActionError::non_retryable(
@@ -1685,6 +1696,8 @@ pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bo
                     {
                         requires_manage_hardware = true;
                     }
+                } else {
+                    requires_manage_hardware = true;
                 }
             }
         }

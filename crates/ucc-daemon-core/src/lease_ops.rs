@@ -208,16 +208,26 @@ impl LeaseManager {
         } else {
             OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(new_awake_exp)))
         };
-        let updated = {
+        let (old_exp, updated) = {
             let entry = st
                 .leases
                 .get_mut(&lease_id)
                 .ok_or(LeaseError::NotFound { lease_id })?;
+            let old_exp = entry.expires_at_awake_ns;
             entry.expires_at_awake_ns = Some(new_awake_exp);
-            entry.clone()
+            (old_exp, entry.clone())
         };
         st.lease_deadlines.insert(lease_id, new_deadline);
-        st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(new_awake_exp);
+        if old_exp == Some(st.min_expiry_awake_ns) && new_awake_exp > st.min_expiry_awake_ns {
+            st.min_expiry_awake_ns = st
+                .leases
+                .values()
+                .filter_map(|l| l.expires_at_awake_ns)
+                .min()
+                .unwrap_or(u64::MAX);
+        } else {
+            st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(new_awake_exp);
+        }
         st.generation = st.generation.saturating_add(1);
         Ok(updated)
     }

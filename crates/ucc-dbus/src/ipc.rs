@@ -2078,8 +2078,11 @@ fn dispatch_inner(
             if let Err(resp) = check_json_depth_param(req.id, "json", json_str) {
                 return resp;
             }
-            if validate_and_classify_power_device_settings_json(json_str).is_err() {
-                return IpcResponse::success(req.id, Value::Bool(false));
+            if let Err(err) = validate_and_classify_power_device_settings_json(json_str) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!("invalid power device settings JSON: {err}"),
+                );
             }
             IpcResponse::success(
                 req.id,

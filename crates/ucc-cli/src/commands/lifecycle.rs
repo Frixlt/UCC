@@ -1160,9 +1160,33 @@ where
     let (status, interrupted_code) = {
         let mut interrupted_code: Option<i32> = None;
         let mut grace_deadline: Option<tokio::time::Instant> = None;
+        let mut keepalive = tokio::time::interval(CliClient::SESSION_LEASE_KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick so the first keepalive fires after 120s.
+        keepalive.tick().await;
+        let mut keepalive_active = active_client.is_some();
+        let mut keepalive_fut: Option<super::KeepaliveFuture<'_>> = None;
         let res = loop {
             tokio::select! {
                 res = child.wait() => break res,
+                res = async { if let Some(fut) = keepalive_fut.as_mut() { fut.await } else { std::future::pending().await } }, if keepalive_fut.is_some() => {
+                    keepalive_fut = None;
+                    if let Err(err) = res {
+                        keepalive_active = false;
+                        if let Some((_, _, profile_id)) = active_client.as_ref() {
+                            crate::format::write_stderr_line(&format!(
+                                "Warning: temporary profile lease for '{profile_id}' may have been revoked early (daemon connection lost during keepalive: {err})"
+                            ));
+                        }
+                    }
+                }
+                _ = keepalive.tick(), if keepalive_active && keepalive_fut.is_none() => {
+                    if let Some((client, _, _)) = active_client.as_ref() {
+                        keepalive_fut = Some(Box::pin(client.keepalive_session_lease()));
+                    } else {
+                        keepalive_active = false;
+                    }
+                }
                 _ = async {
                     if let Some(dl) = grace_deadline {
                         tokio::time::sleep_until(dl).await;

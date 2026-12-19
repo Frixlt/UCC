@@ -540,20 +540,23 @@ impl LightingTransport for SysfsLedTransport {
                 .first()
                 .and_then(|first| self.read_u32(&first.brightness))
         });
+        if paths
+            .iter()
+            .zip(colors.iter())
+            .any(|(p, _)| !p.has_multi_intensity)
+        {
+            return Err(LightingError::Unavailable);
+        }
         let commit_brightness_str = commit_brightness.map(|b| b.to_string());
         let prev_colors: Vec<Option<String>> = paths
             .iter()
             .zip(colors.iter())
             .map(|(p, _)| {
-                if p.has_multi_intensity {
-                    let mut raw_prev = None;
-                    let _ = self.sysfs.read_with_str(&p.multi_intensity, &mut |s| {
-                        raw_prev = Some(s.trim().to_string());
-                    });
-                    raw_prev
-                } else {
-                    None
-                }
+                let mut raw_prev = None;
+                let _ = self.sysfs.read_with_str(&p.multi_intensity, &mut |s| {
+                    raw_prev = Some(s.trim().to_string());
+                });
+                raw_prev
             })
             .collect();
         let rollback_zones = |count: usize| {
@@ -568,12 +571,6 @@ impl LightingTransport for SysfsLedTransport {
         };
         let mut payload = String::with_capacity(12);
         for (idx, (p, color)) in paths.iter().zip(colors.iter()).enumerate() {
-            if !p.has_multi_intensity {
-                if idx > 0 {
-                    rollback_zones(idx);
-                }
-                return Err(LightingError::Unavailable);
-            }
             payload.clear();
             let _ = write!(payload, "{} {} {}", color.r, color.g, color.b);
             if let Err(err) = self.sysfs.write(&p.multi_intensity, &payload) {

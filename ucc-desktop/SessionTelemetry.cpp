@@ -1,22 +1,61 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "SessionTelemetry.hpp"
 #include <QFile>
-#include <QFileInfo>
 #include <QDir>
 #include <QJsonArray>
 #include <QDateTime>
 #include <QRegularExpression>
 #include <optional>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <algorithm>
 #include <dirent.h>
 #include <fcntl.h>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace ucc {
-QString SessionReader::read(const QString &path) {QFile file(path);return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.read(4096)).trimmed() : QString();}
+namespace {
+QString readFd(int fd) {
+  struct stat st{};
+  if(fstat(fd,&st)!=0 || !S_ISREG(st.st_mode)) return QString();
+  QByteArray data;
+  char buffer[4096];
+  while(data.size()<4096) {
+    const ssize_t n=::read(fd,buffer,static_cast<size_t>(4096-data.size()));
+    if(n>0) data.append(buffer,n);
+    else if(n<0 && errno==EINTR) continue;
+    else break;
+  }
+  return QString::fromUtf8(data).trimmed();
+}
+QString readAt(int dirfd,const char *name) {
+  const int fd=openat(dirfd,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC|O_NOCTTY);
+  if(fd<0) return QString();
+  const QString result=readFd(fd);
+  close(fd);
+  return result;
+}
+int openOwnedProcDir(const QString &procRoot,qint64 pid,uid_t uid,pid_t self) {
+  if(uid==0 || pid<=1 || pid==self) return -1;
+  const QByteArray path=QFile::encodeName(procRoot+"/"+QString::number(pid));
+  const int dirfd=open(path.constData(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+  if(dirfd<0) return -1;
+  struct stat st{};
+  if(fstat(dirfd,&st)!=0 || st.st_uid!=uid) {close(dirfd);return -1;}
+  return dirfd;
+}
+}
+QString SessionReader::read(const QString &path) {
+  const QByteArray encoded=QFile::encodeName(path);
+  const int fd=open(encoded.constData(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC|O_NOCTTY);
+  if(fd<0) return QString();
+  const QString result=readFd(fd);
+  close(fd);
+  return result;
+}
 namespace {
 std::optional<double> number(const QString &path) {bool ok=false;const double value=SessionReader::read(path).toDouble(&ok);return ok && std::isfinite(value) ? std::optional(value) : std::nullopt;}
 QJsonValue value(std::optional<double> number) {return number ? QJsonValue(*number) : QJsonValue(QJsonValue::Null);}
@@ -40,17 +79,21 @@ std::optional<quint64> parseStatStartTime(const QString &stat) {
   return std::nullopt;
 }
 std::optional<quint64> readStartTime(const QString &procRoot,qint64 pid,uid_t uid,pid_t self) {
-  if(uid==0 || pid<=1 || pid==self) return std::nullopt;
-  const auto path=procRoot+"/"+QString::number(pid);
-  if(QFileInfo(path).ownerId()!=uid) return std::nullopt;
-  return parseStatStartTime(SessionReader::read(path+"/stat"));
+  const int dirfd=openOwnedProcDir(procRoot,pid,uid,self);
+  if(dirfd<0) return std::nullopt;
+  const QString statText=readAt(dirfd,"stat");
+  close(dirfd);
+  return parseStatStartTime(statText);
 }
 }
 QJsonObject SessionReader::processIdentity(qint64 pid) const {
   if(geteuid()==0) return {};
-  const auto start=readStartTime(m_paths.proc,pid,getuid(),getpid());
-  if(!start) return {};
-  const auto name=read(m_paths.proc+"/"+QString::number(pid)+"/comm").left(256);
+  const int dirfd=openOwnedProcDir(m_paths.proc,pid,getuid(),getpid());
+  if(dirfd<0) return {};
+  const auto start=parseStatStartTime(readAt(dirfd,"stat"));
+  if(!start) {close(dirfd);return {};}
+  const auto name=readAt(dirfd,"comm").left(256);
+  close(dirfd);
   return {{"pid",pid},{"startTime",QString::number(*start)},{"name",name.isEmpty() ? QString("unknown") : name}};
 }
 bool SessionReader::holdsNvidiaDevice(qint64 pid) const {
@@ -114,7 +157,7 @@ QJsonObject SessionReader::snapshot(bool includeProcesses) const {
         processesSampled=false;
       } else if(DIR *dir=fdopendir(procFd)) {
         while(const dirent *entry=readdir(dir)) {
-          if(QThread::currentThread()->isInterruptionRequested()) break;
+          if(QThread::currentThread()->isInterruptionRequested()) {processesSampled=false;break;}
           if(entry->d_name[0]<'0' || entry->d_name[0]>'9') continue;
           char *end=nullptr;const qint64 pid=std::strtoll(entry->d_name,&end,10);
           if(!end || *end!='\0') continue;
