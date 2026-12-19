@@ -1121,16 +1121,76 @@ gate = "G-RELEASE"
 
 [[requirement]]
 id = "V2.RELEASE"
-requirement = "Подписанные воспроизводимые поставки, platform-specific SBOM и provenance, Canary."
+requirement = "Подписанные воспроизводимые поставки, platform-specific SBOM и provenance, Canary, fail-closed rc-gate и 0/0/0/0."
 adr = ["ADR-17"]
 component = "Arch Debian RPM NixOS Windows"
 release = "2.0.0"
 dependencies = []
-invariants = ["C05","C10","C13"]
-acceptance_tests = ["V2.RELEASE-AC01 · Verify exact artifact SHA runtime BOM, offline vendor, install/rollback on all promised packages."]
+invariants = ["C05","C10","C13","C14"]
+acceptance_tests = ["V2.RELEASE-AC01 · Verify exact artifact SHA runtime BOM, offline vendor, install/rollback on all promised packages, fail-closed rc-gate (verify_revision=True + ucc-e6-verify), and 0 P0 / 0 P1 / 0 P2 / 0 P3 in CONSISTENCY_AUDIT_REGISTRY.md."]
 verification_method = "reproducibility / native packages"
 evidence = ["FINAL_ROADMAP.md#g-release","docs/architecture/FINAL_ROADMAP.md"]
 evidence_status = "required"
 status = "open"
 gate = "G-RELEASE"
+
+[[requirement]]
+id = "V2.CODE-STD"
+requirement = "Ratchet-стандарт CODING_STANDARD.md (DO-178C DAL-A / Power-of-Ten): корневой clippy.toml, O_NOFOLLOW, лимиты LOC/fn/CC и zero-sleep тесты."
+adr = ["ADR-17"]
+component = "Workspace lints and xtask arch-check"
+release = "2.0.0"
+dependencies = []
+invariants = ["C14"]
+acceptance_tests = ["V2.CODE-STD-AC01 · CI blocks raw std::fs/unwrap/expect/cast truncation, UseTree::Glob, non-adapter CLOCK_HYGIENE markers, >500 LOC files (ratchet), and sync sleep() in tests."]
+verification_method = "static analysis and CI gate"
+evidence = ["FINAL_ROADMAP.md#g-code-std","docs/architecture/FINAL_ROADMAP.md"]
+evidence_status = "required"
+status = "open"
+gate = "G-CODE-STD"
+
+[[requirement]]
+id = "V2.FORMAL"
+requirement = "Формальная верификация и фаззинг в изолированном verification/ workspace: Kani, Loom, TLA+/TLC, cargo-fuzz/LibFuzzer, Miri, TSan и QEMU KASAN/KCSAN/Lockdep."
+adr = ["ADR-18"]
+component = "Verification workspace and kernel harness"
+release = "2.0.0"
+dependencies = ["M16.ARBITER","M16.LINUX-DEADMAN"]
+invariants = ["C01","C02","C04","C14"]
+acceptance_tests = ["V2.FORMAL-AC01 · Zero counterexamples in Kani/Loom/TLC, zero crashes/OOM across 6 fuzz targets, and green KASAN/KCSAN/Lockdep guest runs."]
+verification_method = "formal verification and fuzzing"
+evidence = ["FINAL_ROADMAP.md#g-formal","docs/architecture/FINAL_ROADMAP.md"]
+evidence_status = "required"
+status = "open"
+gate = "G-FORMAL"
+
+[[requirement]]
+id = "V2.COVERAGE"
+requirement = "Блокирующее покрытие branch/MC-DC, мутационное тестирование cargo-mutants и dm-flakey/strace проверка M16 fsync."
+adr = ["ADR-18"]
+component = "Critical core and safety-contract"
+release = "2.0.0"
+dependencies = ["STAND.TOOLS"]
+invariants = ["C11","C14"]
+acceptance_tests = ["V2.COVERAGE-AC01 · Blocking branch coverage (>=90% v2.0 / 100% MC-DC on D1-D22), cargo-mutants kill-rate >=92% on core/contracts/daemon-core, and M16 fsync verified."]
+verification_method = "coverage and mutation testing"
+evidence = ["FINAL_ROADMAP.md#g-coverage","docs/architecture/FINAL_ROADMAP.md"]
+evidence_status = "required"
+status = "open"
+gate = "G-COVERAGE"
+
+[[requirement]]
+id = "V2.LAYER-FREEZE"
+requirement = "Последовательная заморозка слоёв Layer 1→6 на уровне 0 P0 / 0 P1 / 0 P2 / 0 P3 без незакрытых waivers."
+adr = ["ADR-17","ADR-18"]
+component = "All 6 architectural layers"
+release = "2.0.0"
+dependencies = ["V2.CODE-STD","V2.FORMAL","V2.COVERAGE"]
+invariants = ["C13","C14"]
+acceptance_tests = ["V2.LAYER-FREEZE-AC01 · Independent audit confirms 0 P0 / 0 P1 / 0 P2 / 0 P3 for each frozen layer from Kernel/Contracts through Packaging/Evidence."]
+verification_method = "layered independent audit"
+evidence = ["FINAL_ROADMAP.md#g-layer-freeze","docs/architecture/FINAL_ROADMAP.md"]
+evidence_status = "required"
+status = "open"
+gate = "G-LAYER-FREEZE"
 

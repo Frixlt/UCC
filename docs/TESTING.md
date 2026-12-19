@@ -466,3 +466,30 @@ Run before any writes to hardware registers:
    - Verify `cpu.enabledCores` (individual P/E core toggles, kernel-locked `cpu0` preservation, restoration of all cores on daemon stop).
    - Verify emergency firmware fan fallback: `sudo /usr/lib/ucc/ucc-hardware --fan-auto` (exit code `0`).
    - Verify per-key keyboard backlight (physical LED IDs) and Lightbar (color changes and clean animation termination).
+
+---
+
+## 8. `v1.3 → v2.0.0 GA` Zero-Defect Engineering Standard (`C14` / `0 P0–P3`)
+
+Starting in `v1.3` (after `v1.2.1` closes the 14 Wave 12 P0 blockers and re-attests `STAND.DRIVER`/`STAND.TIER2`), verification ratchets to **0 P0 / 0 P1 / 0 P2 / 0 P3** (`ARCHITECTURE_CONTRACTS.md#c14`, `FINAL_ROADMAP.md` `G-CODE-STD` / `G-FORMAL` / `G-COVERAGE` / `G-LAYER-FREEZE`):
+
+### Ratchet Lock-In (Blocking on PR)
+- **Root `clippy.toml` & `[workspace.lints.clippy]`:** `disallowed-methods` for raw `std::fs::{read,read_to_string,write}`, `File::{open,create}`, `Path::{is_file,is_dir,exists}`, `Instant::now`, and `SystemTime::now` outside verified `O_NOFOLLOW`/`RealClock` adapters; `unwrap_used`, `expect_used`, `panic`, `cast_possible_truncation`, `cast_sign_loss`, `undocumented_unsafe_blocks`, and `cognitive_complexity` (`threshold = 10`) set to `deny` in production (`allow-unwrap-in-tests = true`).
+- **`xtask arch-check` / `phase3-check` / `test-hygiene`:** restrict `CLOCK_HYGIENE` bypass marker strictly to `CLOCK_BOUNDARY_ADAPTER_REL`; scan `O_NOFOLLOW` literals (`0o400000`, `0x20000`, `131072`, `1 << 17`) across `crates/`, `kernel/`, and `tools/`; forbid `UseTree::Glob` in `ucc-safety-contract`; enforce `file ≤ 500 LOC`, `fn ≤ 60 LOC`, `CC ≤ 10` (ratchet allowlist for legacy files); forbid synchronization `sleep()` in tests (remove the 13 `sleep()` calls in `crates/ucc-cli/tests/`, keeping an explicit allowlist only for the 8 real-timeout `ucc-hardware` tests).
+- **Fail-closed `rc-gate`:** `scripts/check_arch_docs.py --mode rc-gate` must enforce `verify_revision=True` with a real `expected_revision` and mandatory `ucc-e6-verify` PQC signature verification; tighten `tests/test_arch_docs.py:7237` to assert the missing-verifier error directly without a broad `or "rc-gate evidence check"` fallback.
+- **Frozen Qt6 safety fence (`ucc-gui/`, `libucc-dbus/`):** run `clang-tidy` via `compile_commands.json` (banning `QMessageBox::exec/warning/information` and unchecked `.toInt()`/`.toDouble()`), full CTest ASan/UBSan, and a dedicated TSan job for async/interop tests until Qt6 removal in `v2.0.0 GA`.
+- **Kernel C / UAPI (`kernel/uwcc-rs/`):** add Sparse (`C=1`), Smatch, and Coccinelle checks to `uwcc-kernel-uapi`, and build the QEMU/KVM `driver-in-vm-qemu` guest with **KASAN**, **KCSAN**, **Lockdep** (`CONFIG_PROVE_LOCKING`), and `CONFIG_DEBUG_ATOMIC_SLEEP`.
+
+### Formal Verification, Fuzzing, Coverage & Mutation Gates (`verification/` workspace)
+| Track | Tooling | Mandatory Scope | Gate Threshold |
+| --- | --- | --- | --- |
+| **Bounded Proofs** | `cargo-kani` (nightly) | `WriteState` DAG, `write_state_reachable`, `deserialize_rounded_temp`, `is_valid_temperature_c`, `LeaseManager` anti-resurrection, `charging` bounds, `V12` ban | **0** counterexamples |
+| **Concurrency** | `loom` | `FenceState` + `p0_latch`, `OneShotReply`, `idempotency_cv` waiter loop, `StateStore` `ArcSwap` | **0** races / deadlocks |
+| **TLA+ / TLC** | `tla2tools.jar` | `ucc_core_arbiter_lifecycle.tla` + `TxJournal` replay/recovery | **0** invariant violations |
+| **Fuzzing** | `cargo-fuzz` + LibFuzzer | `TxJournal::replay_and_recover`, `ActionRequest` JSON/DTO, BLE LCT21001/LCT22002 codec, `ucc-config` import, `ucc-dbus` IPC framing, `uwcc-rs` `validation.rs` | ≥10 min/target nightly, **0** crashes/OOM |
+| **Sanitizers** | `Miri` + `TSan` + `ASan` | `Miri` on `ucc-hardware`/`ucc-lighting` helpers; `TSan`/`ASan` on `ucc-daemon-core`, `ucc-hardware`, `uccd` | **0** UB / data races |
+| **Branch / MC-DC** | `cargo-llvm-cov --branch` | Critical safety core (`arbiter`, `state`, `lease`, `tx`, `journal`, `telemetry`, `cooler`, `cooling`, `sysfs`, `nvml`) | `v1.3`: ≥90% line / ≥80% branch (blocking); `v2.0.0 GA`: ≥95% / ≥90% / **100% MC-DC** on D1–D22 |
+| **Mutation** | `cargo-mutants` + `dm-flakey`/`strace` | `ucc-contracts`, `ucc-core`, `ucc-daemon-core`, `ucc-hardware`, `ucc-safety-contract`, `ucc-sim-verify` + `M16` `fsync` | `v1.3`: ≥85% kill-rate (blocking); `v2.0.0 GA`: ≥92% on core/contracts/daemon-core, `M16` verified |
+
+*`release.yml` gate:* make `formal-and-assurance.yml` a mandatory `needs:` dependency before publishing `v2.0.0` tags.
+
