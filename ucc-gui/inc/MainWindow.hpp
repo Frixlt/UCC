@@ -125,7 +125,7 @@ namespace ucc
     void refreshKeyboardBacklightCapabilitiesAsync();
     void applyKeyboardBacklightInfo( const QString &infoJson );
     void connectKeyboardHardwareSignals();
-    void refreshKeyboardLightingState();
+    void refreshKeyboardLightingState( bool force = false );
     void connectKeyboardBacklightPageWidgets();
     void syncKeyboardVisualizerLayout();
     void saveFanPoints();

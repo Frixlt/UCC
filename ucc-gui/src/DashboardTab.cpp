@@ -669,7 +669,10 @@ void DashboardTab::refreshWaterCoolerStatus(bool forceRefresh)
       m_waterCoolerPumpSelector->setToolTip(comboTip);
     if (const auto fanIt = values.constFind(QStringLiteral("GetWaterCoolerFanSpeed"));
         !m_wcFanWriteOp.busy && !m_previewFanEdited && fanIt != values.cend()) {
-      const int speed = fanIt.value().toInt();
+      const QVariant &fanVar = fanIt.value();
+      bool fanOk = false;
+      const int rawSpeed = (fanVar.typeId() != QMetaType::Bool) ? fanVar.toInt(&fanOk) : -1;
+      const int speed = (fanOk && rawSpeed >= 0 && rawSpeed <= 100) ? rawSpeed : -1;
       const int index = m_waterCoolerFanSelector->findData(m_waterCoolerAutoControl ? -1 : speed);
       if (m_waterCoolerFanSelector->currentIndex() != index)
         m_waterCoolerFanSelector->setCurrentIndex(index);
@@ -688,7 +691,11 @@ void DashboardTab::refreshWaterCoolerStatus(bool forceRefresh)
       m_waterCoolerFanSelector->setToolTip(fanTip);
     if (const auto pumpIt = values.constFind(QStringLiteral("GetWaterCoolerPumpLevel"));
         !m_wcPumpWriteOp.busy && !m_previewPumpEdited && pumpIt != values.cend()) {
-      const int index = m_waterCoolerPumpSelector->findData(pumpIt.value().toInt());
+      const QVariant &pumpVar = pumpIt.value();
+      bool pumpOk = false;
+      const int pumpCode = (pumpVar.typeId() != QMetaType::Bool) ? pumpVar.toInt(&pumpOk) : -1;
+      const bool validPump = pumpOk && (pumpCode == 0 || pumpCode == 2 || pumpCode == 3 || pumpCode == 4);
+      const int index = validPump ? m_waterCoolerPumpSelector->findData(pumpCode) : -1;
       if (m_waterCoolerPumpSelector->currentIndex() != index)
         m_waterCoolerPumpSelector->setCurrentIndex(index);
       if (index < 0 && m_waterCoolerPumpSelector->currentText() != QStringLiteral("—"))

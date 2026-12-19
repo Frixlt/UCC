@@ -101,8 +101,16 @@ QVector<FanCurveEditorWidget::Point> parseFanCurvePoints(const QJsonArray &arr) 
   QVector<FanCurveEditorWidget::Point> points;
   points.reserve(arr.size());
   for (const QJsonValue &v : arr) {
+    if (!v.isObject()) continue;
     const QJsonObject o = v.toObject();
-    points.append({o["temp"].toDouble(), o["speed"].toDouble()});
+    const QJsonValue t = o.value(QLatin1String("temp"));
+    const QJsonValue s = o.value(QLatin1String("speed"));
+    if (!t.isDouble() || !s.isDouble()) continue;
+    const double td = t.toDouble();
+    const double sd = s.toDouble();
+    if (!std::isfinite(td) || !std::isfinite(sd)) continue;
+    if (td < -20.0 || td > 150.0 || sd < 0.0 || sd > 100.0) continue;
+    points.append({td, sd});
   }
   return points;
 }
@@ -1444,11 +1452,12 @@ void MainWindow::connectSignals()
 
   connect( m_profileManager.get(), &ProfileManager::allProfilesChanged,
            this, [this]() {
-    if ( m_initializing ) return;
+    if ( m_closing || m_initializing ) return;
     onAllProfilesChanged();
   } );
 
   const auto manualCoolerChanged = [this](bool automatic, const QString &message) {
+    if ( m_closing ) return;
     ++m_wcAutoControlReadGen;
     if (m_fanControlTab)
       m_fanControlTab->setWaterCoolerAutoControl(automatic);
@@ -1466,7 +1475,7 @@ void MainWindow::connectSignals()
 
   connect( m_profileManager.get(), &ProfileManager::activeProfileChanged,
            this, [this]() {
-    if ( m_initializing || m_profileChanged || m_saveOp.busy ) return;  // defer to init or preserve in-progress edits
+    if ( m_closing || m_initializing || m_profileChanged || m_saveOp.busy ) return;  // defer to init or preserve in-progress edits
     qDebug() << "activeProfileChanged signal received, updating UI";
     const QString activeId = m_profileManager->activeProfileId();
     if ( m_profileCombo && !activeId.isEmpty() )
@@ -1507,12 +1516,12 @@ void MainWindow::connectSignals()
   // writing back to hardware (the hardware already has the new state).
   connect( m_profileManager.get(), &ProfileManager::activeKeyboardProfileChanged,
            this, [this]( const QString &kbId ) {
-    if ( m_initializing ) return;
+    if ( m_closing || m_initializing ) return;
     updateKeyboardEditorFromProfile( kbId );
   } );
   connect( m_profileManager.get(), &ProfileManager::activeFanProfileChanged,
            this, [this]( const QString &fpId ) {
-    if ( m_initializing ) return;
+    if ( m_closing || m_initializing ) return;
     updateFanEditorFromProfile( fpId );
   } );
   connect( m_profileManager.get(), &ProfileManager::refreshCompleted,
@@ -2457,18 +2466,16 @@ void MainWindow::refreshLightbarPowerLimit()
   }
   if ( m_lightbarPowerLimitOp.busy )
     return;
-  const quint64 gen = m_lightbarPowerLimitOp.begin();
-  updateExperimentalLockState();
+  const quint64 gen = m_lightbarPowerLimitOp.beginRead();
   m_UccdClient->getLightbarPowerLimitPercentAsync( this,
     [this, gen]( const std::optional< int > &val, const QString &error ) {
-      if ( m_closing || !m_lightbarPowerLimitOp.isCurrent( gen ) )
+      if ( m_closing || !m_lightbarPowerLimitOp.isCurrentRead( gen ) || m_lightbarPowerLimitOp.busy )
         return;
-      m_lightbarPowerLimitOp.finish( gen );
       if ( val.has_value() && *val >= 10 && *val <= 100 )
       {
         const int clamped = *val;
         m_lastLightbarPowerLimit = clamped;
-        if ( m_lightbarPowerLimitSlider )
+        if ( m_lightbarPowerLimitSlider && !m_lightbarPowerLimitSlider->isSliderDown() )
         {
           const QSignalBlocker blocked( m_lightbarPowerLimitSlider );
           m_lightbarPowerLimitSlider->setValue( clamped );
@@ -2537,14 +2544,17 @@ void MainWindow::applyLightbarPowerLimit( int percent )
     } );
 }
 
-void MainWindow::refreshKeyboardLightingState()
+void MainWindow::refreshKeyboardLightingState( bool force )
 {
   const quint64 gen = ++m_keyboardLightingGen;
-  if ( m_keyboardVisualizer || m_keyboardBrightnessSlider )
+  if ( ( force || ( !m_keyboardProfileDirty && !m_keyboardMutationOp.busy ) )
+       && ( m_keyboardVisualizer || m_keyboardBrightnessSlider ) )
   {
     readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
-      [this, gen]( std::optional< QVariant > val ) {
+      [this, gen, force]( std::optional< QVariant > val ) {
         if ( m_closing || gen != m_keyboardLightingGen || !m_UccdClient || !m_UccdClient->isConnected() )
+          return;
+        if ( !force && ( m_keyboardProfileDirty || m_keyboardMutationOp.busy ) )
           return;
         if ( !val || ( !m_keyboardVisualizer && !m_keyboardBrightnessSlider ) )
           return;
@@ -4978,11 +4988,12 @@ void MainWindow::onRemoveFanProfileClicked()
             int idx2 = m_profileFanProfileCombo->findData( fanProfileId );
             if ( idx2 == -1 ) idx2 = m_profileFanProfileCombo->findText( currentProfile );
             if ( idx2 != -1 ) {
-              if ( idx2 != m_profileFanProfileCombo->currentIndex() ) {
-                const QSignalBlocker blocker( m_profileFanProfileCombo );
-                m_profileFanProfileCombo->removeItem( idx2 );
-              } else {
-                m_profileFanProfileCombo->removeItem( idx2 );
+              const int prevCurrent = m_profileFanProfileCombo->currentIndex();
+              const QSignalBlocker blocker( m_profileFanProfileCombo );
+              m_profileFanProfileCombo->removeItem( idx2 );
+              if ( idx2 == prevCurrent ) {
+                m_profileFanProfileCombo->setPlaceholderText( tr( "Fan profile unavailable" ) );
+                m_profileFanProfileCombo->setCurrentIndex( -1 );
               }
             }
           }
@@ -5047,10 +5058,16 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
         QJsonArray arr = obj["tablePump"].toArray();
         QVector<PumpCurveEditorWidget::Point> pumpPoints;
         for (const QJsonValue &v : arr) {
-          QJsonObject o = v.toObject();
-          double temp = o["temp"].toDouble();
-          int speed = o["speed"].toInt();
-          pumpPoints.append({temp, speed});
+          if (!v.isObject()) continue;
+          const QJsonObject o = v.toObject();
+          const QJsonValue tempVal = o.value(QLatin1String("temp"));
+          const QJsonValue speedVal = o.value(QLatin1String("speed"));
+          if (!tempVal.isDouble() || !speedVal.isDouble()) continue;
+          const double td = tempVal.toDouble();
+          const double sd = speedVal.toDouble();
+          if (!std::isfinite(td) || !std::isfinite(sd)) continue;
+          if (td < -20.0 || td > 150.0 || sd < 0.0 || sd > 3.0 || std::floor(sd) != sd) continue;
+          pumpPoints.append({td, static_cast<int>(sd)});
         }
         if (!pumpPoints.isEmpty()) {
           hasPump = true;
@@ -5370,7 +5387,11 @@ void MainWindow::onCopyFanProfileClicked()
     if ( trimmed.isEmpty() || trimmed == QLatin1String( "{}" ) ) {
       m_fanMutationOp.finish( fanMutGen );
       updateButtonStates();
-      QMessageBox::warning( this, "Error", "Failed to get fan profile data." );
+      auto *warnBox = new QMessageBox(
+        QMessageBox::Warning, QStringLiteral( "Error" ),
+        QStringLiteral( "Failed to get fan profile data." ), QMessageBox::Ok, this );
+      warnBox->setAttribute( Qt::WA_DeleteOnClose );
+      warnBox->open();
       return;
     }
 
@@ -5445,8 +5466,14 @@ void MainWindow::onApplyFanProfilesClicked()
   QJsonObject root;
   root[ "cpu" ] = serializeFanCurvePoints( m_fanControlTab->cpuEditor(), true );
   root[ "gpu" ] = serializeFanCurvePoints( m_fanControlTab->gpuEditor(), true );
-  root[ "waterCoolerFan" ] = serializeFanCurvePoints( m_fanControlTab->wcFanEditor(), true );
-  root[ "pump" ] = serializePumpCurvePoints( m_fanControlTab->pumpEditor(), true );
+  const bool includeWaterCooler = m_waterCoolerSupported
+    && ( m_loadedFanProfileHasWaterCooler
+         || ( m_fanControlTab && m_fanControlTab->isWaterCoolerMode() ) );
+  if ( includeWaterCooler )
+  {
+    root[ "waterCoolerFan" ] = serializeFanCurvePoints( m_fanControlTab->wcFanEditor(), true );
+    root[ "pump" ] = serializePumpCurvePoints( m_fanControlTab->pumpEditor(), true );
+  }
   if ( !m_currentFanProfile.isEmpty() )
     root[ "fanProfileId" ] = m_currentFanProfile;
 
@@ -5527,12 +5554,16 @@ void MainWindow::saveFanPoints()
 
   // Save into selected custom profile (by ID) asynchronously
   m_profileManager->setFanProfileAsync( currentId, currentName, json, this,
-    [this, fanMutGen]( bool ok, const QString &err ) {
+    [this, fanMutGen, currentId, includeWaterCooler]( bool ok, const QString &err ) {
       if ( m_closing || !m_fanMutationOp.isCurrent( fanMutGen ) ) return;
       m_fanMutationOp.finish( fanMutGen );
       updateButtonStates();
       if ( ok )
+      {
+        if ( includeWaterCooler && m_currentFanProfile == currentId )
+          m_loadedFanProfileHasWaterCooler = true;
         statusBar()->showMessage( "Fan profiles saved" );
+      }
       else
         statusBar()->showMessage( err.isEmpty() ? QStringLiteral( "Failed to save fan profiles" ) : err, 5000 );
     } );

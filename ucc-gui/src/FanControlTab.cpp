@@ -153,15 +153,22 @@ void FanControlTab::pollWaterCoolerStatus()
       onConnected();
       // Reflect the running cooler; never send commands while hydrating the UI.
       if (!m_wcPumpOp.busy && values.contains("GetWaterCoolerPumpLevel") && !m_pumpVoltageCombo->hasFocus()) {
-        const int index = m_pumpVoltageCombo->findData(values.value("GetWaterCoolerPumpLevel").toInt());
-        if (index >= 0) {
-          const QSignalBlocker blocked(m_pumpVoltageCombo);
-          m_pumpVoltageCombo->setCurrentIndex(index);
-          m_lastAppliedPumpIndex = index;
+        const QVariant pumpVar = values.value("GetWaterCoolerPumpLevel");
+        bool pumpOk = false;
+        const int pumpCode = (pumpVar.typeId() != QMetaType::Bool) ? pumpVar.toInt(&pumpOk) : -1;
+        if (pumpOk && (pumpCode == 0 || pumpCode == 2 || pumpCode == 3 || pumpCode == 4)) {
+          const int index = m_pumpVoltageCombo->findData(pumpCode);
+          if (index >= 0) {
+            const QSignalBlocker blocked(m_pumpVoltageCombo);
+            m_pumpVoltageCombo->setCurrentIndex(index);
+            m_lastAppliedPumpIndex = index;
+          }
         }
       }
-      const int speed = values.value("GetWaterCoolerFanSpeed", -1).toInt();
-      if (!m_wcFanOp.busy && speed >= 0 && speed <= 100 && !m_fanSpeedSlider->isSliderDown() && !m_fanSpeedSlider->hasFocus()) {
+      const QVariant fanVar = values.value("GetWaterCoolerFanSpeed");
+      bool fanOk = false;
+      const int speed = (fanVar.typeId() != QMetaType::Bool) ? fanVar.toInt(&fanOk) : -1;
+      if (!m_wcFanOp.busy && fanOk && speed >= 0 && speed <= 100 && !m_fanSpeedSlider->isSliderDown() && !m_fanSpeedSlider->hasFocus()) {
         const QSignalBlocker blocked(m_fanSpeedSlider);
         m_fanSpeedSlider->setValue(speed);
         m_lastAppliedFanSpeed = speed;

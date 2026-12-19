@@ -400,7 +400,7 @@ void MainWindow::onKeyboardBrightnessChanged( int value )
               err.isEmpty() ? QStringLiteral( "Failed to set keyboard backlight" )
                             : QStringLiteral( "Failed to set keyboard backlight: %1" ).arg( err ),
               4000 );
-            refreshKeyboardLightingState();
+            refreshKeyboardLightingState( true );
           }
         } );
     }
@@ -577,7 +577,7 @@ void MainWindow::onKeyboardVisualizerColorsChanged()
           err.isEmpty() ? QStringLiteral( "Failed to set keyboard backlight" )
                         : QStringLiteral( "Failed to set keyboard backlight: %1" ).arg( err ),
           4000 );
-        refreshKeyboardLightingState();
+        refreshKeyboardLightingState( true );
       }
     } );
 }
@@ -688,7 +688,7 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
             err.isEmpty() ? QStringLiteral( "Failed to apply keyboard profile" )
                           : QStringLiteral( "Failed to apply keyboard profile: %1" ).arg( err ),
             4000 );
-          refreshKeyboardLightingState();
+          refreshKeyboardLightingState( true );
         }
       } );
   }
@@ -933,7 +933,7 @@ void MainWindow::onSaveKeyboardProfileClicked()
                     ? QStringLiteral( "Keyboard profile '%1' saved, but failed to apply" ).arg( currentName )
                     : QStringLiteral( "Keyboard profile '%1' saved, but failed to apply: %2" ).arg( currentName, applyErr ),
                   4000 );
-                refreshKeyboardLightingState();
+                refreshKeyboardLightingState( true );
               }
             } );
         }
