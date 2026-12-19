@@ -2645,6 +2645,7 @@ mod win32 {
                         // SAFETY: `handle` is an open overlapped pipe handle, `ov_raw` points to a live `Overlapped` struct, and the byte-count out-pointer is valid.
                         let ok = unsafe { GetOverlappedResult(handle, ov_raw, &mut bytes_read, 1) };
                         if ok == 0 {
+                            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                             let ov_err = unsafe { GetLastError() };
                             if ov_err != ERROR_MORE_DATA {
                                 return Err(NamedPipeError::Io(format!(

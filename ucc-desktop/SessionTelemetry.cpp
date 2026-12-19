@@ -28,7 +28,6 @@ QString readFd(int fd) {
     if(n>0) data.append(buffer,n);
     else if(n==0) break;
     else if(errno==EINTR) continue;
-    else if(errno==EAGAIN || errno==EWOULDBLOCK) return QString();
     else return QString();
   }
   return QString::fromUtf8(data).trimmed();
@@ -99,6 +98,7 @@ QJsonObject SessionReader::processIdentity(qint64 pid) const {
   return {{"pid",pid},{"startTime",QString::number(*start)},{"name",name.isEmpty() ? QString("unknown") : name}};
 }
 bool SessionReader::holdsNvidiaDevice(qint64 pid) const {
+  if(geteuid()==0) return false;
   const int procDirFd=openOwnedProcDir(m_paths.proc,pid,getuid(),getpid());
   if(procDirFd<0) return false;
   const int rawFd=openat(procDirFd,"fd",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);

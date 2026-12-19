@@ -880,9 +880,6 @@ impl ActionExecutor {
                     guard.armed = false;
                     (is_err, err_msg, cache.has_waiters())
                 };
-                if notify {
-                    self.idempotency_cv.notify_all();
-                }
                 if persist_err {
                     // W20-02: Enter ActionDispatchScope so advancing unknown_outcome_epoch
                     // for ProfileTxEngine isolation does not bump external_unknown_outcome_epoch
@@ -893,6 +890,9 @@ impl ActionExecutor {
                         st.mark_unknown_outcome();
                     });
                     persist_err_rev = Some(rev);
+                }
+                if notify {
+                    self.idempotency_cv.notify_all();
                 }
                 if let Some(msg) = err_msg {
                     let _ =

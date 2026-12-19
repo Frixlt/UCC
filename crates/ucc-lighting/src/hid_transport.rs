@@ -2124,6 +2124,7 @@ impl LightingTransport for UniwillHidTransport {
                             let apply = [0x08, 0x02, 0x01, 0x00, level, 0x08, 0x00, 0x00];
                             let _ = self.hid.send_feature_report(&dev.path, &apply);
                         }
+                        state.cached_colors.clear();
                         return Err(err);
                     }
                     self.protocol_delay(ITE_CE00_STOP_RESET_DELAY);
@@ -2136,6 +2137,7 @@ impl LightingTransport for UniwillHidTransport {
                                 let apply = [0x08, 0x02, 0x01, 0x00, level, 0x08, 0x00, 0x00];
                                 let _ = self.hid.send_feature_report(&dev.path, &apply);
                             }
+                            state.cached_colors.clear();
                             return Err(err);
                         }
                     }
@@ -2199,17 +2201,27 @@ impl LightingTransport for UniwillHidTransport {
                                 {
                                     let prev_select =
                                         [0x16, 0x00, prev_idx as u8, 0x00, 0x00, 0x00, 0x00, 0x00];
-                                    let _ = self
+                                    if self
                                         .hid
                                         .send_feature_report(&dev.path, &prev_select)
                                         .and_then(|()| {
                                             self.hid.send_output_report(&dev.path, prev_buf)
-                                        });
+                                        })
+                                        .is_err()
+                                    {
+                                        full_rollback = false;
+                                    }
                                 }
                                 if level > 0 {
                                     let commit_user =
                                         [0x08, 0x02, 0x33, 0x00, level, 0x00, 0x00, 0x00];
-                                    let _ = self.hid.send_feature_report(&dev.path, &commit_user);
+                                    if self
+                                        .hid
+                                        .send_feature_report(&dev.path, &commit_user)
+                                        .is_err()
+                                    {
+                                        full_rollback = false;
+                                    }
                                 }
                             }
                             if !full_rollback {
