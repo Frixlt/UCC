@@ -552,8 +552,19 @@ impl FanController {
                         if let Some(proof) =
                             crate::platform::ThermalCycleProof::issue_verified(evidence)
                         {
-                            self.thermal_cycle_seq = next_seq;
-                            let _ = backend.heartbeat_deadman_with_proof(proof);
+                            match backend.heartbeat_deadman_with_proof(proof) {
+                                Ok(()) => {
+                                    self.thermal_cycle_seq = next_seq;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        %err,
+                                        owner_gen,
+                                        cycle_seq = next_seq,
+                                        "deadman heartbeat failed; keeping prior thermal_cycle_seq"
+                                    );
+                                }
+                            }
                         }
                     }
                 }

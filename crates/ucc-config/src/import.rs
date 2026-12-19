@@ -1490,10 +1490,16 @@ pub fn convert_offline_import(
         cpu_obj.insert("energyPerformancePreference".to_string(), json!(epp));
         let turbo_key = format!("{mode}_val");
         if let Some(turbo_val) = turbo.get(&turbo_key) {
-            cpu_obj.insert(
-                "noTurbo".to_string(),
-                Value::Bool(turbo_val.as_str() == Some("1")),
-            );
+            let no_turbo = match turbo_val.as_str() {
+                Some("0") => false,
+                Some("1") => true,
+                _ => {
+                    return Err(ConfigError::Validation(format!(
+                        "Invalid {turbo_key} value for noTurbo: expected \"0\" or \"1\""
+                    )));
+                }
+            };
+            cpu_obj.insert("noTurbo".to_string(), Value::Bool(no_turbo));
         }
         profile.insert("cpu".to_string(), Value::Object(cpu_obj));
         profile.insert(

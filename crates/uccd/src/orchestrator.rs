@@ -3208,8 +3208,9 @@ async fn run_logind_monitor_session(
                                 if sleeping {
                                     in_sleep_suspend = true;
                                     sleep_inhibitor_retry_sleep = None;
-                                    backend.begin_sleep_epoch();
+                                    let fallback_epoch = backend.begin_sleep_epoch();
                                     backend.mark_suspending_immediate();
+                                    backend.on_system_suspend_epoch(fallback_epoch);
                                     sleep_inhibitor_fd = None;
                                 } else {
                                     in_sleep_suspend = false;

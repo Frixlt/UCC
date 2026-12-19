@@ -374,6 +374,23 @@ pub async fn run_charging(
                 client.read_rpc(client.proxy().get_charge_start_available_thresholds()),
                 client.read_rpc(client.proxy().get_charge_end_available_thresholds()),
             );
+            for err in [
+                prev_start_res.as_ref().err(),
+                prev_end_res.as_ref().err(),
+                start_avail_res.as_ref().err(),
+                end_avail_res.as_ref().err(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if is_access_denied(err) || is_transport_error(err) {
+                    return Err(emit_rpc_error(
+                        err,
+                        "failed to read current charge thresholds",
+                        json_mode,
+                    ));
+                }
+            }
             let start_avail_empty = start_avail_res
                 .ok()
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())

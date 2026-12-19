@@ -384,6 +384,10 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                     1,
                 ));
             }
+            let payload_val = Value::Object(dst.clone());
+            if let Err(err) = ucc_contracts::validate_fan_profile_pump_safety(&payload_val, 0) {
+                return Err(err_json(&err.message, json_mode, 1));
+            }
 
             dst.insert("fanProfileId".into(), Value::String(id.clone()));
             let apply_json = serde_json::to_string(&dst).unwrap_or_default();

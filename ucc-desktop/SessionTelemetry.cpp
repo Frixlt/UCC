@@ -114,7 +114,7 @@ bool SessionReader::holdsNvidiaDevice(qint64 pid) const {
   while(const dirent *entry=readdir(dir)) {
     if(entry->d_name[0]=='.' && (entry->d_name[1]=='\0' || (entry->d_name[1]=='.' && entry->d_name[2]=='\0'))) continue;
     const ssize_t size=readlinkat(dfd,entry->d_name,buffer,sizeof(buffer)-1);
-    if(size<=0) continue;
+    if(size<=0 || static_cast<size_t>(size)>=sizeof(buffer)-1) continue;
     const std::string_view target(buffer,static_cast<size_t>(size));
     if(!target.starts_with(prefix)) continue;
     const std::string_view suffix=target.substr(prefix.size());

@@ -1612,7 +1612,18 @@ impl LiveUccdBackend {
                         } else {
                             max_temp
                         };
-                        let _ = cooler.apply_profile_temperature(&fan_profile, effective_temp);
+                        if let Err(err) =
+                            cooler.apply_profile_temperature(&fan_profile, effective_temp)
+                        {
+                            tracing::warn!(
+                                %err,
+                                effective_temp,
+                                watchdog_fenced,
+                                thermal_blocked,
+                                emergency_temp,
+                                "failed to apply cooler profile temperature"
+                            );
+                        }
                     }
                 }
             }
@@ -3237,6 +3248,14 @@ struct BlePendingPacketQueue {
 impl BlePendingPacketQueue {
     fn push_coalesced(&mut self, pkt: [u8; 8]) {
         let opcode = pkt[1];
+        if !is_emergency_wc_packet(&pkt)
+            && self
+                .packets
+                .iter()
+                .any(|existing| existing[1] == opcode && is_emergency_wc_packet(existing))
+        {
+            return;
+        }
         self.packets.retain(|existing| existing[1] != opcode);
         self.packets.push_back(pkt);
     }
@@ -3842,6 +3861,24 @@ mod ble_pending_queue_tests {
         q.push_coalesced(led_new);
         assert_eq!(q.pop_next(true, false), Some(fan_60));
         assert_eq!(q.pop_next(true, false), Some(led_new));
+        assert_eq!(q.pop_next(true, false), None);
+    }
+
+    #[test]
+    fn wave11_non_emergency_packet_cannot_evict_queued_emergency_packet() {
+        let mut q = BlePendingPacketQueue::default();
+        let fan_100 = ucc_hardware::CoolerPacketEncoder::fan_speed(100).unwrap();
+        let fan_30 = ucc_hardware::CoolerPacketEncoder::fan_speed(30).unwrap();
+        let pump_11 = ucc_hardware::CoolerPacketEncoder::pump_voltage(PumpVoltage::V11).unwrap();
+        let pump_8 = ucc_hardware::CoolerPacketEncoder::pump_voltage(PumpVoltage::V8).unwrap();
+
+        q.extend_coalesced([fan_100, pump_11]);
+        // Non-emergency packets with matching opcodes must not replace emergency packets.
+        q.push_coalesced(fan_30);
+        q.push_coalesced(pump_8);
+
+        assert_eq!(q.pop_next(false, true), Some(fan_100));
+        assert_eq!(q.pop_next(false, true), Some(pump_11));
         assert_eq!(q.pop_next(true, false), None);
     }
 

@@ -2410,7 +2410,13 @@ mod win32_wmi {
         fn spawn(
             active_workers: &Arc<std::sync::atomic::AtomicUsize>,
         ) -> Result<Self, PlatformError> {
-            if active_workers.load(Ordering::Acquire) >= MAX_HUNG_WMI_WORKERS {
+            let active = active_workers.load(Ordering::Acquire);
+            if active >= MAX_HUNG_WMI_WORKERS {
+                tracing::error!(
+                    active_workers = active,
+                    max_hung_workers = MAX_HUNG_WMI_WORKERS,
+                    "WMI EC transport degraded: max hung worker limit reached"
+                );
                 return Err(PlatformError::Unavailable);
             }
             active_workers.fetch_add(1, Ordering::AcqRel);
@@ -2422,8 +2428,9 @@ mod win32_wmi {
                 .spawn(move || run_wmi_worker(rx, reply_tx, counter))
             {
                 Ok(h) => h,
-                Err(_) => {
+                Err(err) => {
                     active_workers.fetch_sub(1, Ordering::AcqRel);
+                    tracing::error!(%err, "failed to spawn ucc-wmi-ec worker thread");
                     return Err(PlatformError::Unavailable);
                 }
             };
@@ -2449,6 +2456,10 @@ mod win32_wmi {
                 if let Some(handle) = self.join_handle.take() {
                     let _ = handle.join();
                 }
+            } else {
+                tracing::error!(
+                    "detaching timed-out ucc-wmi-ec worker thread (wmiacpi.sys call hung)"
+                );
             }
         }
     }
