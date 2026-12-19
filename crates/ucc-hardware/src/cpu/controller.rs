@@ -1002,10 +1002,13 @@ impl CpuController {
 
     pub fn read_boost(&self) -> Option<bool> {
         self.sysfs
-            .read_with(&self.boost_path, |content| {
-                matches!(content.trim(), "1" | "true")
+            .read_with(&self.boost_path, |content| match content.trim() {
+                "1" | "true" => Some(true),
+                "0" | "false" => Some(false),
+                _ => None,
             })
             .ok()
+            .flatten()
     }
 
     pub fn write_boost(&self, val: bool) -> Result<(), std::io::Error> {

@@ -20,7 +20,7 @@ ProcessTerminator::ProcessTerminator(SessionPaths paths,QObject *parent):QObject
   connect(&m_escalation,&QTimer::timeout,this,[this] {
     m_starting=true;
     for(auto &target:m_targets) if(!target->done) {
-      pollfd descriptor{target->fd,POLLIN,0};if(poll(&descriptor,1,0)>0) {exited(target.get());continue;}
+      pollfd descriptor{target->fd,POLLIN,0};if(poll(&descriptor,1,0)>0 && (descriptor.revents & POLLIN)!=0) {exited(target.get());continue;}
       if(sendSignal(target->fd,SIGKILL)) target->killed=true;
       else if(errno==ESRCH) exited(target.get());
       else {m_errors<<QString("PID %1: %2").arg(target->pid).arg(QString::fromLocal8Bit(strerror(errno)));target->done=true;target->notifier->setEnabled(false);}

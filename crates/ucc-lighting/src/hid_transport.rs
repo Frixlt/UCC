@@ -942,9 +942,6 @@ impl UniwillHidTransport {
         if avg_rgb == 0 {
             return lb_level;
         }
-        if clamped_percent == 0 {
-            return 0;
-        }
         let budget = u64::from(clamped_percent) * 765;
         let max_safe = (budget / avg_rgb).clamp(1, 100) as u8;
         lb_level.min(max_safe)
@@ -1668,9 +1665,14 @@ impl UniwillHidTransport {
                 state.lightbar_7001_powered = false;
                 state.lightbar_7001_zone2_active = false;
                 state.lightbar_7001_zone3_powered = false;
-                self.hid.send_feature_report(&dev.path, &clear_z3)?;
-                self.hid.send_feature_report(&dev.path, &pwr_off)?;
-                state.lid_logo_active = false;
+                let z3_off_err = self
+                    .hid
+                    .send_feature_report(&dev.path, &clear_z3)
+                    .and_then(|()| self.hid.send_feature_report(&dev.path, &pwr_off))
+                    .err();
+                if z3_off_err.is_none() {
+                    state.lid_logo_active = false;
+                }
                 let hook_err = self
                     .ec_lid_logo_hook
                     .as_ref()
@@ -1709,9 +1711,10 @@ impl UniwillHidTransport {
                             );
                             if lb_level > 0 {
                                 if let Err(err) = self.ensure_lightbar_ec_power_on(state) {
+                                    let primary = z3_off_err.unwrap_or(err);
                                     return Err(match hook_err {
-                                        Some(h_err) => attach_hook_err(err, h_err),
-                                        None => err,
+                                        Some(h_err) => attach_hook_err(primary, h_err),
+                                        None => primary,
                                     });
                                 }
                                 let z2_res = (|| -> Result<(), LightingError> {
@@ -1729,9 +1732,10 @@ impl UniwillHidTransport {
                                 if let Err(err) = z2_res {
                                     state.lightbar_7001_powered = false;
                                     let _ = self.set_lightbar_ec_power_locked(state, false);
+                                    let primary = z3_off_err.unwrap_or(err);
                                     return Err(match hook_err {
-                                        Some(h_err) => attach_hook_err(err, h_err),
-                                        None => err,
+                                        Some(h_err) => attach_hook_err(primary, h_err),
+                                        None => primary,
                                     });
                                 }
                                 state.lightbar_7001_zone2_active = true;
@@ -1746,11 +1750,18 @@ impl UniwillHidTransport {
                 }
                 if !restored_z2 {
                     if let Err(err) = self.set_lightbar_ec_power_locked(state, false) {
+                        let primary = z3_off_err.unwrap_or(err);
                         return Err(match hook_err {
-                            Some(h_err) => attach_hook_err(err, h_err),
-                            None => err,
+                            Some(h_err) => attach_hook_err(primary, h_err),
+                            None => primary,
                         });
                     }
+                }
+                if let Some(err) = z3_off_err {
+                    return Err(match hook_err {
+                        Some(h_err) => attach_hook_err(err, h_err),
+                        None => err,
+                    });
                 }
                 if let Some(err) = hook_err {
                     return Err(err);
@@ -2108,7 +2119,13 @@ impl LightingTransport for UniwillHidTransport {
                     let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                     let reset_fx = [0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                     self.hid.send_feature_report(&dev.path, &stop_fx)?;
-                    self.hid.send_feature_report(&dev.path, &reset_fx)?;
+                    if let Err(err) = self.hid.send_feature_report(&dev.path, &reset_fx) {
+                        if level > 0 {
+                            let apply = [0x08, 0x02, 0x01, 0x00, level, 0x08, 0x00, 0x00];
+                            let _ = self.hid.send_feature_report(&dev.path, &apply);
+                        }
+                        return Err(err);
+                    }
                     self.protocol_delay(ITE_CE00_STOP_RESET_DELAY);
                     for (idx, c) in effective.iter().take(4).enumerate() {
                         let pkt = [0x14, 0x00, (idx + 1) as u8, c.r, c.g, c.b, 0x00, 0x00];
@@ -2150,8 +2167,45 @@ impl LightingTransport for UniwillHidTransport {
                     }
                     for (row_idx, row_buf) in rows.iter().enumerate() {
                         let select_row = [0x16, 0x00, row_idx as u8, 0x00, 0x00, 0x00, 0x00, 0x00];
-                        self.hid.send_feature_report(&dev.path, &select_row)?;
-                        self.hid.send_output_report(&dev.path, row_buf)?;
+                        let write_res = self
+                            .hid
+                            .send_feature_report(&dev.path, &select_row)
+                            .and_then(|()| self.hid.send_output_report(&dev.path, row_buf));
+                        if let Err(err) = write_res {
+                            if row_idx > 0 && !state.cached_colors.is_empty() {
+                                let mut prev_rows =
+                                    [[0u8; ITE_KEYBOARD_ROW_REPORT_LEN]; ITE_KEYBOARD_ROWS];
+                                for (idx, c) in state
+                                    .cached_colors
+                                    .iter()
+                                    .take(row_idx * ITE_KEYBOARD_COLS)
+                                    .enumerate()
+                                {
+                                    let row = idx / ITE_KEYBOARD_COLS;
+                                    let col = idx % ITE_KEYBOARD_COLS;
+                                    prev_rows[row][1 + col] = c.b;
+                                    prev_rows[row][1 + ITE_KEYBOARD_COLS + col] = c.g;
+                                    prev_rows[row][1 + 2 * ITE_KEYBOARD_COLS + col] = c.r;
+                                }
+                                for (prev_idx, prev_buf) in prev_rows[..row_idx].iter().enumerate()
+                                {
+                                    let prev_select =
+                                        [0x16, 0x00, prev_idx as u8, 0x00, 0x00, 0x00, 0x00, 0x00];
+                                    let _ = self
+                                        .hid
+                                        .send_feature_report(&dev.path, &prev_select)
+                                        .and_then(|()| {
+                                            self.hid.send_output_report(&dev.path, prev_buf)
+                                        });
+                                }
+                                if level > 0 {
+                                    let commit_user =
+                                        [0x08, 0x02, 0x33, 0x00, level, 0x00, 0x00, 0x00];
+                                    let _ = self.hid.send_feature_report(&dev.path, &commit_user);
+                                }
+                            }
+                            return Err(err);
+                        }
                     }
                     if level > 0 {
                         let commit_user = [0x08, 0x02, 0x33, 0x00, level, 0x00, 0x00, 0x00];

@@ -483,19 +483,35 @@ impl LightingTransport for SysfsLedTransport {
     }
 
     fn write_keyboard_brightness(&self, brightness: u32) -> Result<(), LightingError> {
-        let paths = Arc::clone(
-            &self
-                .cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .kbd_led_paths,
-        );
+        let (paths, prev_cached) = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            (Arc::clone(&cache.kbd_led_paths), cache.last_kbd_brightness)
+        };
         if paths.is_empty() {
             return Err(LightingError::Unavailable);
         }
+        let prev_val = prev_cached.or_else(|| {
+            paths
+                .first()
+                .and_then(|first| self.read_u32(&first.brightness))
+        });
         let val = brightness.to_string();
-        for p in paths.iter() {
-            self.sysfs.write(&p.brightness, &val)?;
+        for (idx, p) in paths.iter().enumerate() {
+            if let Err(err) = self.sysfs.write(&p.brightness, &val) {
+                if idx > 0 {
+                    if let Some(prev_b) = prev_val {
+                        let prev_str = prev_b.to_string();
+                        for prev_p in &paths[..idx] {
+                            let _ = self.sysfs.write(&prev_p.brightness, &prev_str);
+                        }
+                    }
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if Arc::ptr_eq(&cache.kbd_led_paths, &paths) {
+                        cache.last_kbd_brightness = None;
+                    }
+                }
+                return Err(err.into());
+            }
         }
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if Arc::ptr_eq(&cache.kbd_led_paths, &paths) {
@@ -525,19 +541,55 @@ impl LightingTransport for SysfsLedTransport {
                 .and_then(|first| self.read_u32(&first.brightness))
         });
         let commit_brightness_str = commit_brightness.map(|b| b.to_string());
+        let prev_colors: Vec<Option<String>> = paths
+            .iter()
+            .zip(colors.iter())
+            .map(|(p, _)| {
+                if p.has_multi_intensity {
+                    let mut raw_prev = None;
+                    let _ = self.sysfs.read_with_str(&p.multi_intensity, &mut |s| {
+                        raw_prev = Some(s.trim().to_string());
+                    });
+                    raw_prev
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let rollback_zones = |count: usize| {
+            for idx in (0..count).rev() {
+                if let Some(ref prev_payload) = prev_colors[idx] {
+                    let _ = self.sysfs.write(&paths[idx].multi_intensity, prev_payload);
+                    if let Some(ref b_val) = commit_brightness_str {
+                        let _ = self.sysfs.write(&paths[idx].brightness, b_val);
+                    }
+                }
+            }
+        };
         let mut payload = String::with_capacity(12);
-        for (p, color) in paths.iter().zip(colors.iter()) {
+        for (idx, (p, color)) in paths.iter().zip(colors.iter()).enumerate() {
             if !p.has_multi_intensity {
+                if idx > 0 {
+                    rollback_zones(idx);
+                }
                 return Err(LightingError::Unavailable);
             }
             payload.clear();
             let _ = write!(payload, "{} {} {}", color.r, color.g, color.b);
-            self.sysfs.write(&p.multi_intensity, &payload)?;
+            if let Err(err) = self.sysfs.write(&p.multi_intensity, &payload) {
+                if idx > 0 {
+                    rollback_zones(idx);
+                }
+                return Err(err.into());
+            }
             // Linux led-class-multicolor drivers such as ite_8291 copy subled_info intensities
             // into row_data inside brightness_set; rewrite brightness after multi_intensity so
             // color updates take effect on buffer_input=0 flush without changing existing colors.
             if let Some(ref b_val) = commit_brightness_str {
-                self.sysfs.write(&p.brightness, b_val)?;
+                if let Err(err) = self.sysfs.write(&p.brightness, b_val) {
+                    rollback_zones(idx + 1);
+                    return Err(err.into());
+                }
             }
         }
         Ok(())

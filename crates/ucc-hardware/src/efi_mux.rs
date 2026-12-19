@@ -345,8 +345,6 @@ mod immutable_guard {
                 if err.kind() == io::ErrorKind::Interrupted && attempt < MAX_EINTR_RETRIES {
                     continue;
                 }
-                self.need_restore = false;
-                self.file = None;
                 return Err(err);
             }
             self.need_restore = false;

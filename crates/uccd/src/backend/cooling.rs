@@ -1066,7 +1066,7 @@ impl LiveUccdBackend {
                             || self.startup_degraded.load(Ordering::SeqCst),
                     )
                 } else {
-                    self.facade.arbiter().claim_ownership().is_ok()
+                    self.facade.claim_ownership_and_sync().is_ok()
                 }
             }
             ucc_contracts::LifecycleState::Resuming => self.facade.try_mark_running_from_resume(
@@ -1076,7 +1076,7 @@ impl LiveUccdBackend {
             ),
             ucc_contracts::LifecycleState::Running => {
                 safety_check != ucc_daemon_core::lifecycle::ResumeSafetyCheck::SafetyPending
-                    && self.facade.arbiter().claim_ownership().is_ok()
+                    && self.facade.claim_ownership_and_sync().is_ok()
             }
             _ => false,
         };
@@ -1193,6 +1193,7 @@ impl LiveUccdBackend {
                 ucc_contracts::LifecycleState::Starting
                     | ucc_contracts::LifecycleState::Running
                     | ucc_contracts::LifecycleState::Resuming
+                    | ucc_contracts::LifecycleState::Suspended
             );
         let require_claimed = !watchdog_fenced_recovery
             && self.was_hardware_activated()
@@ -1309,8 +1310,7 @@ impl LiveUccdBackend {
                     // cannot race with emergency fan restoration or overwrite `Revoking`.
                     let _ = self
                         .facade
-                        .arbiter()
-                        .engage_p0_fence(ucc_contracts::OwnershipState::Fenced(0));
+                        .engage_p0_fence_and_sync(ucc_contracts::OwnershipState::Fenced(0));
                     self.thermal_watchdog_fenced.store(true, Ordering::SeqCst);
                     self.watchdog_auto_verified.store(false, Ordering::SeqCst);
                     true
@@ -1840,7 +1840,7 @@ impl LiveUccdBackend {
             }
             return 0;
         }
-        50
+        0
     }
 
     fn effective_fan_profile_for_ucc_profile(&self, profile: &UccProfile) -> FanProfile {
@@ -2456,6 +2456,7 @@ impl LiveUccdBackend {
             .apply_temporary_curves(curves);
         self.facade.clear_applied_temp_fan_lease();
         if let Some(updated) = restored_profile {
+            self.sync_latest_committed_profile(&updated);
             self.emit_profile_changed(&updated);
         }
         true
@@ -2512,6 +2513,7 @@ impl LiveUccdBackend {
             .apply_temporary_curves(curves);
         self.facade.clear_applied_temp_fan_lease();
         if let Some(updated) = restored_profile {
+            self.sync_latest_committed_profile(&updated);
             self.emit_profile_changed(&updated);
         }
         true
@@ -2675,6 +2677,7 @@ impl LiveUccdBackend {
                 };
                 self.emit_profile_changed(&updated);
             } else if let Some(updated) = restored_profile {
+                self.sync_latest_committed_profile(&updated);
                 self.emit_profile_changed(&updated);
             }
             drop(temp_guard);
@@ -3069,6 +3072,11 @@ impl LiveUccdBackend {
     pub fn set_cooler_connected_state(&self, connected: bool) {
         self.water_cooler_connected
             .store(connected, Ordering::SeqCst);
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            return;
+        }
         let mut cooler = self.lock_mutex(&self.cooler_controller);
         if connected {
             self.apply_lid_blank_to_wc_if_closed_locked(&mut cooler);

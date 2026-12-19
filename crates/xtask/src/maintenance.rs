@@ -93,8 +93,17 @@ fn rjson(p: &Path) -> Res<Value> { serde_json::from_str(&crate::read_regular_to_
 fn wjson(p: &Path, v: &Value, m: u32) -> Res<()> {
     crate::atomic_write_bytes(p, format!("{}\n", serde_json::to_string_pretty(v).map_err(err)?).as_bytes(), Some(m)).map_err(err)
 }
-#[rustfmt::skip]
-fn sha256(p: &Path) -> Res<String> { crate::sha256_reader(&mut fs::File::open(p).map_err(err)?).map_err(err) }
+fn sha256(p: &Path) -> Res<String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = opts.open(p).map_err(err)?;
+    crate::sha256_reader(&mut file).map_err(err)
+}
 fn copy_p(src: &Path, dst: &Path) -> Res<()> {
     let bytes = crate::read_regular_bytes_nofollow(src, None).map_err(err)?;
     crate::atomic_write_bytes(dst, &bytes, None).map_err(err)
@@ -543,7 +552,9 @@ impl<'a> DeploymentManager<'a> {
             self.save()
         })();
         if let Err(e) = res {
-            let _ = self.rollback();
+            if let Err(rb_err) = self.rollback() {
+                return Err(format!("{e}; rollback also failed: {rb_err}"));
+            }
             return Err(e);
         }
         Ok(backup)
@@ -653,7 +664,7 @@ impl<'a> DesktopTransition<'a> {
         let bk = self.directory.join("backup");
         for (rel, had) in st["files"].as_object().into_iter().flatten() {
             if had == true {
-                copy_p(&bk.join(rel), &safe_join(&self.home, rel)?)?;
+                copy_p(&safe_join(&bk, rel)?, &safe_join(&self.home, rel)?)?;
             }
         }
         for u in st["old_units"].as_array().into_iter().flatten().filter_map(Value::as_str) { let _ = sc(self.runner, &["--user", "start", u]); }

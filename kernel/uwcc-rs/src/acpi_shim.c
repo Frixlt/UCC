@@ -851,7 +851,8 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 			}
 			if (uwcc_deadman.restore_pending &&
 			    !uwcc_deadman.restore_only_if_idle &&
-			    !uwcc_deadman.shutting_down) {
+			    !uwcc_deadman.shutting_down &&
+			    !uwcc_deadman.suspending) {
 				epoch = uwcc_deadman.restore_epoch;
 				still_valid = true;
 				spin_unlock(&uwcc_deadman_lock);
@@ -868,6 +869,7 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 		if (uwcc_deadman.restore_pending &&
 		    !uwcc_deadman.restore_only_if_idle &&
 		    !uwcc_deadman.shutting_down &&
+		    !uwcc_deadman.suspending &&
 		    uwcc_deadman.restore_epoch != epoch) {
 			epoch = uwcc_deadman.restore_epoch;
 		}
@@ -1763,7 +1765,15 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 
 		if (ACPI_FAILURE(acpi_evaluate_integer(uwcc_sdmf_handle, NULL, NULL, &sdmf_after)) ||
 		    (u32)(sdmf_after & 0x07U) != (boot_mode & 0x07U)) {
+			/*
+			 * SW SMI 0xB8 has already fired; record the staged mode and cold-reboot
+			 * flag so retries cannot resend the SMI for the same boot_mode and
+			 * clear TpvSetup[0] (pending-change flag).
+			 */
+			uwcc_mux_staged_mode = boot_mode;
+			atomic_set(&uwcc_mux_cold_reboot_pending, (prev_mode != boot_mode) ? 1 : 0);
 			mutex_unlock(&uwcc_ec_lock);
+			pr_warn("uwcc_rs: SDMF readback mismatch/error after SW SMI 0xB8; staged mode recorded\n");
 			return -EIO;
 		}
 

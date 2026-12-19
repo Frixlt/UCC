@@ -2183,7 +2183,7 @@ mod win32_wmi {
                 )
             };
             if hr < 0 {
-                return Err(PlatformError::Unavailable);
+                return Err((PlatformError::Unavailable, false));
             }
 
             let mut out_params_raw: *mut IWbemClassObject = ptr::null_mut();
@@ -2202,10 +2202,11 @@ mod win32_wmi {
                 )
             };
             if hr < 0 {
-                return Err(PlatformError::Unavailable);
+                return Err((PlatformError::Unavailable, false));
             }
             // SAFETY: `ExecMethod` succeeded and returned an owned output parameters object.
-            let out_params = unsafe { ComPtr::from_raw(out_params_raw) }?;
+            let out_params =
+                unsafe { ComPtr::from_raw(out_params_raw) }.map_err(|err| (err, true))?;
 
             let mut ret_val = VariantGuard::empty();
             // SAFETY: `out_params` is valid, `PROP_RETURN_UTF16` is NUL-terminated UTF-16, and `ret_val` is initialized.
@@ -2221,9 +2222,9 @@ mod win32_wmi {
                 )
             };
             if hr < 0 {
-                return Err(PlatformError::Unavailable);
+                return Err((PlatformError::Unavailable, true));
             }
-            ret_val.to_u64()
+            ret_val.to_u64().map_err(|err| (err, true))
         }
     }
 
@@ -2356,16 +2357,20 @@ mod win32_wmi {
                     let result = if let Some(active) = session.as_mut() {
                         match active.exec_get_set_ulong(arg) {
                             Ok(val) => Ok(val),
-                            Err(_) => {
-                                // Drop stale session and perform a one-shot reconnect.
+                            Err((err, dispatched)) => {
+                                // Drop stale session; only retry once if ExecMethod did not complete.
                                 session = None;
-                                CachedWmiSession::connect().and_then(|mut fresh| {
-                                    let res = fresh.exec_get_set_ulong(arg);
-                                    if res.is_ok() {
-                                        session = Some(fresh);
-                                    }
-                                    res
-                                })
+                                if dispatched {
+                                    Err(err)
+                                } else {
+                                    CachedWmiSession::connect().and_then(|mut fresh| {
+                                        let res = fresh.exec_get_set_ulong(arg);
+                                        if res.is_ok() {
+                                            session = Some(fresh);
+                                        }
+                                        res.map_err(|(retry_err, _)| retry_err)
+                                    })
+                                }
                             }
                         }
                     } else {
@@ -2374,7 +2379,7 @@ mod win32_wmi {
                             if res.is_ok() {
                                 session = Some(fresh);
                             }
-                            res
+                            res.map_err(|(err, _)| err)
                         })
                     };
                     WmiWorkerReply::Ulong(result)

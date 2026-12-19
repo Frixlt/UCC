@@ -56,7 +56,7 @@
 | `ucc-daemon-core` | Библиотека (`#![forbid(unsafe_code)]`) | Арбитр оборудования, `ProfileTxEngine`, durable-журнал (`C05`), `LeaseManager`, `StateStore`, `ActionExecutor` |
 | `ucc-config` | Библиотека (`#![forbid(unsafe_code)]`) | Хранение `/etc/ucc/settings` (с резервным чтением `/etc/ucc/settings.json`) и `~/.config/ucc/settings.json`, dirfd-pinned `O_NOFOLLOW` атомарная запись с восстановлением из `.bak`, автономный импортёр |
 | `ucc-hardware` | Библиотека | Определение DMI/платформы, ioctl `/dev/uwcc` (`uwcc-rs`) и `tuxedo-drivers`, `O_NOFOLLOW` sysfs/procfs (CPU/PCI/USB/ASPM/зарядка), NVML (`libloading`, fail-closed защита `D3cold` для NVIDIA/AMD), BlueZ GATT, абстракции Windows WMI/WinRT |
-| `ucc-lighting` | Библиотека | Поклавишная RGB-подсветка клавиатуры, физическая калибровка LED Mechrevo, контроллер Lightbar и 6 анимаций уведомлений, прямые `O_NOFOLLOW` транспорты USB `hidraw` и Windows HID (`048D:600B`, `CE00`, `7001`, `7000`) |
+| `ucc-lighting` | Библиотека | Поклавишная RGB-подсветка клавиатуры, физическая калибровка LED Mechrevo, контроллер Lightbar и 6 анимаций уведомлений, прямые `O_NOFOLLOW` транспорты USB `hidraw` и Windows HID (`048D:600B`, `600C`, `CE00`, `7001`, `7000`) |
 | `ucc-dbus` | Библиотека | Интерфейс `zbus` 5.5 (`com.uniwill.uccd` + `de.uniwill.uccd`, 137 методов включая `HasTemporaryFanCurves`, 7 сигналов), клиентские прокси, Named Pipe IPC (Windows), авторизация Polkit |
 | `uccd` | Бинарники | `uccd`, `ucc-hardware`, `ucc-sleep`, `ucc-import-check` |
 | `ucc-cli` | Биб. + Бин. | `ucc-cli`, генерация автодополнений shell и man-страницы |

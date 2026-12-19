@@ -658,11 +658,24 @@ pub struct LightbarController {
     last_written_brightness: Option<u32>,
     consecutive_anim_errors: u8,
     detect_error: Option<String>,
+    detect_error_obj: Option<LightingError>,
     lid_logo_probe_error: Option<String>,
+    lid_logo_probe_error_obj: Option<LightingError>,
     front_error: Option<String>,
     lid_logo_error: Option<String>,
     last_ok: bool,
     last_error: String,
+}
+
+fn clone_lighting_error(err: &LightingError) -> LightingError {
+    match err {
+        LightingError::Io(io_err) => {
+            LightingError::Io(std::io::Error::new(io_err.kind(), io_err.to_string()))
+        }
+        LightingError::Unavailable => LightingError::Unavailable,
+        LightingError::InvalidConfig(msg) => LightingError::InvalidConfig(msg.clone()),
+        LightingError::WriteFailed(msg) => LightingError::WriteFailed(msg.clone()),
+    }
 }
 
 const MAX_CONSECUTIVE_ANIM_ERRORS: u8 = 5;
@@ -705,7 +718,9 @@ impl LightbarController {
             last_written_brightness: None,
             consecutive_anim_errors: 0,
             detect_error: None,
+            detect_error_obj: None,
             lid_logo_probe_error: None,
+            lid_logo_probe_error_obj: None,
             front_error: None,
             lid_logo_error: None,
             last_ok: true,
@@ -769,12 +784,14 @@ impl LightbarController {
             Ok(caps) => {
                 self.detect_failed = false;
                 self.detect_error = None;
+                self.detect_error_obj = None;
                 if caps.is_some() {
                     match self.transport.has_lid_logo() {
                         Ok(has) => {
                             self.has_lid_logo = has;
                             self.lid_logo_probe_failed = false;
                             self.lid_logo_probe_error = None;
+                            self.lid_logo_probe_error_obj = None;
                             if !has && !self.pending_lid_logo_off {
                                 self.lid_logo_error = None;
                             }
@@ -784,6 +801,7 @@ impl LightbarController {
                             self.has_lid_logo = false;
                             self.lid_logo_probe_failed = true;
                             self.lid_logo_probe_error = Some(e.to_string());
+                            self.lid_logo_probe_error_obj = Some(clone_lighting_error(&e));
                             self.sync_error_status();
                         }
                     }
@@ -791,6 +809,7 @@ impl LightbarController {
                     self.has_lid_logo = false;
                     self.lid_logo_probe_failed = false;
                     self.lid_logo_probe_error = None;
+                    self.lid_logo_probe_error_obj = None;
                     if !self.config.managed && !self.pending_front_off {
                         self.front_error = None;
                     }
@@ -805,9 +824,11 @@ impl LightbarController {
                 self.caps = None;
                 self.detect_failed = true;
                 self.detect_error = Some(e.to_string());
+                self.detect_error_obj = Some(clone_lighting_error(&e));
                 self.has_lid_logo = false;
                 self.lid_logo_probe_failed = false;
                 self.lid_logo_probe_error = None;
+                self.lid_logo_probe_error_obj = None;
                 self.sync_error_status();
             }
         }
@@ -874,6 +895,13 @@ impl LightbarController {
             self.discover();
         }
         if self.detect_failed || self.lid_logo_probe_failed {
+            if let Some(err) = self
+                .detect_error_obj
+                .as_ref()
+                .or(self.lid_logo_probe_error_obj.as_ref())
+            {
+                return Err(clone_lighting_error(err));
+            }
             return Err(LightingError::Io(std::io::Error::other(
                 self.last_error.clone(),
             )));
@@ -900,6 +928,9 @@ impl LightbarController {
             self.discover();
         }
         if self.detect_failed {
+            if let Some(ref err) = self.detect_error_obj {
+                return Err(clone_lighting_error(err));
+            }
             return Err(LightingError::Io(std::io::Error::other(
                 self.last_error.clone(),
             )));

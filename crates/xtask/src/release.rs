@@ -14,7 +14,7 @@ fn cargo_ver<'a>(doc: &'a toml_edit::DocumentMut, rel: &str) -> Option<&'a str> 
     pkg?.get("version")?.as_str().filter(|s| !s.is_empty())
 }
 use std::fs::File;
-use std::io::{ErrorKind, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 pub fn run_release_cli(root: &Path, args: &[String]) -> Result<String, String> {
@@ -58,7 +58,6 @@ pub fn validate_bash_syntax(content: &str) -> Result<(), String> {
         .stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("`bash -n`: {e}")),
     };
     if let Some(mut w) = child.stdin.take() {

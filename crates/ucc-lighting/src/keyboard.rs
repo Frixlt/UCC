@@ -276,23 +276,7 @@ impl KeyboardBacklightController {
         } else {
             None
         };
-        let prev_colors = if max_red > 0 {
-            self.transport
-                .read_keyboard_colors()
-                .ok()
-                .filter(|c| !c.is_empty())
-                .or_else(|| {
-                    if !self.current_states.is_empty() {
-                        self.capabilities
-                            .as_ref()
-                            .map(|caps| map_states_by_led_id(caps, &self.current_states))
-                    } else {
-                        None
-                    }
-                })
-        } else {
-            None
-        };
+        let prev_colors = self.read_prev_colors(max_red);
         let buffer_guard = BufferInputGuard::acquire(Arc::clone(&self.transport))?;
         let write_res = (|| -> Result<(), LightingError> {
             if let Some(brightness) = snapshot.brightness {
@@ -327,8 +311,29 @@ impl KeyboardBacklightController {
         write_res?;
         release_res?;
 
-        self.current_states = snapshot.states.clone();
+        if !snapshot.states.is_empty() || snapshot.colors.is_empty() {
+            self.current_states = snapshot.states.clone();
+        }
         Ok(())
+    }
+
+    fn read_prev_colors(&self, max_red: u8) -> Option<Vec<RgbColor>> {
+        if max_red == 0 {
+            return None;
+        }
+        self.transport
+            .read_keyboard_colors()
+            .ok()
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                if !self.current_states.is_empty() {
+                    self.capabilities
+                        .as_ref()
+                        .map(|caps| map_states_by_led_id(caps, &self.current_states))
+                } else {
+                    None
+                }
+            })
     }
 
     pub fn capabilities(&self) -> Option<&KeyboardCapabilities> {
@@ -423,12 +428,7 @@ impl KeyboardBacklightController {
             })
             .collect();
 
-        let prev_colors: Option<Vec<RgbColor>> =
-            if caps.max_red > 0 && !self.current_states.is_empty() {
-                Some(map_states_by_led_id(caps, &self.current_states))
-            } else {
-                None
-            };
+        let prev_colors = self.read_prev_colors(caps.max_red);
 
         let write_res = (|| -> Result<(), LightingError> {
             self.transport

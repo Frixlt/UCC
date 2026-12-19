@@ -680,7 +680,7 @@ pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
         | "SetDGpuD0Metrics"
         | "SetMonitorHistoryHorizon" => Some(PrivilegeLevel::Control),
 
-        // Static Read methods (82)
+        // Static Read methods (83)
         "GetDeviceName"
         | "UccdVersion"
         | "IsDeviceSupported"

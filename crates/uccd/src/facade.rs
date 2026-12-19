@@ -98,12 +98,18 @@ impl ScopedLiveHardwarePort {
                 "hardware dispatch channel closed before execution",
             )
         })?;
-        reply_rx.recv().map_err(|_| {
-            ActionError::retryable(
-                ActionErrorCode::HardwareUnavailable,
-                "hardware dispatch worker dropped before replying",
-            )
-        })?
+        reply_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|err| match err {
+                mpsc::RecvTimeoutError::Timeout => ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "hardware dispatch worker timed out before replying",
+                ),
+                mpsc::RecvTimeoutError::Disconnected => ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "hardware dispatch worker dropped before replying",
+                ),
+            })?
     }
 }
 
@@ -2059,15 +2065,16 @@ impl UccdFacade {
     ) -> Result<u64, ucc_daemon_core::ArbiterError> {
         let epoch = self.arbiter.engage_p0_fence(target);
         let ownership = self.arbiter.ownership();
-        let thermal_safety = self.thermal_safety_state();
         let (rev, _) = self.state_store.commit_transition(|state| {
-            state.observed.ownership = ownership;
-            state.observed.arbiter_epoch = state.observed.arbiter_epoch.max(epoch);
+            if epoch >= state.observed.arbiter_epoch {
+                state.observed.ownership = ownership;
+                state.observed.arbiter_epoch = epoch;
+            }
         });
         let snap = self.state_store.load();
         self.event_bus
             .publish_safety(ucc_daemon_core::SafetyLatchSnapshot {
-                thermal_safety,
+                thermal_safety: snap.observed.thermal_safety,
                 lifecycle: snap.observed.lifecycle,
                 arbiter_epoch: snap.observed.arbiter_epoch,
             });
@@ -2080,15 +2087,16 @@ impl UccdFacade {
     pub fn claim_ownership_and_sync(&self) -> Result<u64, ucc_daemon_core::ArbiterError> {
         let epoch = self.arbiter.claim_ownership()?;
         let ownership = self.arbiter.ownership();
-        let thermal_safety = self.thermal_safety_state();
         let (rev, _) = self.state_store.commit_transition(|state| {
-            state.observed.ownership = ownership;
-            state.observed.arbiter_epoch = state.observed.arbiter_epoch.max(epoch);
+            if epoch >= state.observed.arbiter_epoch {
+                state.observed.ownership = ownership;
+                state.observed.arbiter_epoch = epoch;
+            }
         });
         let snap = self.state_store.load();
         self.event_bus
             .publish_safety(ucc_daemon_core::SafetyLatchSnapshot {
-                thermal_safety,
+                thermal_safety: snap.observed.thermal_safety,
                 lifecycle: snap.observed.lifecycle,
                 arbiter_epoch: snap.observed.arbiter_epoch,
             });

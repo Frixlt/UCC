@@ -399,8 +399,9 @@ impl ActionExecutor {
             (needs_temp, needs_fan)
         };
         let (temp_res, fan_res) = self.reconcile_temp_profile_and_fan_io(needs_temp, needs_fan);
+        let restored = temp_res?;
         fan_res?;
-        temp_res
+        Ok(restored)
     }
 
     /// Revokes all `SessionBound` leases owned by `session` and reconciles `TempProfile` and
@@ -846,7 +847,17 @@ impl ActionExecutor {
                         Arc::clone(&guard.key),
                         outcome.clone(),
                     );
-                    let is_err = res.is_err();
+                    let is_err = match &res {
+                        Ok(()) => false,
+                        Err(err) => {
+                            eprintln!(
+                                "ucc-daemon-core: idempotency commit_completed failed (kind={:?}, correlation_id={}): {err}; promoting to pinned OutcomeUnknown",
+                                err.kind(),
+                                correlation_id,
+                            );
+                            true
+                        }
+                    };
                     if is_err {
                         // Promote still-InFlight entry to pinned OutcomeUnknown so waiters fail
                         // fast, the InFlight slot is released, and live retries cannot replay a

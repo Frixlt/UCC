@@ -413,7 +413,7 @@ async fn get_or_create_polkit_proxy(
             *slot = proxy.clone();
         } else {
             if cache.len() >= MAX_CACHED_PROXY_CONNS {
-                cache.clear();
+                cache.remove(0);
             }
             cache.push(proxy.clone());
         }

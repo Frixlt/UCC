@@ -41,7 +41,25 @@ int main( int argc, char *argv[] )
   int displayCount = 0;
   for ( int i = 1; i < argc; ++i )
   {
-
+    if ( std::strcmp( argv[i], "--version" ) == 0 || std::strcmp( argv[i], "-v" ) == 0 )
+    {
+      QTextStream( stdout ) << "ucc-gui " << UCC_VERSION_FULL << Qt::endl;
+      return 0;
+    }
+    if ( std::strcmp( argv[i], "--help" ) == 0 || std::strcmp( argv[i], "-h" ) == 0 )
+    {
+      QTextStream( stdout )
+          << "Usage: ucc-gui [options]\n"
+          << "Options:\n"
+          << "  -h, --help                   Show this help message and exit\n"
+          << "  -v, --version                Show version information and exit\n"
+          << "  --display N                  Print N telemetry samples and exit\n"
+          << "  --show                       Show the main window on startup\n"
+          << "  --minimized                  Start minimized to tray\n"
+          << "  --import-preferences FILE    Import desktop preferences from FILE\n"
+          << "  --preferences-only           Exit after importing preferences\n";
+      return 0;
+    }
     if ( std::strcmp( argv[i], "--display" ) == 0 && i + 1 < argc )
     {
       errno = 0;
@@ -181,7 +199,6 @@ int main( int argc, char *argv[] )
   }
 
   ucc::MainWindow window;
-  instance.setWindow(&window);
   if (startMinimized) {
     auto *bus = QDBusConnection::sessionBus().interface();
     const QString trayService = ucc::readOnlyPreview
@@ -197,6 +214,7 @@ int main( int argc, char *argv[] )
   } else {
     window.show();
   }
+  instance.setWindow(&window);
 
   return app.exec();
 }

@@ -3347,9 +3347,9 @@ mod win32 {
         }
 
         let matches_well_known = |sid_type: u32| -> bool {
-            let mut buf = [0u8; 68];
-            let mut cb = buf.len() as u32;
-            // SAFETY: `buf` is a 68-byte aligned-enough SID buffer (`SECURITY_MAX_SID_SIZE`).
+            let mut buf = [0u32; 17];
+            let mut cb = std::mem::size_of_val(&buf) as u32;
+            // SAFETY: `buf` is a 4-byte-aligned 68-byte SID buffer (`SECURITY_MAX_SID_SIZE`).
             let ok = unsafe {
                 CreateWellKnownSid(sid_type, ptr::null(), buf.as_mut_ptr().cast(), &mut cb)
             };

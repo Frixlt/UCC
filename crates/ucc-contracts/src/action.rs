@@ -1673,14 +1673,15 @@ pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bo
                     ));
                 };
                 if let Some(dtype_val) = entry_obj.get("type") {
-                    let Some(dtype) = dtype_val.as_str() else {
-                        return Err(ActionError::non_retryable(
+                    let dtype = dtype_val.as_str().ok_or_else(|| {
+                        ActionError::non_retryable(
                             ActionErrorCode::ValidationError,
                             "devices[].type must be a string",
-                        ));
-                    };
-                    if matches!(dtype, "sys" | "service" | "pci" | "wifi")
-                        || dtype.contains("wakeup")
+                        )
+                    })?;
+                    let dtype_norm = dtype.trim().to_ascii_lowercase();
+                    if matches!(dtype_norm.as_str(), "sys" | "service" | "pci" | "wifi")
+                        || dtype_norm.contains("wakeup")
                     {
                         requires_manage_hardware = true;
                     }
@@ -1748,7 +1749,8 @@ pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bo
                                 format!("lid.{mode_key} must be a string"),
                             ));
                         };
-                        if matches!(s.trim(), "poweroff" | "hibernate" | "suspend") {
+                        let mode_norm = s.trim().to_ascii_lowercase();
+                        if matches!(mode_norm.as_str(), "poweroff" | "hibernate" | "suspend") {
                             requires_manage_hardware = true;
                         }
                     }

@@ -41,9 +41,11 @@
     Dangerous hardware operations: setting TDP, disabling fans, turning off
     water cooler fan or pump, setting manual pump voltage, setting arbitrary
     charge thresholds/profile/priority/type, MUX boot mode, NVIDIA cTGP offset,
-    remapping the hardware mode button (SetModeButtonAction), and privileged
+    remapping hardware buttons (SetModeButtonAction, SetHotkeyAction), setting
+    lightbar power limit (SetLightbarPowerLimitPercent), and privileged
     power-device tunables (kernel sysctl `sys`, systemd `service`, `acpi_wakeup`,
-    PCIe `aspm`, and CPU `noTurbo` via SetPowerDeviceSettingsJSON).
+    PCIe `aspm`, `pci`/`wifi`, `lid`, `keepNvidiaAwake`, and CPU `noTurbo` via
+    SetPowerDeviceSettingsJSON).
     Requires admin authentication (password prompt).
   -->
   <action id="com.uniwill.uccd.manage-hardware">

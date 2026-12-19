@@ -21,7 +21,7 @@
 | `crates/uccd` | 46 `.rs` | 38 340 | 236 (118 + 118) | Включает 11 доменных модулей `src/backend/` (**13 980 LOC**: `profile_tx` 2 396, `cooling` 2 180, `dbus_impl` 1 909, `charging` 1 698, `lighting_power` 1 500, `cpu` 1 144, `profile_rollback` 1 052, `display_mux` 678, `system_info` 643, `nvml_cache` 574, `profile_readback` 206) + `NvmlPowerCache`; переход на `StateStore`/`HardwareArbiter` — в M16 |
 | `crates/ucc-dbus` | 20 `.rs` | 15 648 | 68 (34 + 34) | 137 D-Bus методов + 7 сигналов (актуализировано в polish/v1.2.1-clean; на 9164703 было 130/7: 130 v1.0 + 4 аддитивных M16 + TriggerLightbarNotification + Get/SetLightbarPowerLimitPercent) + Windows Named Pipe framing |
 | `crates/ucc-config` | 26 `.rs` | 12 223 | 148 (148 + 0) | `settings.json`, бэкапы, миграции |
-| `crates/ucc-lighting` | 17 `.rs` | 10 825 | 80 (80 + 0) | HID `048D:600B/CE00/7001/7000` |
+| `crates/ucc-lighting` | 17 `.rs` | 10 825 | 80 (80 + 0) | HID `048D:600B/600C/CE00/7001/7000` |
 | `crates/ucc-cli` | 33 `.rs` | 9 661 | 85 (36 + 49) | CLI-клиент |
 | `crates/ucc-core` | 23 `.rs` | 9 012 | 100 (100 + 0) | `#![forbid(unsafe_code)]` |
 | `crates/xtask` | 8 `.rs` | 7 752 | 50 (50 + 0) | Build/CI/packaging automation (синхронизирует все **10 манифестов** (на 9164703 было 8 манифестов); `1.1.0-pre.1`/`pre.2` поддерживаются без правок `xtask`) |

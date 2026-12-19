@@ -289,7 +289,7 @@ impl PowerEventDispatcher {
                             match task {
                                 PendingSleepTask::Suspend { epoch } => {
                                     if let Some(_g) = worker_backend.enter_worker_hw_op() {
-                                        worker_backend.on_system_suspend_epoch(epoch);
+                                        worker_backend.on_system_suspend_epoch_from_worker(epoch);
                                     }
                                 }
                                 PendingSleepTask::Resume { epoch } => {

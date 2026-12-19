@@ -37,7 +37,7 @@ pub mod primary {
         #[zbus(signal)]
         fn water_cooler_status_changed(&self, status: String) -> zbus::Result<()>;
 
-        // Methods (135)
+        // Methods (137)
         #[zbus(name = "GetDeviceName")]
         fn get_device_name(&self) -> zbus::Result<String>;
 
@@ -506,7 +506,7 @@ pub mod legacy {
         #[zbus(signal)]
         fn water_cooler_status_changed(&self, status: String) -> zbus::Result<()>;
 
-        // Methods (135)
+        // Methods (137)
         #[zbus(name = "GetDeviceName")]
         fn get_device_name(&self) -> zbus::Result<String>;
 

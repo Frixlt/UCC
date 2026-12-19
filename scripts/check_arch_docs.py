@@ -4905,7 +4905,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Verify architecture docs consistency (K-1 design check) or real release evidence gate."
     )
-    parser.add_argument("--repo-root", default=".")
+    parser.add_argument("--repo-root", default=str(SCRIPT_DIR.parent))
     parser.add_argument(
         "--mode",
         choices=("design", "rc-gate", "release-gate", "auto"),

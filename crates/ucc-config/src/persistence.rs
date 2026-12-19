@@ -2380,7 +2380,13 @@ pub fn atomic_write_bytes_nofollow(
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         if parent != Path::new(".") {
-            fs::create_dir_all(parent)?;
+            let dir_mode = if is_root_euid() { 0o755 } else { 0o700 };
+            create_dir_all_no_reparse(parent, dir_mode).map_err(|e| match e {
+                ConfigError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            })?;
         }
         let dest_name = dest.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
             std::io::Error::new(
@@ -2393,12 +2399,14 @@ pub fn atomic_write_bytes_nofollow(
             other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string()),
         })?;
         let dir_fd = dir_handle.as_fd();
-        let effective_mode = mode.or_else(|| {
-            fs::symlink_metadata(dest)
-                .ok()
-                .filter(|x| x.is_file())
-                .map(|x| x.permissions().mode() & 0o777)
-        });
+        let existing_mode =
+            unix_io::stat_regular_in_dir(dir_fd, dest_name, dest).map_err(|e| match e {
+                ConfigError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            })?;
+        let effective_mode = mode.or_else(|| existing_mode.map(|m| m & 0o777));
         let create_flags =
             OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
         let create_mode = Mode::from_bits_truncate(effective_mode.unwrap_or(0o600));
@@ -2450,7 +2458,10 @@ pub fn atomic_write_bytes_nofollow(
             let _ = unlinkat(dir_fd, tmp_name.as_os_str(), UnlinkatFlags::NoRemoveDir);
             return Err(std::io::Error::from_raw_os_error(errno as i32));
         }
-        let _ = unix_io::sync_dir(&dir_handle, parent);
+        unix_io::sync_dir(&dir_handle, parent).map_err(|e| match e {
+            ConfigError::Io(io_err) => io_err,
+            other => std::io::Error::other(other.to_string()),
+        })?;
         Ok(())
     }
     #[cfg(not(unix))]
@@ -2462,8 +2473,45 @@ pub fn atomic_write_bytes_nofollow(
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         if parent != Path::new(".") {
-            fs::create_dir_all(parent)?;
+            create_dir_all_no_reparse(parent, 0o700).map_err(|e| match e {
+                ConfigError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            })?;
         }
+        let check_parent_and_dest = |parent: &Path, dest: &Path| -> std::io::Result<()> {
+            verify_ancestors_no_reparse(parent).map_err(|e| match e {
+                ConfigError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            })?;
+            if let Ok(meta) = fs::symlink_metadata(parent) {
+                if is_reparse_point_or_symlink(&meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Refusing to write inside symlink/reparse-point parent directory {}",
+                            parent.display()
+                        ),
+                    ));
+                }
+            }
+            if let Ok(meta) = fs::symlink_metadata(dest) {
+                if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Refusing to write non-regular or reparse-point target {}",
+                            dest.display()
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        check_parent_and_dest(parent, dest)?;
         let dest_name = dest.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2474,14 +2522,33 @@ pub fn atomic_write_bytes_nofollow(
         let (pid, seq, nanos) = next_temp_id();
         let tmp_name = bounded_temp_name(dest_name, &format!(".tmp.{pid}.{seq}.{nanos:x}"));
         let tmp = parent.join(tmp_name);
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        let res = f.write_all(data).and_then(|()| f.sync_all());
+        let mut f = {
+            #[cfg(windows)]
+            {
+                windows_io::open_temp_write_through(&tmp)?
+            }
+            #[cfg(not(windows))]
+            {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?
+            }
+        };
+        let res = f
+            .write_all(data)
+            .and_then(|()| f.flush())
+            .and_then(|()| f.sync_all());
         drop(f);
-        res.and_then(|()| fs::rename(&tmp, dest))
-            .inspect_err(|_| drop(fs::remove_file(&tmp)))
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = check_parent_and_dest(parent, dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        fs::rename(&tmp, dest).inspect_err(|_| drop(fs::remove_file(&tmp)))
     }
 }
 
@@ -2500,7 +2567,13 @@ pub fn atomic_symlink_nofollow(target: &Path, link_path: &Path) -> std::io::Resu
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         if parent != Path::new(".") {
-            fs::create_dir_all(parent)?;
+            let dir_mode = if is_root_euid() { 0o755 } else { 0o700 };
+            create_dir_all_no_reparse(parent, dir_mode).map_err(|e| match e {
+                ConfigError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            })?;
         }
         let link_name = link_path
             .file_name()
@@ -2551,7 +2624,10 @@ pub fn atomic_symlink_nofollow(target: &Path, link_path: &Path) -> std::io::Resu
             let _ = unlinkat(dir_fd, tmp_name.as_os_str(), UnlinkatFlags::NoRemoveDir);
             return Err(std::io::Error::from_raw_os_error(errno as i32));
         }
-        let _ = unix_io::sync_dir(&dir_handle, parent);
+        unix_io::sync_dir(&dir_handle, parent).map_err(|e| match e {
+            ConfigError::Io(io_err) => io_err,
+            other => std::io::Error::other(other.to_string()),
+        })?;
         Ok(())
     }
     #[cfg(not(unix))]

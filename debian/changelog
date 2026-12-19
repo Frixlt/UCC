@@ -2,7 +2,7 @@ ucc (1:1.2.0) unstable; urgency=medium
 
   * Release v1.2.0: Phase 3 M16 core (ucc-contracts, ucc-daemon-core,
     HardwareArbiter P0-P4, ProfileTxEngine + durable TxJournal, TLA+ TLC),
-    M15.9 event-driven runtime & UccdFacade (135 D-Bus methods, v1.0 <-> v1.2
+    M15.9 event-driven runtime & UccdFacade (137 D-Bus methods, v1.0 <-> v1.2
     config migration, ucc-cli v1.2 commands), Windows GNU/MSVC CI port, full
     simulation stand & interactive UI (ucc-stand-ui, ucc-sim-cal,
     ucc-sim-periph), hybrid post-quantum E6 verification (ML-DSA-87 + Ed25519),

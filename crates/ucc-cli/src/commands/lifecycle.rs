@@ -1410,6 +1410,12 @@ where
     }
 
     if let Some(sig_code) = interrupted_code {
+        if let Err(err) = status {
+            crate::format::write_stderr_line(&format!(
+                "Warning: Failed waiting on '{}': {err}",
+                args.command[0]
+            ));
+        }
         if let Some((_, msg)) = restore_failure {
             crate::format::write_stderr_line(&format!("Warning: {msg}"));
         }

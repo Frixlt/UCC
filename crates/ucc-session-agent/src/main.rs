@@ -287,7 +287,14 @@ fn acquire_single_instance_lock_in(
         None => {
             let private_dir = fallback_root.join(format!("ucc-session-agent-{euid}"));
             let path = private_dir.join("ucc-session-agent.lock");
-            let dir_fd = open_verified_private_lock_dir(&private_dir, euid)?;
+            let dir_fd = if fallback_root.as_os_str().is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "cannot determine private lock directory: none of XDG_RUNTIME_DIR, XDG_STATE_HOME, or HOME are usable",
+                ));
+            } else {
+                open_verified_private_lock_dir(&private_dir, euid)?
+            };
             let f = open_lock_file_at(&dir_fd)?;
             (path, f)
         }
@@ -325,14 +332,14 @@ fn acquire_single_instance_lock_in(
     }
 }
 
-fn preferred_private_lock_fallback_root() -> PathBuf {
+fn preferred_private_lock_fallback_root() -> io::Result<PathBuf> {
     if let Some(state_home) = std::env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
     {
         if std::fs::create_dir_all(&state_home).is_ok() {
-            return state_home;
+            return Ok(state_home);
         }
     }
     if let Some(home) = std::env::var_os("HOME")
@@ -342,10 +349,13 @@ fn preferred_private_lock_fallback_root() -> PathBuf {
     {
         let state_dir = home.join(".local").join("state");
         if std::fs::create_dir_all(&state_dir).is_ok() {
-            return state_dir;
+            return Ok(state_dir);
         }
     }
-    std::env::temp_dir()
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "cannot determine private lock directory: none of XDG_RUNTIME_DIR, XDG_STATE_HOME, or HOME are usable",
+    ))
 }
 
 fn acquire_single_instance_lock() -> io::Result<Option<std::fs::File>> {
@@ -353,8 +363,16 @@ fn acquire_single_instance_lock() -> io::Result<Option<std::fs::File>> {
         .ok()
         .filter(|dir| !dir.trim().is_empty())
         .map(PathBuf::from);
-    let fallback_root = preferred_private_lock_fallback_root();
-    acquire_single_instance_lock_in(xdg.as_deref(), &fallback_root)
+    let fallback_root = preferred_private_lock_fallback_root().ok();
+    match (xdg.as_deref(), fallback_root.as_deref()) {
+        (Some(x), Some(f)) => acquire_single_instance_lock_in(Some(x), f),
+        (Some(x), None) => acquire_single_instance_lock_in(Some(x), Path::new("")),
+        (None, Some(f)) => acquire_single_instance_lock_in(None, f),
+        (None, None) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "cannot determine private lock directory: none of XDG_RUNTIME_DIR, XDG_STATE_HOME, or HOME are usable",
+        )),
+    }
 }
 
 async fn connect_uccd(

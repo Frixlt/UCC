@@ -2629,7 +2629,7 @@ impl LiveUccdBackend {
                         ucc_daemon_core::HardwareDomain::Ec,
                         ucc_daemon_core::ArbiterPriority::P2Interactive,
                         || {
-                            let Some(_op_guard) = self.enter_hardware_op() else {
+                            let Some(_op_guard) = self.try_enter_hardware_op() else {
                                 return;
                             };
                             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
@@ -4892,12 +4892,16 @@ impl LiveUccdBackend {
                     if self.write_aborted_by_shutdown()
                         || self.cooler_suspending.load(Ordering::SeqCst)
                         || !self.allows_runtime_mutation()
+                        || self.is_lid_closed()
                         || !self.keyboard_resume_pending.load(Ordering::SeqCst)
                     {
                         return;
                     }
                     let mut kb = self.lock_mutex(&self.keyboard_ctrl);
-                    match kb.on_resume() {
+                    self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                    let kb_res = kb.on_resume();
+                    self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                    match kb_res {
                         Ok(()) => {
                             self.keyboard_resume_pending.store(false, Ordering::SeqCst);
                         }
@@ -5473,7 +5477,7 @@ impl LiveUccdBackend {
     }
 
     fn restore_fn_lock_from_settings_arbited(&self) -> bool {
-        self.restore_fn_lock_from_settings_arbited_impl(false)
+        self.restore_fn_lock_from_settings_arbited_impl(true)
     }
 
     fn restore_fn_lock_from_settings_try_arbited(&self) -> bool {
