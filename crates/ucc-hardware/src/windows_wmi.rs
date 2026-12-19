@@ -832,9 +832,16 @@ impl WindowsWmiEcBackend {
                 .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, start_percent)
             {
                 if wrote_end {
-                    let _ = self
+                    if let Err(rb_err) = self
                         .transport
-                        .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, prev_end_masked);
+                        .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, prev_end_masked)
+                    {
+                        tracing::warn!(
+                            %rb_err,
+                            prev_end_masked,
+                            "WMI set_charge_thresholds failed to roll back CHARGE_END_THRESHOLD"
+                        );
+                    }
                 }
                 return Err(err);
             }
@@ -853,9 +860,16 @@ impl WindowsWmiEcBackend {
                     .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_masked)
                 {
                     if wrote_start {
-                        let _ = self
+                        if let Err(rb_err) = self
                             .transport
-                            .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, prev_start);
+                            .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, prev_start)
+                        {
+                            tracing::warn!(
+                                %rb_err,
+                                prev_start,
+                                "WMI set_charge_thresholds failed to roll back CHARGE_START_THRESHOLD"
+                            );
+                        }
                     }
                     return Err(err);
                 }

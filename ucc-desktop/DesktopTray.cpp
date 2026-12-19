@@ -151,7 +151,12 @@ void DesktopTray::openControlCenter() {
     QString guiProgram;
 #ifdef UCC_READ_ONLY_PREVIEW
     const QString explicitBin=qEnvironmentVariable("UCC_GUI_PREVIEW_BIN");
-    if(isExecutableFile(explicitBin)) guiProgram=explicitBin;
+    if(!explicitBin.isEmpty()) {
+      if(!QFileInfo(explicitBin).isAbsolute() || !isExecutableFile(explicitBin)) {
+        showMessage("UCC","Could not launch Control Center");return;
+      }
+      guiProgram=explicitBin;
+    }
     if(guiProgram.isEmpty()) {
       const QString sibling=QCoreApplication::applicationDirPath()+QStringLiteral("/ucc-gui-preview");
       if(isExecutableFile(sibling)) guiProgram=sibling;
@@ -160,13 +165,18 @@ void DesktopTray::openControlCenter() {
     if(guiProgram.isEmpty()) {showMessage("UCC","Could not launch Control Center");return;}
 #else
     const QString explicitBin=qEnvironmentVariable("UCC_GUI_BIN");
-    if(isExecutableFile(explicitBin)) guiProgram=explicitBin;
+    if(!explicitBin.isEmpty()) {
+      if(!QFileInfo(explicitBin).isAbsolute() || !isExecutableFile(explicitBin)) {
+        showMessage("UCC","Could not launch Control Center");return;
+      }
+      guiProgram=explicitBin;
+    }
     if(guiProgram.isEmpty()) {
       const QString sibling=QCoreApplication::applicationDirPath()+QStringLiteral("/ucc-gui");
       if(isExecutableFile(sibling)) guiProgram=sibling;
     }
     if(guiProgram.isEmpty()) guiProgram=QStandardPaths::findExecutable(QStringLiteral("ucc-gui"));
-    if(guiProgram.isEmpty()) guiProgram=QStringLiteral("ucc-gui");
+    if(guiProgram.isEmpty()) {showMessage("UCC","Could not launch Control Center");return;}
 #endif
     QProcess process;process.setProgram(guiProgram);process.setArguments({QStringLiteral("--show")});
     auto environment=QProcessEnvironment::systemEnvironment();

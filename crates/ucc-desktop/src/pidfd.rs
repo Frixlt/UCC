@@ -108,20 +108,25 @@ impl ProcessTerminator {
 
     #[cfg(target_os = "linux")]
     fn pidfd_send_signal(fd: &OwnedFd, sig: i32) -> std::io::Result<()> {
-        // SAFETY: `fd` is a valid open pidfd, `info` is NULL (permitted by `pidfd_send_signal`), and `flags` is 0.
-        let rc = unsafe {
-            nix::libc::syscall(
-                nix::libc::SYS_pidfd_send_signal,
-                fd.as_raw_fd(),
-                sig,
-                std::ptr::null::<nix::libc::siginfo_t>(),
-                0 as nix::libc::c_uint,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
+        loop {
+            // SAFETY: `fd` is a valid open pidfd, `info` is NULL (permitted by `pidfd_send_signal`), and `flags` is 0.
+            let rc = unsafe {
+                nix::libc::syscall(
+                    nix::libc::SYS_pidfd_send_signal,
+                    fd.as_raw_fd(),
+                    sig,
+                    std::ptr::null::<nix::libc::siginfo_t>(),
+                    0 as nix::libc::c_uint,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
     }
 
@@ -132,8 +137,14 @@ impl ProcessTerminator {
             events: nix::libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: `pfd` is a valid writable `pollfd` element and `nfds` is 1.
-        let rc = unsafe { nix::libc::poll(&mut pfd, 1, 0) };
+        let rc = loop {
+            // SAFETY: `pfd` is a valid writable `pollfd` element and `nfds` is 1.
+            let r = unsafe { nix::libc::poll(&mut pfd, 1, 0) };
+            if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break r;
+        };
         rc > 0 && (pfd.revents & nix::libc::POLLIN) != 0
     }
 

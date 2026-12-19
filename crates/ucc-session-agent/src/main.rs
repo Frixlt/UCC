@@ -274,10 +274,16 @@ fn acquire_single_instance_lock_in(
 
     let (lock_path, file) = match xdg_runtime_dir
         .filter(|p| !p.as_os_str().is_empty())
-        .and_then(|dir| {
-            open_verified_existing_private_dir(dir, euid)
-                .ok()
-                .map(|fd| (dir, fd))
+        .and_then(|dir| match open_verified_existing_private_dir(dir, euid) {
+            Ok(fd) => Some((dir, fd)),
+            Err(err) => {
+                tracing::warn!(
+                    path = %dir.display(),
+                    error = %err,
+                    "XDG_RUNTIME_DIR failed private directory verification; falling back to private lock dir"
+                );
+                None
+            }
         }) {
         Some((dir, dir_fd)) => {
             let path = dir.join("ucc-session-agent.lock");
@@ -317,10 +323,17 @@ fn acquire_single_instance_lock_in(
             ),
         ));
     }
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    // SAFETY: `file` is a valid open file descriptor and `LOCK_EX | LOCK_NB` are valid `flock` flags.
-    let rc = unsafe { nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB) };
+    let rc = loop {
+        // SAFETY: `file` is a valid open file descriptor and `LOCK_EX | LOCK_NB` are valid `flock` flags.
+        let r =
+            unsafe { nix::libc::flock(file.as_raw_fd(), nix::libc::LOCK_EX | nix::libc::LOCK_NB) };
+        if r != 0 && io::Error::last_os_error().raw_os_error() == Some(nix::libc::EINTR) {
+            continue;
+        }
+        break r;
+    };
     if rc == 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         Ok(Some(file))
     } else {
         let err = io::Error::last_os_error();

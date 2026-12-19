@@ -356,7 +356,15 @@ mod immutable_guard {
     impl Drop for ImmutableFlagGuard {
         fn drop(&mut self) {
             if self.need_restore {
-                let _ = self.restore();
+                if let Err(err) = self.restore() {
+                    tracing::error!(
+                        %err,
+                        dev = self.dev,
+                        ino = self.ino,
+                        original_flags = self.original_flags,
+                        "efi_mux: failed to restore FS_IMMUTABLE_FL in ImmutableFlagGuard::drop"
+                    );
+                }
             }
         }
     }

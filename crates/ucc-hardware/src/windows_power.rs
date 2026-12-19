@@ -559,9 +559,18 @@ impl WindowsPowerController {
     ) -> Result<(), WindowsPowerError> {
         let class1 = class1_setting_guid(setting);
         self.transport.with_active_scheme(&mut |scheme| {
-            let prev = scheme
-                .read_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, setting)
-                .ok();
+            let prev = match scheme.read_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, setting) {
+                Ok(v) => Some(v),
+                Err(err) if is_class1_absent_error(&err) => None,
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        ?source,
+                        "windows_power: failed to read prior setting value before write; rollback will skip this setting"
+                    );
+                    None
+                }
+            };
             let prev_c1 = match class1 {
                 Some(c1_guid) => {
                     match scheme.read_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, c1_guid)

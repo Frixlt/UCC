@@ -817,7 +817,14 @@ impl CpuController {
                     if err.kind() != std::io::ErrorKind::NotFound {
                         for (prev_core, prev_val) in applied.into_iter().rev() {
                             if let Some(val) = prev_val {
-                                let _ = prev_core.write_scaling_max_freq(val);
+                                if let Err(rb_err) = prev_core.write_scaling_max_freq(val) {
+                                    tracing::warn!(
+                                        core = prev_core.core_index,
+                                        val,
+                                        %rb_err,
+                                        "cpufreq: failed to roll back scaling_max_freq"
+                                    );
+                                }
                             }
                         }
                         return Err(err);
@@ -869,7 +876,14 @@ impl CpuController {
                 if let Err(err) = core.write_scaling_min_freq(effective) {
                     for (prev_core, prev_val) in applied.into_iter().rev() {
                         if let Some(val) = prev_val {
-                            let _ = prev_core.write_scaling_min_freq(val);
+                            if let Err(rb_err) = prev_core.write_scaling_min_freq(val) {
+                                tracing::warn!(
+                                    core = prev_core.core_index,
+                                    val,
+                                    %rb_err,
+                                    "cpufreq: failed to roll back scaling_min_freq"
+                                );
+                            }
                         }
                     }
                     return Err(err);
@@ -908,7 +922,14 @@ impl CpuController {
                 if let Err(err) = core.write_scaling_governor(gov) {
                     for (prev_core, prev_gov) in applied.into_iter().rev() {
                         if let Some(ref g) = prev_gov {
-                            let _ = prev_core.write_scaling_governor(g);
+                            if let Err(rb_err) = prev_core.write_scaling_governor(g) {
+                                tracing::warn!(
+                                    core = prev_core.core_index,
+                                    governor = %g,
+                                    %rb_err,
+                                    "cpufreq: failed to roll back scaling_governor"
+                                );
+                            }
                         }
                     }
                     return Err(err);
@@ -946,7 +967,15 @@ impl CpuController {
                 if let Err(err) = core.write_energy_performance_preference(pref) {
                     for (prev_core, prev_epp) in applied.into_iter().rev() {
                         if let Some(ref epp) = prev_epp {
-                            let _ = prev_core.write_energy_performance_preference(epp);
+                            if let Err(rb_err) = prev_core.write_energy_performance_preference(epp)
+                            {
+                                tracing::warn!(
+                                    core = prev_core.core_index,
+                                    epp = %epp,
+                                    %rb_err,
+                                    "cpufreq: failed to roll back energy_performance_preference"
+                                );
+                            }
                         }
                     }
                     return Err(err);
