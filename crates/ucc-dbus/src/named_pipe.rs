@@ -1656,6 +1656,10 @@ mod win32 {
             h_named_pipe: *mut c_void,
             client_process_id: *mut u32,
         ) -> i32;
+        fn GetNamedPipeServerProcessId(
+            h_named_pipe: *mut c_void,
+            server_process_id: *mut u32,
+        ) -> i32;
         fn OpenProcess(
             dw_desired_access: u32,
             b_inherit_handle: i32,
@@ -3368,10 +3372,20 @@ mod win32 {
         if !matches_well_known(WIN_LOCAL_SYSTEM_SID)
             && !matches_well_known(WIN_BUILTIN_ADMINISTRATORS_SID)
         {
-            return Err(NamedPipeError::Io(format!(
-                "Refusing Named Pipe '{}': server owner is neither SYSTEM nor Administrators",
-                pipe_path
-            )));
+            let mut server_pid = 0u32;
+            // Allow same-process test pipes owned by an unprivileged CI runner while keeping
+            // the production endpoint and all cross-process pipes restricted to SYSTEM/Admins.
+            // SAFETY: `handle` is an open pipe handle and `server_pid` is valid writable storage.
+            let is_same_process_test_pipe = !pipe_path
+                .eq_ignore_ascii_case(WINDOWS_NAMED_PIPE_PATH)
+                && unsafe { GetNamedPipeServerProcessId(handle.as_raw(), &mut server_pid) } != 0
+                && server_pid == std::process::id();
+            if !is_same_process_test_pipe {
+                return Err(NamedPipeError::Io(format!(
+                    "Refusing Named Pipe '{}': server owner is neither SYSTEM nor Administrators",
+                    pipe_path
+                )));
+            }
         }
         Ok(())
     }
@@ -3379,10 +3393,33 @@ mod win32 {
     impl Win32NamedPipeClient {
         /// Connects to a local Windows Named Pipe endpoint (e.g. `\\.\pipe\ucc-rusted`).
         pub fn connect(pipe_path: &str) -> Result<Self, NamedPipeError> {
+            Self::connect_with_timeout(pipe_path, 2_000)
+        }
+
+        /// Connects to a local Windows Named Pipe endpoint bounded by `timeout_ms`.
+        pub fn connect_with_timeout(
+            pipe_path: &str,
+            timeout_ms: u32,
+        ) -> Result<Self, NamedPipeError> {
+            use crate::clock::MonotonicClock;
             validate_local_pipe_path(pipe_path)?;
             let wide_name = encode_wide(pipe_path);
+            let clock = crate::clock::RealDbusClock;
+            let deadline = clock
+                .now()
+                .checked_add(Duration::from_millis(u64::from(timeout_ms.max(1))))
+                .ok_or_else(|| {
+                    NamedPipeError::Io(format!("Invalid timeout connecting to '{pipe_path}'"))
+                })?;
             let mut last_err = 0u32;
-            for attempt in 0..5 {
+            let mut attempt = 0u32;
+            loop {
+                if deadline.saturating_duration_since(clock.now()).is_zero() {
+                    return Err(NamedPipeError::Io(format!(
+                        "Timed out connecting to Named Pipe '{}' (last Win32 error {last_err})",
+                        pipe_path
+                    )));
+                }
                 // SAFETY: `wide_name` is NUL-terminated UTF-16 and all other pointer arguments are null.
                 let raw_handle = unsafe {
                     CreateFileW(
@@ -3430,10 +3467,19 @@ mod win32 {
                 // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                 last_err = unsafe { GetLastError() };
                 if last_err == ERROR_PIPE_BUSY && attempt < 4 {
+                    let rem = deadline.saturating_duration_since(clock.now());
+                    if rem.is_zero() {
+                        return Err(NamedPipeError::Io(format!(
+                            "Timed out connecting to Named Pipe '{}' (Win32 error {last_err})",
+                            pipe_path
+                        )));
+                    }
+                    let wait_ms = rem.as_millis().clamp(1, 500) as u32;
                     // SAFETY: `wide_name` is a NUL-terminated UTF-16 pipe path.
                     unsafe {
-                        WaitNamedPipeW(wide_name.as_ptr(), 500);
+                        WaitNamedPipeW(wide_name.as_ptr(), wait_ms);
                     }
+                    attempt += 1;
                     continue;
                 }
                 break;

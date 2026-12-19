@@ -7226,6 +7226,19 @@ UNBLOCKED only here
                     errs_with_bad_ext,
                 )
 
+                # In rc-gate with an explicit verifier binary, signature verification MUST run and fail closed.
+                bad_verifier = td_path / "missing_ucc_e6_verify"
+                errs_with_bad_verifier = check_arch_docs.check_repo_consistency(
+                    full_repo,
+                    mode="rc-gate",
+                    trust_anchors_path=ext_valid_ta,
+                    pqc_verifier_bin=bad_verifier,
+                )
+                self.assertTrue(
+                    any("pqc verifier" in e.lower() or "rc-gate evidence check" in e.lower() for e in errs_with_bad_verifier),
+                    errs_with_bad_verifier,
+                )
+
 
     def test_ucc16_independent_suite_policy_and_skip_reasons(self) -> None:
         """UCC-16: Candidate manifest must satisfy independent mandatory suite policy & skip allowlist."""

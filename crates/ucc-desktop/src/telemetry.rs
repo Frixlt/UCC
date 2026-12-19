@@ -313,18 +313,16 @@ impl SessionReader {
     }
 
     #[cfg(unix)]
-    fn holds_nvidia_device_at(&self, pid_dir: &mut PathBuf) -> bool {
-        pid_dir.push("fd");
-        let c_path = CString::new(pid_dir.as_os_str().as_bytes());
-        pid_dir.pop();
-        let Ok(c_path) = c_path else {
+    fn holds_nvidia_device_at(&self, pid_dir: &Path, euid: u32) -> bool {
+        let Some(dir_fd) = Self::open_pid_dir(pid_dir, euid) else {
             return false;
         };
 
-        // SAFETY: c_path is a valid NUL-terminated path.
+        // SAFETY: dir_fd is a valid open directory descriptor verified to be owned by `euid`.
         let fd = unsafe {
-            nix::libc::open(
-                c_path.as_ptr(),
+            nix::libc::openat(
+                dir_fd.as_raw_fd(),
+                c"fd".as_ptr(),
                 nix::libc::O_RDONLY
                     | nix::libc::O_DIRECTORY
                     | nix::libc::O_NOFOLLOW
@@ -420,8 +418,14 @@ impl SessionReader {
     /// Checks `/proc/<pid>/fd/*` symlink targets for NVIDIA device nodes.
     #[cfg(unix)]
     pub fn holds_nvidia_device(&self, pid: i64) -> bool {
-        let mut dir = self.paths.proc.join(pid.to_string());
-        self.holds_nvidia_device_at(&mut dir)
+        // SAFETY: `geteuid` takes no pointers and is always safe to call.
+        let euid = unsafe { nix::libc::geteuid() };
+        let self_pid = i64::from(std::process::id());
+        if euid == 0 || pid <= 1 || pid == self_pid {
+            return false;
+        }
+        let dir = self.paths.proc.join(pid.to_string());
+        self.holds_nvidia_device_at(&dir, euid)
     }
 
     pub fn snapshot(&self, include_processes: bool) -> TelemetrySnapshot {
@@ -592,7 +596,7 @@ impl SessionReader {
                     path_buf.push(&self.paths.proc);
                     path_buf.push(&pid_str);
 
-                    if !self.holds_nvidia_device_at(&mut path_buf) {
+                    if !self.holds_nvidia_device_at(&path_buf, euid) {
                         continue;
                     }
                     let Some(before_start_time) =
@@ -600,7 +604,7 @@ impl SessionReader {
                     else {
                         continue;
                     };
-                    if !self.holds_nvidia_device_at(&mut path_buf) {
+                    if !self.holds_nvidia_device_at(&path_buf, euid) {
                         continue;
                     }
                     let Some(after) =

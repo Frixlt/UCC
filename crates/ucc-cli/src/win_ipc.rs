@@ -43,6 +43,8 @@ fn map_named_pipe_error(err: NamedPipeError) -> zbus::Error {
         NamedPipeError::Io(msg) => {
             if is_access_denied_io_msg(&msg) {
                 zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(msg)))
+            } else if msg.to_ascii_lowercase().contains("timed out") {
+                zbus::Error::InputOutput(Arc::new(io::Error::new(io::ErrorKind::TimedOut, msg)))
             } else {
                 zbus::Error::InputOutput(Arc::new(io::Error::new(io::ErrorKind::NotConnected, msg)))
             }
@@ -85,36 +87,38 @@ fn map_ipc_failure(msg: String) -> zbus::Error {
     }
 }
 
-fn json_to_owned_value_depth(v: &Value, depth: usize) -> Option<OwnedValue> {
+fn json_to_owned_value_depth(v: &Value, depth: usize) -> zbus::Result<Option<OwnedValue>> {
     if depth == 0 {
-        return None;
+        return Err(zbus::Error::Failure(
+            "IPC JSON nesting depth exceeded".to_string(),
+        ));
     }
     match v {
-        Value::Bool(b) => Some(OwnedValue::from(*b)),
+        Value::Bool(b) => Ok(Some(OwnedValue::from(*b))),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 if let Ok(i32_val) = i32::try_from(i) {
-                    Some(OwnedValue::from(i32_val))
+                    Ok(Some(OwnedValue::from(i32_val)))
                 } else {
-                    Some(OwnedValue::from(i))
+                    Ok(Some(OwnedValue::from(i)))
                 }
             } else if let Some(u) = n.as_u64() {
-                Some(OwnedValue::from(u))
+                Ok(Some(OwnedValue::from(u)))
             } else {
-                n.as_f64().map(OwnedValue::from)
+                Ok(n.as_f64().map(OwnedValue::from))
             }
         }
-        Value::String(s) => OwnedValue::try_from(zbus::zvariant::Value::from(s.as_str())).ok(),
+        Value::String(s) => Ok(OwnedValue::try_from(zbus::zvariant::Value::from(s.as_str())).ok()),
         Value::Object(obj) => {
             let mut map: HashMap<String, OwnedValue> = HashMap::with_capacity(obj.len());
             for (k, val) in obj {
-                if let Some(ov) = json_to_owned_value_depth(val, depth - 1) {
+                if let Some(ov) = json_to_owned_value_depth(val, depth - 1)? {
                     map.insert(k.clone(), ov);
                 }
             }
-            OwnedValue::try_from(zbus::zvariant::Value::from(map)).ok()
+            Ok(OwnedValue::try_from(zbus::zvariant::Value::from(map)).ok())
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -126,7 +130,7 @@ fn json_to_fan_data(val: Value) -> zbus::Result<HashMap<String, OwnedValue>> {
     };
     let mut out = HashMap::with_capacity(obj.len());
     for (k, v) in obj {
-        if let Some(ov) = json_to_owned_value_depth(v, MAX_JSON_DEPTH) {
+        if let Some(ov) = json_to_owned_value_depth(v, MAX_JSON_DEPTH)? {
             out.insert(k.clone(), ov);
         }
     }
@@ -214,7 +218,16 @@ impl Win32IpcProxy {
             }
             if guard.is_none() && allow_reconnect_retry {
                 if let Some(path) = pipe_path.as_deref() {
-                    match Win32NamedPipeClient::connect(path) {
+                    let rem_connect = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem_connect.is_zero() {
+                        return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "RPC call deadline exceeded",
+                        ))));
+                    }
+                    let connect_ms =
+                        rem_connect.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                    match Win32NamedPipeClient::connect_with_timeout(path, connect_ms) {
                         Ok(reconnected) => *guard = Some(reconnected),
                         Err(err) => {
                             return Err(map_named_pipe_error(err));
@@ -262,23 +275,26 @@ impl Win32IpcProxy {
                     let Some(path) = pipe_path.as_deref() else {
                         return Err(map_named_pipe_error(err));
                     };
-                    if deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .is_zero()
-                    {
-                        return Err(zbus::Error::Failure(
-                            "RPC call deadline exceeded".to_string(),
-                        ));
+                    let rem_connect2 =
+                        deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem_connect2.is_zero() {
+                        return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "RPC call deadline exceeded",
+                        ))));
                     }
-                    match Win32NamedPipeClient::connect(path) {
+                    let connect_ms2 =
+                        rem_connect2.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                    match Win32NamedPipeClient::connect_with_timeout(path, connect_ms2) {
                         Ok(mut reconnected) => {
                             let rem2 =
                                 deadline.saturating_duration_since(std::time::Instant::now());
                             if rem2.is_zero() {
                                 *guard = Some(reconnected);
-                                return Err(zbus::Error::Failure(
-                                    "RPC call deadline exceeded".to_string(),
-                                ));
+                                return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "RPC call deadline exceeded",
+                                ))));
                             }
                             let remaining_ms2 =
                                 rem2.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
@@ -815,5 +831,18 @@ mod tests {
             "SetActiveProfile",
             &json!({ "id": "Balanced" })
         ));
+    }
+
+    #[test]
+    fn json_to_fan_data_rejects_excessive_nesting_depth() {
+        let mut nested = json!(42);
+        for _ in 0..=MAX_JSON_DEPTH {
+            nested = json!({ "next": nested });
+        }
+        let err = json_to_fan_data(nested).expect_err("deep JSON must fail closed");
+        assert!(
+            err.to_string().contains("depth"),
+            "unexpected error for excessive nesting depth: {err}"
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! TempProfile and TempFanCurves cross-domain reconciliation helpers for `ActionExecutor`.
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use ucc_contracts::{ActionError, ActionErrorCode, LeaseResource};
 use ucc_core::clock::BootTimestamp;
@@ -492,5 +493,48 @@ impl ActionExecutor {
             st.mark_reconcile_partial_degraded();
         });
         self.event_bus.notify_stream(rev);
+    }
+}
+
+pub(crate) struct IdemGuard<'a> {
+    pub(crate) exec: &'a ActionExecutor,
+    pub(crate) principal: Arc<str>,
+    pub(crate) key: Arc<str>,
+    pub(crate) correlation_id: u64,
+    pub(crate) armed: bool,
+}
+
+impl Drop for IdemGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let (persist_err, notify) = {
+                let mut cache = self
+                    .exec
+                    .idempotency
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let res = cache.abort_in_flight(&self.principal, &self.key);
+                let is_err = res.is_err();
+                if is_err {
+                    cache.promote_in_flight_to_pinned_unknown(
+                        &self.principal,
+                        &self.key,
+                        self.correlation_id,
+                    );
+                }
+                (is_err, cache.has_waiters())
+            };
+            if persist_err {
+                let _dispatch_scope = crate::executor_helpers::ActionDispatchScope::enter();
+                let (rev, _) = self.exec.state_store.commit_transition(|st| {
+                    st.applied.durability_unknown = true;
+                    st.mark_unknown_outcome();
+                });
+                self.exec.event_bus.notify_stream(rev);
+            }
+            if notify {
+                self.exec.idempotency_cv.notify_all();
+            }
+        }
     }
 }

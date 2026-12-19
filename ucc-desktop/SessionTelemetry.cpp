@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -23,11 +24,21 @@ QString readFd(int fd) {
   if(fstat(fd,&st)!=0 || !S_ISREG(st.st_mode)) return QString();
   QByteArray data;
   char buffer[4096];
+  int eagainRetries = 0;
   while(data.size()<4096) {
     const ssize_t n=::read(fd,buffer,static_cast<size_t>(4096-data.size()));
     if(n>0) data.append(buffer,n);
     else if(n==0) break;
     else if(errno==EINTR) continue;
+    else if(errno==EAGAIN || errno==EWOULDBLOCK) {
+      if(eagainRetries++<3) {
+        struct pollfd pfd{fd,POLLIN,0};
+        ::poll(&pfd,1,10);
+        continue;
+      }
+      if(!data.isEmpty()) break;
+      return QString();
+    }
     else return QString();
   }
   return QString::fromUtf8(data).trimmed();

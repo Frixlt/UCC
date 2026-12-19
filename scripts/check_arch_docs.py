@@ -4690,6 +4690,10 @@ def check_repo_consistency(
                                             f"Design evidence check `{req_id}` (`{raw_ev}`): evidence path must end with `.evidence.json` and resolve inside repo root."
                                         )
                                     continue
+                                rc_has_verifier = mode == "rc-gate" and (
+                                    pqc_verifier_bin is not None
+                                    or bool(os.environ.get("UCC_E6_VERIFY_BIN", "").strip())
+                                )
                                 errors.extend(
                                     _verify_signed_evidence_record(
                                         req_id=req_id,
@@ -4703,11 +4707,12 @@ def check_repo_consistency(
                                         has_git=False,
                                         git_cache={},
                                         artifact_sha_cache=design_sha_cache,
+                                        pqc_verifier_bin=pqc_verifier_bin,
                                         verify_revision=False,
-                                        verify_signature=(mode == "rc-gate"),
+                                        verify_signature=rc_has_verifier,
                                         prefix_label=(
                                             "RC-gate evidence check"
-                                            if mode == "rc-gate"
+                                            if rc_has_verifier
                                             else "Design evidence check"
                                         ),
                                         evidence_dir=evidence_dir,

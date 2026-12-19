@@ -3210,8 +3210,38 @@ async fn run_logind_monitor_session(
                                     sleep_inhibitor_retry_sleep = None;
                                     let fallback_epoch = backend.begin_sleep_epoch();
                                     backend.mark_suspending_immediate();
-                                    backend.on_system_suspend_epoch(fallback_epoch);
-                                    sleep_inhibitor_fd = None;
+                                    let b_fallback = Arc::clone(backend);
+                                    let suspend_timeout = Duration::from_millis(
+                                        SUSPEND_TEARDOWN_TIMEOUT_MS.load(Ordering::SeqCst).max(1),
+                                    );
+                                    let fallback_task = tokio::task::spawn_blocking(move || {
+                                        b_fallback.on_system_suspend_epoch(fallback_epoch);
+                                    });
+                                    let prep = tokio::time::timeout(suspend_timeout, fallback_task);
+                                    tokio::select! {
+                                        biased;
+                                        _ = stop_rx.changed() => {
+                                            backend.begin_sleep_epoch();
+                                            sleep_inhibitor_fd = None;
+                                            exited_on_stop = true;
+                                            break;
+                                        }
+                                        res = prep => {
+                                            match res {
+                                                Ok(Ok(())) => {}
+                                                Ok(Err(join_err)) => {
+                                                    warn!("fallback suspend teardown task failed: {join_err}");
+                                                }
+                                                Err(_) => {
+                                                    warn!(
+                                                        "fallback suspend teardown timed out after {}ms; releasing sleep inhibitor",
+                                                        suspend_timeout.as_millis()
+                                                    );
+                                                }
+                                            }
+                                            sleep_inhibitor_fd = None;
+                                        }
+                                    }
                                 } else {
                                     in_sleep_suspend = false;
                                     let recovery_epoch = backend.begin_sleep_epoch();

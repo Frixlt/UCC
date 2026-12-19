@@ -71,8 +71,8 @@ pub struct ActionExecutor {
     pub(crate) applied_temp_fan_lease: Mutex<(Option<(u64, u64)>, u64)>,
     pub(crate) display_io_lock: Mutex<()>,
     pub(crate) misc_io_lock: Mutex<()>,
-    idempotency: Mutex<IdempotencyCache>,
-    idempotency_cv: Condvar,
+    pub(crate) idempotency: Mutex<IdempotencyCache>,
+    pub(crate) idempotency_cv: Condvar,
 }
 
 impl ActionExecutor {
@@ -695,49 +695,7 @@ impl ActionExecutor {
             ));
         }
 
-        struct IdemGuard<'a> {
-            exec: &'a ActionExecutor,
-            principal: Arc<str>,
-            key: Arc<str>,
-            correlation_id: u64,
-            armed: bool,
-        }
-        impl Drop for IdemGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    let (persist_err, notify) = {
-                        let mut cache = self
-                            .exec
-                            .idempotency
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let res = cache.abort_in_flight(&self.principal, &self.key);
-                        let is_err = res.is_err();
-                        if is_err {
-                            cache.promote_in_flight_to_pinned_unknown(
-                                &self.principal,
-                                &self.key,
-                                self.correlation_id,
-                            );
-                        }
-                        (is_err, cache.has_waiters())
-                    };
-                    if notify {
-                        self.exec.idempotency_cv.notify_all();
-                    }
-                    if persist_err {
-                        let _dispatch_scope = crate::executor_helpers::ActionDispatchScope::enter();
-                        let (rev, _) = self.exec.state_store.commit_transition(|st| {
-                            st.applied.durability_unknown = true;
-                            st.mark_unknown_outcome();
-                        });
-                        self.exec.event_bus.notify_stream(rev);
-                    }
-                }
-            }
-        }
-
-        let idem_guard: Option<IdemGuard<'_>> = if let Some(idem_key) =
+        let idem_guard: Option<crate::executor_reconcile::IdemGuard<'_>> = if let Some(idem_key) =
             env.request.idempotency_key.take()
         {
             let digest = match canonical_request_digest(&env.request.payload, &env.request.lease) {
@@ -813,7 +771,7 @@ impl ActionExecutor {
                             Ok(pair) => pair,
                             Err(err) => return ActionOutcome::Rejected(err),
                         };
-                        break Some(IdemGuard {
+                        break Some(crate::executor_reconcile::IdemGuard {
                             exec: self,
                             principal: principal_arc,
                             key: key_arc,
