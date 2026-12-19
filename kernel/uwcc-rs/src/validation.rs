@@ -142,7 +142,7 @@ pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), Va
         0x0744 if val == 0xFF => Err(ValidationError::InvalidArgument),
         0x0746 if val > 100 => Err(ValidationError::InvalidArgument),
         0x0783..=0x0785 if val == 0 || val == 0xFF => Err(ValidationError::InvalidArgument),
-        0x0786 if (val & 0x7F) > 50 => Err(ValidationError::InvalidArgument),
+        0x0786 if (val & 0x7F) > 40 => Err(ValidationError::InvalidArgument),
         0x07A6 if (val & 0x30) == 0x30 => Err(ValidationError::InvalidArgument),
         0x07B9 if (val & 0x7F) != 0 && ((val & 0x7F) < 20 || (val & 0x7F) > 100) => {
             Err(ValidationError::InvalidArgument)
@@ -1618,5 +1618,20 @@ mod tests {
         assert_eq!(fan_auto_restore_0x0751_mask(0x15, true), 0xC0);
         assert_eq!(fan_auto_restore_0x0751_mask(0x1A, true), 0xC0);
         assert_eq!(fan_auto_restore_0x0751_mask(0x1A, false), 0x40);
+    }
+
+    #[test]
+    fn tcc_offset_0x0786_enforces_40c_cap() {
+        assert_eq!(validate_ec_write_value(0x0786, 0), Ok(()));
+        assert_eq!(validate_ec_write_value(0x0786, 40), Ok(()));
+        assert_eq!(validate_ec_write_value(0x0786, 0x80 | 40), Ok(()));
+        assert_eq!(
+            validate_ec_write_value(0x0786, 41),
+            Err(ValidationError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_ec_write_value(0x0786, 0x80 | 41),
+            Err(ValidationError::InvalidArgument)
+        );
     }
 }

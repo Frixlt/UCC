@@ -1548,6 +1548,10 @@ impl UwccBackend {
     ///   re-acquires `self.deadman_lease` to record the new generation, and retries
     ///   `ec_write(0x0786, raw)`.
     fn write_tcc_reg_compat(&self, raw: u8) -> Result<(), PlatformError> {
+        self.write_tcc_reg_compat_inner(raw, true)
+    }
+
+    fn write_tcc_reg_compat_inner(&self, raw: u8, retry_claim: bool) -> Result<(), PlatformError> {
         let prev_gen = self.current_deadman_gen();
         match self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw) {
             Ok(()) => Ok(()),
@@ -1584,7 +1588,12 @@ impl UwccBackend {
                     if let Some(gen) = reused_gen {
                         gen
                     } else {
-                        match self.claim_fan_owner_with_retry() {
+                        let claim_res = if retry_claim {
+                            self.claim_fan_owner_with_retry()
+                        } else {
+                            self.transport.claim_fan_owner(0)
+                        };
+                        match claim_res {
                             Ok(issued_gen) => {
                                 if issued_gen == 0 || issued_gen == u64::MAX {
                                     return Err(PlatformError::InvalidArgument(
@@ -1655,6 +1664,14 @@ impl UwccBackend {
         }
         self.write_tcc_reg_compat(0x00)
     }
+
+    fn clear_tcc_override_on_drop(&self) -> Result<(), PlatformError> {
+        self.require_ec()?;
+        if let Ok(0x00) = self.transport.ec_read(uwcc_ec_reg::TCC_OFFSET_C) {
+            return Ok(());
+        }
+        self.write_tcc_reg_compat_inner(0x00, false)
+    }
 }
 
 impl Drop for UwccBackend {
@@ -1703,7 +1720,7 @@ impl Drop for UwccBackend {
                 fan_clear_res.is_ok()
             };
             // 3. Clear TCC override (0x0786 = 0x00) on exit so CPU TjMax returns to stock (F-14).
-            if let Err(err) = self.clear_tcc_override() {
+            if let Err(err) = self.clear_tcc_override_on_drop() {
                 tracing::warn!(
                     %err,
                     "uwcc: failed to clear TCC override (0x0786=0x00) during UwccBackend::drop"

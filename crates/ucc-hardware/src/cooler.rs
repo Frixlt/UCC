@@ -1120,7 +1120,7 @@ impl CoolerController {
             let next_fan = if curve_fan >= 0 {
                 FanTarget::Speed(curve_fan.clamp(0, 100) as u8)
             } else {
-                self.auto_fan
+                FanTarget::Unset
             };
 
             let next_pump = if !profile.table_pump.is_empty() {
@@ -1131,7 +1131,8 @@ impl CoolerController {
                     now,
                 ))
             } else {
-                self.auto_pump
+                self.pump_stabilizer.reset();
+                PumpTarget::Unset
             };
 
             fan_changed = next_fan != self.auto_fan;

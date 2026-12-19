@@ -227,6 +227,7 @@ struct ConnectCleanupGuard {
     dev_proxy: Option<Proxy<'static>>,
     rx_proxy: Option<Proxy<'static>>,
     device_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+    runtime: Option<tokio::runtime::Handle>,
     armed: bool,
 }
 
@@ -240,6 +241,7 @@ impl ConnectCleanupGuard {
             dev_proxy: Some(dev_proxy),
             rx_proxy: None,
             device_lock: Some(dev_guard),
+            runtime: tokio::runtime::Handle::try_current().ok(),
             armed: true,
         }
     }
@@ -275,7 +277,11 @@ impl Drop for ConnectCleanupGuard {
         };
         let rx_proxy = self.rx_proxy.take();
         let _device_lock = self.device_lock.take();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if let Some(handle) = self
+            .runtime
+            .take()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        {
             handle.spawn(async move {
                 let _dev_guard = _device_lock;
                 if let Some(rx) = rx_proxy {
@@ -291,6 +297,10 @@ impl Drop for ConnectCleanupGuard {
                 )
                 .await;
             });
+        } else {
+            tracing::warn!(
+                "bluez_cooler: ConnectCleanupGuard dropped without Tokio runtime; skipping async Disconnect cleanup"
+            );
         }
     }
 }
@@ -301,6 +311,7 @@ struct PendingStopGuard {
     client: BluezCoolerClient,
     remaining: Vec<(String, Option<u64>)>,
     public_only: bool,
+    runtime: Option<tokio::runtime::Handle>,
 }
 
 #[cfg(all(unix, feature = "bluez"))]
@@ -311,7 +322,11 @@ impl Drop for PendingStopGuard {
         }
         let remaining = std::mem::take(&mut self.remaining);
         let public_only = self.public_only;
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if let Some(handle) = self
+            .runtime
+            .take()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        {
             let client = self.client.clone();
             handle.spawn(async move {
                 if public_only {
@@ -321,6 +336,10 @@ impl Drop for PendingStopGuard {
                     client.release_discovery_adapters(paths).await;
                 }
             });
+        } else {
+            tracing::warn!(
+                "bluez_cooler: PendingStopGuard dropped without Tokio runtime; skipping async StopDiscovery cleanup"
+            );
         }
     }
 }
@@ -814,6 +833,7 @@ impl BluezCoolerClient {
             client: self.clone(),
             remaining: Vec::new(),
             public_only: true,
+            runtime: tokio::runtime::Handle::try_current().ok(),
         };
         for path in adapter_paths {
             if let Some(g) = guard.as_deref() {
@@ -849,6 +869,7 @@ impl BluezCoolerClient {
                 client: self.clone(),
                 remaining: vec![(path.clone(), None)],
                 public_only: false,
+                runtime: tokio::runtime::Handle::try_current().ok(),
             };
             match tokio::time::timeout(
                 start_timeout,
@@ -989,6 +1010,7 @@ impl BluezCoolerClient {
             client: self.clone(),
             remaining: vec![(path.to_string(), None)],
             public_only: false,
+            runtime: tokio::runtime::Handle::try_current().ok(),
         };
         self.stop_discovery_on_adapters(&[path.to_string()]).await;
         state.stopping = false;
@@ -1054,6 +1076,7 @@ impl BluezCoolerClient {
             client: self.clone(),
             remaining: Vec::new(),
             public_only: true,
+            runtime: tokio::runtime::Handle::try_current().ok(),
         };
         for (path, lock) in adapter_entries {
             let state = lock.lock().await;
@@ -1186,6 +1209,7 @@ impl BluezCoolerClient {
                 .map(|path| (path, None))
                 .collect(),
             public_only: false,
+            runtime: tokio::runtime::Handle::try_current().ok(),
         };
         while let Some((path, _)) = pending_stops.remaining.last().cloned() {
             self.release_discovery_adapter(&path).await;

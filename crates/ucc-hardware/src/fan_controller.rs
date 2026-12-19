@@ -1097,6 +1097,7 @@ mod tests {
         inner: ScriptedFanBackend,
         fail_heartbeat: std::sync::atomic::AtomicBool,
         heartbeat_calls: AtomicUsize,
+        heartbeat_proofs: Mutex<Vec<(u64, u64)>>,
     }
 
     impl DeadmanFailingBackend {
@@ -1105,6 +1106,7 @@ mod tests {
                 inner: ScriptedFanBackend::new(temps, false),
                 fail_heartbeat: std::sync::atomic::AtomicBool::new(true),
                 heartbeat_calls: AtomicUsize::new(0),
+                heartbeat_proofs: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1154,9 +1156,13 @@ mod tests {
         }
         fn heartbeat_deadman_with_proof(
             &self,
-            _proof: crate::platform::ThermalCycleProof,
+            proof: crate::platform::ThermalCycleProof,
         ) -> Result<(), PlatformError> {
             self.heartbeat_calls.fetch_add(1, Ordering::SeqCst);
+            self.heartbeat_proofs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((proof.owner_generation(), proof.cycle_seq()));
             if self.fail_heartbeat.load(Ordering::SeqCst) {
                 Err(PlatformError::Unavailable)
             } else {
@@ -1183,6 +1189,14 @@ mod tests {
         assert_eq!(
             controller.thermal_cycle_seq, 1,
             "thermal_cycle_seq must advance to 1 only after heartbeat_deadman_with_proof returns Ok"
+        );
+        assert_eq!(
+            *backend
+                .heartbeat_proofs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            vec![(7, 1), (7, 1)],
+            "retry after failed heartbeat must reuse cycle_seq=1 under owner_generation=7"
         );
     }
 }

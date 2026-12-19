@@ -90,6 +90,7 @@
 #define UWCC_EC_REG_FAN1_RPM_LO  0x0465U
 #define UWCC_EC_REG_FAN2_RPM_HI  0x046CU
 #define UWCC_EC_REG_FAN2_RPM_LO  0x046DU
+#define UWCC_EC_FAN_MAX_VALID_RPM 15000U
 
 /* Fan PWM duty registers (Uniwill 0..=200 scale) */
 #define UWCC_EC_REG_PWM1         0x075BU
@@ -799,6 +800,7 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 static DECLARE_WAIT_QUEUE_HEAD(uwcc_bounded_restore_wq);
 static atomic64_t uwcc_bounded_restore_seq = ATOMIC64_INIT(0);
 static bool uwcc_bounded_restore_active;
+static bool uwcc_bounded_restore_cancel;
 static u64 uwcc_bounded_restore_epoch;
 static unsigned int uwcc_bounded_restore_retries;
 
@@ -814,7 +816,8 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 	epoch = uwcc_bounded_restore_epoch;
 	max_attempts = max(1U, uwcc_bounded_restore_retries);
 	still_valid = uwcc_deadman.restore_pending &&
-		      uwcc_deadman.restore_epoch == epoch;
+		      uwcc_deadman.restore_epoch == epoch &&
+		      !uwcc_bounded_restore_cancel;
 	spin_unlock(&uwcc_deadman_lock);
 
 	for (attempt = 0; still_valid && attempt < max_attempts; attempt++) {
@@ -822,14 +825,16 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 			usleep_range(2000, 3000);
 			spin_lock(&uwcc_deadman_lock);
 			still_valid = uwcc_deadman.restore_pending &&
-				      uwcc_deadman.restore_epoch == epoch;
+				      uwcc_deadman.restore_epoch == epoch &&
+				      !uwcc_bounded_restore_cancel;
 			spin_unlock(&uwcc_deadman_lock);
 			continue;
 		}
 
 		spin_lock(&uwcc_deadman_lock);
 		still_valid = uwcc_deadman.restore_pending &&
-			      uwcc_deadman.restore_epoch == epoch;
+			      uwcc_deadman.restore_epoch == epoch &&
+			      !uwcc_bounded_restore_cancel;
 		spin_unlock(&uwcc_deadman_lock);
 		if (!still_valid) {
 			mutex_unlock(&uwcc_ec_lock);
@@ -845,6 +850,7 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 				uwcc_deadman.restore_only_if_idle = false;
 				uwcc_deadman.backoff_step = 0;
 				uwcc_bounded_restore_active = false;
+				uwcc_bounded_restore_cancel = false;
 				atomic64_inc(&uwcc_bounded_restore_seq);
 				spin_unlock(&uwcc_deadman_lock);
 				wake_up_all(&uwcc_bounded_restore_wq);
@@ -860,6 +866,7 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 				continue;
 			}
 			uwcc_bounded_restore_active = false;
+			uwcc_bounded_restore_cancel = false;
 			atomic64_inc(&uwcc_bounded_restore_seq);
 			spin_unlock(&uwcc_deadman_lock);
 			wake_up_all(&uwcc_bounded_restore_wq);
@@ -916,6 +923,7 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 		start_seq = atomic64_read(&uwcc_bounded_restore_seq);
 		if (!uwcc_bounded_restore_active) {
 			uwcc_bounded_restore_active = true;
+			uwcc_bounded_restore_cancel = false;
 			uwcc_bounded_restore_epoch = uwcc_deadman.restore_epoch;
 			uwcc_bounded_restore_retries = max(1U, max_retries);
 			queued = true;
@@ -949,10 +957,11 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 	if (uwcc_deadman.restore_pending) {
 		if (uwcc_deadman.suspending) {
 			/*
-			 * Invalidate the in-flight bounded worker epoch while suspending so
-			 * it exits promptly instead of racing with suspend or early resume.
+			 * Cancel further bounded retries while suspending without
+			 * bumping restore_epoch so a late ret == 0 still clears
+			 * restore_pending.
 			 */
-			uwcc_deadman.restore_epoch++;
+			uwcc_bounded_restore_cancel = true;
 		}
 		spin_unlock(&uwcc_deadman_lock);
 		pr_warn_ratelimited("uwcc_rs: bounded fan auto-restore incomplete after %lu ms (pending=1)\n",
@@ -2389,7 +2398,7 @@ static int uwcc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		}
 		if (!ret) {
 			rpm = ((u16)hi << 8) | (u16)lo;
-			if (rpm == 0xFFFFU)
+			if (rpm == 0xFFFFU || rpm > UWCC_EC_FAN_MAX_VALID_RPM)
 				ret = -ENODATA;
 			else
 				computed = (long)rpm;
