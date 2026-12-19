@@ -1202,6 +1202,7 @@ impl LiveUccdBackend {
         ));
 
         let defer_journal_io = ucc_config::is_read_only_preview() || defer_startup_journal_compact;
+        let mut initial_replay_failed = false;
         let seed_tx_id = if defer_journal_io {
             1
         } else {
@@ -1239,6 +1240,7 @@ impl LiveUccdBackend {
                 }
                 Err(err) => {
                     tracing::warn!(%err, "TxJournal replay_and_recover failed; resetting seed tx id");
+                    initial_replay_failed = true;
                     1
                 }
             }
@@ -1253,6 +1255,15 @@ impl LiveUccdBackend {
         } else {
             Arc::clone(&tx_journal)
         };
+        let facade = Arc::new(crate::facade::UccdFacade::from_hardware_clock_with_journal(
+            Arc::clone(&clock),
+            facade_journal,
+            crate::facade::capability_snapshot_from_platform(&capabilities),
+            ucc_config::is_read_only_preview(),
+        ));
+        if initial_replay_failed {
+            facade.mark_journal_durability_unknown();
+        }
         Self {
             device_name: deps.device_name,
             platform: deps.platform,
@@ -1260,12 +1271,7 @@ impl LiveUccdBackend {
             #[cfg(windows)]
             windows_transports: OnceLock::new(),
             clock: Arc::clone(&clock),
-            facade: Arc::new(crate::facade::UccdFacade::from_hardware_clock_with_journal(
-                clock,
-                facade_journal,
-                crate::facade::capability_snapshot_from_platform(&capabilities),
-                ucc_config::is_read_only_preview(),
-            )),
+            facade,
             tx_journal,
             next_journal_tx_id: AtomicU64::new(seed_tx_id),
             tx_journal_io_lock: Mutex::new((0, false)),

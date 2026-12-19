@@ -3672,6 +3672,7 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let pct = percent as u8;
+        let mut prev_pct = pct;
         {
             let Some(_op_guard) = self.enter_hardware_op() else {
                 return false;
@@ -3683,6 +3684,7 @@ impl UccdBackend for LiveUccdBackend {
                     {
                         return None;
                     }
+                    prev_pct = s.experimental.lightbar_power_limit_percent;
                     s.experimental.lightbar_power_limit_percent = pct;
                     Some(())
                 },
@@ -3695,7 +3697,7 @@ impl UccdBackend for LiveUccdBackend {
                 return false;
             }
         }
-        match self.run_arbited_write(
+        let applied = match self.run_arbited_write(
             HardwareDomain::HidLighting,
             ArbiterPriority::P2Interactive,
             || {
@@ -3738,7 +3740,35 @@ impl UccdBackend for LiveUccdBackend {
                 );
                 false
             }
+        };
+        if !applied {
+            let mut rolled_back = false;
+            if prev_pct != pct
+                && self.allows_runtime_mutation()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_tx_journal_blocked()
+            {
+                let (rb_opt, rb_dur_unknown) = self.update_settings_with_commit_deferred(
+                    |s| {
+                        if s.experimental.lightbar_power_limit_percent == pct {
+                            s.experimental.lightbar_power_limit_percent = prev_pct;
+                            Some(())
+                        } else {
+                            None
+                        }
+                    },
+                    || {},
+                );
+                if rb_dur_unknown {
+                    self.facade.mark_journal_durability_unknown();
+                }
+                rolled_back = rb_opt.is_some();
+            }
+            if !rolled_back {
+                self.set_mode_reapply_pending(true);
+            }
         }
+        applied
     }
 
     fn set_hotkey_action(&self, key: String, action: String) -> bool {

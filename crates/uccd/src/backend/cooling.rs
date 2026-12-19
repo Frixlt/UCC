@@ -1466,73 +1466,84 @@ impl LiveUccdBackend {
                     let current = self
                         .deadman_cycle_seq
                         .fetch_max(last_proof, Ordering::SeqCst);
-                    let next_seq = current.max(last_proof).saturating_add(1);
-                    self.deadman_cycle_seq.fetch_max(next_seq, Ordering::SeqCst);
-                    let live_safety = self.facade.thermal_safety_state();
-                    let policy_verdict = match live_safety {
-                        ucc_daemon_core::ThermalSafetyState::Normal => {
-                            ucc_hardware::ThermalPolicyVerdict::Normal
-                        }
-                        ucc_daemon_core::ThermalSafetyState::Warning => {
-                            ucc_hardware::ThermalPolicyVerdict::Warning
-                        }
-                        ucc_daemon_core::ThermalSafetyState::Emergency => {
-                            ucc_hardware::ThermalPolicyVerdict::Emergency
-                        }
-                        ucc_daemon_core::ThermalSafetyState::SensorInvalid => {
-                            ucc_hardware::ThermalPolicyVerdict::Unknown
-                        }
-                    };
-                    let sample_age_ms = u64::try_from(
-                        self.clock
-                            .now()
-                            .saturating_duration_since(tick_started)
-                            .as_millis(),
-                    )
-                    .unwrap_or(u64::MAX);
-                    let num_fans = self.capabilities.device.number_of_fans;
-                    let actuator_readback_verified = if num_fans > 0 {
-                        !tick.fallback_auto
-                            && tick.speeds_percent.len() >= num_fans
-                            && tick
-                                .speeds_percent
-                                .iter()
-                                .take(num_fans)
-                                .all(Option::is_some)
-                    } else {
-                        !tick.fallback_auto
-                    };
-                    let sensor_fresh = Self::cooling_cycle_confirms_deadman_renewal(
-                        false,
-                        num_fans,
-                        &tick,
-                        live_safety,
-                    );
-                    let evidence = ucc_hardware::ThermalCycleEvidence {
-                        owner_generation: owner_gen,
-                        cycle_seq: next_seq,
-                        sample_age_ms,
-                        max_sample_age_ms: ucc_hardware::DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
-                        policy: policy_verdict,
-                        actuator_readback_verified,
-                        sensor_fresh,
-                    };
-                    if let Some(proof) = ucc_hardware::ThermalCycleProof::issue_verified(evidence) {
-                        if let Err(err) = self.platform.heartbeat_deadman_with_proof(proof) {
-                            warn!(
-                                owner_gen,
-                                cycle_seq = next_seq,
-                                error = %err,
-                                "heartbeat_deadman_with_proof failed during passive cooling tick"
-                            );
-                            let refreshed_last = self.platform.deadman_last_proof_cycle_seq();
-                            self.deadman_cycle_seq
-                                .fetch_max(refreshed_last, Ordering::SeqCst);
-                            true
+                    if let Some(next_seq) = current.max(last_proof).checked_add(1) {
+                        let live_safety = self.facade.thermal_safety_state();
+                        let policy_verdict = match live_safety {
+                            ucc_daemon_core::ThermalSafetyState::Normal => {
+                                ucc_hardware::ThermalPolicyVerdict::Normal
+                            }
+                            ucc_daemon_core::ThermalSafetyState::Warning => {
+                                ucc_hardware::ThermalPolicyVerdict::Warning
+                            }
+                            ucc_daemon_core::ThermalSafetyState::Emergency => {
+                                ucc_hardware::ThermalPolicyVerdict::Emergency
+                            }
+                            ucc_daemon_core::ThermalSafetyState::SensorInvalid => {
+                                ucc_hardware::ThermalPolicyVerdict::Unknown
+                            }
+                        };
+                        let sample_age_ms = u64::try_from(
+                            self.clock
+                                .now()
+                                .saturating_duration_since(tick_started)
+                                .as_millis(),
+                        )
+                        .unwrap_or(u64::MAX);
+                        let num_fans = self.capabilities.device.number_of_fans;
+                        let actuator_readback_verified = if num_fans > 0 {
+                            !tick.fallback_auto
+                                && tick.speeds_percent.len() >= num_fans
+                                && tick
+                                    .speeds_percent
+                                    .iter()
+                                    .take(num_fans)
+                                    .all(Option::is_some)
+                        } else {
+                            !tick.fallback_auto
+                        };
+                        let sensor_fresh = Self::cooling_cycle_confirms_deadman_renewal(
+                            false,
+                            num_fans,
+                            &tick,
+                            live_safety,
+                        );
+                        let evidence = ucc_hardware::ThermalCycleEvidence {
+                            owner_generation: owner_gen,
+                            cycle_seq: next_seq,
+                            sample_age_ms,
+                            max_sample_age_ms: ucc_hardware::DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
+                            policy: policy_verdict,
+                            actuator_readback_verified,
+                            sensor_fresh,
+                        };
+                        if let Some(proof) =
+                            ucc_hardware::ThermalCycleProof::issue_verified(evidence)
+                        {
+                            if let Err(err) = self.platform.heartbeat_deadman_with_proof(proof) {
+                                warn!(
+                                    owner_gen,
+                                    cycle_seq = next_seq,
+                                    error = %err,
+                                    "heartbeat_deadman_with_proof failed during passive cooling tick"
+                                );
+                                let refreshed_last = self.platform.deadman_last_proof_cycle_seq();
+                                self.deadman_cycle_seq
+                                    .fetch_max(refreshed_last, Ordering::SeqCst);
+                                true
+                            } else {
+                                self.deadman_cycle_seq.fetch_max(next_seq, Ordering::SeqCst);
+                                false
+                            }
                         } else {
                             false
                         }
                     } else {
+                        warn!(
+                            owner_gen,
+                            current,
+                            last_proof,
+                            "deadman_cycle_seq exhausted during passive cooling tick"
+                        );
                         false
                     }
                 } else {

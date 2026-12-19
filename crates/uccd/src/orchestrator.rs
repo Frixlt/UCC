@@ -3215,7 +3215,10 @@ async fn run_logind_monitor_session(
                                         SUSPEND_TEARDOWN_TIMEOUT_MS.load(Ordering::SeqCst).max(1),
                                     );
                                     let fallback_task = tokio::task::spawn_blocking(move || {
-                                        b_fallback.on_system_suspend_epoch(fallback_epoch);
+                                        if let Some(_g) = b_fallback.enter_worker_hw_op() {
+                                            b_fallback
+                                                .on_system_suspend_epoch_from_worker(fallback_epoch);
+                                        }
                                     });
                                     let prep = tokio::time::timeout(suspend_timeout, fallback_task);
                                     tokio::select! {
@@ -3233,6 +3236,7 @@ async fn run_logind_monitor_session(
                                                     warn!("fallback suspend teardown task failed: {join_err}");
                                                 }
                                                 Err(_) => {
+                                                    backend.begin_sleep_epoch();
                                                     warn!(
                                                         "fallback suspend teardown timed out after {}ms; releasing sleep inhibitor",
                                                         suspend_timeout.as_millis()

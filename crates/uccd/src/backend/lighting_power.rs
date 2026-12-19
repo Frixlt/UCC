@@ -2580,6 +2580,8 @@ impl LiveUccdBackend {
         }
         let mut set_ok = false;
         let mut committed_pd_rev = 0u64;
+        let mut prev_settings_pd: Option<Value> = None;
+        let prev_ctrl_pd = self.power_devices.settings();
         if self
             .update_settings_with_commit(
                 |s| {
@@ -2588,6 +2590,7 @@ impl LiveUccdBackend {
                     {
                         return None;
                     }
+                    prev_settings_pd = s.power_devices.clone();
                     s.power_devices = Some(val.clone());
                     Some(())
                 },
@@ -2709,12 +2712,33 @@ impl LiveUccdBackend {
         if self.is_tx_journal_blocked() {
             return false;
         }
+        if !dev_applied && !cpu_applied {
+            let rolled_back = self
+                .update_settings_with_commit(
+                    |s| {
+                        if self.power_devices.revision() == committed_pd_rev
+                            && s.power_devices.as_ref() == Some(&val)
+                        {
+                            s.power_devices = prev_settings_pd.clone();
+                            Some(())
+                        } else {
+                            None
+                        }
+                    },
+                    || {
+                        let _ = self.power_devices.set_settings(prev_ctrl_pd.clone());
+                    },
+                )
+                .is_some();
+            if !rolled_back {
+                self.set_mode_reapply_pending(true);
+            }
+        } else if !dev_applied || !cpu_applied {
+            self.set_mode_reapply_pending(true);
+        }
         self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
             json: self.power_devices.status().to_string(),
         });
-        if !dev_applied || !cpu_applied {
-            self.set_mode_reapply_pending(true);
-        }
         dev_applied || cpu_applied
     }
 
