@@ -88,7 +88,9 @@ impl ScopedLiveHardwarePort {
             ));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        const TOTAL_TIMEOUT_MS: u64 = 10_000;
+        const RETRY_SLEEP_MS: u64 = 1;
+        let mut remaining_ms = TOTAL_TIMEOUT_MS;
         let mut env = M16HardwareEnvelope {
             req,
             reply: reply_tx,
@@ -103,28 +105,31 @@ impl ScopedLiveHardwarePort {
                     ));
                 }
                 Err(mpsc::TrySendError::Full(returned)) => {
-                    if std::time::Instant::now() >= deadline {
+                    if remaining_ms == 0 {
                         return Err(ActionError::retryable(
                             ActionErrorCode::HardwareUnavailable,
                             "hardware dispatch channel full; timed out before enqueue",
                         ));
                     }
                     env = returned;
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    let step_ms = remaining_ms.min(RETRY_SLEEP_MS);
+                    std::thread::sleep(std::time::Duration::from_millis(step_ms));
+                    remaining_ms = remaining_ms.saturating_sub(step_ms);
                 }
             }
         }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        reply_rx.recv_timeout(remaining).map_err(|err| match err {
-            mpsc::RecvTimeoutError::Timeout => ActionError::retryable(
-                ActionErrorCode::HardwareUnavailable,
-                "hardware dispatch worker timed out before replying",
-            ),
-            mpsc::RecvTimeoutError::Disconnected => ActionError::retryable(
-                ActionErrorCode::HardwareUnavailable,
-                "hardware dispatch worker dropped before replying",
-            ),
-        })?
+        reply_rx
+            .recv_timeout(std::time::Duration::from_millis(remaining_ms))
+            .map_err(|err| match err {
+                mpsc::RecvTimeoutError::Timeout => ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "hardware dispatch worker timed out before replying",
+                ),
+                mpsc::RecvTimeoutError::Disconnected => ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "hardware dispatch worker dropped before replying",
+                ),
+            })?
     }
 }
 
