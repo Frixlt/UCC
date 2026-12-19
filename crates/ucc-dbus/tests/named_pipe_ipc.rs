@@ -1028,11 +1028,14 @@ fn ipc_register_power_request_passes_caller_principal() {
 #[cfg(windows)]
 #[test]
 fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::Duration;
     use ucc_dbus::{NamedPipeError, Win32NamedPipeClient, Win32NamedPipeTransport};
 
-    let pipe_path = format!(r"\\.\pipe\ucc-rusted-test-{}", std::process::id());
+    static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pipe_path = format!(r"\\.\pipe\ucc-rusted-test-{}-{seq}", std::process::id());
 
     // Reject overly permissive SDDL (Everyone / WD) before creating any Win32 pipe handle.
     let bad_sddl = Win32NamedPipeTransport::new(
@@ -1068,6 +1071,10 @@ fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
     let mut client_opt = None;
     let mut last_err = None;
     for _ in 0..100 {
+        if server_handle.is_finished() {
+            let server_res = server_handle.join();
+            panic!("Win32 Named Pipe server thread exited before client connected (last_err={last_err:?}, server={server_res:?})");
+        }
         match Win32NamedPipeClient::connect(&pipe_path) {
             Ok(c) => {
                 client_opt = Some(c);
@@ -1080,7 +1087,8 @@ fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
         }
     }
     let mut client = client_opt.unwrap_or_else(|| {
-        panic!("Win32NamedPipeClient should connect to test pipe (last_err={last_err:?})")
+        let server_done = server_handle.is_finished();
+        panic!("Win32NamedPipeClient should connect to test pipe (last_err={last_err:?}, server_finished={server_done})")
     });
 
     // Multi-frame roundtrip on the same Win32 Named Pipe connection

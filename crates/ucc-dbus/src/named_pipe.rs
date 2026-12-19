@@ -2643,7 +2643,15 @@ mod win32 {
                 if err == ERROR_MORE_DATA {
                     if overlapped {
                         // SAFETY: `handle` is an open overlapped pipe handle, `ov_raw` points to a live `Overlapped` struct, and the byte-count out-pointer is valid.
-                        let _ = unsafe { GetOverlappedResult(handle, ov_raw, &mut bytes_read, 0) };
+                        let ok = unsafe { GetOverlappedResult(handle, ov_raw, &mut bytes_read, 1) };
+                        if ok == 0 {
+                            let ov_err = unsafe { GetLastError() };
+                            if ov_err != ERROR_MORE_DATA {
+                                return Err(NamedPipeError::Io(format!(
+                                    "GetOverlappedResult after ERROR_MORE_DATA failed (Win32 error {ov_err})"
+                                )));
+                            }
+                        }
                     }
                     if bytes_read == 0 {
                         return Err(NamedPipeError::Io(

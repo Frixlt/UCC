@@ -41,7 +41,7 @@ QFrame *card(QVBoxLayout *parent) {
 QPushButton *link(const QString &title, const QString &url, QWidget *parent) {
   auto *button = new QPushButton(title,parent);
   button->setProperty("sourceUrl",url);
-  button->setToolTip(url);
+  button->setToolTip(url.toHtmlEscaped());
   QObject::connect(button,&QPushButton::clicked,parent,[url] {QDesktopServices::openUrl(QUrl(url));});
   return button;
 }

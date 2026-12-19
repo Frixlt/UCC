@@ -352,7 +352,9 @@ void MainWindow::setupUI()
     const QSignalBlocker blocker(powerModeGuard);
     powerModeGuard->setCurrentIndex(qMax(0, powerModeGuard->findData(policy["manual_mode"].toString("auto"))));
     powerModeGuard->setToolTip(QString("Source: %1 · Effective mode: %2 · Profile state: %3")
-      .arg(policy["real_power_source"].toString(), policy["current_mode"].toString(), policy["profile_state"].toString()));
+      .arg(policy["real_power_source"].toString().toHtmlEscaped(),
+           policy["current_mode"].toString().toHtmlEscaped(),
+           policy["profile_state"].toString().toHtmlEscaped()));
   };
   auto refreshPowerPolicy = [this, showPowerPolicy] {
     if (m_closing) return;
@@ -4674,9 +4676,10 @@ void MainWindow::onCopyProfileClicked()
     if (!ok) {
       const QString msg = err.isEmpty() ? QStringLiteral("Failed to copy profile.") : err;
       statusBar()->showMessage( msg, 5000 );
-      QMessageBox warnBox(QMessageBox::Warning, "Error", msg, QMessageBox::Ok, this);
-      warnBox.setTextFormat(Qt::PlainText);
-      warnBox.exec();
+      auto *warnBox = new QMessageBox(QMessageBox::Warning, "Error", msg, QMessageBox::Ok, this);
+      warnBox->setAttribute(Qt::WA_DeleteOnClose);
+      warnBox->setTextFormat(Qt::PlainText);
+      warnBox->open();
       return;
     }
     if (!m_profileChanged) {
@@ -4709,7 +4712,7 @@ void MainWindow::onRemoveProfileClicked()
     QStringLiteral( "Remove Profile" ),
     QString( "Are you sure you want to remove the profile '%1'?" ).arg( currentProfile ),
     QMessageBox::Yes | QMessageBox::No,
-    this );
+    nullptr );
   confirmBox.setTextFormat( Qt::PlainText );
   const auto reply = static_cast< QMessageBox::StandardButton >( confirmBox.exec() );
   if ( !self || m_closing ) return;
@@ -4729,9 +4732,10 @@ void MainWindow::onRemoveProfileClicked()
         } else {
           const QString msg = err.isEmpty() ? QStringLiteral("Failed to remove profile.") : err;
           statusBar()->showMessage( msg, 5000 );
-          QMessageBox warnBox(QMessageBox::Warning, "Error", msg, QMessageBox::Ok, this);
-          warnBox.setTextFormat(Qt::PlainText);
-          warnBox.exec();
+          auto *warnBox = new QMessageBox(QMessageBox::Warning, "Error", msg, QMessageBox::Ok, this);
+          warnBox->setAttribute(Qt::WA_DeleteOnClose);
+          warnBox->setTextFormat(Qt::PlainText);
+          warnBox->open();
         }
       });
   }
@@ -4950,7 +4954,7 @@ void MainWindow::onRemoveFanProfileClicked()
   // Confirm deletion
   QPointer< MainWindow > self( this );
   QMessageBox msgBox( QMessageBox::Question, "Remove Fan Profile", confirmMessage,
-                      QMessageBox::Yes | QMessageBox::No, this );
+                      QMessageBox::Yes | QMessageBox::No, nullptr );
   msgBox.setTextFormat( Qt::PlainText );
   QMessageBox::StandardButton reply = static_cast< QMessageBox::StandardButton >( msgBox.exec() );
   if ( !self || m_closing ) return;
@@ -4985,12 +4989,13 @@ void MainWindow::onRemoveFanProfileClicked()
           statusBar()->showMessage( QString("Fan profile '%1' removed").arg(currentProfile) );
         } else {
           qWarning() << "Delete fan profile failed:" << errMsg;
-          QMessageBox warnBox(
+          auto *warnBox = new QMessageBox(
             QMessageBox::Warning, "Remove Failed",
             errMsg.isEmpty() ? QStringLiteral("Failed to remove custom fan profile.") : QStringLiteral("Failed to remove custom fan profile: %1").arg(errMsg),
             QMessageBox::Ok, this);
-          warnBox.setTextFormat(Qt::PlainText);
-          warnBox.exec();
+          warnBox->setAttribute(Qt::WA_DeleteOnClose);
+          warnBox->setTextFormat(Qt::PlainText);
+          warnBox->open();
         }
       } );
   }
@@ -5399,12 +5404,13 @@ void MainWindow::onCopyFanProfileClicked()
         statusBar()->showMessage( QString("Copied fan profile to '%1'").arg(profileName) );
       } else {
         qWarning() << "Copy fan profile failed:" << errMsg;
-        QMessageBox warnBox(
+        auto *warnBox = new QMessageBox(
           QMessageBox::Warning, "Error",
           errMsg.isEmpty() ? QStringLiteral("Failed to copy profile to new custom profile.") : QStringLiteral("Failed to copy profile to new custom profile: %1").arg(errMsg),
           QMessageBox::Ok, this);
-        warnBox.setTextFormat(Qt::PlainText);
-        warnBox.exec();
+        warnBox->setAttribute(Qt::WA_DeleteOnClose);
+        warnBox->setTextFormat(Qt::PlainText);
+        warnBox->open();
       }
     } );
   };
@@ -5472,12 +5478,13 @@ void MainWindow::onApplyFanProfilesClicked()
       {
         qWarning() << "ApplyFanProfiles failed:" << errMsg;
         statusBar()->showMessage( "Failed to apply fan profiles", 4000 );
-        QMessageBox warnBox(
+        auto *warnBox = new QMessageBox(
           QMessageBox::Warning, "Apply Failed",
           errMsg.isEmpty() ? QStringLiteral( "Failed to apply fan profiles. Check service logs or connection." ) : QStringLiteral( "Failed to apply fan profiles: %1" ).arg( errMsg ),
           QMessageBox::Ok, this );
-        warnBox.setTextFormat( Qt::PlainText );
-        warnBox.exec();
+        warnBox->setAttribute( Qt::WA_DeleteOnClose );
+        warnBox->setTextFormat( Qt::PlainText );
+        warnBox->open();
       }
     } );
 }

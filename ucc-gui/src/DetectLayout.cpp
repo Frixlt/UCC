@@ -184,7 +184,10 @@ QString detectKeyboardLayout()
         {
           if ( line.contains( "string \"" ) )
           {
-            QString value = line.split( '"' ).at( 1 );
+            const QStringList parts = line.split( '"' );
+            if ( parts.size() < 3 )
+              continue;
+            QString value = parts.at( 1 );
             if ( count % 3 == 0 )
               layouts.append( value );
             count++;

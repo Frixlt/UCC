@@ -2141,7 +2141,10 @@ impl LightingTransport for UniwillHidTransport {
                     }
                     if level > 0 {
                         let apply = [0x08, 0x02, 0x01, 0x00, level, 0x08, 0x00, 0x00];
-                        self.hid.send_feature_report(&dev.path, &apply)?;
+                        if let Err(err) = self.hid.send_feature_report(&dev.path, &apply) {
+                            state.cached_colors.clear();
+                            return Err(err);
+                        }
                     }
                     Ok(4usize)
                 }
@@ -2172,9 +2175,11 @@ impl LightingTransport for UniwillHidTransport {
                             .send_feature_report(&dev.path, &select_row)
                             .and_then(|()| self.hid.send_output_report(&dev.path, row_buf));
                         if let Err(err) = write_res {
+                            let mut full_rollback = row_idx == 0;
                             if row_idx > 0 && state.cached_colors.len() >= ITE_KEYBOARD_COLS {
                                 let rollback_rows =
                                     row_idx.min(state.cached_colors.len() / ITE_KEYBOARD_COLS);
+                                full_rollback = rollback_rows == row_idx;
                                 let mut prev_rows =
                                     [[0u8; ITE_KEYBOARD_ROW_REPORT_LEN]; ITE_KEYBOARD_ROWS];
                                 for (idx, c) in state
@@ -2192,32 +2197,23 @@ impl LightingTransport for UniwillHidTransport {
                                 for (prev_idx, prev_buf) in
                                     prev_rows[..rollback_rows].iter().enumerate()
                                 {
-                                    if (prev_idx + 1) * ITE_KEYBOARD_COLS
-                                        <= state.cached_colors.len()
-                                    {
-                                        let prev_select = [
-                                            0x16,
-                                            0x00,
-                                            prev_idx as u8,
-                                            0x00,
-                                            0x00,
-                                            0x00,
-                                            0x00,
-                                            0x00,
-                                        ];
-                                        let _ = self
-                                            .hid
-                                            .send_feature_report(&dev.path, &prev_select)
-                                            .and_then(|()| {
-                                                self.hid.send_output_report(&dev.path, prev_buf)
-                                            });
-                                    }
+                                    let prev_select =
+                                        [0x16, 0x00, prev_idx as u8, 0x00, 0x00, 0x00, 0x00, 0x00];
+                                    let _ = self
+                                        .hid
+                                        .send_feature_report(&dev.path, &prev_select)
+                                        .and_then(|()| {
+                                            self.hid.send_output_report(&dev.path, prev_buf)
+                                        });
                                 }
                                 if level > 0 {
                                     let commit_user =
                                         [0x08, 0x02, 0x33, 0x00, level, 0x00, 0x00, 0x00];
                                     let _ = self.hid.send_feature_report(&dev.path, &commit_user);
                                 }
+                            }
+                            if !full_rollback {
+                                state.cached_colors.clear();
                             }
                             return Err(err);
                         }

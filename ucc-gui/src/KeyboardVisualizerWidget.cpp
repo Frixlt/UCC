@@ -180,7 +180,7 @@ void KeyboardVisualizerWidget::setupKeyboardLayout()
             if (auto *button = qobject_cast<QPushButton *>(item->widget())) {
               button->setProperty("ledId", led);
               button->setProperty("physicalLabel", key["tooltip"].toString(label));
-              button->setToolTip(QString("LED #%1 — %2").arg(led).arg(key["tooltip"].toString(label)));
+              button->setToolTip(QString("LED #%1 — %2").arg(led).arg(key["tooltip"].toString(label).toHtmlEscaped()));
             }
           }
           ++added;
@@ -572,8 +572,8 @@ void ucc::KeyboardVisualizerWidget::updateKeyAppearance( QPushButton *button, co
   const QVariant ledProp = button->property("ledId");
   const QString tooltip = ledProp.isValid()
       ? QStringLiteral("LED #%1 — %2 · %3").arg(ledProp.toInt())
-          .arg(button->property("physicalLabel").toString(), adjustedColor.name())
-      : QStringLiteral("%1 · %2").arg(button->text(), adjustedColor.name());
+          .arg(button->property("physicalLabel").toString().toHtmlEscaped(), adjustedColor.name())
+      : QStringLiteral("%1 · %2").arg(button->text().toHtmlEscaped(), adjustedColor.name());
   if ( button->toolTip() != tooltip )
     button->setToolTip( tooltip );
   if ( button->styleSheet() != style )

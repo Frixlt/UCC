@@ -96,6 +96,12 @@ impl ScopedLiveHardwarePort {
             reply: reply_tx,
         };
         loop {
+            if remaining_ms == 0 {
+                return Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "hardware dispatch channel full; timed out before enqueue",
+                ));
+            }
             match tx.try_send(env) {
                 Ok(()) => break,
                 Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -105,12 +111,6 @@ impl ScopedLiveHardwarePort {
                     ));
                 }
                 Err(mpsc::TrySendError::Full(returned)) => {
-                    if remaining_ms == 0 {
-                        return Err(ActionError::retryable(
-                            ActionErrorCode::HardwareUnavailable,
-                            "hardware dispatch channel full; timed out before enqueue",
-                        ));
-                    }
                     env = returned;
                     let step_ms = remaining_ms.min(RETRY_SLEEP_MS);
                     std::thread::sleep(std::time::Duration::from_millis(step_ms));

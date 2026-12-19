@@ -1709,6 +1709,7 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 		}
 
 		uwcc_mux_staged_mode = boot_mode;
+		uwcc_mux_staged_uncertain = false;
 		atomic_set(&uwcc_mux_cold_reboot_pending, (prev_mode != boot_mode) ? 1 : 0);
 
 		mutex_unlock(&uwcc_ec_lock);
@@ -2756,6 +2757,7 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 	uwcc_tpnv_len = 0;
 	atomic_set(&uwcc_mux_cold_reboot_pending, 0);
 	uwcc_mux_staged_mode = UWCC_MUX_MODE_UNKNOWN;
+	uwcc_mux_staged_uncertain = false;
 	if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\_SB.PC00.RP09.PXSX.LCD0", &uwcc_mux_handle))) {
 		uwcc_mxds_handle = uwcc_resolve_method_handle(uwcc_mux_handle, "MXDS");
 		uwcc_mxdm_handle = uwcc_resolve_method_handle(uwcc_mux_handle, "MXDM");
@@ -2920,6 +2922,7 @@ err_unwind:
 	uwcc_tpnv_len = 0;
 	atomic_set(&uwcc_mux_cold_reboot_pending, 0);
 	uwcc_mux_staged_mode = UWCC_MUX_MODE_UNKNOWN;
+	uwcc_mux_staged_uncertain = false;
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;
 }
@@ -3004,6 +3007,7 @@ void uwcc_acpi_exit(void)
 	uwcc_tpnv_len = 0;
 	atomic_set(&uwcc_mux_cold_reboot_pending, 0);
 	uwcc_mux_staged_mode = UWCC_MUX_MODE_UNKNOWN;
+	uwcc_mux_staged_uncertain = false;
 	mutex_unlock(&uwcc_ec_lock);
 
 	atomic_set(&uwcc_fan_writers, 0);

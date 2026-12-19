@@ -26,8 +26,10 @@ QString readFd(int fd) {
   while(data.size()<4096) {
     const ssize_t n=::read(fd,buffer,static_cast<size_t>(4096-data.size()));
     if(n>0) data.append(buffer,n);
-    else if(n<0 && errno==EINTR) continue;
-    else break;
+    else if(n==0) break;
+    else if(errno==EINTR) continue;
+    else if(errno==EAGAIN || errno==EWOULDBLOCK) return QString();
+    else return QString();
   }
   return QString::fromUtf8(data).trimmed();
 }
@@ -97,8 +99,10 @@ QJsonObject SessionReader::processIdentity(qint64 pid) const {
   return {{"pid",pid},{"startTime",QString::number(*start)},{"name",name.isEmpty() ? QString("unknown") : name}};
 }
 bool SessionReader::holdsNvidiaDevice(qint64 pid) const {
-  const QByteArray dirPath=QFile::encodeName(m_paths.proc+"/"+QString::number(pid)+"/fd");
-  const int rawFd=open(dirPath.constData(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+  const int procDirFd=openOwnedProcDir(m_paths.proc,pid,getuid(),getpid());
+  if(procDirFd<0) return false;
+  const int rawFd=openat(procDirFd,"fd",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+  close(procDirFd);
   if(rawFd<0) return false;
   DIR *dir=fdopendir(rawFd);
   if(!dir) {close(rawFd);return false;}

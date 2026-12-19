@@ -59,8 +59,6 @@ struct AsyncReadScheduler {
           ready(std::nullopt);
         },
         Qt::QueuedConnection);
-    } else {
-      req.ready(std::nullopt);
     }
   }
 

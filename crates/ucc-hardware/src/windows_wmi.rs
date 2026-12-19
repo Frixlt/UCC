@@ -2184,8 +2184,7 @@ mod win32_wmi {
                 )
             };
             if hr < 0 {
-                let dispatched = hr != RPC_S_CALL_FAILED_DNE;
-                return Err((PlatformError::Unavailable, dispatched));
+                return Err((PlatformError::Unavailable, false));
             }
 
             let mut out_params_raw: *mut IWbemClassObject = ptr::null_mut();
@@ -2204,7 +2203,8 @@ mod win32_wmi {
                 )
             };
             if hr < 0 {
-                return Err((PlatformError::Unavailable, false));
+                let dispatched = hr != RPC_S_CALL_FAILED_DNE;
+                return Err((PlatformError::Unavailable, dispatched));
             }
             // SAFETY: `ExecMethod` succeeded and returned an owned output parameters object.
             let out_params =

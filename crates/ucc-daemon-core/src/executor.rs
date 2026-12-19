@@ -404,8 +404,11 @@ impl ActionExecutor {
             (Err(temp_err), Ok(())) => Err(temp_err),
             (Ok(_), Err(fan_err)) => Err(fan_err),
             (Err(temp_err), Err(fan_err)) => {
-                eprintln!(
-                    "ucc-daemon-core: reconcile_expired_leases fan reconcile also failed: {fan_err:?}"
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "ucc-daemon-core: reconcile_expired_leases fan reconcile also failed: {fan_err:?}\n"
+                    ),
                 );
                 Err(temp_err)
             }
@@ -877,9 +880,6 @@ impl ActionExecutor {
                     guard.armed = false;
                     (is_err, err_msg, cache.has_waiters())
                 };
-                if let Some(msg) = err_msg {
-                    eprintln!("{msg}");
-                }
                 if notify {
                     self.idempotency_cv.notify_all();
                 }
@@ -893,6 +893,10 @@ impl ActionExecutor {
                         st.mark_unknown_outcome();
                     });
                     persist_err_rev = Some(rev);
+                }
+                if let Some(msg) = err_msg {
+                    let _ =
+                        std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{msg}\n"));
                 }
             }
         }

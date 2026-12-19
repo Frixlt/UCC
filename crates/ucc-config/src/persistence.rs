@@ -2557,9 +2557,10 @@ pub fn atomic_write_bytes_nofollow(
         {
             windows_io::sync_parent_dir(parent).map_err(|e| match e {
                 ConfigError::Io(io_err) => io_err,
-                other => {
-                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                ConfigError::DurabilityUncertain { source, .. } => {
+                    std::io::Error::new(source.kind(), source)
                 }
+                other => std::io::Error::other(other.to_string()),
             })?;
         }
         Ok(())
