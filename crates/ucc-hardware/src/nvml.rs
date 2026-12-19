@@ -21,6 +21,7 @@ pub const NVML_ERROR_UNINITIALIZED: c_uint = 1;
 pub const NVML_ERROR_NOT_SUPPORTED: c_uint = 3;
 pub const NVML_ERROR_GPU_IS_LOST: c_uint = 15;
 pub const NVML_ERROR_RESET_REQUIRED: c_uint = 16;
+pub const NVML_ERROR_UNKNOWN: c_uint = 999;
 /// Detaches all GPUs on real NVIDIA drivers (`count = 0`, `byPciBusId = NVML_ERROR_NOT_FOUND`);
 /// retained for constant parity and never used for GPU telemetry/control.
 pub const NVML_INIT_FLAG_NO_ATTACH: c_uint = 2;
@@ -1163,7 +1164,14 @@ impl NvApiState {
                     if fn_bus(h, &mut bus) == 0 && fn_slot(h, &mut slot) == 0 {
                         self.bus_slot_handles
                             .entry((bus, slot))
-                            .and_modify(|slot_entry| *slot_entry = None)
+                            .and_modify(|slot_entry| {
+                                tracing::warn!(
+                                    bus,
+                                    slot,
+                                    "NvAPI reported colliding (bus, slot) handles; clearing ambiguous mapping"
+                                );
+                                *slot_entry = None;
+                            })
                             .or_insert(Some(raw));
                     }
                 }
@@ -2072,7 +2080,7 @@ impl NvmlWrapper {
             }
             drop(write_guard);
         }
-        Err(NvmlError::NvmlCall(999))
+        Err(NvmlError::NvmlCall(NVML_ERROR_UNKNOWN))
     }
 
     /// Resolves an NVML handle for the already-pinned and awake sysfs PCI device path (`W1-08`).

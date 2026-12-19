@@ -988,10 +988,17 @@ class UccIndicator extends PanelMenu.Button {
             (seq !== undefined && seq !== this._fanProfileReqSeq)) return false;
         try {
             const src = JSON.parse(raw);
+            if (!src || typeof src !== 'object' || Array.isArray(src)) return false;
             const dst = { fanProfileId };
-            if (src.tableCPU)            dst.cpu            = src.tableCPU;
-            if (src.tableGPU)            dst.gpu            = src.tableGPU;
-            if (src.tablePump) {
+            if (src.tableCPU !== undefined && src.tableCPU !== null) {
+                if (!Array.isArray(src.tableCPU)) return false;
+                dst.cpu = src.tableCPU;
+            }
+            if (src.tableGPU !== undefined && src.tableGPU !== null) {
+                if (!Array.isArray(src.tableGPU)) return false;
+                dst.gpu = src.tableGPU;
+            }
+            if (src.tablePump !== undefined && src.tablePump !== null) {
                 if (!Array.isArray(src.tablePump)) return false;
                 for (const point of src.tablePump) {
                     const speed = point?.speed;
@@ -1000,7 +1007,10 @@ class UccIndicator extends PanelMenu.Button {
                 }
                 dst.pump = src.tablePump;
             }
-            if (src.tableWaterCoolerFan) dst.waterCoolerFan = src.tableWaterCoolerFan;
+            if (src.tableWaterCoolerFan !== undefined && src.tableWaterCoolerFan !== null) {
+                if (!Array.isArray(src.tableWaterCoolerFan)) return false;
+                dst.waterCoolerFan = src.tableWaterCoolerFan;
+            }
             return Boolean(await this._client.applyFanProfiles(JSON.stringify(dst)));
         } catch {
             return false;

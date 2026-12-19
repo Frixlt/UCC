@@ -2589,7 +2589,15 @@ impl PlatformBackend for UwccBackend {
         }
         let reg = Self::tdp_reg(index)?;
         let encoded = if index == 2 && self.pl4_doubled {
-            watts / 2
+            let half = watts / 2;
+            if watts % 2 != 0 {
+                tracing::warn!(
+                    requested_watts = watts,
+                    applied_watts = half * 2,
+                    "PL4 register uses 2W units; truncating odd watt value"
+                );
+            }
+            half
         } else {
             watts
         };

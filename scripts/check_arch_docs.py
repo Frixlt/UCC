@@ -5062,9 +5062,39 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--expected-revision must be a 40-character lowercase hex Git commit SHA")
 
     repo_root_resolved = Path(args.repo_root).resolve()
-    ta_resolved = Path(args.trust_anchors).resolve() if args.trust_anchors is not None else None
-    pqc_resolved = Path(args.pqc_verifier).resolve() if args.pqc_verifier is not None else None
-    cm_resolved = Path(args.candidate_manifest).resolve() if args.candidate_manifest is not None else None
+    if args.trust_anchors is not None:
+        raw_ta = Path(args.trust_anchors)
+        if raw_ta.is_symlink() or not raw_ta.is_file():
+            print(
+                f"error: --trust-anchors must be an existing non-symlink file: {args.trust_anchors}",
+                file=sys.stderr,
+            )
+            return 1
+        ta_resolved = raw_ta.resolve()
+    else:
+        ta_resolved = None
+    if args.pqc_verifier is not None:
+        raw_pqc = Path(args.pqc_verifier)
+        if raw_pqc.is_symlink() or not raw_pqc.is_file():
+            print(
+                f"error: --pqc-verifier must be an existing non-symlink file: {args.pqc_verifier}",
+                file=sys.stderr,
+            )
+            return 1
+        pqc_resolved = raw_pqc.resolve()
+    else:
+        pqc_resolved = None
+    if args.candidate_manifest is not None:
+        raw_cm = Path(args.candidate_manifest)
+        if raw_cm.is_symlink() or not raw_cm.is_file():
+            print(
+                f"error: --candidate-manifest must be an existing non-symlink file: {args.candidate_manifest}",
+                file=sys.stderr,
+            )
+            return 1
+        cm_resolved = raw_cm.resolve()
+    else:
+        cm_resolved = None
     if args.artifacts_dir is not None:
         raw_art_dir = Path(args.artifacts_dir)
         if raw_art_dir.is_symlink() or not raw_art_dir.is_dir():
