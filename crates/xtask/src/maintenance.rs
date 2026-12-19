@@ -205,7 +205,7 @@ pub fn verify_junit_report(path: &Path, label: &str, allow_failure: bool) -> Res
     if !text.contains("<testsuite") {
         return Err(format!("{label}: no <testsuite>"));
     }
-    let attr = |tag: &str, k: &str| -> usize {
+    let attr = |tag: &str, k: &str| -> Res<usize> {
         let bytes = tag.as_bytes();
         let mut i = 0;
         while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
@@ -260,10 +260,12 @@ pub fn verify_junit_report(path: &Path, label: &str, allow_failure: bool) -> Res
                 None => break,
             };
             if name == k {
-                return tag[val_start..val_end].parse().unwrap_or(0);
+                return tag[val_start..val_end]
+                    .parse::<usize>()
+                    .map_err(|_| format!("{label}: invalid `{k}` attribute"));
             }
         }
-        0
+        Ok(0)
     };
     let (mut total, mut decl, mut failed) = (0usize, 0usize, 0usize);
     let mut rest = text.as_str();
@@ -304,10 +306,10 @@ pub fn verify_junit_report(path: &Path, label: &str, allow_failure: bool) -> Res
         rest = &rest[gt_idx + 1..];
         let tag_name = tag.split(|c: char| c.is_whitespace() || c == '/').next();
         if tag_name == Some("testsuite") {
-            total = total.saturating_add(attr(tag, "tests"));
+            total = total.saturating_add(attr(tag, "tests")?);
             decl = decl
-                .saturating_add(attr(tag, "failures"))
-                .saturating_add(attr(tag, "errors"));
+                .saturating_add(attr(tag, "failures")?)
+                .saturating_add(attr(tag, "errors")?);
         } else if matches!(tag_name, Some("failure" | "error")) {
             failed += 1;
         }
@@ -567,23 +569,50 @@ impl<'a> DeploymentManager<'a> {
         if self.state.is_null() {
             return Err("no state for rollback".into());
         }
+        let mut errs: Vec<String> = Vec::new();
         let touched = self.state["services_touched"].as_bool().unwrap_or(false);
         if touched {
-            sc_u(self.runner, "disable --now", &NEW_UNITS, false)?;
+            if let Err(e) = sc_u(self.runner, "disable --now", &NEW_UNITS, false) {
+                errs.push(e);
+            }
         }
         let pkg_installed = self.state["package_installed"] == true;
         let pkg_started = self.state["package_install_started"] == true;
         // A legacy backup lacks this field. Only a confirmed fresh install is removable.
         if self.state["package_preexisting"] == false && (pkg_installed || pkg_started) {
-            let _ = run_ok(self.runner, "pacman", &["-Rns", "--noconfirm", PACKAGE_NAME], &[]);
+            if let Err(e) = run_ok(self.runner, "pacman", &["-Rns", "--noconfirm", PACKAGE_NAME], &[]) {
+                let still_present = pkg_installed
+                    || run_raw(self.runner, "pacman", &["-Qq", PACKAGE_NAME], &[])
+                        .map(|o| o.status == 0)
+                        .unwrap_or(true);
+                if still_present {
+                    errs.push(e);
+                }
+            }
         }
         if touched {
-            let _ = sc(self.runner, &["daemon-reload"]);
+            if let Err(e) = sc(self.runner, &["daemon-reload"]) {
+                errs.push(e);
+            }
             for &u in OLD_UNITS.iter().chain(NEW_UNITS.iter()) {
                 let st = &self.state["units"][u];
-                if st["enabled"] == "enabled" { let _ = sc(self.runner, &["enable", u]); }
-                if st["active"] == "active" { let _ = sc(self.runner, &["start", u]); }
+                if st["enabled"] == "enabled" {
+                    if let Err(e) = sc(self.runner, &["enable", u]) {
+                        errs.push(e);
+                    }
+                }
+                if st["active"] == "active" {
+                    if let Err(e) = sc(self.runner, &["start", u]) {
+                        errs.push(e);
+                    }
+                }
             }
+        }
+        if !errs.is_empty() {
+            self.state["phase"] = json!("rollback_failed");
+            self.state["rollback_errors"] = json!(errs);
+            let _ = self.save();
+            return Err(errs.join("; "));
         }
         self.state["phase"] = json!("rolled_back");
         self.save()
@@ -670,7 +699,18 @@ impl<'a> DesktopTransition<'a> {
                 copy_p(&safe_join(&bk, rel)?, &safe_join(&self.home, rel)?)?;
             }
         }
-        for u in st["old_units"].as_array().into_iter().flatten().filter_map(Value::as_str) { let _ = sc(self.runner, &["--user", "start", u]); }
+        let mut errs: Vec<String> = Vec::new();
+        for u in st["old_units"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if let Err(e) = sc(self.runner, &["--user", "start", u]) {
+                errs.push(e);
+            }
+        }
+        if !errs.is_empty() {
+            st["phase"] = json!("restore_failed");
+            st["restore_errors"] = json!(errs);
+            let _ = self.save_st(st);
+            return Err(errs.join("; "));
+        }
         st["phase"] = json!("restored");
         self.save_st(st)
     }

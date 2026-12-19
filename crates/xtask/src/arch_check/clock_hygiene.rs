@@ -58,13 +58,22 @@ pub(crate) fn check_clock_hygiene_with(repo_root: &Path, cached: Option<&[Parsed
 }
 #[rustfmt::skip]
 struct ClockVisitor<'a> { rel: &'a str, lines: &'a [&'a str], is_adapter: bool, in_real_clock: bool, instants: BTreeSet<String>, seen: BTreeSet<usize>, violations: &'a mut Vec<Value> }
+const CLOCK_HYGIENE_MARKER_FILES: &[&str] = &[
+    CLOCK_BOUNDARY_ADAPTER_REL,
+    "crates/ucc-core/src/clock.rs",
+    "crates/ucc-dbus/src/clock.rs",
+];
 #[rustfmt::skip]
 impl ClockVisitor<'_> {
     fn record(&mut self, line: usize) {
         if self.is_adapter && self.in_real_clock { return; }
         let cur = self.lines.get(line.saturating_sub(1)).copied().unwrap_or("");
         let prev = line.checked_sub(2).and_then(|i| self.lines.get(i)).copied().unwrap_or("");
-        if cur.contains(CLOCK_HYGIENE_ALLOW_MARKER) || prev.contains(CLOCK_HYGIENE_ALLOW_MARKER) { return; }
+        if CLOCK_HYGIENE_MARKER_FILES.contains(&self.rel)
+            && (cur.contains(CLOCK_HYGIENE_ALLOW_MARKER) || prev.contains(CLOCK_HYGIENE_ALLOW_MARKER))
+        {
+            return;
+        }
         if self.seen.insert(line) { self.violations.push(json!({ "file": self.rel, "line": line, "snippet": cur.trim() })); }
     }
     #[rustfmt::skip]

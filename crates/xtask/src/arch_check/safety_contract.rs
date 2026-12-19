@@ -109,7 +109,7 @@ impl<'ast> Visit<'ast> for IsolationV<'_> {
                 syn::UseTree::Name(n) => after_std && unraw_ident(&n.ident.to_string()) == "fs",
                 syn::UseTree::Rename(r) => after_std && unraw_ident(&r.ident.to_string()) == "fs",
                 syn::UseTree::Group(g) => g.items.iter().any(|x| has_std_fs(x, after_std)),
-                syn::UseTree::Glob(_) => false,
+                syn::UseTree::Glob(_) => after_std,
             }
         }
         if has_std_fs(&u.tree, false) { self.1.push(format!("{}:{}: forbidden `std::fs`", self.0, u.span().start().line)); }

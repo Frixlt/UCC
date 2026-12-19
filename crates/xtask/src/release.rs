@@ -46,7 +46,7 @@ pub fn run_release_cli(root: &Path, args: &[String]) -> Result<String, String> {
 }
 pub fn validate_sha256_hex(digest: &str) -> Result<String, String> {
     let t = digest.trim();
-    (t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+    (t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) && !t.bytes().all(|b| b == b'0'))
         .then(|| t.to_ascii_lowercase())
         .ok_or_else(|| format!("Invalid SHA-256 '{digest}'"))
 }
@@ -456,5 +456,15 @@ mod tests {
             spec_bumped.contains("Release:        1%{?dist}"),
             "ucc.spec missing Release: 1%{{?dist}}:\n{spec_bumped}"
         );
+    }
+
+    #[test]
+    fn validate_sha256_hex_rejects_all_zero_placeholder() {
+        let zero_sha = "0".repeat(64);
+        assert!(
+            validate_sha256_hex(&zero_sha).is_err(),
+            "all-zero placeholder SHA-256 must be rejected"
+        );
+        assert!(validate_sha256_hex(SHA_A).is_ok());
     }
 }

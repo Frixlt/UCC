@@ -968,7 +968,7 @@ def canonical_evidence_payload(record: dict) -> bytes:
 
 
 def _is_executable_file(path: Path) -> bool:
-    return path.is_file() and (os.name == "nt" or os.access(path, os.X_OK))
+    return not path.is_symlink() and path.is_file() and (os.name == "nt" or os.access(path, os.X_OK))
 
 
 def _resolve_pqc_verifier_cmd(repo_root: Path | None, pqc_verifier_bin: Path | None) -> list[str] | None:
@@ -2003,7 +2003,10 @@ def check_release_evidence_gate(
                 anchors_errors = floor_errs
             elif trust_anchors_path is not None:
                 anchors, anchors_errors = _load_trust_anchors(
-                    trust_anchors_path, min_trust_floor_epoch=ext_floor
+                    trust_anchors_path,
+                    min_trust_floor_epoch=ext_floor,
+                    disallow_symlink=True,
+                    root=trust_anchors_path.parent.resolve(),
                 )
             else:
                 resolved_ta = _resolve_in_repo_trust_anchors(repo_root)
@@ -2382,10 +2385,16 @@ def check_candidate_manifest(
     require_payload_coverage: bool = False,
 ) -> list[str]:
     """Fail-closed validation of an immutable release candidate manifest (A4-RC-001)."""
-    if not manifest_path.is_file():
+    if manifest_path.is_symlink() or not manifest_path.is_file():
         return [f"candidate manifest not found: `{manifest_path}`."]
     try:
-        manifest = _loads_strict_json(_read_text_bounded(manifest_path))
+        manifest = _loads_strict_json(
+            _read_text_bounded(
+                manifest_path,
+                disallow_symlink=True,
+                root=manifest_path.parent.resolve(),
+            )
+        )
     except Exception as exc:
         return [f"invalid candidate manifest JSON `{manifest_path}`: {exc}."]
     if not isinstance(manifest, dict):
@@ -2932,7 +2941,10 @@ def check_candidate_manifest(
         elif needs_trust_anchors or ext_floor is not None or require_external_trust_floor:
             if trust_anchors_path is not None:
                 anchors, anchor_errs = _load_trust_anchors(
-                    trust_anchors_path, min_trust_floor_epoch=ext_floor
+                    trust_anchors_path,
+                    min_trust_floor_epoch=ext_floor,
+                    disallow_symlink=True,
+                    root=trust_anchors_path.parent.resolve(),
                 )
             else:
                 resolved_ta = _resolve_in_repo_trust_anchors(repo_root)
@@ -4643,8 +4655,8 @@ def check_repo_consistency(
                 design_anchors, design_anchor_errs = _load_trust_anchors(
                     resolved_ta,
                     min_trust_floor_epoch=branch_ext_floor,
-                    disallow_symlink=(trust_anchors_path is None),
-                    root=(repo_root if trust_anchors_path is None else None),
+                    disallow_symlink=True,
+                    root=(repo_root if trust_anchors_path is None else resolved_ta.parent.resolve()),
                 )
                 if design_anchor_errs:
                     errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)
@@ -5022,6 +5034,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.mode == "rc-gate":
         if args.release_version is not None:
             parser.error("--release-version is only valid with --mode auto")
+        if args.target_release and not args.candidate_manifest:
+            parser.error("--target-release with --mode rc-gate requires --candidate-manifest")
         effective_mode = "rc-gate"
         effective_target = args.target_release
         is_prerelease = True

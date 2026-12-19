@@ -87,8 +87,20 @@ fn stage_dist(dest: &Path, root: &Path) -> Result<(), BoxErr> {
             .ok_or_else(|| format!("malformed binary spec: {spec}"))?;
         let rel = format!("{sub}/{n}{}", env::consts::EXE_SUFFIX);
         let p = dest.join(&rel);
-        let sha = xtask::sha256_reader(&mut fs::File::open(&p)?)?;
-        bins.push(json!({ "path": rel, "bytes": fs::metadata(&p)?.len(), "sha256": sha }));
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        }
+        let mut file = opts.open(&p)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(format!("staged binary '{}' is not a regular file", p.display()).into());
+        }
+        let sha = xtask::sha256_reader(&mut file)?;
+        bins.push(json!({ "path": rel, "bytes": meta.len(), "sha256": sha }));
     }
     let sbom = generate_sbom_json(root, ver)?;
     m::verify_cyclonedx_sbom_json(&sbom)?;

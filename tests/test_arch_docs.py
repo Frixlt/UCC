@@ -7235,7 +7235,10 @@ UNBLOCKED only here
                     pqc_verifier_bin=bad_verifier,
                 )
                 self.assertTrue(
-                    any("pqc verifier" in e.lower() or "rc-gate evidence check" in e.lower() for e in errs_with_bad_verifier),
+                    any(
+                        "pqc verifier" in e.lower() and "rc-gate evidence check" in e.lower()
+                        for e in errs_with_bad_verifier
+                    ),
                     errs_with_bad_verifier,
                 )
 
