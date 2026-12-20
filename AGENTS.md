@@ -54,7 +54,7 @@ cargo test -q --manifest-path tools/Cargo.toml --workspace --profile sim-mode-a 
 cargo run -q -p xtask --locked --offline -- check-versions
 ```
 
-- **Version bumps:** exclusively via `cargo run -p xtask --locked --offline -- release <X.Y.Z> [--dry-run]` (syncs all 10 manifests).
+- **Version bumps:** exclusively via `cargo run -p xtask --locked --offline -- release <X.Y.Z> [--dry-run]` (syncs all 8 manifests).
 - **Root commands:** use `pkexec` in agent tool calls; write `sudo` in user-facing docs.
 - **Commits:** Conventional Commits (`<type>(<scope>): <summary>`). Never run `git push` or `git reset --hard` without explicit user approval.
 - **Docs style:** strict engineering prose only; zero marketing fluff or first-person "наш"/"our".

@@ -179,7 +179,7 @@ impl Desktop {
                 self.paint(ui);
                 return;
             }
-            match respawn_process() {
+            match respawn_process(vm.route) {
                 Ok(_) => {
                     drop(vm);
                     let _ = slint::quit_event_loop();

@@ -52,7 +52,12 @@ pub(crate) fn build_ec_control_rows(v: &Vm) -> Vec<DiagPair> {
         },
         DiagPair {
             label: t(EcTypeCPriority).into(),
-            value: ec.type_c_priority.into(),
+            value: match ec.type_c_priority.as_str() {
+                "charging" => t(EcTypeCPriorityCharging),
+                "performance" => t(EcTypeCPriorityPerformance),
+                other => other,
+            }
+            .into(),
             tone: 0,
         },
         DiagPair {

@@ -20,7 +20,7 @@
 | `crates/uccd/src/backend/profile_tx.rs` | **2 564 LOC** | Императивный 3-фазный транзакционный код с 6 ручными `*_write_seq` и 4 `in_flight_*_baselines` |
 | `crates/uccd/src/backend/display_gpu.rs` (историч.; разделён на `display_mux.rs` и `nvml_cache.rs`) | **2 296 LOC** | Смешение NVML, cTGP, зарядки батареи, PRIME, backlight, webcam, PCI sysfs и кэша SystemInfo |
 | `crates/uccd/src/backend/cooling.rs` | **1 641 LOC** | `FanController` + BLE GATT СЖО + валидация кастомных профилей в одном файле |
-| `crates/uccd/src/backend/dbus_impl.rs` | **1 437 LOC** | 137 D-Bus/IPC методов и 7 сигналов (130 на базовом срезе `90c8344`; в `polish/v1.2.1-clean` расширено до 137 и переведено на `UccdFacade`) |
+| `crates/uccd/src/backend/dbus_impl.rs` | **1 437 LOC** | 158 D-Bus/IPC методов и 7 сигналов (130 на базовом срезе `90c8344`; 137 в `v1.2.1-clean`; 158/7 в `v1.3.0` с v2 EC методами, переведено на `UccdFacade`) |
 | `crates/uccd/src/orchestrator.rs` | **1 424 LOC** | Управление 8 OS-воркерами, WMI-поллером `0x00B0` и shutdown handoff через прямой доступ к бэкенду |
 
 ### Конкретные дефекты, проявленные на Фазе 2 ревью `v1.0.0` как следствие God Object

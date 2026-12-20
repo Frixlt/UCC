@@ -233,6 +233,9 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     vm_init.system_dark = system_dark;
     vm_init.has_igpu = has_igpu;
     vm_init.active_renderer = active_renderer;
+    if let Some(route) = system::take_restored_route() {
+        vm_init.change(route);
+    }
     let controller = Rc::new(Desktop {
         vm: RefCell::new(vm_init),
         view: Rc::new(RefCell::new(View::new(compositor())?)),
@@ -264,10 +267,24 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
             if !c.refresh.get() {
                 c.power_stale.set(false);
             }
+            let auto_respawn_route = if prev != crate::settings::PowerSource::Battery
+                && vm.should_auto_respawn_for_battery_eco()
+            {
+                let _ = vm.pref.save();
+                Some(vm.route)
+            } else {
+                None
+            };
             let redraw =
                 redraw || chart_changed || prev != vm.power || vm.queued_water_speed.is_some();
             let water = vm.take_water_request();
             drop(vm);
+            if let Some(route) = auto_respawn_route {
+                if system::respawn_process(route).is_ok() {
+                    let _ = slint::quit_event_loop();
+                    return;
+                }
+            }
             if water.is_some() {
                 c.request(true, water);
             }

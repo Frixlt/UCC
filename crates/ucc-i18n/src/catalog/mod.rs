@@ -403,6 +403,8 @@ define_messages!(
     EcWinKeyLock,
     EcTouchpadLock,
     EcTypeCPriority,
+    EcTypeCPriorityCharging,
+    EcTypeCPriorityPerformance,
     EcAcAutoBoot,
     EcLightbarPowerLimit,
     EcLightbarBattery,

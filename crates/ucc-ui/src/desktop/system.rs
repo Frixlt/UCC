@@ -87,7 +87,14 @@ pub(super) fn apply_gpu_env(active_label: &str) {
     }
 }
 
-pub(super) fn respawn_process() -> std::io::Result<std::process::Child> {
+pub(super) fn take_restored_route() -> Option<crate::ipc::Route> {
+    let raw = std::env::var("UCC_RESTORE_ROUTE").ok()?;
+    std::env::remove_var("UCC_RESTORE_ROUTE");
+    let (hub, tab) = raw.split_once(':')?;
+    Some(crate::ipc::Route(hub.parse().ok()?, tab.parse().ok()?))
+}
+
+pub(super) fn respawn_process(route: crate::ipc::Route) -> std::io::Result<std::process::Child> {
     std::env::current_exe().and_then(|exe| {
         let mut child = std::process::Command::new(exe);
         child.args(std::env::args_os().skip(1));
@@ -99,6 +106,7 @@ pub(super) fn respawn_process() -> std::io::Result<std::process::Child> {
         ] {
             child.env_remove(key);
         }
+        child.env("UCC_RESTORE_ROUTE", format!("{}:{}", route.0, route.1));
         child.spawn()
     })
 }

@@ -275,6 +275,13 @@ fn renderer_change_and_dgpu_battery_trigger_restart_prompt() {
     });
     assert_eq!(v.power, PowerSource::Battery);
     assert_eq!(v.pending_renderer_restart(), Some(("iGPU", true)));
+    assert!(v.should_auto_respawn_for_battery_eco());
+
+    // Unsaved draft edits suppress silent auto-respawn so user work is never lost.
+    v.draft.dirty.insert(0);
+    assert!(!v.should_auto_respawn_for_battery_eco());
+    v.draft.dirty.clear();
+    assert!(v.should_auto_respawn_for_battery_eco());
 
     let mut ac = crate::ipc::Data::new();
     ac.insert("GetPowerPolicyJSON", json!({"real_power_source": "ac"}));
@@ -286,6 +293,7 @@ fn renderer_change_and_dgpu_battery_trigger_restart_prompt() {
     });
     assert_eq!(v.power, PowerSource::Ac);
     assert_eq!(v.pending_renderer_restart(), None);
+    assert!(!v.should_auto_respawn_for_battery_eco());
 }
 
 #[test]

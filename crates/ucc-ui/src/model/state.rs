@@ -202,6 +202,16 @@ impl Vm {
         Some((target, battery_eco))
     }
 
+    /// True when the window is running on dGPU, laptop switched to battery with eco mode enabled,
+    /// target renderer is no longer dGPU, and there are no unsaved draft edits that would be lost.
+    pub fn should_auto_respawn_for_battery_eco(&self) -> bool {
+        self.active_renderer == "dGPU"
+            && self.power == PowerSource::Battery
+            && self.pref.renderer_battery_eco
+            && self.desired_renderer() != "dGPU"
+            && self.draft.dirty.is_empty()
+    }
+
     pub fn lang(&self) -> Language {
         if self.pref.english {
             Language::En

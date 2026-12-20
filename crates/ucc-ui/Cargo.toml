@@ -12,7 +12,7 @@ rust-version = "1.95"
 publish = false
 
 [features]
-default = []
+default = ["gpu-femtovg"]
 render-png = ["dep:png"]
 gpu-femtovg = ["i-slint-backend-winit/renderer-femtovg"]
 
