@@ -10,6 +10,7 @@
 - **Arch Linux `PKGBUILD` и `release.yml`:** в `PKGBUILD` (`check()`) добавлен `CARGO_PROFILE_RELEASE_LTO=off` для компиляции `--release`-тестов (релизные бинарники в `build()` сохраняют `lto = "thin"`), а для джоба `arch-packages` в `.github/workflows/release.yml` увеличен `timeout-minutes` с `45` до `60`.
 - **Тесты PQC-аттестации:** в `tests/test_arch_docs.py` (`test_live_repo_release_gate_is_blocked_until_evidence_verified`) отфильтрована только ошибка дрейфа `Git HEAD` для пост-аттестационных PR; проверки подписей, ключей, схем и SHA-256 артефактов, а также строгий `scripts/check_arch_docs.py` (`--mode rc-gate` / `--mode release-gate`) сохранены без ослаблений.
 - **Документация:** синхронизированы `README`, `CHANGELOG`, `DBUS_API`, `CLI_REFERENCE`, `MIGRATION_AND_RECOVERY`, `ARCHITECTURE`, `UWCC_DRIVER`, `HARDWARE_MATRIX`, `BUILDING`, `TESTING`, `WINDOWS_PORT`, `COMPARISON`, `docs/releases/1.2.0-rc.3.{md,ru.md}` и `uccd/uccd.8`.
+- **Зависимости и CI (PR #94, #95, #96):** обновлены `arc-swap 1.9.5` (фикс upstream type-confusion #210), `tokio 1.54.2`, `tracing 0.1.45`, `tracing-subscriber 0.3.24`, `ksni 0.3.9`, `syn 3.0.10`, `toml_edit 0.25.22`, `ml-dsa 0.1.3` (`module-lattice 0.2.7`) в `tools/Cargo.lock` и 11 GitHub Actions с SHA-pinning.
 
 ## 1.2.0-rc.2 — 2026-12-20
 
