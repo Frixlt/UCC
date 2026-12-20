@@ -74,7 +74,7 @@ Note: `ucc.spec` requires `cargo >= 1.89`, `rust >= 1.89`, `cmake >= 3.20`, and 
 
 ## 2. Building the Rust Workspace, Auditing, and Offline Tarball
 
-The `Cargo.toml` workspace (current version `1.2.0`, `edition = "2021"`, `rust-version = "1.89"`, `GPL-3.0-or-later`) contains 12 crates:
+The `Cargo.toml` workspace (current version `1.2.0-rc.2`, `edition = "2021"`, `rust-version = "1.89"`, `GPL-3.0-or-later`, `[profile.release]` with `lto = "thin"` and `strip = "symbols"`) contains 12 crates:
 
 - `crates/ucc-core` — domain models, validation, DTOs;
 - `crates/ucc-contracts` — canonical wire DTOs, `CoreCommand`, and `ActionEnvelope` contracts;
@@ -103,6 +103,8 @@ cargo build --workspace --bins --release --locked --offline --target-dir target
 ```
 
 Compiled executables in `<target-dir>/release/`: `uccd`, `ucc-cli`, `ucc-desktop-tray`, `ucc-session-agent`, `ucc-hardware`, `ucc-sleep`, `ucc-import-check`, `xtask`.
+
+Note: release binaries compile with `lto = "thin"` (`[profile.release]`), while `.github/workflows/release.yml` sets `CARGO_PROFILE_RELEASE_LTO=off` when running `cargo test --workspace --release --locked --no-fail-fast`.
 
 To verify compatibility against the declared MSRV (`1.89.0`) when `rust-toolchain.toml` pins `1.99.1`:
 
@@ -146,7 +148,7 @@ make dist
 Direct invocation on an already extracted source tree:
 
 ```bash
-bash contrib/package-rust-vendor.sh /path/to/exported/ucc-1.2.0
+bash contrib/package-rust-vendor.sh /path/to/exported/ucc-1.2.0-rc.2
 ```
 
 ---
@@ -250,7 +252,7 @@ For quick local execution, `./run-preview.sh` configures `build-preview/` with `
 
 ### Arch Linux (`PKGBUILD`)
 
-Package: `ucc-rusted` (`epoch=1`, `pkgver=1.2.0`, `_distver=1.2.0`, `provides=("uniwill-control-center=$epoch:$pkgver" "frixit-control-center=$epoch:$pkgver")`, `conflicts=('uniwill-control-center' 'uniwill-control-center-mechrevo' 'frixit-control-center')`, `replaces=('frixit-control-center')`, `options=('!debug')`, install hook `ucc.install`).
+Package: `ucc-rusted` (`epoch=1`, `pkgver=1.2.0rc2`, `_distver=1.2.0-rc.2`, `provides=("uniwill-control-center=$epoch:$pkgver" "frixit-control-center=$epoch:$pkgver")`, `conflicts=('uniwill-control-center' 'uniwill-control-center-mechrevo' 'frixit-control-center')`, `replaces=('frixit-control-center')`, `options=('!debug')`, install hook `ucc.install`).
 
 Building from a local checkout (bypasses release tarball download via `UCC_SOURCE_DIR`):
 
@@ -265,12 +267,16 @@ For tagged release tarball builds (without `UCC_SOURCE_DIR`), `PKGBUILD` downloa
 
 - `prepare()` runs `cargo fetch --locked --target "$(rustc --print host-tuple)"`.
 - `build()` sets `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS` (with `unset RUSTFLAGS`), compiles Rust binaries into `$srcdir/rust`, and configures CMake with `-DCMAKE_BUILD_TYPE=None -DBUILD_GUI=ON -DBUILD_CLI=OFF -DBUILD_DESKTOP_TRAY=OFF -DBUILD_SESSION_AGENT=OFF -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_TESTS=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`.
-- `check()` runs `dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust"` and `bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"`.
+- `check()` runs `dbus-run-session -- cargo test --workspace --exclude xtask --release --locked --offline --target-dir "$srcdir/rust"` and `bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"`.
 - `package()` runs `cmake --install`, `xtask install-runtime "$pkgdir/usr" "$srcdir/rust/release"`, creates `/etc/ucc`, and installs `COPYING`.
 
 #### Automated Binary Repository (`release.yml` + GitHub Pages)
 
-`.github/workflows/release.yml` isolates Arch package compilation from signing secrets: the `arch-packages` job runs [`scripts/build_arch_repo.sh`](../scripts/build_arch_repo.sh) (`--mode build-only`) inside `archlinux:base-devel` with zero secrets to build unsigned `ucc-rusted` and `uwcc-dkms` `.pkg.tar.zst` packages. The `publish-arch-repo` job (gated by the `github-pages` environment, shared `arch-pacman-pages` concurrency, tag-push / `main`-dispatch triggers, and a `VERSION.txt` freshness check preventing channel downgrades) signs packages on the `ubuntu-24.04` host using required secrets `ARCH_REPO_GPG_KEY` (ASCII-armored private key) and optional `ARCH_REPO_GPG_PASSPHRASE`, indexes `ucc-rusted.db` / `ucc-rusted.files` via `repo-add` inside a `--network=none` non-root `archlinux:base-devel` container, signs and verifies `.db` / `.files` (`.sig`), attaches packages, signatures, `ucc-rusted.gpg`, and `KEY_FINGERPRINT.txt` to the GitHub Release first, and then deploys `https://frixlt.github.io/UCC/arch/$arch` (`SigLevel = Required`).
+`.github/workflows/release.yml` isolates Arch package compilation from signing secrets: the `arch-packages` job runs [`scripts/build_arch_repo.sh`](../scripts/build_arch_repo.sh) (`--mode build-only`) inside `archlinux:base-devel` with zero secrets to build unsigned `ucc-rusted` and `uwcc-dkms` `.pkg.tar.zst` packages. The `publish-arch-repo` job (gated by the `github-pages` environment, shared `arch-pacman-pages` concurrency, tag-push / `main`-dispatch triggers, and upstream `publish`, `arch-packages`, `gui-and-ctest`, `rust-msrv`, and `windows-msvc-check` jobs) signs packages on the `ubuntu-24.04` host using required secrets `ARCH_REPO_GPG_KEY` (ASCII-armored private key) and optional `ARCH_REPO_GPG_PASSPHRASE`, indexes `ucc-rusted.db` / `ucc-rusted.files` via `repo-add` inside a `--network=none` non-root `archlinux:base-devel` container, signs and verifies `.db` / `.files` (`.sig`), and attaches the 2 packages, 2 signatures, `arch-packages-manifest.sha256`, `ucc-rusted.gpg`, and `KEY_FINGERPRINT.txt` to the GitHub Release.
+
+Channel policy in `release.yml`:
+- **Canary / prerelease tags (`v*-rc.*`, any version containing `-`):** published as GitHub Release `--prerelease` assets only; `publish-arch-repo` skips GitHub Pages deployment (`deploy_pages=false`), and `publish` skips `main` `PKGBUILD` `_release_sha256` sync.
+- **Stable tags (no `-` suffix):** enforce `--require-external-trust-floor`, open a PR syncing `_release_sha256` in `PKGBUILD` and `kernel/uwcc-rs/packaging/arch/PKGBUILD` on `main`, and deploy to `https://frixlt.github.io/UCC/arch/$arch` (`SigLevel = Required`) when the `VERSION.txt` freshness check prevents downgrades.
 
 ### Debian / Ubuntu (`debian/*`)
 

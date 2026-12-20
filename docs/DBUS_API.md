@@ -29,7 +29,7 @@
 
 ## 2. Модель авторизации Polkit и ограничения нагрузки
 
-Авторизация всех 137 методов выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`). Классификация `Read` / `Control` / `ManageHardware` унифицирована 1-в-1 между D-Bus (`crates/ucc-dbus/src/interface.rs`) и JSON-RPC IPC (`crates/ucc-dbus/src/ipc.rs`).
+Авторизация всех 137 методов (`130` legacy + `4` M16 + `TriggerLightbarNotification` + `GetLightbarPowerLimitPercent` + `SetLightbarPowerLimitPercent`) выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`). Классификация `Read` / `Control` / `ManageHardware` унифицирована 1-в-1 между D-Bus (`crates/ucc-dbus/src/interface.rs`) и JSON-RPC IPC (`crates/ucc-dbus/src/ipc.rs`, `method_privilege`): `83` статических `Read`, `27` статических `Control`, `13` статических `ManageHardware` и `14` payload-зависимых методов (fail-closed в `ManageHardware` без валидированного payload).
 
 ### Действия Polkit (`AuthAction`)
 
@@ -51,7 +51,7 @@
    - **СЖО (`EnableWaterCooler`, `SetWaterCoolerFanSpeed`, `SetWaterCoolerAutoControl`)**: `EnableWaterCooler(true)`, `SetWaterCoolerFanSpeed(1..=100)` и `SetWaterCoolerAutoControl(true)` требуют `Control`; отключение (`EnableWaterCooler(false)`, `SetWaterCoolerAutoControl(false)`) и нулевая скорость (`SetWaterCoolerFanSpeed(0)`) эскалируются до `ManageHardware`.
    - **Устройства питания (`SetPowerDeviceSettingsJSON`)** (`validate_and_classify_power_device_settings_json`): синтаксически невалидный, превышающий 256 KiB / лимит глубины или содержащий неверные типы полей JSON отклоняется **до Polkit** (`false`). Валидный JSON эскалируется до `ManageHardware` (симметрично в D-Bus и Named Pipe IPC), если содержит не-`null` `keepNvidiaAwake`, `devices` с `type` в `{"sys", "service", "pci", "wifi"}` / `*wakeup*`, `lid` с `wakeup`/`poweroff`/`hibernate`/`suspend` либо `cpu.*` с непустым `aspm` или `noTurbo`; обычные USB/governor/EPP настройки требуют `Control`.
 6. **Лимиты размера полезной нагрузки и идентификаторов**:
-   - `MAX_DBUS_JSON_PAYLOAD_BYTES = 262144` байт (256 KiB, отметка `[256KB]` в таблицах) — проверяется на строковых и JSON-параметрах (`payload_within_limit`, а также `validate_and_classify_profile_json`).
+   - `MAX_JSON_PAYLOAD_BYTES = 262144` байт (256 KiB, `ucc_contracts::MAX_ACTION_REQUEST_BYTES`; алиасы `MAX_DBUS_JSON_PAYLOAD_BYTES` и `MAX_IPC_FRAME_BYTES`, отметка `[256KB]` в таблицах) — проверяется на строковых и JSON-параметрах (`payload_within_limit`, `validate_and_classify_profile_json`).
    - `MAX_DBUS_IDENTIFIER_BYTES = 64` байта (отметка `[64B]` в таблицах) — проверяется на коротких идентификаторах (`SetDisplayRefreshRate`, `SetMuxBootMode`, `SetManualPowerMode`, `RegisterPowerRequest`, `UnregisterPowerRequest`, `SetStateMap(state)`, `SetChargingProfile`, `SetChargingPriority`, `SetChargeType`, `SetModeButtonAction`, `SetHotkeyAction`).
    - `MAX_PROFILE_LABEL_BYTES = 128` байт (отметка `[128B]` в таблицах) — проверяется симметрично на всех идентификаторах и именах профилей (`SetActiveProfile`, `SetTempProfile`, `DeleteCustomProfile`, `SetStateMap(profile_id)`, `GetFanProfile`, `SetFanProfile`, а также при создании/удалении пользовательских профилей).
    - Запрет напряжения помпы `1 = 12V` (`FORBIDDEN_PUMP_VOLTAGE_CODE = 1` / `PumpVoltage::V12`): отклоняется на всех границах (в `SetWaterCoolerPumpVoltage`, в `fan.manualPumpVoltage` внутри профилей и в Named Pipe IPC); допустимые ручные коды — строго `0` (`11V`), `2` (`7V`), `3` (`8V`), `4` (`Off`) (плюс сентинел `-1` / `null` в профиле).
@@ -59,6 +59,10 @@
    - Глобальный семафор чтения: `MAX_CONCURRENT_READ_POLKIT = 32` (ожидание пермита до 2 с).
    - Глобальные интерактивные семафоры: отдельные семафоры по `4` слота для `Control` и `4` слота для `ManageHardware` (ожидание пермита до 5 с для каждого).
    - Квоты на `sender` и UID: интерактивные квоты (`Control`, `ManageHardware`) привязаны к Unix UID (`MAX_PER_SENDER_INTERACTIVE_AUTH = 2` одновременных запроса на UID на каждое действие); чтение ограничено одновременно на `sender` (`MAX_PER_SENDER_READ_AUTH = 8` активных / `MAX_PER_SENDER_READ_QUEUED = 64` в очереди, таймаут ожидания 100 мс) и на UID (`MAX_PER_UID_READ_AUTH = 16` / `MAX_PER_UID_READ_QUEUED = 128`) в изолированных таблицах (`MAX_TRACKED_AUTH_SENDERS = 1024`).
+8. **Отзыв `SessionBound` аренд (`NameOwnerChanged` / EOF)**:
+   - На Linux демон подписывается на `org.freedesktop.DBus.NameOwnerChanged` **до** экспорта D-Bus объектов и захвата имени шины (`crates/uccd/src/orchestrator.rs`). При отключении клиента или потере владельца имени все привязанные `SessionBound` аренды (включая `RegisterPowerRequest` и `ExecuteActionJSON` с `LeaseScope::SessionBound`) немедленно отзываются.
+   - При EOF потока `NameOwnerChanged` демон переходит в деградированный режим и пытается переподписаться; при неудаче переподписки все D-Bus `SessionBound` аренды отзываются fail-closed. Дополнительно в `ExecuteActionJSON` (`crates/ucc-dbus/src/interface.rs`) живость вызывающего (`sender_is_alive_with_timeout`) проверяется до, во время ошибок очереди и после выполнения `SessionBound` запроса с мгновенным вызовом `revoke_disconnected_client_fast` при отключении.
+   - На Windows отзыв `SessionBound` аренд и `RegisterPowerRequest` выполняется при EOF/закрытии Named Pipe соединения через `backend.on_client_disconnected`.
 
 ### Изоляция очередей выполнения (`OffloadLane`)
 
@@ -287,15 +291,15 @@
 
 Все сигналы публикуются на обоих интерфейсах (`com.uniwill.uccd` и `de.uniwill.uccd`) и на обоих путях (`/com/uniwill/uccd` и `/de/uniwill/uccd`).
 
-| # | Сигнал | Сигнатура D-Bus | Аргументы | Условие генерации |
+| # | Сигнал (D-Bus / Rust `#[zbus(signal)]`) | Сигнатура D-Bus | Аргументы | Условие генерации |
 |---|---|---|---|---|
-| 1 | `ProfileChanged` | `(sss)` | `profile_id: &str`, `keyboard_profile_id: &str`, `fan_profile_id: &str` | Смена активного профиля (`SetActiveProfile`, `ApplyProfile`, смена источника питания по `stateMap`), а также обновление связанного профиля вентиляторов или подсветки клавиатуры. |
-| 2 | `ModeReapplyPendingChanged` | `(b)` | `pending: bool` | Изменение флага отложенного повторного применения режима (`true` при обнаружении рассинхронизации, `false` после вызова `ConsumeModeReapplyPending`). |
-| 3 | `PowerStateChanged` | `(s)` | `state: &str` | Изменение активного состояния питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`). |
-| 4 | `PowerPolicyChanged` | `(s)` | `json: &str` | Изменение решения политики питания (смена источника питания, `SetManualPowerMode`, `RegisterPowerRequest`/`UnregisterPowerRequest`, подключение/отключение СЖО). Payload совпадает с `GetPowerPolicyJSON`. |
-| 5 | `PowerDeviceStatusChanged` | `(s)` | `json: &str` | Обновление статуса периферийных устройств питания после сканирования (`ScanPowerDevices`), смены настроек (`SetPowerDeviceSettingsJSON`) или смены режима питания. Payload совпадает с `GetPowerDeviceStatusJSON`. |
-| 6 | `LightbarSettingsChanged` | `(s)` | `json: &str` | Сохранение новых настроек Lightbar через `SetLightbarSettingsJSON`. Payload совпадает с `GetLightbarSettingsJSON`. |
-| 7 | `WaterCoolerStatusChanged` | `(s)` | `status: &str` | Изменение состояния подключения, питания, вентилятора, помпы или автоконтроля СЖО LCT. |
+| 1 | `ProfileChanged` (`profile_changed`) | `(sss)` | `profile_id: &str`, `keyboard_profile_id: &str`, `fan_profile_id: &str` | Смена активного профиля (`SetActiveProfile`, `ApplyProfile`, смена источника питания по `stateMap`), а также обновление связанного профиля вентиляторов или подсветки клавиатуры. |
+| 2 | `ModeReapplyPendingChanged` (`mode_reapply_pending_changed`) | `(b)` | `pending: bool` | Изменение флага отложенного повторного применения режима (`true` при обнаружении рассинхронизации, `false` после вызова `ConsumeModeReapplyPending`). |
+| 3 | `PowerStateChanged` (`power_state_changed`) | `(s)` | `state: &str` | Изменение активного состояния питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`). |
+| 4 | `PowerPolicyChanged` (`power_policy_changed`) | `(s)` | `json: &str` | Изменение решения политики питания (смена источника питания, `SetManualPowerMode`, `RegisterPowerRequest`/`UnregisterPowerRequest`, подключение/отключение СЖО). Payload совпадает с `GetPowerPolicyJSON`. |
+| 5 | `PowerDeviceStatusChanged` (`power_device_status_changed`) | `(s)` | `json: &str` | Обновление статуса периферийных устройств питания после сканирования (`ScanPowerDevices`), смены настроек (`SetPowerDeviceSettingsJSON`) или смены режима питания. Payload совпадает с `GetPowerDeviceStatusJSON`. |
+| 6 | `LightbarSettingsChanged` (`lightbar_settings_changed`) | `(s)` | `json: &str` | Сохранение новых настроек Lightbar через `SetLightbarSettingsJSON`. Payload совпадает с `GetLightbarSettingsJSON`. |
+| 7 | `WaterCoolerStatusChanged` (`water_cooler_status_changed`) | `(s)` | `status: &str` | Изменение состояния подключения, питания, вентилятора, помпы или автоконтроля СЖО LCT. |
 
 ---
 
@@ -577,7 +581,7 @@
 - Протокол: построчные UTF-8 JSON-RPC фреймы (`\n`-delimited):
   - Запрос: `IpcRequest { "id": u64, "method": String, "params": Value }`
   - Ответ: `IpcResponse { "id": u64, "ok": bool, "result"?: Value, "error"?: String }`
-- Ограничения размера фреймов: запросы клиента ограничены `MAX_IPC_FRAME_BYTES = 262144` байт (256 KiB, совпадает с `MAX_DBUS_JSON_PAYLOAD_BYTES`), а ответы сервера клиенту — `MAX_IPC_RESPONSE_BYTES = 16777216` байт (16 MiB, декодируются через `decode_response_frame` для крупных ответов вроде `GetMonitorDataSince`, `GetProfilesJSON` и `GetDiagnosticsJSON`). Декодер `decode_frame_bounded` работает fail-closed: пустые и невалидные JSON-фреймы отклоняются с возвратом ответа об ошибке (сессия остаётся открытой), а превышающие лимит фреймы (`NamedPipeError::FrameTooLarge`) и ошибки транспорта/UTF-8 немедленно завершают соединение.
+- Ограничения размера фреймов: запросы клиента ограничены `MAX_IPC_FRAME_BYTES = 262144` байт (256 KiB, алиас `MAX_JSON_PAYLOAD_BYTES` / `ucc_contracts::MAX_ACTION_REQUEST_BYTES`), а ответы сервера клиенту — `MAX_IPC_RESPONSE_BYTES = 16777216` байт (16 MiB, декодируются через `decode_response_frame` для крупных ответов вроде `GetMonitorDataSince`, `GetProfilesJSON` и `GetDiagnosticsJSON`). Декодер `decode_frame_bounded` работает fail-closed: пустые и невалидные JSON-фреймы отклоняются с возвратом ответа об ошибке (сессия остаётся открытой), а превышающие лимит фреймы (`NamedPipeError::FrameTooLarge`) и ошибки транспорта/UTF-8 немедленно завершают соединение.
 - Ограничение коротких идентификаторов: `MAX_IPC_IDENTIFIER_BYTES = 64` байта.
 - Классификация доступа (`required_access_level` -> `IpcAccessLevel::{Read, Control, ManageHardware}`) полностью зеркалирует `AuthAction` из D-Bus, включая динамическую эскалацию и строгий запрет `FORBIDDEN_PUMP_VOLTAGE_CODE = 1` (`V12`). Неизвестные имена методов возвращают `None` и отклоняются.
 
@@ -593,8 +597,8 @@
   - Явно запрещены/исключены `WD` (Everyone), `AN` (Anonymous), `NU` (Network), `AU` (Authenticated Users) и `BG` (Built-in Guests).
 - Усиление Win32-транспорта (`Win32NamedPipeTransport`, `NamedPipeServer`):
   - Создание канала с `FILE_FLAG_FIRST_PIPE_INSTANCE` (для первого экземпляра) и `PIPE_REJECT_REMOTE_CLIENTS`; клиент открывает канал с `PIPE_CLIENT_ACCESS = 0x0012019b` и `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION_FLAG`.
-  - Fail-closed идентификация клиента через `ImpersonateNamedPipeClient` (`validate_windows_client_security_context`) с проверкой уровня имперсонации `>= SECURITY_IDENTIFICATION` (`1`) и уровня целостности токена (`TokenIntegrityLevel`): для всех клиентов требуется `>= Medium`, для `SY`/`BA` строго требуется `>= High` (неповышенный токен `BA` уровня `Medium` отклоняется, а повышенные `SY`/`BA` получают `is_privileged = true`: `Read`/`Control`/`ManageHardware`), для `IU` дополнительно проверяется совпадение с активной консольной сессией (`TokenSessionId == WTSGetActiveConsoleSessionId()` и `!= 0xFFFFFFFF`, неконсольные/RDP/фоновые `IU`-сессии отклоняются, консольные получают `is_privileged = false`: `Read`/`Control`, отказ на `ManageHardware`), удалённые клиенты (`is_local = false`) всегда отклоняются.
-  - Перекрывающийся (overlapped) I/O с отменой через `CancelIoEx`, ограниченный пул воркеров (`DEFAULT_MAX_PIPE_WORKERS = 16`, ожидание слота `DEFAULT_WORKER_ACQUIRE_TIMEOUT = 5 с`), отдельный таймаут ожидания первого валидного фрейма `FIRST_FRAME_IO_TIMEOUT_MS = 5 с`, таймаут простоя (idle) соединения `DEFAULT_CONNECTION_TIMEOUT = 300 с` (обновляется при каждом валидном запросе и пересчитывается перед чтением и записью каждого фрейма) и гарантированный вызов `backend.on_client_disconnected` при закрытии соединения (предотвращает утечку `RegisterPowerRequest`).
+  - Fail-closed идентификация клиента через `ImpersonateNamedPipeClient` (`validate_windows_client_security_context`) с проверкой уровня имперсонации `>= SECURITY_IDENTIFICATION` (`1`) и уровня целостности токена (`TokenIntegrityLevel`): для всех клиентов требуется `>= Medium`, для `SY`/`BA` строго требуется `>= High` (неповышенный токен `BA` уровня `Medium` отклоняется, а повышенные `SY`/`BA` получают `is_privileged = true`: `Read`/`Control`/`ManageHardware`), для `IU` дополнительно проверяется совпадение с активной консольной сессией (`TokenSessionId == WTSGetActiveConsoleSessionId()` и `!= 0xFFFFFFFF`, неконсольные/RDP/фоновые `IU`-сессии отклоняются, консольные получают `is_privileged = false`: `Read`/`Control`, отказ на `ManageHardware`), удалённые клиенты (`is_local = false`) всегда отклоняются. Захваченные атрибуты токена привязываются к `CallerIdentity` через структуру `WindowsTransportAuthority { session_id: u32, integrity_rid: u32, logon_id: u64 }` (`CallerIdentity::with_windows_authority`).
+  - Перекрывающийся (overlapped) I/O с отменой через `CancelIoEx`, ограниченный пул воркеров (`DEFAULT_MAX_PIPE_WORKERS = 16`, ожидание слота `DEFAULT_WORKER_ACQUIRE_TIMEOUT = 5 с`), отдельный таймаут ожидания первого валидного фрейма `FIRST_FRAME_IO_TIMEOUT_MS = 5 с`, таймаут простоя (idle) соединения `DEFAULT_CONNECTION_TIMEOUT = 300 с` (обновляется при каждом валидном запросе и пересчитывается перед чтением и записью каждого фрейма) и гарантированный вызов `backend.on_client_disconnected` при EOF/закрытии соединения (отзыв `SessionBound` аренд и `RegisterPowerRequest`).
 
 ---
 

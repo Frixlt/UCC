@@ -69,13 +69,13 @@ bash scripts/check_gui_ldd.sh /tmp/ucc-build/bin/ucc-gui
 ctest --test-dir /tmp/ucc-build --output-on-failure
 ```
 
-When modifying `kernel/uwcc-rs/`, also run the `uwcc-rs` formatting check and `no_std` unit tests (`rustfmt --edition 2021 --check kernel/uwcc-rs/src/{uwcc_rs,ring_buffer,validation}.rs` and `rustc --edition 2021 --test` on `ring_buffer.rs` and `validation.rs`). When touching portable crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, `ucc-e6-registry`, `ucc-stand-ui`), CI also cross-checks `x86_64-pc-windows-gnu` and runs native `x86_64-pc-windows-msvc` clippy and tests.
+When modifying `kernel/uwcc-rs/`, also run the `uwcc-rs` formatting check and `no_std` unit tests (`rustfmt --edition 2021 --check kernel/uwcc-rs/src/{uwcc_rs,ring_buffer,validation}.rs` and `rustc --edition 2021 --test` on `ring_buffer.rs` and `validation.rs`). When touching portable crates (9 root: `ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-hardware`, `ucc-lighting`, `uccd`, `ucc-cli`; 2 tools: `ucc-e6-registry`, `ucc-stand-ui`), CI also cross-checks `x86_64-pc-windows-gnu` and runs native `x86_64-pc-windows-msvc` clippy and tests.
 
 ## Versioning & Release Procedure (SemVer + `xtask`)
 
 Versioning follows **Semantic Versioning 2.0.0**:
 
-- **`1.0.0-rcN` -> `1.0.0+`**: release candidates use `-rcN` in SemVer manifests (`Cargo.toml`, `tools/Cargo.toml`, `CMakeLists.txt`, `libucc-dbus/CMakeLists.txt`, `package.nix`, `kernel/uwcc-rs/dkms.conf`), `1.0.0rcN` in Arch `PKGBUILD` `pkgver`, and `1.0.0~rcN` in RPM `ucc.spec` and `debian/changelog` so prereleases sort before `1.0.0`.
+- **`1.2.0-rc.2` -> `1.2.0+`**: release candidates use `-rc.N` in SemVer manifests (`Cargo.toml`, `tools/Cargo.toml`, `CMakeLists.txt`, `libucc-dbus/CMakeLists.txt`, `package.nix`, `kernel/uwcc-rs/dkms.conf`), `1.2.0rcN` in Arch `PKGBUILD` `pkgver`, and `~rcN` / `~rc.N` in RPM `ucc.spec` and `debian/changelog` so prereleases sort before the GA release.
 - Ten repository manifests share the authoritative version string (verified by `cargo xtask check-versions`):
   `Cargo.toml`, `tools/Cargo.toml`, `CMakeLists.txt`, `libucc-dbus/CMakeLists.txt`, `PKGBUILD`, `ucc.spec`, `package.nix`, `debian/changelog`, `kernel/uwcc-rs/dkms.conf`, and `kernel/uwcc-rs/packaging/arch/PKGBUILD`.
 
@@ -105,4 +105,4 @@ Versioning follows **Semantic Versioning 2.0.0**:
    git tag -a v<X.Y.Z> -m "v<X.Y.Z>"
    ```
 
-Pushing a `v*.*.*` or `v*.*.*-*` tag triggers `.github/workflows/release.yml`, which checks tag-to-manifest version parity, runs formatting, `xtask check-versions`, `cargo audit`, `cargo deny --locked check`, `clippy`, workspace tests, and `uwcc-rs` checks, builds the vendored offline archive (`make dist`), smoke-tests an offline build from the unpacked tarball, and uploads the tarball, SHA-256 checksum, `RELEASE_MANIFEST.json`, and CycloneDX 1.5 `SBOM.json`.
+Pushing a `v*.*.*` or `v*.*.*-*` tag triggers `.github/workflows/release.yml`, which checks tag-to-manifest version parity, runs formatting, `xtask check-versions`, `cargo audit`, `cargo deny --locked check`, `clippy`, `sim-mode-a` tests, `--release` workspace tests (`CARGO_PROFILE_RELEASE_LTO=off`, while release binaries keep `lto = "thin"`), `uwcc-rs` `no_std` and ABI checks, Qt6 `ucc-gui` RelWithDebInfo + Preview `ldd`/CTest, `rust-msrv`, and `windows-msvc-check` across 11 crates. It then builds the vendored offline archive (`make dist`), smoke-tests an offline build from the unpacked tarball, builds unsigned Arch packages, signs them, and verifies the hybrid `ML-DSA-87 + Ed25519` gate via `ucc-e6-verify` (`40/47` verified, `7/47` open on `v1.2.0-rc.2`). Prerelease/canary tags (`v*-rc.*`) publish `--prerelease` GitHub Release assets and skip GitHub Pages deployment and `main` `PKGBUILD` `_release_sha256` sync; stable tags enforce `--require-external-trust-floor`, sync `_release_sha256` on `main` via PR, and deploy the Arch pacman repository to GitHub Pages.

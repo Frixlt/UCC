@@ -1,12 +1,12 @@
-# Архитектурная спецификация `ucc-rusted` (`v1.2.0`)
+# Архитектурная спецификация `ucc-rusted` (`v1.2.0-rc.2`)
 
-Документ фиксирует процессную топологию, граф зависимостей workspace (12 Rust-крейтов + ядерный драйвер `kernel/uwcc-rs` + переходный C++20/Qt6 GUI `ucc-gui`), модель конкурентности, авторизацию D-Bus/Polkit, транзакционный движок профилей, конечный автомат сна/пробуждения, платформенные швы (`ADR-01`–`ADR-06`), журнал аудита `hardening/v1.0-ga` и закреплённый архитектурный план развития `v1.1 → v2.0` (`ADR-07`–`ADR-18`).
+Документ фиксирует процессную топологию, граф зависимостей workspace (12 корневых Rust-крейтов + 9 крейтов симуляционного стенда в `tools/Cargo.toml` + ядерный драйвер `kernel/uwcc-rs` + переходный C++20/Qt6 GUI `ucc-gui`), модель конкурентности, авторизацию D-Bus/Polkit, транзакционный движок профилей, конечный автомат сна/пробуждения, платформенные швы (`ADR-01`–`ADR-06`), журнал аудита `hardening/v1.0-ga` и закреплённый архитектурный план развития `v1.1 → v2.0` (`ADR-07`–`ADR-18`).
 
 ---
 
 ## 1. Многопроцессная топология с разделением привилегий
 
-Система разделена на три домена исполнения: непривилегированная пользовательская сессия (`UID >= 1000`), шина IPC/авторизации (System D-Bus + Polkit + `systemd-logind`) и привилегированный системный контур (`UID=0`, изолированный директивами systemd hardening) с опциональным ядерным модулем `kernel/uwcc-rs` (`/dev/uwcc`). В фоне работают только Rust-процессы; окно настроек `ucc-gui` (C++20 / `Qt6::Widgets` + `Qt6::Charts`) запускается по требованию, полностью выгружается при закрытии (`ADR-01`) и является переходной реализацией до миграции на Rust/Slint с полным удалением Qt6 к `v2.0.0 GA` (`ADR-14`).
+Система разделена на три домена исполнения: непривилегированная пользовательская сессия (`UID >= 1000`), шина IPC/авторизации (System D-Bus + Polkit + `systemd-logind`) и привилегированный системный контур (`UID=0`, изолированный директивами systemd hardening) с опциональным ядерным модулем `kernel/uwcc-rs` (`/dev/uwcc`). В фоне работают только Rust-процессы; окно настроек `ucc-gui` (C++20 / `Qt6::Widgets` + `Qt6::Charts`) запускается по требованию, полностью выгружается при закрытии (`ADR-01`) и является переходной реализацией с полным удалением Qt6 к `v2.0.0 GA` (`ADR-14`).
 
 ```text
 +--------------------------------------------------------------------------------------+
@@ -85,7 +85,7 @@
 
 ## 2. Граф зависимостей workspace, `kernel/uwcc-rs` и `ucc-gui`
 
-Корневой `Cargo.toml` (`version = "1.2.0"`, Rust edition `2021`, MSRV `rust-version = "1.89"`, `resolver = "2"`, CI toolchain `1.99.1` в `rust-toolchain.toml`, `GPL-3.0-or-later`) объединяет 12 Rust-крейтов (`1 440+` автотестов в workspace на `v1.2.0`; исторический 10-крейтовый срез `d21f5fa`: `274` `.rs` файла, `164 514` LOC). Рядом с workspace в репозитории находятся ядерный модуль `kernel/uwcc-rs` (`7` файлов `.rs`/`.c`/`.h`, `23` `no_std`-теста) и автономный C++20/Qt6 клиент `ucc-gui` + `libucc-dbus` (`57` C/C++ файлов).
+Корневой `Cargo.toml` (`version = "1.2.0-rc.2"`, Rust edition `2021`, MSRV `rust-version = "1.89"`, `resolver = "2"`, CI toolchain `1.99.1` в `rust-toolchain.toml`, `GPL-3.0-or-later`) объединяет 12 Rust-крейтов (`2 281` workspace release-тестов на `v1.2.0-rc.2`). Отдельный workspace `tools/Cargo.toml` содержит 9 крейтов симуляционного стенда (`ucc-sim-runtime`, `ucc-sim-verify`, `ucc-cleanroom-sim`, `ucc-safety-contract`, `ucc-spec-gen`, `ucc-e6-registry`, `ucc-stand-ui`, `ucc-sim-cal`, `ucc-sim-periph`; `414` тестов в профиле `sim-mode-a`). Рядом с workspace находятся ядерный модуль `kernel/uwcc-rs` (`24` `no_std`-теста) и автономный C++20/Qt6 клиент `ucc-gui` + `libucc-dbus`.
 
 ```text
                              +------------+
@@ -140,18 +140,18 @@
 +-----------------------------------------------------------------------+
 ```
 
-### Матрица зависимостей 12 крейтов workspace (`v1.2.0`)
+### Матрица зависимостей 12 крейтов workspace (`v1.2.0-rc.2`)
 
 | Крейт | Внутренние зависимости workspace | Ключевые внешние зависимости | Поставляемые бинарники / назначение |
 |---|---|---|---|
 | `ucc-core` | — | `serde`, `serde_json`, `thiserror` | `#![forbid(unsafe_code)]`; доменные модели (`UccProfile`, `FanProfile`, `FanControlLogic`, `PowerPolicy`, `CpuSettings`, `ChargingProfile`, `CoolingSettings`, DTO) |
 | `ucc-contracts` | `ucc-core` | `serde`, `serde_json` | `#![forbid(unsafe_code)]`; контракты M16 (`ActionPayload`, `CoreCommand`, `CommandPort`, `CapabilitySnapshot`, `PrivilegeLevel`, `WriteState`, типы аренды, транзакций и durable-журнала) |
-| `ucc-daemon-core` | `ucc-core`, `ucc-contracts` | `arc-swap`, `serde`, `serde_json`, `thiserror`, `tokio` | `#![forbid(unsafe_code)]`; арбитр очередей, `ProfileTxEngine`, `LeaseManager`, durable-журнал (`C05`) |
+| `ucc-daemon-core` | `ucc-core`, `ucc-contracts` | `arc-swap`, `serde`, `serde_json`, `thiserror`, `tokio` | `#![forbid(unsafe_code)]`; `StateStore` (`ArcSwap`), `LeaseManager`, `HardwareArbiter` (P0–P4), `LifecycleCoordinator`, `ProfileTxEngine` + `TxJournal` (`C05`), `ActionExecutor` (доменные блокировки), `EventBus` |
 | `ucc-config` | `ucc-core` | `serde`, `serde_json`, `thiserror` | `ConfigManager`, атомарное сохранение, бэкапы/миграции, восстановление повреждённых файлов, импорт legacy, `platform_paths` |
-| `ucc-hardware` | `ucc-core` | `libc`, `nix`, `tokio`, `zbus`, `libloading`, `tracing`, `thiserror` | `PlatformBackend`, `TuxedoIoBackend`, `WindowsWmiEcBackend`, `CpuController`/`CpuTopology`, `FanController`, `CoolerController`/`BluezCoolerClient`, `NvmlWrapper`/`NvidiaPowerGuard`, `PowerDeviceController`, `TelemetryCollector` |
-| `ucc-lighting` | `ucc-core`, `ucc-hardware` | `serde`, `serde_json`, `thiserror` | `LightingTransport`, `SysfsLedTransport`, `UniwillHidTransport` (`048D:600B/600C/CE00/7001/7000`), `KeyboardBacklightController`, `LightbarController` |
-| `ucc-dbus` | `ucc-core`, `ucc-contracts` | `zbus 5.5`, `tokio 1.43`, `serde`, `serde_json`, `thiserror`, `tracing` | `UccdBackend` trait, `UccdInterface` (`com.uniwill.uccd`), `UccdLegacyInterface` (`de.uniwill.uccd`), `PolkitAuthorizer`, `OffloadLane`, `UccdProxy`, `ipc` JSON-RPC + Windows Named Pipe framing |
-| `uccd` | `ucc-core`, `ucc-config`, `ucc-contracts`, `ucc-daemon-core`, `ucc-hardware`, `ucc-lighting`, `ucc-dbus` | `tokio`, `zbus`, `nix`, `tracing`, `tracing-subscriber`, `thiserror` | Бинарники: `uccd`, `ucc-sleep`, `ucc-hardware`, `ucc-import-check`; модули `DaemonRuntime`, `LiveUccdBackend`, `LidController`/`WakeupPolicy`, `SleepStateStore` |
+| `ucc-hardware` | `ucc-core` | `libc`, `nix`, `tokio`, `zbus`, `libloading`, `tracing`, `thiserror` | `PlatformBackend` (`is_deadman_lease_claimed()`), `UwccBackend` (`SMRW(0, 12)`, `uwcc/ramfan.rs` RamFan 1.5), `efi_mux.rs` (`OemMagicVariable` offset `0x62`), `TuxedoIoBackend`, `WindowsWmiEcBackend`, `CpuController`/`CpuTopology`, `FanController`, `CoolerController`/`BluezCoolerClient`, `NvmlWrapper`/`NvidiaPowerGuard`, `PowerDeviceController`, `TelemetryCollector` |
+| `ucc-lighting` | `ucc-core`, `ucc-hardware` | `serde`, `serde_json`, `thiserror` | `LightingTransport`, `SysfsLedTransport`, `UniwillHidTransport` (`048D:600B/CE00/7001/7000`), `KeyboardBacklightController`, `LightbarController` |
+| `ucc-dbus` | `ucc-core`, `ucc-contracts` | `zbus 5.5`, `tokio 1.43`, `serde`, `serde_json`, `thiserror`, `tracing` | `UccdBackend` trait, `UccdInterface` (`com.uniwill.uccd`), `UccdLegacyInterface` (`de.uniwill.uccd`), `PolkitAuthorizer`, `OffloadLane`, `UccdProxy`, `ipc` JSON-RPC + Win32 overlapped `NamedPipeServer` (`named_pipe.rs`) |
+| `uccd` | `ucc-core`, `ucc-config`, `ucc-contracts`, `ucc-daemon-core`, `ucc-hardware`, `ucc-lighting`, `ucc-dbus` | `tokio`, `zbus`, `nix`, `tracing`, `tracing-subscriber`, `thiserror` | Бинарники: `uccd`, `ucc-sleep`, `ucc-hardware`, `ucc-import-check`; модули `DaemonRuntime`, `UccdFacade` (`facade.rs`), `LiveUccdBackend`, `LidController`/`WakeupPolicy`, `SleepStateStore`, `windows_service.rs` |
 | `ucc-cli` | `ucc-config`, `ucc-contracts`, `ucc-dbus` | `clap 4.5`, `clap_complete`, `clap_mangen`, `zbus`, `tokio`, `serde_json` | Бинарник `ucc-cli` (подкоманды управления и мониторинга, completions и man) |
 | `ucc-desktop` | `ucc-dbus`, `ucc-config` | `ksni 0.3.7`, `zbus`, `nix`, `tokio`, `tracing` | Бинарник `ucc-desktop-tray`: SNI-трей (`ADR-03`), `launcher` (`XDG_ACTIVATION_TOKEN`), `ProcessTerminator` (`pidfd_open`) |
 | `ucc-session-agent` | `ucc-dbus`, `ucc-config` | `zbus`, `tokio`, `nix`, `serde_json`, `tracing` | Бинарник `ucc-session-agent`: `LidDisplayHandler`, `RefreshAdvisor`, `NotificationMonitorParser`, `DriverAlertState`, `PowerSourceAlertState` |
@@ -314,8 +314,8 @@ D-Bus Caller (:1.xxx)
 | Шов (trait / модуль) | Текущая реализация Linux (`tuxedo_io`) | Нативный ядерный модуль `kernel/uwcc-rs` (`ADR-05`) | Кроссплатформенная реализация Windows (`ADR-06`) |
 |---|---|---|---|
 | `PlatformBackend` (`crates/ucc-hardware/src/platform.rs`) | `TuxedoIoBackend<TuxedoIoDevice>` (`/dev/tuxedo_io` ioctl) + `MockPlatformBackend` | `kernel/uwcc-rs` (`/dev/uwcc`, Rust `no_std` + `acpi_shim.c` для `INOU0000`: `ECRR`/`ECRW`, `SMRW`, `PWUP`, `validation.rs`, `ring_buffer.rs`, `uwcc_rs.rs`; Kernel Dead-Man Switch `UWCC_IOC_HEARTBEAT` реализован по `ADR-16` / `C03`) | `WindowsWmiEcBackend` поверх `WmiEcTransport` (`root\WMI` `AcpiTest_MULong` через встроенный `wmiacpi.sys`, без подписанного KMDF-драйвера; Windows GA к `v1.5`/`v2.0.0 GA`) |
-| `LightingTransport` (`crates/ucc-lighting/src/transport.rs`) | `SysfsLedTransport` (`/sys/bus/hid/drivers/ite_8291`, `/sys/class/leds/*`) | `UniwillHidTransport` поверх `HidDeviceTransport` (`/dev/hidraw*` для `048D:600B/600C/CE00/7001/7000`, EC-питание полосы `0x0748` (`EC_ADDR_LIGHTBAR_AC_CTRL`)) | `UniwillHidTransport` поверх `HidDeviceTransport` (`HidD_SetFeature` / `hidapi`) |
-| `ucc-dbus::ipc` + `ucc-config::platform_paths` | System D-Bus (`com.uniwill.uccd`), пути `/etc/ucc`, `~/.config/ucc`, `/run/ucc` | Без изменений (D-Bus API `com.uniwill.uccd` и интеграции Hyprland/Noctalia сохраняются) | JSON-RPC с newline-фреймингом (`encode_frame`/`decode_frame_bounded`/`dispatch_json_rpc_with_identity_and_clock`) поверх Named Pipe `\\.\pipe\ucc-rusted`; пути `%ProgramData%\ucc-rusted`, `%APPDATA%\ucc-rusted`, `%ProgramData%\ucc-rusted\run` |
+| `LightingTransport` (`crates/ucc-lighting/src/transport.rs`) | `SysfsLedTransport` (`/sys/bus/hid/drivers/ite_8291`, `/sys/class/leds/*`) | `UniwillHidTransport` поверх `HidDeviceTransport` (`/dev/hidraw*` для `048D:600B/CE00/7001/7000`, EC-питание полосы `0x0748` (`EC_ADDR_LIGHTBAR_AC_CTRL`)) | `UniwillHidTransport` поверх `HidDeviceTransport` (`HidD_SetFeature` / `hidapi`) |
+| `ucc-dbus::ipc` + `ucc-config::platform_paths` | System D-Bus (`com.uniwill.uccd`), пути `/etc/ucc`, `~/.config/ucc`, `/run/ucc` | Без изменений (D-Bus API `com.uniwill.uccd` и интеграции Hyprland/Noctalia сохраняются) | JSON-RPC с newline-фреймингом (`encode_frame`/`decode_frame_bounded`/`dispatch_json_rpc_with_identity_and_clock`) поверх Win32 overlapped `NamedPipeServer` (`crates/ucc-dbus/src/named_pipe.rs`, `\\.\pipe\ucc-rusted`); пути `%ProgramData%\ucc-rusted`, `%APPDATA%\ucc-rusted`, `%ProgramData%\ucc-rusted\run` |
 
 ### Граница модулей ОС (`#[cfg(unix)]` vs переносимый слой)
 
@@ -343,4 +343,4 @@ D-Bus Caller (:1.xxx)
 - **4 пререквизита до M16.1 (Phase 0 / `v1.1.0-pre`)**: детерминированный `Clock` (3 оси: `AwakeInstant`, `BootInstant`, `CalendarTimestamp`), обобщённый `HardwareArbiter<E>` + чистые `Controller` FSM с формальными `ExecutionPorts` и `WriteState`, модель AML/ACPI-слоя `INOU0000`, а также `xtask baseline-check` для `d21f5fa`.
 - **Отказобезопасность вне `uccd` (`ADR-16`)**: Kernel Dead-Man Switch в `kernel/uwcc-rs/src/acpi_shim.c` (`uwcc_dev_open`/`uwcc_dev_release` + heartbeat `UWCC_IOC_HEARTBEAT`), возвращающий вентиляторы в `auto` при падении или зависании демона.
 - **Simulation Stand GA + M16 GA (`v1.2.0 GA`, Phase 1–6, `ADR-07`–`ADR-13`, `ADR-15`–`ADR-18`)**: отдельный `tools/Cargo.toml` (`0` накладных расходов в production-бинарниках), единый clean-room `HardwareSpec` → `ucc-spec-gen`, 4-сторонний Safety Oracle, `Adversarial Plant Envelope`, Tier 2 `IT5571`, 5-уровневая OS-виртуализация (`Driver-in-VM` + независимый HIL Gate), 3 режима Replay, `Input Data Plane` до 8000 Hz.
-- **Продуктовая эволюция `v1.3 → v2.0.0 GA`**: M17 плагины/SDK (`ucc-extension-host`, 4 рантайма), M18 `Device Broker` + бинды/макросы, M19 `Automation Engine`, opt-in замкнутый RAPL `PL1` thermal PID (`V2.THERMAL.PID` в `PowerThermalController`/`CoolingController` с `thermald` conflict check и `ExecStopPost` `--restore-rapl`), Windows GA (SCM/MSI), и обязательная миграция GUI на **Rust/Slint (`ADR-14`) с полным удалением Qt6** из конечной поставки `v2.0.0 GA`.
+- **Продуктовая эволюция `v1.3 → v2.0.0 GA`**: M17 плагины/SDK (`ucc-extension-host`, 4 рантайма), M18 `Device Broker` + бинды/макросы, M19 `Automation Engine`, opt-in замкнутый RAPL `PL1` thermal PID (`V2.THERMAL.PID` в `PowerThermalController`/`CoolingController` с `thermald` conflict check и `ExecStopPost` `--restore-rapl`), Windows GA (SCM/MSI), и обязательная замена GUI по **`ADR-14` с полным удалением Qt6** из конечной поставки `v2.0.0 GA`.

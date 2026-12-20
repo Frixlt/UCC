@@ -45,6 +45,17 @@ dbus-run-session -- cargo test --locked \
 
 In CI (`.github/workflows/build.yml`), workspace tests run on both the pinned toolchain (`1.99.1`) and MSRV (`1.89.0`) with `--locked --no-fail-fast`.
 
+### Verified Test Suites (`v1.2.0-rc.2`)
+
+| Suite | Command / Surface | Passed | Failed | Skipped |
+| --- | --- | ---: | ---: | ---: |
+| `workspace-release-tests` | `dbus-run-session -- cargo test --workspace --release --locked --no-fail-fast` (`CARGO_PROFILE_RELEASE_LTO=off`) | `2 281` | `0` | `2` |
+| `sim-mode-a-tests` | `cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast` | `414` | `0` | `0` |
+| `uwcc-kernel-no-std-tests` | `rustc --edition 2021 -D warnings --test kernel/uwcc-rs/src/{ring_buffer,validation}.rs` | `24` | `0` | `0` |
+| `offline-tarball-smoke` | `cargo check --workspace --offline --locked` (12 workspace members) | `12` | `0` | `0` |
+
+Additional verification suites executed for `v1.2.0-rc.2`: Qt6 `ucc-gui` RelWithDebInfo + Preview (`UCC_READ_ONLY_PREVIEW=ON`) `ldd`/CTest, `tools/driver-in-vm`, `STAND.TIER2` (`IT5571`), and TLA+ TLC model checking.
+
 ### Rust Workspace Inventory (12 Crates, 198 Integration Targets)
 
 All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-session -- cargo test --workspace --locked`:
@@ -71,9 +82,9 @@ All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-ses
 
 The out-of-tree `uwcc-rs` Rust kernel driver (`kernel/uwcc-rs/`) is verified outside Cargo via standalone `rustc` test harnesses, `rustfmt`, C11/C++20 UAPI ABI checks, and packaging checks (matching the `uwcc-kernel-uapi` CI job).
 
-### Host `no_std` Unit Tests (23 Tests)
+### Host `no_std` Unit Tests (24 Tests)
 
-Compile and run the `ring_buffer` (7 tests) and `validation` (16 tests) modules directly with `rustc` (place outputs in an executable `$TMPDIR` on `noexec` `/tmp` systems):
+Compile and run the `ring_buffer` and `validation` modules directly with `rustc` (place outputs in an executable `$TMPDIR` on `noexec` `/tmp` systems):
 
 ```bash
 OUT_DIR="${TMPDIR:-/tmp}"
@@ -342,7 +353,7 @@ CI (`docs-hygiene`) additionally validates all JSON files under `docs/rust/`, `s
 
 ## 5. CI Workflow Structure
 
-The repository ships **8** GitHub Actions workflows (pinning all **17** unique actions across **106** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, `phase2/**`, `phase3/**`, and `polish/**`, on `pull_request`, and via `workflow_dispatch`), plus `codeql.yml` (CodeQL static analysis), `coverage.yml` (Codecov via `cargo-llvm-cov`), `formal-and-assurance.yml` (nightly TLA+ TLC model checks, `cargo-mutants`, sanitizers, and QEMU/KVM `driver-in-vm` checks), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`), and `scorecard.yml` (OpenSSF Scorecard).
+The repository ships **8** GitHub Actions workflows (pinning all **17** unique actions across **106** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, `phase2/**`, `phase3/**`, and `polish/**`, on `pull_request`, and via `workflow_dispatch`), plus `codeql.yml` (CodeQL static analysis), `coverage.yml` (Codecov via `cargo-llvm-cov`), `formal-and-assurance.yml` (nightly TLA+ TLC model checks, `cargo-mutants`, sanitizers, and QEMU/KVM `tools/driver-in-vm` checks), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`, running `--release` workspace tests with `CARGO_PROFILE_RELEASE_LTO=off` while release binaries keep `lto = "thin"`, `sim-mode-a`, `uwcc-rs` `no_std`, offline tarball smoke, Qt6 `ucc-gui` RelWithDebInfo + Preview `ldd`/CTest, `rust-msrv`, `windows-msvc-check` across 11 crates, `ucc-e6-verify` hybrid PQC gate, and canary `v*-rc.*` pre-release assets vs stable Arch Pages deployment), and `scorecard.yml` (OpenSSF Scorecard).
 
 ### `.github/workflows/build.yml` (`Build & Test`)
 

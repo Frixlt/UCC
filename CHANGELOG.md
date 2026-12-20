@@ -4,10 +4,14 @@
 
 ## 1.2.0-rc.2 — 2026-12-20
 
-Кандидат-релиз (canary) **ucc-rusted `1.2.0-rc.2`**: объединяет архитектуру **Phase 3 / `1.2.0`**, исправления Wave 1–12, живую аппаратную приёмку на `MECHREVO YAOSHI Series-X6AR55xY` (`0x1A`), гибридную постквантовую аттестацию (`Ed25519 + ML-DSA-87`) **`40/47`** требований (`7/47` остаются `open` до завершения 7-дневного canary и кросс-ОС HIL) и фикс таймаута `Release Staging`. Подробные заметки о релизе:
+Кандидат-релиз (canary) **ucc-rusted `1.2.0-rc.2`** (**`946` non-merge коммитов с `v1.1.3`**): объединяет архитектуру **Phase 3 / `1.2.0`**, исправления Wave 1–12, живую аппаратную приёмку на `MECHREVO YAOSHI Series-X6AR55xY` (`0x1A`), гибридную постквантовую аттестацию (`ML-DSA-87 + Ed25519`) **`40/47`** требований (`7/47` остаются `open` до завершения 7-дневного canary и кросс-ОС HIL) и фикс таймаута `Release Staging`. Подробные заметки о релизе:
 [English](docs/releases/1.2.0-rc.2.md) | [Русский](docs/releases/1.2.0-rc.2.ru.md).
 
-- В `.github/workflows/release.yml` (джоб `verify`) отключён `ThinLTO` для компиляции `--release`-тестов (`CARGO_PROFILE_RELEASE_LTO: "off"` только на шаге `Run workspace tests`; релизные бинарники по-прежнему собираются с `lto = "thin"`) и увеличен `timeout-minutes` с `30` до `60`, чтобы исключить таймаут линковки 230 тестовых бинарников на `ubuntu-24.04`.
+- **CI и сборка:** в `.github/workflows/release.yml` (джоб `verify`) отключён `ThinLTO` для компиляции `--release`-тестов (`CARGO_PROFILE_RELEASE_LTO: "off"` только на шаге `Run workspace tests`; релизные бинарники собираются с `lto = "thin"`) и увеличен `timeout-minutes` с `30` до `60`, чтобы исключить таймаут линковки тестовых бинарников на `ubuntu-24.04`.
+- **Состав workspace и бинарники:** **12** корневых крейтов + **9** крейтов `tools/` (`ucc-stand-ui`, `ucc-e6-registry` и др.); бинарники `uccd`, `ucc-cli`, `ucc-desktop-tray`, `ucc-session-agent`, `ucc-gui` (Qt6), вспомогательные утилиты `ucc-hardware`, `ucc-sleep`, `ucc-import-check`.
+- **D-Bus и границы безопасности:** **137 методов** + **7 сигналов**, лимит IPC **`256 KiB`**, строгий отказ для `PumpVoltage::V12`, `is_deadman_lease_claimed`.
+- **Ключевые функции:** M16 (`UccdFacade`, `ProfileTxEngine`, `HardwareArbiter` P0–P4), событийные воркеры M15.9, `OemMagicVariable` EFI MUX (`offset 0x62`), ограничитель мощности Lightbar `048D:7001` (`10–100%`, по умолчанию `39%`) + `TriggerLightbarNotification`, RamFan 1.5 (`0–100%` + изоляция Boost), `ucc-stand-ui`, `STAND.DRIVER` / `STAND.TIER2`, E6 PQC (`ML-DSA-87 + Ed25519`, `40/47` верифицировано, `7/47` `open`), CI Windows GNU/MSVC для **11** крейтов.
+- **Подтверждённые метрики CI:** **`2 281`** release-тест workspace (`0` failed, `2` skipped), **`414`** тестов `sim-mode-a`, **`24`** `no_std`-теста `uwcc-rs`, **`12`** offline tarball smoke-проверок, Qt6 `ucc-gui` RelWithDebInfo + Preview `ldd`/CTest, нативный `windows-2022` MSVC clippy + tests (**11** крейтов).
 
 ## 1.2.0-rc.1 — 2026-12-20
 

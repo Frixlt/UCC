@@ -2,7 +2,7 @@
 
 [Сборка и упаковка](BUILDING.md) · [Проверки и тестирование](TESTING.md)
 
-Документ описывает подготовку резервных копий перед обновлением, переход с `frixit-control-center` / C++ UCC и TUXEDO Control Center (TCC) на `ucc-rusted` (`v1.2.0`), механизмы атомарной записи и восстановления повреждённой конфигурации, аварийный сброс оборудования и полный откат к прежнему пакету.
+Документ описывает подготовку резервных копий перед обновлением, переход с `frixit-control-center` / C++ UCC и TUXEDO Control Center (TCC) на `ucc-rusted` (`v1.2.0-rc.2`), обратимую миграцию схемы `settings.json` (`v1.0 ↔ v1.2`), механизмы атомарной записи и восстановления повреждённой конфигурации, аварийный сброс оборудования и полный откат к прежнему пакету.
 
 ## 1. Предмиграционный чек-лист резервного копирования
 
@@ -150,6 +150,24 @@ sudo systemctl start uccd.service
 - при сериализации устраняется устаревший дубликат ключа `keyboardBacklightStates`;
 - **карантин неиспользуемых профилей**: если отдельный профиль, не указанный в `stateMap`, содержит устаревшие невалидные поля, но в файле остаётся хотя бы один корректный профиль, загрузчик отбрасывает проблемный профиль вместо отказа всей конфигурации; если повреждён активный профиль из `stateMap` или все профили невалидны, запускается восстановление из резервной копии.
 
+### Обратимая миграция схемы `settings.json` (`v1.0 ↔ v1.2`)
+
+Модуль `crates/ucc-config/src/migration.rs` реализует обратимую миграцию между схемами `v1.0` и `v1.2` с сохранением всех полей `v1.0` и неизвестных ключей `extra`:
+
+- **Ключи схемы**:
+  - `schemaVersion` — версия схемы (`"1.0"` подразумевается, если ключ отсутствует или равен `null`; `"1.2"` записывается явно при обновлении).
+  - `v12MigrationMeta` — опциональный JSON-объект метаданных схемы `v1.2` (`migratedFrom`, `originalSchemaVersion`, опциональный `revocationFloor`).
+  - `revocationFloor` — монотонно неубывающее целое число, задающее минимально допустимый уровень отзыва.
+- **Прямое обновление (`v1.0 -> v1.2`)**: идемпотентно устанавливает `schemaVersion: "1.2"` и `v12MigrationMeta`, не изменяя существующие поля `v1.0` и пользовательские ключи `extra`.
+- **Явный даунгрейд (`v1.2 -> v1.0`)**: удаляет метаданные `v1.2` (`v12MigrationMeta`), восстанавливает `originalSchemaVersion` (если было задано) и сохраняет `revocationFloor`, если его значение в `v12MigrationMeta` выше верхнеуровневого. Перед выполнением обязательна проверка `MigrationGuardState`.
+- **Fail-closed защита `MigrationGuardState`**:
+  - `MigrationGuardState::default()` устанавливает `has_torn_journal: true` (отказ по умолчанию), пока состояние явно не подтверждено через `MigrationGuardState::clean(durable_revocation_floor)`.
+  - Даунгрейд блокируется при невосстановленном/разорванном журнале транзакций (`DowngradeBlockedTornJournal`), нечитаемом журнале (`DowngradeBlockedUnreadableJournal`), откате уровня отзыва (`target_revocation_floor < durable_revocation_floor`, `DowngradeBlockedRevocationFloorRollback`) или ошибке чтения файла доверенного уровня (`DowngradeBlockedUnavailableTrustFloor`).
+- **Сторожевой файл `revocation_floor.json`**:
+  - Имя файла задаётся константой `REVOCATION_FLOOR_FILENAME` (`revocation_floor.json`), лимит размера — `64 KiB`.
+  - Читается через `O_NOFOLLOW` (`read_bounded_nofollow_with_limit`). Отсутствие файла (`ENOENT`) трактуется как `None`; симлинки, ошибки прав доступа, превышение размера, битый JSON или нецелочисленное поле приводят к отказу (fail-closed).
+  - При живом in-place даунгрейде (`ucc-cli import --downgrade-to-v1-0`) проверяются каталог целевого `settings.json` и системный путь `/var/lib/ucc/revocation_floor.json` (на Unix).
+
 ### Атомарная `O_NOFOLLOW`-запись и ротация `.bak` / `.backup` (`persistence.rs`)
 
 Функция `write_atomic` гарантирует целостность `/etc/ucc/settings` при сбое питания, падении процесса или попытке TOCTOU-атаки через симлинки:
@@ -203,13 +221,18 @@ sudo /usr/lib/ucc/ucc-hardware --fan-auto
 
 # Проверить текущие обороты EC и температуры
 sudo /usr/lib/ucc/ucc-hardware --audit
+
+# При коде возврата 4 (интерфейс /dev/uwcc или /dev/tuxedo_io недоступен) проверить статус DKMS
+sudo dkms status
 ```
+
+При восстановлении автоматического управления прошивкой EC (`--fan-auto` / `set_fans_auto()` и `UwccBackend::drop`) сбрасываются биты ручного управления и форсирования: `0x07C6 BIT(2)` (защёлка таблиц RamFan 1.5), регистр `0x0751` (`FAN_MANUAL_MODE` / `FAN_BOOST`: сброс `UFME BIT(7)` `0x80 -> 0x00` и `FAN_MODE_BOOST BIT(6)`), а затем `0x0741 BIT(0)` (`set_mode_enable(false)`).
 
 Коды возврата `/usr/lib/ucc/ucc-hardware`:
 - `0` — операция выполнена успешно;
 - `1` — ошибка ioctl-записи/чтения;
 - `2` — неверные аргументы командной строки;
-- `4` — аппаратный интерфейс (`/dev/uwcc` или `/dev/tuxedo_io`) недоступен (проверьте загрузку модуля `uwcc_rs` / `tuxedo_io` / DKMS).
+- `4` — аппаратный интерфейс (`/dev/uwcc` или `/dev/tuxedo_io`) недоступен (проверьте `sudo dkms status` и загрузку модуля `uwcc_rs` / `tuxedo_io`).
 
 ### 4.2. Восстановление после падения демона или сбоя сна (`/run/ucc/sleep-state.json`)
 

@@ -2,8 +2,8 @@
 
 Scoped rules loaded when editing `ucc-gui/` or `libucc-dbus/`.
 
-## Architecture Constraints (`ADR-01`, `ADR-03`)
-- On-demand C++20 `Qt6::Widgets` + `Qt6::Charts` D-Bus client; exits completely on window close (0 MB Qt in background).
+## Architecture Constraints (`ADR-01`, `ADR-03`, `ADR-14`)
+- Transitional on-demand C++20 `Qt6::Widgets` + `Qt6::Charts` D-Bus client (`v1.2.0-rc.2`, `137` D-Bus methods + `7` signals via `libucc-dbus`); exits completely on window close (0 MB Qt in background). Scheduled for full Qt6 removal per `ADR-14` by `v2.0.0 GA`.
 - Allowed links ONLY: `Qt6::{Core,Gui,Widgets,DBus,Charts}` + statically linked `libucc-dbus`.
 - **Forbidden:** `KF6*`, `Plasma`, `Qt6Qml`, `Qt6Quick`, `Qt6Bluetooth`, public `libucc-dbus.so`.
 - **UI thread discipline:** never add synchronous `QDBusInterface::call()` or `QProcess::waitForFinished()` on the GUI thread; use `AsyncRead.hpp` / `QDBusPendingCallWatcher`.

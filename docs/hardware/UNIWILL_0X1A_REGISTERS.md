@@ -61,7 +61,7 @@
 | `0x0783` | R/W | `10..=210` Вт (`0` = авто EC) | `EC_ADDR_PL1_SETTING` — применённый PL1. Требует `0x0741` `BIT(0)` и Custom (`0x0726` `BIT(7)` + `0x0727` `BIT(6)`). |
 | `0x0784` | R/W | `10..=210` Вт (`0` = авто EC) | `EC_ADDR_PL2_SETTING` — применённый PL2. |
 | `0x0785` | R/W | `10..=255` (до 420 Вт) | `EC_ADDR_PL4_SETTING` — применённый PL4. |
-| `0x0786` | W | `BIT(7)` = вкл, `BIT(0..6)` = `105 - limit` | Предел температуры CPU (`TCC`): без `BIT(7)` EC запоминает значение, но не применяет. Чтение действующего предела — через `0x0463` (`105 - (val & 0x7F)` °C). |
+| `0x0786` | W | `BIT(7)` = вкл, `BIT(0..6)` = `105 - limit` | Предел температуры CPU (`TCC`): без `BIT(7)` EC запоминает значение, но не применяет; `uwcc-rs` (`v1.2.0-rc.2`) отклоняет `(val & 0x7F) > 40` с `-EINVAL`. Чтение действующего предела — через `0x0463` (`105 - (val & 0x7F)` °C). |
 | `0x0730..=0x0733` | R | — | Заводские пределы **Gaming**: PL1 / PL2 / PL4 / DState. |
 | `0x0734..=0x0737` | R | — | Заводские пределы **Office**: PL1 / PL2 / PL4 / DState. |
 | `0x07A7..=0x07AA` | R | `210 / 210 / 210` | Заводские пределы **Turbo**: PL1 / PL2 / PL4 / DState (подтверждено вживую: `0xD2 = 210`). |
@@ -79,12 +79,13 @@
 | `0x0746` | R/W | `DB_MaxTGP` (Dynamic Boost max TGP, `5..=25` Вт). |
 | `0x078B` | R | `DState` видеокарты. |
 
-**Методы ACPI (`INOU0000`):**
-- `SMRW({0xBB, key})` — заводская таблица пределов Smart APC (12 байт на `INOU0000`).
+**Методы ACPI (`INOU0000`) и EFI MUX:**
+- `SMRW({0xBB, key})` — заводская таблица пределов Smart APC (12 байт на `INOU0000`); нативный вызов `SMRW(0, 12)` подтверждён на `X6AR55xY` (`0x1A`, `uwcc-dkms 1.2.0`).
 - `PWUP(level)` — уровень мощности при СЖО (`0..=7`, управляет базовым лимитом NVIDIA `NPCF`: `150 W → 175 W`).
 - `PWBT` / `PWDB` — прямое управление `NPCF.ACBT` (cTGP offset) и `NPCF.AMAT` (Dynamic Boost) **строго в единицах `1/8 Вт`** (исправлено в `hardening/v1.0-agent1`, `f3fb588`/`9bc2a23`).
 - `0x07E8 BIT(5)` (`mask 0x20`) — AC-тень `CUME` (удерживает Custom при переподключении БП).
-- `MXDS` / `MXDM` — чтение активного владельца панели (`MXDS(0)`: `1` = `iGPU`, `2` = `dGPU`) и переключение режима MUX при загрузке (`MXDM(1..=4)`: `1` = `igpu_only`, `2` = `dgpu_only`, `3` = `mshybrid`, `4` = `dynamic` / NVIDIA DDS).
+- `OemMagicVariable` EFI MUX (`crates/ucc-hardware/src/efi_mux.rs`, GUID `9f33f85c-13ca-4fd1-9c4a-96217722c593`, смещение `0x62` payload / `0x66` `efivarfs`) — приоритетный путь переключения режима загрузки (`coldRebootRequired = false`).
+- `MXDS` / `MXDM` — fallback чтения активного владельца панели (`MXDS(0)`: `1` = `iGPU`, `2` = `dGPU`) и переключение режима MUX при загрузке (`MXDM(1..=4)`: `1` = `igpu_only`, `2` = `dgpu_only`, `3` = `mshybrid`, `4` = `dynamic` / NVIDIA DDS).
 
 ---
 
@@ -123,7 +124,7 @@
 
 ### Подсветка (ITE HID + EC persistence)
 - **Клавиатура и передняя полоса:** ITE HID (`048D:600B` клавиатура, `048D:CE00` 4-зонная `0xFF12` / per-key `rev 0.03`, `048D:7001` 4-зонная полоса + Zone 3 логотип, `048D:7000` 1–3 зоны `hinge`/`base`/`logo` по опросу `0xA2`).
-- **Lightbar (`N133MRO62`, `CNLB1`):** `0x0748..0x074B` и `0x07E2..0x07E5` неактивны (0 обращений); 3 аналоговых PWM-канала `LB_RED/GREEN/BLUE_PWM` (`U27` N5/N6/M7) управляются через `0x0769..=0x076B`, `0x07AB`, `0x078C` (RMW `0x10`), `0x07C5[2:0]` (дыхание), `0x0767.7` (Rainbow) и `0x076F` (fade).
+- **Lightbar (`N133MRO62`, `CNLB1`):** `0x0748..0x074B` и `0x07E2..0x07E5` неактивны (0 обращений); 3 аналоговых PWM-канала `LB_RED/GREEN/BLUE_PWM` (`U27` N5/N6/M7) управляются через `0x0769..=0x076B`, `0x07AB`, `0x078C` (RMW `0x10`), `0x07C5[2:0]` (дыхание), `0x0767.7` (Rainbow) и `0x076F` (fade). Для `048D:7001` действует программный лимит мощности (`10–100%`, по умолчанию `39%`, `ITE_7001_DEFAULT_POWER_LIMIT_PERCENT = 39`, D-Bus `GetLightbarPowerLimitPercent`/`SetLightbarPowerLimitPercent`) и DND-совместимый вызов `TriggerLightbarNotification`.
 - **Логотип крышки (`X6AR55xY`):** физический свет меняется HID-командой Zone 3, а EC хранит состояние для восстановления после сна/перезагрузки: `0x0769..=0x076B` (`R/G/B` `0..=50`), `0x07AB` (`0x01` off / `0x21` 25% / `0x41` 50% / `0x61` 75% / `0x81` 100%, `BIT(0)` = logo exists), `0x078C = 0x10` (commit), `0x07C5` `BIT(5)`.
 
 ---
@@ -178,3 +179,7 @@
   - `GPU_Up  (0x0F30..0x0F3F)`: `[46, 50, 54, 58, 62, 66, 70, 74, 78, 81, 255, 255, 255, 255, 255, 255]`
   - `GPU_Down(0x0F40..0x0F4F)`: `[0, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 255, 255, 255, 255, 255]`
   - `GPU_Duty(0x0F50..0x0F5F)`: `[0, 60, 70, 80, 100, 110, 120, 140, 160, 180, 200, 200, 200, 200, 200, 200]`
+
+### Живая приёмка HIL (`v1.2.0-rc.2`)
+- **Окружение:** `MECHREVO YAOSHI Series-X6AR55xY` (`0x1A`), `Linux 7.3.9-1-cachyos` + `6.18.68-1-cachyos-lts`, `uwcc-dkms 1.2.0`.
+- **Результаты:** UAPI `38/38` PASS; `hwmon5` `20/20` tear-free RPM; нативный `SMRW(0, 12)`; `--fan-auto` (`0x0751: 0x80 -> 0x00`); `UWCC_IOC_HEARTBEAT` + `is_deadman_lease_claimed()`; `0x0786` (`TCC <= 40°C`); `OemMagicVariable` EFI MUX (`offset 0x62`, GUID `9f33f85c-13ca-4fd1-9c4a-96217722c593`); BLE `LCT22002` + отклонение `PumpVoltage::V12` (`1`) на `com`/`de`; 126-зонная RGB + Lightbar `048D:7001` (`10–100%`, default `39%`) + `TriggerLightbarNotification`; Fn Lock / Webcam roundtrip; `s2idle` `825 ms`; clean-room QEMU/KVM `STAND.DRIVER` и `STAND.TIER2` (`IT5571`, `N133MRO62`).
