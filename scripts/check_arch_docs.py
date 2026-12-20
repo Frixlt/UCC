@@ -4678,6 +4678,7 @@ def check_repo_consistency(
                 else:
                     max_rank = max(RELEASE_ORDER.values())
                     design_sha_cache: dict[Path, str] = {}
+                    rc_git_cache: dict[object, object] = {}
                     if isinstance(reqs, list):
                         for req in reqs:
                             if not isinstance(req, dict):
@@ -4717,10 +4718,8 @@ def check_repo_consistency(
                                             f"Design evidence check `{req_id}` (`{raw_ev}`): evidence path must end with `.evidence.json` and resolve inside repo root."
                                         )
                                     continue
-                                rc_has_verifier = mode == "rc-gate" and (
-                                    pqc_verifier_bin is not None
-                                    or bool(os.environ.get("UCC_E6_VERIFY_BIN", "").strip())
-                                )
+                                is_rc_gate = mode == "rc-gate"
+                                rc_has_git = is_rc_gate and (repo_root / ".git").exists()
                                 errors.extend(
                                     _verify_signed_evidence_record(
                                         req_id=req_id,
@@ -4730,16 +4729,16 @@ def check_repo_consistency(
                                         evidence_rel=ev_rel,
                                         repo_root=repo_root,
                                         anchors=design_anchors,
-                                        expected_revision=None,
-                                        has_git=False,
-                                        git_cache={},
+                                        expected_revision=expected_revision if is_rc_gate else None,
+                                        has_git=rc_has_git,
+                                        git_cache=rc_git_cache,
                                         artifact_sha_cache=design_sha_cache,
                                         pqc_verifier_bin=pqc_verifier_bin,
-                                        verify_revision=False,
-                                        verify_signature=rc_has_verifier,
+                                        verify_revision=is_rc_gate,
+                                        verify_signature=is_rc_gate,
                                         prefix_label=(
                                             "RC-gate evidence check"
-                                            if rc_has_verifier
+                                            if is_rc_gate
                                             else "Design evidence check"
                                         ),
                                         evidence_dir=evidence_dir,

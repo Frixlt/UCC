@@ -6,10 +6,12 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io, process};
-use xtask::{arch_check, maintenance as m, parse_kv, phase3_check, release, test_hygiene};
+use xtask::{
+    arch_check, arch_docs, maintenance as m, parse_kv, phase3_check, release, test_hygiene,
+};
 type BoxErr = Box<dyn std::error::Error>;
 const BINS: &str = "bin:uccd bin:ucc-cli bin:ucc-desktop-tray bin:ucc-session-agent lib/ucc:ucc-hardware lib/ucc:ucc-sleep lib/ucc:ucc-import-check";
-const USAGE: &str = "Usage: cargo xtask <dist|install-runtime|dist-cli|completions|manpages|build-fixtures|check-versions|release|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check|phase3-check|wiring-check|semantic-check|test-hygiene|help>";
+const USAGE: &str = "Usage: cargo xtask <dist|install-runtime|dist-cli|completions|manpages|build-fixtures|check-versions|release|import-offline|maintenance|capture-gallery|parser-check|arch-check|arch-docs|baseline-check|phase2-check|phase3-check|wiring-check|semantic-check|test-hygiene|help>";
 fn wb(p: &Path, b: &[u8]) -> io::Result<()> {
     xtask::atomic_write_bytes(p, b, Some(0o644))
 }
@@ -308,6 +310,7 @@ fn main() -> Result<(), BoxErr> {
         }
         "arch-check" => gate_cmd!(arch_check::run_arch_check, "arch-check failed"),
         "baseline-check" => gate_cmd!(arch_check::run_baseline_check, "baseline-check failed"),
+        "arch-docs" => run_arch_docs_cli(&root, rest)?,
         "phase2-check" => gate_cmd!(arch_check::run_phase2_check, "phase2-check failed"),
         "phase3-check" => gate_cmd!(phase3_check::run_phase3_check, "phase3-check failed"),
         "test-hygiene" => gate_cmd!(test_hygiene::run_test_hygiene_check, "test-hygiene failed"),
@@ -344,6 +347,61 @@ fn main() -> Result<(), BoxErr> {
         }
     }
     Ok(())
+}
+
+fn run_arch_docs_cli(root: &Path, rest: &[String]) -> Result<(), BoxErr> {
+    let (kv, _, pos) = parse_kv(
+        rest,
+        "--repo-root --mode --target-release --release-version --expected-revision --trust-anchors --pqc-verifier --evidence-dir --min-trust-floor-epoch",
+        "",
+    )?;
+    if !pos.is_empty() {
+        return Err(format!("arch-docs: unexpected positional arg `{}`", pos[0]).into());
+    }
+    let mode_raw = kv.get("--mode").copied().unwrap_or("design");
+    let (mode, auto_target) = match mode_raw {
+        "design" => (arch_docs::ArchDocsMode::Design, None),
+        "rc-gate" => (arch_docs::ArchDocsMode::RcGate, None),
+        "release-gate" => (arch_docs::ArchDocsMode::ReleaseGate, None),
+        "auto" => {
+            let rv = kv
+                .get("--release-version")
+                .copied()
+                .ok_or("arch-docs: --mode auto requires --release-version")?;
+            let (m, tgt, _) = arch_docs::resolve_release_gate_routing(rv)?;
+            (m, tgt.map(ToOwned::to_owned))
+        }
+        other => return Err(format!("arch-docs: unsupported --mode `{other}`").into()),
+    };
+    let min_floor = match kv.get("--min-trust-floor-epoch").copied() {
+        Some(v) => Some(
+            v.parse::<u64>()
+                .map_err(|_| format!("arch-docs: invalid --min-trust-floor-epoch `{v}`"))?,
+        ),
+        None => None,
+    };
+    let cfg = arch_docs::ArchDocsConfig {
+        repo_root: kv
+            .get("--repo-root")
+            .copied()
+            .map_or_else(|| root.to_path_buf(), PathBuf::from),
+        mode,
+        target_release: kv
+            .get("--target-release")
+            .copied()
+            .map(ToOwned::to_owned)
+            .or(auto_target),
+        expected_revision: kv
+            .get("--expected-revision")
+            .copied()
+            .map(ToOwned::to_owned),
+        trust_anchors_path: kv.get("--trust-anchors").copied().map(PathBuf::from),
+        pqc_verifier_bin: kv.get("--pqc-verifier").copied().map(PathBuf::from),
+        evidence_dir: kv.get("--evidence-dir").copied().map(PathBuf::from),
+        min_trust_floor_epoch: min_floor,
+    };
+    let report = arch_docs::run_arch_docs_check(&cfg);
+    pjson(&report, report.passed, "arch-docs failed")
 }
 
 #[cfg(test)]

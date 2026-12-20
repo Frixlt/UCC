@@ -1450,13 +1450,32 @@ BLOCKED
                 check_arch_docs.resolve_release_gate_routing(bad)
 
         # End-to-end CLI routing on live repo with captured stdout/stderr assertions.
+        # Phase 2 fail-closed rc-gate: without matching revision & ucc-e6-verify it fails closed;
+        # with matching expected_revision and verified PQC signature it passes RC gate.
+        live_ev = json.loads((REPO_ROOT / "evidence" / "M16.CORE.evidence.json").read_text(encoding="utf-8"))
+        live_ev_sha = live_ev.get("tested_source_tree_sha") or live_ev["source_tree_sha"]
         with self._cached_live_leak_guard():
-            out_rc, err_rc = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(out_rc), contextlib.redirect_stderr(err_rc):
-                rc_exit = check_arch_docs.main(
+            out_rc_fail, err_rc_fail = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_rc_fail), contextlib.redirect_stderr(err_rc_fail):
+                rc_fail_exit = check_arch_docs.main(
                     ["--repo-root", str(REPO_ROOT), "--mode", "auto", "--release-version", "v1.2.0-rc.1"]
                 )
-            self.assertEqual(rc_exit, 0, f"v1.2.0-rc.1 must pass K-1 design check: {err_rc.getvalue()}")
+            self.assertEqual(rc_fail_exit, 1, "rc-gate must fail closed without matching revision / verifier")
+            self.assertIn("RC-gate evidence check", err_rc_fail.getvalue())
+
+            out_rc, err_rc = io.StringIO(), io.StringIO()
+            with mock.patch.object(
+                check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, None)
+            ), contextlib.redirect_stdout(out_rc), contextlib.redirect_stderr(err_rc):
+                rc_exit = check_arch_docs.main(
+                    [
+                        "--repo-root", str(REPO_ROOT),
+                        "--mode", "auto",
+                        "--release-version", "v1.2.0-rc.1",
+                        "--expected-revision", live_ev_sha,
+                    ]
+                )
+            self.assertEqual(rc_exit, 0, f"v1.2.0-rc.1 must pass fail-closed RC gate: {err_rc.getvalue()}")
             self.assertIn("prerelease staging for v1.2.0-rc.1", out_rc.getvalue())
 
             out_ga, err_ga = io.StringIO(), io.StringIO()
@@ -6735,6 +6754,13 @@ UNBLOCKED only here
                 with mock.patch.object(
                     check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, None)
                 ):
+                    # Sync copied fixture evidence to rev_c2 so fail-closed rc-gate revision check passes
+                    for ev_p in (full_repo / "evidence").glob("*.evidence.json"):
+                        ev_d = json.loads(ev_p.read_text(encoding="utf-8"))
+                        ev_d["source_tree_sha"] = rev_c2
+                        if "tested_source_tree_sha" in ev_d:
+                            ev_d["tested_source_tree_sha"] = rev_c2
+                        ev_p.write_text(json.dumps(ev_d), encoding="utf-8")
                     m_rc = make_manifest("1.2.0-rc.1", rev_c2, art_sha, rep_sha, evidence_refs=[])
                     m_rc_p = art_dir / "m_rc_target.json"
                     m_rc_p.write_text(json.dumps(m_rc), encoding="utf-8")
@@ -7208,13 +7234,21 @@ UNBLOCKED only here
                 ext_valid_ta = td_path / "ext_valid_ta.json"
                 ext_valid_ta.write_text(orig_ta_text, encoding="utf-8")
 
+                sample_ev = json.loads((full_repo / "evidence" / "M16.CORE.evidence.json").read_text(encoding="utf-8"))
+                fixture_sha = sample_ev.get("tested_source_tree_sha") or sample_ev["source_tree_sha"]
+
                 # Break in-repo trust_anchors.json; passing valid external trust_anchors_path MUST succeed
+                # when signature verification and revision match under fail-closed rc-gate.
                 (full_repo / "evidence" / "trust_anchors.json").write_text("{corrupt json", encoding="utf-8")
-                errs_with_ext = check_arch_docs.check_repo_consistency(
-                    full_repo,
-                    mode="rc-gate",
-                    trust_anchors_path=ext_valid_ta,
-                )
+                with mock.patch.object(
+                    check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, None)
+                ):
+                    errs_with_ext = check_arch_docs.check_repo_consistency(
+                        full_repo,
+                        mode="rc-gate",
+                        trust_anchors_path=ext_valid_ta,
+                        expected_revision=fixture_sha,
+                    )
                 self.assertEqual(errs_with_ext, [], errs_with_ext)
 
                 # Restore valid in-repo trust_anchors.json; passing broken external trust_anchors_path MUST fail
@@ -7225,18 +7259,20 @@ UNBLOCKED only here
                     full_repo,
                     mode="rc-gate",
                     trust_anchors_path=ext_bad_ta,
+                    expected_revision=fixture_sha,
                 )
                 self.assertTrue(
                     any("trust anchors" in e.lower() or "json" in e.lower() for e in errs_with_bad_ext),
                     errs_with_bad_ext,
                 )
 
-                # In rc-gate with an explicit verifier binary, signature verification MUST run and fail closed.
+                # In fail-closed rc-gate, signature verification MUST run even without an explicit verifier flag.
                 bad_verifier = td_path / "missing_ucc_e6_verify"
                 errs_with_bad_verifier = check_arch_docs.check_repo_consistency(
                     full_repo,
                     mode="rc-gate",
                     trust_anchors_path=ext_valid_ta,
+                    expected_revision=fixture_sha,
                     pqc_verifier_bin=bad_verifier,
                 )
                 self.assertTrue(
@@ -8546,6 +8582,43 @@ class TestBoundedAndNofollowIo(unittest.TestCase):
             self.assertTrue(
                 any("README.md" in e and ("symlink" in e.lower() or "unable to read" in e.lower() or "eloop" in e.lower() or "too many levels" in e.lower()) for e in errors),
                 f"expected dangling symlink error for README.md, got: {errors}",
+            )
+
+    def test_phase2_rc_gate_fail_closed_revision_and_verifier(self) -> None:
+        """Phase 2: rc-gate MUST fail closed when ucc-e6-verify is missing or revision mismatches."""
+        with tempfile.TemporaryDirectory(prefix="phase2_rc_fc_") as td:
+            repo = Path(td) / "repo"
+            _copy_minimal_repo_fixture(repo)
+            sample_ev = json.loads((repo / "evidence" / "M16.CORE.evidence.json").read_text(encoding="utf-8"))
+            fixture_sha = sample_ev.get("tested_source_tree_sha") or sample_ev["source_tree_sha"]
+
+            # 1. Missing verifier without UCC_E6_VERIFY_BIN or --pqc-verifier MUST fail closed.
+            clean_env = {k: v for k, v in os.environ.items() if k != "UCC_E6_VERIFY_BIN"}
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                check_arch_docs, "_resolve_pqc_verifier_cmd", return_value=None
+            ):
+                errs_no_bin = check_arch_docs.check_repo_consistency(
+                    repo,
+                    mode="rc-gate",
+                    expected_revision=fixture_sha,
+                )
+            self.assertTrue(
+                any("ucc-e6-verify" in e and "RC-gate evidence check" in e for e in errs_no_bin),
+                errs_no_bin,
+            )
+
+            # 2. Mismatched expected_revision MUST fail closed even if signature verifier succeeds.
+            with mock.patch.object(
+                check_arch_docs, "_verify_hybrid_pqc_signature_detailed", return_value=(True, None)
+            ):
+                errs_bad_rev = check_arch_docs.check_repo_consistency(
+                    repo,
+                    mode="rc-gate",
+                    expected_revision="0" * 40,
+                )
+            self.assertTrue(
+                any("RC-gate evidence check" in e and "!= expected" in e for e in errs_bad_rev),
+                errs_bad_rev,
             )
 
 if __name__ == "__main__":

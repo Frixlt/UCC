@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
 pub mod arch_check;
+pub mod arch_docs;
 pub mod maintenance;
 pub mod phase3_check;
 pub mod release;
