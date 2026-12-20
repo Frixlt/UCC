@@ -7,11 +7,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io, process};
 use xtask::{
-    arch_check, arch_docs, maintenance as m, parse_kv, phase3_check, release, test_hygiene,
+    arch_check, arch_docs, coverage_check, formal_check, maintenance as m, parse_kv, phase3_check,
+    release, test_hygiene,
 };
 type BoxErr = Box<dyn std::error::Error>;
 const BINS: &str = "bin:uccd bin:ucc-cli bin:ucc-desktop-tray bin:ucc-session-agent lib/ucc:ucc-hardware lib/ucc:ucc-sleep lib/ucc:ucc-import-check";
-const USAGE: &str = "Usage: cargo xtask <dist|install-runtime|dist-cli|completions|manpages|build-fixtures|check-versions|release|import-offline|maintenance|capture-gallery|parser-check|arch-check|arch-docs|baseline-check|phase2-check|phase3-check|wiring-check|semantic-check|test-hygiene|help>";
+const USAGE: &str = "Usage: cargo xtask <dist|install-runtime|dist-cli|completions|manpages|build-fixtures|check-versions|release|import-offline|maintenance|capture-gallery|parser-check|arch-check|arch-docs|formal-check|coverage-check|baseline-check|phase2-check|phase3-check|wiring-check|semantic-check|test-hygiene|help>";
 fn wb(p: &Path, b: &[u8]) -> io::Result<()> {
     xtask::atomic_write_bytes(p, b, Some(0o644))
 }
@@ -311,6 +312,11 @@ fn main() -> Result<(), BoxErr> {
         "arch-check" => gate_cmd!(arch_check::run_arch_check, "arch-check failed"),
         "baseline-check" => gate_cmd!(arch_check::run_baseline_check, "baseline-check failed"),
         "arch-docs" => run_arch_docs_cli(&root, rest)?,
+        "formal-check" => {
+            let r = formal_check::run_formal_check(&root);
+            pjson(&r, r.passed, "formal-check failed")?;
+        }
+        "coverage-check" => run_coverage_cli(&root, rest)?,
         "phase2-check" => gate_cmd!(arch_check::run_phase2_check, "phase2-check failed"),
         "phase3-check" => gate_cmd!(phase3_check::run_phase3_check, "phase3-check failed"),
         "test-hygiene" => gate_cmd!(test_hygiene::run_test_hygiene_check, "test-hygiene failed"),
@@ -402,6 +408,22 @@ fn run_arch_docs_cli(root: &Path, rest: &[String]) -> Result<(), BoxErr> {
     };
     let report = arch_docs::run_arch_docs_check(&cfg);
     pjson(&report, report.passed, "arch-docs failed")
+}
+
+fn run_coverage_cli(root: &Path, rest: &[String]) -> Result<(), BoxErr> {
+    let (kv, _, pos) = parse_kv(rest, "--profile --llvm-cov-json --mutants-json", "")?;
+    if !pos.is_empty() {
+        return Err(format!("coverage-check: unexpected arg `{}`", pos[0]).into());
+    }
+    let profile = match kv.get("--profile").copied().unwrap_or("v1.3") {
+        "v1.3" => coverage_check::CoverageProfile::V1_3,
+        "v2.0" => coverage_check::CoverageProfile::V2_0,
+        other => return Err(format!("coverage-check: unsupported --profile `{other}`").into()),
+    };
+    let cov = kv.get("--llvm-cov-json").copied().map(PathBuf::from);
+    let muts = kv.get("--mutants-json").copied().map(PathBuf::from);
+    let report = coverage_check::run_coverage_check(root, profile, cov.as_deref(), muts.as_deref());
+    pjson(&report, report.passed, "coverage-check failed")
 }
 
 #[cfg(test)]
