@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { BannerItem, Icons, Labels, PendingChangeItem, Style } from "../theme.slint";
+import { ActionButton } from "../widgets.slint";
+
+export component ShellBanners inherits VerticalLayout {
+    in property <[BannerItem]> banners;
+    callback action(string);
+
+    spacing: 14px;
+    for b in root.banners: Rectangle {
+        min-height: 36px;
+        border-radius: 8px;
+        background: Style.p.solid;
+        border-width: 1px;
+        border-color: b.level == 0 ? Style.p.bad : b.level == 1 ? Style.p.warn : Style.p.accent;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 6px;
+            padding-bottom: 6px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: b.level == 0 ? Style.p.bad : b.level == 1 ? Style.p.warn : Style.p.accent;
+                }
+            }
+            Text {
+                text: b.text;
+                font-size: 13px;
+                color: Style.p.ink;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            if b.action-label != "": ActionButton {
+                text: b.action-label;
+                compact: true;
+                clicked => { root.action(b.action-id); }
+            }
+            if b.secondary-label != "": ActionButton {
+                text: b.secondary-label;
+                compact: true;
+                clicked => { root.action(b.secondary-id); }
+            }
+        }
+    }
+}
+
+export component ShellToast inherits Rectangle {
+    in property <string> text;
+    in property <string> undo-label;
+    in property <bool> can-undo-removal;
+    in property <bool> can-undo-home;
+    callback action(string);
+
+    height: 40px;
+    border-radius: 10px;
+    background: Style.p.solid;
+    border-width: 1px;
+    border-color: Style.p.accent;
+    HorizontalLayout {
+        padding-left: 14px;
+        spacing: 12px;
+        padding-right: root.can-undo-removal || root.can-undo-home ? 6px : 14px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        Text {
+            text: root.text;
+            font-size: 13px;
+            font-weight: 500;
+            color: Style.p.ink;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.can-undo-removal || root.can-undo-home: ActionButton {
+            compact: true;
+            text: root.undo-label;
+            clicked => { root.action(root.can-undo-home ? "undo-home" : "undo-removal"); }
+        }
+    }
+}
+
+export component ShellRemovePrompt inherits Rectangle {
+    in property <string> prompt;
+    in property <string> confirm-label;
+    in property <string> cancel-label;
+    callback action(string);
+
+    background: #00000066;
+    TouchArea { clicked => { root.action("cancel"); } }
+    Rectangle {
+        width: min(440px, parent.width - 40px);
+        height: confirm-layout.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: Style.p.strong;
+        background: Style.p.solid.with-alpha(1.0);
+        TouchArea {}
+        confirm-layout := VerticalLayout {
+            padding: 18px;
+            spacing: 18px;
+            Text {
+                text: root.prompt;
+                color: Style.p.ink;
+                font-size: 15px;
+                font-weight: 600;
+                wrap: word-wrap;
+                overflow: elide;
+                max-height: 100px;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                ActionButton { text: root.cancel-label; clicked => { root.action("cancel"); } }
+                ActionButton { text: root.confirm-label; danger: true; clicked => { root.action("confirm"); } }
+            }
+        }
+    }
+}
+
+export component ShellChangesPopover inherits Rectangle {
+    in property <Labels> t;
+    in property <[PendingChangeItem]> pending-changes;
+    in property <length> side-w;
+    in property <length> pad;
+    callback action(string);
+
+    background: transparent;
+    TouchArea {
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.action("toggle-changes");
+            }
+        }
+    }
+    Rectangle {
+        width: min(560px, root.width - root.side-w - 24px);
+        height: min(changes-layout.preferred-height, root.height - 80px);
+        x: clamp(root.width - self.width - root.pad, root.side-w + 12px, root.width - self.width - 8px);
+        y: 58px;
+        border-radius: 12px;
+        background: Style.p.solid.with-alpha(1.0);
+        border-width: 1px;
+        border-color: Style.p.accent;
+        TouchArea {}
+        changes-layout := VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: Style.p.accent;
+                    }
+                }
+                Text {
+                    text: root.t.pending + " (" + root.pending-changes.length + ")";
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Style.p.ink;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                ActionButton {
+                    text: root.t.discard-all;
+                    compact: true;
+                    clicked => { root.action("discard-all"); }
+                }
+                ActionButton {
+                    text: "";
+                    icon-d: Icons.close;
+                    compact: true;
+                    flat: true;
+                    clicked => { root.action("toggle-changes"); }
+                }
+            }
+            Rectangle { height: 1px; background: Style.p.line; }
+            for ch in root.pending-changes: HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: ch.section;
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Style.p.ink;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: ch.detail;
+                    font-size: 12px;
+                    color: Style.p.sub;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+                ActionButton {
+                    text: root.t.go-to;
+                    compact: true;
+                    clicked => { root.action(ch.jump-cmd); }
+                }
+                ActionButton {
+                    text: root.t.discard;
+                    compact: true;
+                    clicked => { root.action(ch.discard-cmd); }
+                }
+            }
+        }
+    }
+}
+
+export component ShellTooltip inherits Rectangle {
+    in property <string> text;
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    in property <bool> below;
+    in property <length> window-width;
+    in property <length> window-height;
+
+    width: min(340px, tip-lbl.preferred-width + 20px);
+    height: 28px;
+    x: root.below
+        ? clamp(root.anchor-x - self.width / 2, 8px, root.window-width - self.width - 8px)
+        : clamp(root.anchor-x, 8px, root.window-width - self.width - 8px);
+    y: root.below
+        ? clamp(root.anchor-y, 8px, root.window-height - self.height - 8px)
+        : clamp(root.anchor-y - self.height / 2, 8px, root.window-height - self.height - 8px);
+    border-radius: 7px;
+    background: Style.p.solid.with-alpha(1.0);
+    border-width: 1px;
+    border-color: Style.p.strong;
+    tip-lbl := Text {
+        x: 10px;
+        y: 6px;
+        width: parent.width - 20px;
+        text: root.text;
+        font-size: 12px;
+        font-weight: 500;
+        color: Style.p.ink;
+        overflow: elide;
+    }
+}

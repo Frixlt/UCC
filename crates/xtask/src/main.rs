@@ -6,10 +6,10 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io, process};
-use xtask::{arch_check, maintenance as m, parse_kv, phase3_check, release};
+use xtask::{arch_check, maintenance as m, parse_kv, phase3_check, release, test_hygiene};
 type BoxErr = Box<dyn std::error::Error>;
 const BINS: &str = "bin:uccd bin:ucc-cli bin:ucc-desktop-tray bin:ucc-session-agent lib/ucc:ucc-hardware lib/ucc:ucc-sleep lib/ucc:ucc-import-check";
-const USAGE: &str = "Usage: cargo xtask <dist|install-runtime|dist-cli|completions|manpages|build-fixtures|check-versions|release|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check|phase3-check|wiring-check|semantic-check|help>";
+const USAGE: &str = "Usage: cargo xtask <dist|install-runtime|dist-cli|completions|manpages|build-fixtures|check-versions|release|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check|phase3-check|wiring-check|semantic-check|test-hygiene|help>";
 fn wb(p: &Path, b: &[u8]) -> io::Result<()> {
     xtask::atomic_write_bytes(p, b, Some(0o644))
 }
@@ -310,6 +310,7 @@ fn main() -> Result<(), BoxErr> {
         "baseline-check" => gate_cmd!(arch_check::run_baseline_check, "baseline-check failed"),
         "phase2-check" => gate_cmd!(arch_check::run_phase2_check, "phase2-check failed"),
         "phase3-check" => gate_cmd!(phase3_check::run_phase3_check, "phase3-check failed"),
+        "test-hygiene" => gate_cmd!(test_hygiene::run_test_hygiene_check, "test-hygiene failed"),
         "wiring-check" => {
             let (_, bs, p) = parse_kv(rest, "", "--enforce")?;
             if !p.is_empty() {

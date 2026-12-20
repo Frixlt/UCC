@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Icon, Icons, Labels, PendingChangeItem, Style } from "../theme.slint";
+import { ActionButton } from "../widgets.slint";
+
+export component ShellHeader inherits Rectangle {
+    in property <Labels> t;
+    in property <bool> rail;
+    in property <length> pad;
+    in property <length> side-w;
+    in property <length> window-width;
+    in property <string> device-title;
+    in property <string> device-sub;
+    in property <[PendingChangeItem]> pending-changes;
+    in property <bool> changes-open;
+    in property <string> lab-launch;
+    in property <bool> lab-open;
+    in property <string> power;
+    in property <int> hub;
+    in property <int> tab;
+    in property <bool> search;
+    in property <bool> has-unread;
+    in property <bool> theme-auto;
+    in property <int> theme-idx;
+    in property <bool> english;
+    callback action(string);
+    callback tip-changed(bool, string, length, length, bool);
+
+    height: 68px;
+    background: Style.p.window-guard;
+
+    HorizontalLayout {
+        padding-left: root.pad;
+        padding-right: root.pad;
+        spacing: 12px;
+
+        if root.rail: VerticalLayout {
+            alignment: center;
+            menu-btn := ActionButton {
+                text: "";
+                flat: true;
+                compact: true;
+                icon-d: Icons.menu;
+                clicked => { root.action("nav:0"); }
+                hovered(on) => {
+                    root.tip-changed(on, root.t.navigation + " · " + root.t.full,
+                        menu-btn.absolute-position.x + menu-btn.width / 2,
+                        menu-btn.absolute-position.y + menu-btn.height + 6px, true);
+                }
+            }
+        }
+
+        // Device Title (2 lines matching HTML)
+        HorizontalLayout {
+            spacing: 9px;
+            VerticalLayout {
+                alignment: center;
+                Icon { d: Icons.laptop; size: 20px; tint: Style.p.sub; }
+            }
+            VerticalLayout {
+                alignment: center;
+                spacing: 1px;
+                Text { text: root.device-title; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+                if root.device-sub != "": Text { text: root.device-sub; font-size: 11px; color: Style.p.mut-fg; }
+            }
+        }
+
+        Rectangle { horizontal-stretch: 1; }
+
+        // Fixed top-bar pending-changes indicator (prevents page layout shift)
+        if root.pending-changes.length > 0: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            HorizontalLayout {
+                spacing: 6px;
+                changes-pill := Rectangle {
+                    height: 30px;
+                    border-radius: 8px;
+                    background: root.changes-open
+                        ? Style.p.accent.with-alpha(0.18)
+                        : changes-area.has-hover ? Style.p.card : Style.p.solid;
+                    border-width: 1px;
+                    border-color: Style.p.accent;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 9px;
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 3.5px;
+                                background: Style.p.accent;
+                            }
+                        }
+                        Text {
+                            text: root.window-width - root.side-w >= 760px
+                                ? root.t.pending + " (" + root.pending-changes.length + ")"
+                                : "" + root.pending-changes.length;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Style.p.ink;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                d: root.changes-open ? Icons.up : Icons.down;
+                                size: 13px;
+                                tint: Style.p.accent;
+                            }
+                        }
+                    }
+                    changes-area := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.action("toggle-changes"); }
+                        changed has-hover => {
+                            if self.has-hover && root.window-width - root.side-w < 760px {
+                                root.tip-changed(true, root.t.view-changes,
+                                    changes-pill.absolute-position.x + changes-pill.width / 2,
+                                    changes-pill.absolute-position.y + changes-pill.height + 6px, true);
+                            } else if !self.has-hover {
+                                root.tip-changed(false, "", 0px, 0px, false);
+                            }
+                        }
+                    }
+                }
+                if root.window-width - root.side-w >= 920px: ActionButton {
+                    text: root.t.discard-all;
+                    compact: true;
+                    clicked => { root.action("discard-all"); }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            ActionButton { text: root.lab-launch; chosen: root.lab-open; compact: true; clicked => { root.action("lab"); } }
+        }
+        // Power source indicator (fixed stretch so it sits beside right-hand controls)
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                Icon { d: Icons.power; size: 16px; tint: Style.p.accent; }
+            }
+            Text {
+                horizontal-stretch: 0;
+                text: root.power;
+                font-size: 13px;
+                font-weight: 600;
+                color: Style.p.ink;
+                vertical-alignment: center;
+            }
+        }
+
+        // Notification Bell with unread dot
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Rectangle {
+                width: 34px;
+                height: 34px;
+                border-radius: 8px;
+                background: root.hub == 8 ? Style.p.accent : bell-area.has-hover ? Style.p.solid : transparent;
+                border-width: 1px;
+                border-color: root.hub == 8 ? Style.p.accent : bell-area.has-hover ? Style.p.line : transparent;
+                Icon {
+                    x: 8px;
+                    y: 8px;
+                    d: Icons.bell;
+                    size: 18px;
+                    tint: root.hub == 8 ? Style.p.on : Style.p.ink;
+                }
+                if root.has-unread && root.hub != 8: Rectangle {
+                    x: 22px;
+                    y: 5px;
+                    width: 7px;
+                    height: 7px;
+                    border-radius: 4px;
+                    background: Style.p.accent;
+                    border-width: 1px;
+                    border-color: Style.p.solid;
+                }
+                bell-area := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.action("hub:8"); }
+                    changed has-hover => {
+                        root.tip-changed(self.has-hover, root.t.messages-title,
+                            parent.absolute-position.x + parent.width / 2,
+                            parent.absolute-position.y + parent.height + 6px, true);
+                    }
+                }
+            }
+        }
+
+        // Quick Theme Switcher (Dark -> Light -> System Auto -> Dark)
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            sun-btn := ActionButton {
+                text: "";
+                flat: true;
+                compact: true;
+                icon-d: root.theme-auto ? Icons.sun-moon : (root.theme-idx == 0 || root.theme-idx == 2) ? Icons.moon : Icons.sun;
+                clicked => { root.action("theme-toggle"); }
+                hovered(on) => {
+                    root.tip-changed(on,
+                        root.t.theme + ": " + (root.theme-auto ? root.t.theme-auto : root.theme-idx == 0 ? root.t.dark : root.theme-idx == 1 ? root.t.light : root.theme-idx == 2 ? root.t.hc-dark : root.t.hc-light),
+                        sun-btn.absolute-position.x + sun-btn.width / 2,
+                        sun-btn.absolute-position.y + sun-btn.height + 6px, true);
+                }
+            }
+        }
+
+        // Globe Language Button (highlights when on Settings)
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            lang-btn := ActionButton {
+                text: root.english ? "EN" : "RU";
+                chosen: !root.search && root.hub == 6 && root.tab == 0;
+                compact: true;
+                icon-d: Icons.globe;
+                clicked => { root.action("language"); }
+                hovered(on) => {
+                    root.tip-changed(on, root.t.language-title,
+                        lang-btn.absolute-position.x + lang-btn.width / 2,
+                        lang-btn.absolute-position.y + lang-btn.height + 6px, true);
+                }
+            }
+        }
+    }
+
+    Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: Style.p.glass; }
+}

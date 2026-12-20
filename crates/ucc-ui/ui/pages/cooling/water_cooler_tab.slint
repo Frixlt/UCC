@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { ChartBounds, Choice, CoolantIcon, CurveKnot, Icons, Labels, Style } from "../../theme.slint";
+import { ActionButton, Badge, Card, RangeSlider, SegmentedControl, ToggleSwitch } from "../../widgets.slint";
+import { CurveEditorCard } from "../../charts.slint";
+
+export component WaterCoolerTab inherits VerticalLayout {
+    in property <ChartBounds> chart-bounds;
+    in property <Labels> t;
+    in property <bool> online;
+    in property <bool> wc-supported;
+    in property <bool> wc-connected;
+    in property <bool> wc-enabled;
+    in property <bool> wc-auto;
+    in property <int> wc-manual-level;
+    in property <[Choice]> wc-pump-choices;
+    in property <int> wc-fan-val;
+    in property <color> wc-led-color;
+    in property <int> wc-led-r;
+    in property <int> wc-led-g;
+    in property <int> wc-led-b;
+    in property <[Choice]> wc-led-mode-choices;
+    in property <string> curve-left;
+    in property <string> curve-right;
+    in property <string> curve-path;
+    in property <[CurveKnot]> knots;
+    in property <int> curve-pending-kind: 0;
+    in property <float> curve-pending-x: 0;
+    in property <float> curve-pending-y: 0;
+    in property <int> curve-pending-idx: -1;
+    in property <string> selected-point-label;
+    in property <bool> curve-has-selected: false;
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    in property <int> sensor-temp: -1;
+    in property <int> anim-tick: 0;
+    in property <bool> anim-active: false;
+
+    callback action(string);
+    callback plot(int, bool, float, float);
+
+    spacing: 14px;
+
+    if !root.wc-supported: Card {
+        dense: true;
+        HorizontalLayout {
+            padding: 18px;
+            Text { text: "Watercool BLE"; font-size: 14px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+            Badge { text: root.t.unsupported; tone: 3; }
+        }
+    }
+    if root.wc-supported: VerticalLayout {
+        spacing: 14px;
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    CoolantIcon {
+                        level: root.wc-connected ? root.wc-manual-level : 0;
+                        tick: root.anim-active ? root.anim-tick : 0;
+                    }
+                    Text { text: "Watercool BLE"; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    Badge {
+                        text: root.wc-connected ? root.t.connected : root.t.offline;
+                        tone: root.wc-connected ? 2 : 3;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    ToggleSwitch {
+                        checked: root.wc-enabled;
+                        on-text: root.t.on;
+                        off-text: root.t.off;
+                        disabled: !root.online;
+                        toggled => { root.action("ble"); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    SegmentedControl {
+                        compact: true;
+                        items: [
+                            { title: root.t.auto-by-curves, id: "ble-auto:1", active: root.wc-auto, disabled: !root.online, danger: false, tip: "" },
+                            { title: root.t.manual-mode, id: "ble-auto:0", active: !root.wc-auto, disabled: !root.online, danger: false, tip: "" },
+                        ];
+                        selected(id) => { root.action(id); }
+                    }
+                }
+                if root.wc-auto: HorizontalLayout {
+                    Text { text: root.t.water-fan-curve; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                    ActionButton {
+                        text: root.t.edit-curve;
+                        compact: true;
+                        icon-right: true;
+                        icon-d: Icons.arrow;
+                        clicked => { root.action("tab:0"); root.action("channel:2"); }
+                    }
+                }
+            }
+        }
+
+        if root.wc-auto && root.knots.length > 0: CurveEditorCard {
+            bounds: root.chart-bounds;
+            header-left: root.curve-left;
+            header-right: root.curve-right;
+            pump-mode: true;
+            water-channel: true;
+            readonly: !root.online;
+            curve-path: root.curve-path;
+            sensor-temp: root.sensor-temp;
+            selected-point-label: root.selected-point-label;
+            has-selected: root.curve-has-selected;
+            can-undo: root.can-undo;
+            can-redo: root.can-redo;
+            undo-label: root.t.undo-word;
+            redo-label: root.t.redo-word;
+            hint-text: root.t.pump-curve-note;
+            pump-choices: root.wc-pump-choices;
+            knots: root.knots;
+            pending-kind: root.curve-pending-kind;
+            pending-x: root.curve-pending-x;
+            pending-y: root.curve-pending-y;
+            pending-idx: root.curve-pending-idx;
+            plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
+            action(a) => { root.action(a); }
+        }
+
+        if !root.wc-auto: Card {
+            dense: true;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                Text { text: root.t.manual-mode; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+                HorizontalLayout {
+                    Text { text: root.t.pump-word; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    SegmentedControl {
+                        items: root.wc-pump-choices;
+                        selected(id) => { root.action(id); }
+                    }
+                }
+                HorizontalLayout {
+                    Text { text: root.t.fan-word; font-size: 13px; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    RangeSlider {
+                        low: 0;
+                        high: 100;
+                        value: root.wc-fan-val;
+                        commit-on-release: true;
+                        label: root.t.fan-word;
+                        suffix: "%";
+                        disabled: !root.online;
+                        changed(v) => { root.action("water-pct:" + v); }
+                    }
+                }
+            }
+        }
+
+        Card {
+            dense: true;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Rectangle {
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 5px;
+                        background: root.wc-led-color;
+                        border-width: 1px;
+                        border-color: Style.p.strong;
+                    }
+                    Text { text: root.t.backlight; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                    ActionButton {
+                        text: root.t.off;
+                        compact: true;
+                        disabled: !root.online;
+                        clicked => { root.action("wc-led-off"); }
+                    }
+                    ActionButton {
+                        text: root.t.apply;
+                        primary: true;
+                        compact: true;
+                        disabled: !root.online;
+                        clicked => { root.action("wc-led-apply"); }
+                    }
+                }
+                SegmentedControl {
+                    compact: true;
+                    items: root.wc-led-mode-choices;
+                    selected(id) => { root.action(id); }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    RangeSlider {
+                        horizontal-stretch: 1;
+                        low: 0; high: 255; value: root.wc-led-r;
+                        label: "R";
+                        disabled: !root.online;
+                        changed(v) => { root.action("wc-led-r:" + v); }
+                    }
+                    RangeSlider {
+                        horizontal-stretch: 1;
+                        low: 0; high: 255; value: root.wc-led-g;
+                        label: "G";
+                        disabled: !root.online;
+                        changed(v) => { root.action("wc-led-g:" + v); }
+                    }
+                    RangeSlider {
+                        horizontal-stretch: 1;
+                        low: 0; high: 255; value: root.wc-led-b;
+                        label: "B";
+                        disabled: !root.online;
+                        changed(v) => { root.action("wc-led-b:" + v); }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { ChartBounds, Style } from "../theme.slint";
+
+export component Sparkline inherits Rectangle {
+    in property <string> fill-path;
+    in property <string> line-path;
+    in property <color> line-color: Style.p.accent;
+
+    background: transparent;
+    if root.fill-path != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 140;
+        viewbox-height: 48;
+        fill: root.line-color.with-alpha(0.18);
+        stroke: transparent;
+        commands: root.fill-path;
+    }
+    if root.line-path != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 140;
+        viewbox-height: 48;
+        fill: transparent;
+        stroke: root.line-color;
+        stroke-width: 2px;
+        stroke-line-join: round;
+        commands: root.line-path;
+    }
+}
+
+// Use the visible scroll viewport, even when a chart is wider than the window
+// or only part of its plot is visible. The pointer remains over the TouchArea.
+export component ChartTip inherits Rectangle {
+    in property <ChartBounds> bounds;
+    in property <Point> origin;
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    in property <length> tip-width;
+    in property <length> plot-width;
+    in property <length> plot-height;
+
+    property <length> gap: 12px;
+    property <length> left-edge: bounds.left - origin.x;
+    property <length> right-edge: min(plot-width, bounds.right - origin.x);
+    property <length> top-edge: max(0px, bounds.top - origin.y);
+    property <length> bottom-edge: min(plot-height, bounds.bottom - origin.y);
+    width: min(tip-width, max(0px, right-edge - left-edge));
+    x: clamp(anchor-x + gap + self.width <= right-edge ? anchor-x + gap : anchor-x - gap - self.width,
+        left-edge, right-edge - self.width);
+    property <length> preferred-y: anchor-y + gap + self.height <= bottom-edge
+        ? anchor-y + gap : anchor-y - gap - self.height;
+    y: bottom-edge - top-edge >= self.height
+        ? clamp(preferred-y, top-edge, bottom-edge - self.height)
+        : clamp(preferred-y, bounds.top - origin.y, bounds.bottom - origin.y - self.height);
+    border-radius: 7px;
+    background: Style.p.solid.with-alpha(1.0);
+    border-width: 1px;
+    border-color: Style.p.strong;
+}
+
+export component MiniCurvePreview inherits Rectangle {
+    in property <string> path-cpu;
+    in property <string> path-gpu;
+    in property <string> path-wc;
+
+    height: 56px;
+    background: transparent;
+
+    if root.path-wc != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: -5;
+        viewbox-width: 160;
+        viewbox-height: 110;
+        fill: transparent;
+        stroke: Style.p.warn;
+        stroke-width: 1.6px;
+        commands: root.path-wc;
+    }
+    if root.path-gpu != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: -5;
+        viewbox-width: 160;
+        viewbox-height: 110;
+        fill: transparent;
+        stroke: Style.p.gpu;
+        stroke-width: 1.7px;
+        commands: root.path-gpu;
+    }
+    if root.path-cpu != "": Path {
+        width: 100%;
+        height: 100%;
+        fit: fill;
+        viewbox-x: 0;
+        viewbox-y: -5;
+        viewbox-width: 160;
+        viewbox-height: 110;
+        fill: transparent;
+        stroke: Style.p.accent;
+        stroke-width: 1.8px;
+        commands: root.path-cpu;
+    }
+}

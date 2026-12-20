@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+export struct Palette {
+    window: color,
+    sidebar: color,
+    window-guard: color,
+    side-guard: color,
+    card: color,
+    solid: color,
+    line: color,
+    strong: color,
+    glass: color,
+    ink: color,
+    sub: color,
+    mut-fg: color,
+    accent: color,
+    accent-hover: color,
+    on: color,
+    ok: color,
+    warn: color,
+    bad: color,
+    info: color,
+    gpu: color,
+    vram: color,
+    fan-w: color,
+    light-w: color,
+    cursor: color,
+    sleep: color,
+    lease: color,
+    hw-locked: color,
+}
+
+export struct Choice {
+    title: string,
+    id: string,
+    active: bool,
+    disabled: bool,
+    danger: bool,
+    tip: string,
+    remove-cmd: string,
+}
+
+export struct TipRow {
+    label: string,
+    value: string,
+    color-kind: int,
+}
+
+export struct ColorSwatchItem {
+    hex: string,
+    c: color,
+    custom: bool,
+}
+
+export struct BannerItem {
+    level: int,
+    text: string,
+    action-label: string,
+    action-id: string,
+    secondary-label: string,
+    secondary-id: string,
+}
+
+export struct PendingChangeItem {
+    hub: int,
+    section: string,
+    detail: string,
+    jump-cmd: string,
+    discard-cmd: string,
+}
+
+export struct MetricStat {
+    label: string,
+    value: string,
+}
+
+export struct MetricTileData {
+    model-name: string,
+    switch-label: string,
+    badge: string,
+    stats: [MetricStat],
+    kind: int,
+    title: string,
+    value: string,
+    unit: string,
+    footer: string,
+    health: string,
+    spark-fill: string,
+    spark-line: string,
+    sleeping: bool,
+}
+
+export struct FanMeterData {
+    name: string,
+    rpm: string,
+    duty: int,
+    is-gpu: bool,
+}
+
+export struct HomeModuleData {
+    id: int,
+    title: string,
+    visible: bool,
+    size: int,
+    columns: int,
+}
+
+export struct HomeCell {
+    id: int,
+    fraction: float,
+}
+
+export struct HomeRow {
+    cells: [HomeCell],
+}
+
+export struct SleepBand {
+    x: float,
+    w: float,
+}
+
+export struct ChartBounds {
+    left: length,
+    top: length,
+    right: length,
+    bottom: length,
+}
+
+export struct ChartSample {
+    offset-ms: int,
+    value: float,
+}
+
+export struct TimeSeriesItem {
+    samples: [ChartSample],
+    scale-max: float,
+    id: int,
+    label: string,
+    value: string,
+    unit: string,
+    color-kind: int,
+    path: string,
+    dashed: bool,
+}
+
+export struct ChartCardData {
+    start-ms: int,
+    duration-ms: int,
+    title: string,
+    x0: string,
+    x1: string,
+    x2: string,
+    x3: string,
+    x4: string,
+    y0: string,
+    y1: string,
+    y2: string,
+    series: [TimeSeriesItem],
+    bands: [SleepBand],
+}
+
+export struct MetricFilterItem {
+    id: int,
+    label: string,
+    group: int,
+    color-kind: int,
+    checked: bool,
+    dashed: bool,
+}
+
+export struct ThreadTileData {
+    id: int,
+    label: string,
+    load: int,
+    selected: bool,
+    color-kind: int,
+}
+
+export struct ProfileListItem {
+    id: string,
+    name: string,
+    sub: string,
+    active: bool,
+    selected: bool,
+    pinned: bool,
+    builtin: bool,
+}
+
+export struct CoreSingleData {
+    id: int,
+    l2: int,
+    enabled: bool,
+    locked: bool,
+}
+
+export struct CoreClusterData {
+    title: string,
+    ratio: string,
+    toggle-label: string,
+    toggle-cmd: string,
+    all-on: bool,
+    cores: [CoreSingleData],
+}
+
+export struct CoolPresetTileData {
+    id: string,
+    name: string,
+    meta: string,
+    selected: bool,
+    builtin: bool,
+    path-cpu: string,
+    path-gpu: string,
+    path-wc: string,
+}
+
+export struct CurveKnot {
+    x: float,
+    y: float,
+    selected: bool,
+}
+
+export struct PolicyTripleRow {
+    label: string,
+    val-ac: string,
+    cmd-ac: string,
+    opts-ac: [Choice],
+    val-tc: string,
+    cmd-tc: string,
+    opts-tc: [Choice],
+    val-bat: string,
+    cmd-bat: string,
+    opts-bat: [Choice],
+}
+
+export struct DevicePolicyRow {
+    name: string,
+    sub: string,
+    ac-val: string,
+    cmd-ac: string,
+    opts-ac: [Choice],
+    tc-val: string,
+    cmd-tc: string,
+    opts-tc: [Choice],
+    bat-val: string,
+    cmd-bat: string,
+    opts-bat: [Choice],
+}
+
+export struct ProcessRowData {
+    name: string,
+    pid: string,
+    detail: string,
+    cmd: string,
+}
+
+export struct LeaseRowData {
+    resource: string,
+    priority: string,
+    principal: string,
+    scope: string,
+}
+
+export struct KeyTileData {
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    bg: color,
+    fg: color,
+    title: string,
+    id: string,
+    active: bool,
+}
+
+export struct LangOptionData {
+    tag: string,
+    native: string,
+    other: string,
+    active: bool,
+    cmd: string,
+}
+
+export struct DiagPair {
+    label: string,
+    value: string,
+    tone: int,
+}
+
+export struct AboutDocItem {
+    id: string,
+    title: string,
+    summary: string,
+    body: string,
+    expanded: bool,
+}
+
+export struct AboutDocBlock {
+    kind: int,
+    text: string,
+    col2: string,
+    col3: string,
+}
+
+export struct AboutPackageRow {
+    name: string,
+    version: string,
+    license: string,
+}
+
+export struct SearchHit {
+    group: string,
+    title: string,
+    location: string,
+    cmd: string,
+    active: bool,
+}
+
+export struct DeltaRow {label:string,left:string,right:string,different:bool}
+export struct Comparison {kits:[Choice],options:[Choice],kit:bool,expanded:bool,title:string,other:string,rows:[DeltaRow],limits:[int],other-limits:[int],curve:string,other-curve:string}
+export struct FxPreset {name:string,tones:[color],active:bool}
+export struct LightPanel {
+ presets:[FxPreset], catalog:[Choice], current:string, code:int, speed:int, dir:int,
+ colors:[color], cycle:bool, slot:int, saved:[Choice], saved-name:string, saved-id:string,
+ name:string, staged:bool, picker:bool, hint:string, preview:bool, notice:string,
+ has-hidden-builtins:bool,
+}
+
+export struct LabRow {
+ title: string, id: string, low: int, high: int, unit: string, value: int, options: [Choice], label: string,
+}
+export struct LabData {
+ open: bool, page: int, launch: string, title: string, notice: string, pages: [Choice], rows: [LabRow],
+ summary: string, run: string, result: string, history: [string], pending: bool, serial: int, duration: int,
+ walk: int, pressure: int, rgb: color,
+}

@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Choice, Icon, Icons, Labels, Style } from "../../theme.slint";
+import { Card, DropdownPicker } from "../../widgets.slint";
+
+export component ProfilesAutoSwitchTab inherits VerticalLayout {
+    in property <Labels> t;
+    in property <bool> online;
+    in property <string> assign-ac;
+    in property <string> assign-tc;
+    in property <string> assign-bat;
+    in property <string> assign-wc;
+    in property <string> assign-now-source;
+    in property <string> assign-now-profile;
+    in property <[Choice]> assign-ac-choices;
+    in property <[Choice]> assign-tc-choices;
+    in property <[Choice]> assign-bat-choices;
+    in property <[Choice]> assign-wc-choices;
+    in property <[string]> compare-headers;
+    in property <[string]> compare-govs;
+    in property <[string]> compare-epps;
+    in property <[string]> compare-fans;
+    in property <[string]> compare-displays;
+
+    callback action(string);
+
+    spacing: 14px;
+
+    Card {
+        dense: true;
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+            Text { text: root.t.on-source-change; font-size: 16px; font-weight: 600; color: Style.p.ink; }
+            HorizontalLayout {
+                spacing: 16px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "AC"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
+                        DropdownPicker { horizontal-stretch: 1; value: root.assign-ac; options: root.assign-ac-choices; disabled: !root.online; clicked => { root.action("cycle-state:ac"); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "Type-C"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
+                        DropdownPicker { horizontal-stretch: 1; value: root.assign-tc; options: root.assign-tc-choices; disabled: !root.online; clicked => { root.action("cycle-state:type_c"); } }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: root.t.battery-word; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
+                        DropdownPicker { horizontal-stretch: 1; value: root.assign-bat; options: root.assign-bat-choices; disabled: !root.online; clicked => { root.action("cycle-state:bat"); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: root.t.ble-word + " · BLE"; width: 112px; horizontal-stretch: 0; font-size: 13px; color: Style.p.ink; vertical-alignment: center; }
+                        DropdownPicker { horizontal-stretch: 1; value: root.assign-wc; options: root.assign-wc-choices; disabled: !root.online; clicked => { root.action("cycle-state:wc"); } }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: Style.p.line; }
+            HorizontalLayout {
+                spacing: 8px;
+                Icon { d: Icons.power; size: 16px; tint: Style.p.accent; }
+                Text { text: root.t.now-word + " · " + root.assign-now-source + " → " + root.assign-now-profile; font-size: 13px; font-weight: 600; color: Style.p.accent; }
+            }
+        }
+    }
+
+    if root.compare-headers.length > 0: Card {
+        dense: true;
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+            Text { text: root.t.compare-assigned; font-size: 16px; font-weight: 600; color: Style.p.ink; }
+            HorizontalLayout {
+                Text { text: ""; width: 176px; }
+                for h in root.compare-headers: Text { horizontal-stretch: 1; preferred-width: 0px; overflow: elide; text: h; font-size: 12px; font-weight: 600; color: Style.p.accent; }
+            }
+            Rectangle { height: 1px; background: Style.p.line; }
+            HorizontalLayout {
+                Text { text: "Governor"; width: 176px; font-size: 13px; font-weight: 600; color: Style.p.sub; }
+                for v in root.compare-govs: Text { horizontal-stretch: 1; preferred-width: 0px; overflow: elide; text: v; font-size: 13px; color: Style.p.ink; }
+            }
+            Rectangle { height: 1px; background: Style.p.line; }
+            HorizontalLayout {
+                Text { text: "EPP"; width: 176px; font-size: 13px; font-weight: 600; color: Style.p.sub; }
+                for v in root.compare-epps: Text { horizontal-stretch: 1; preferred-width: 0px; overflow: elide; text: v; font-size: 13px; color: Style.p.ink; }
+            }
+            Rectangle { height: 1px; background: Style.p.line; }
+            HorizontalLayout {
+                Text { text: root.t.cooling-preset; width: 176px; font-size: 13px; font-weight: 600; color: Style.p.sub; }
+                for v in root.compare-fans: Text { horizontal-stretch: 1; preferred-width: 0px; overflow: elide; text: v; font-size: 13px; color: Style.p.ink; }
+            }
+            Rectangle { height: 1px; background: Style.p.line; }
+            HorizontalLayout {
+                Text { text: root.t.display-brightness; width: 176px; font-size: 13px; font-weight: 600; color: Style.p.sub; }
+                for v in root.compare-displays: Text { horizontal-stretch: 1; preferred-width: 0px; overflow: elide; text: v; font-size: 13px; color: Style.p.ink; }
+            }
+        }
+    }
+}

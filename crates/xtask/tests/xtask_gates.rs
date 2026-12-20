@@ -11,6 +11,7 @@ use xtask::maintenance::{
 };
 use xtask::phase3_check;
 use xtask::release;
+use xtask::test_hygiene;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -41,6 +42,12 @@ fn live_repo_gates_and_cli_contracts_pass() {
             .unwrap()
             > 0
     );
+    assert_eq!(arch["loc_limit_500"]["passed"], true, "{arch}");
+    assert!(arch["loc_limit_500"]["files_scanned"].as_u64().unwrap() > 0);
+
+    let th = test_hygiene::run_test_hygiene_check(&root);
+    assert_eq!(th["passed"], true, "{th}");
+    assert!(th["files_scanned"].as_u64().unwrap() > 0);
 
     let baseline = arch_check::run_baseline_check(&root);
     assert_eq!(baseline["passed"], true, "{baseline}");

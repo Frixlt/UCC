@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::{next, Dispatch};
+use crate::{
+    device_policy,
+    ipc::{Call, Route},
+    model::*,
+};
+use serde_json::json;
+
+pub(super) fn handle(
+    vm: &mut Vm,
+    cmd: &str,
+    k: &str,
+    arg: &str,
+    call: &mut Option<Call>,
+    _route: &mut Route,
+) -> Dispatch {
+    match handle_inner(vm, cmd, k, arg, call) {
+        Some(d) => d,
+        None => Dispatch::Invalid,
+    }
+}
+
+fn handle_inner(
+    vm: &mut Vm,
+    cmd: &str,
+    k: &str,
+    arg: &str,
+    call: &mut Option<Call>,
+) -> Option<Dispatch> {
+    let idx = || arg.split_once(':');
+    match k {
+        "mode" => {
+            let mode = arg.parse::<ucc_core::ManualPowerMode>().ok()?;
+            *call = Some(Call::Text("SetManualPowerMode", "mode", mode.to_string()))
+        }
+        "charging-profile" | "priority" => {
+            let (avail, method, key) = if k == "priority" {
+                (
+                    "GetChargingPrioritiesAvailable",
+                    "SetChargingPriority",
+                    "priority",
+                )
+            } else {
+                (
+                    "GetChargingProfilesAvailable",
+                    "SetChargingProfile",
+                    "profile",
+                )
+            };
+            if !array(vm.get(avail)).iter().any(|x| x == arg) {
+                return None;
+            }
+            *call = Some(Call::Text(method, key, arg.to_owned()));
+        }
+        "charge" => {
+            let (which, n) = idx()?;
+            let n = n.parse::<u8>().ok()?;
+            let current = |k| vm.get(k).as_u64().and_then(|i| u8::try_from(i).ok());
+            let (m, a, b) = if which == "from" {
+                (
+                    "SetChargeStartThreshold",
+                    Some(n),
+                    current("GetChargeEndThreshold"),
+                )
+            } else {
+                (
+                    "SetChargeEndThreshold",
+                    current("GetChargeStartThreshold"),
+                    Some(n),
+                )
+            };
+            let options = if which == "from" {
+                "GetChargeStartAvailableThresholds"
+            } else {
+                "GetChargeEndAvailableThresholds"
+            };
+            if !array(vm.get(options)).iter().any(|x| x == n) {
+                return None;
+            }
+            ucc_core::charging::validate_charging_thresholds(a, b).ok()?;
+            *call = Some(Call::Int(m, "value", n.into()))
+        }
+        "wake" | "enabled" | "policy" | "set-policy" | "device" | "set-device" => {
+            let mut data = vm.draft.policy.clone()?;
+            match k {
+                "wake" => {
+                    let wake = data["lid"]["wakeOnlyLidAndKeyboard"]
+                        .as_bool()
+                        .unwrap_or_default();
+                    if !data["lid"].is_null() && !data["lid"].is_object() {
+                        return None;
+                    }
+                    data["lid"]["wakeOnlyLidAndKeyboard"] = json!(!wake)
+                }
+                "enabled" => data["enabled"] = json!(data["enabled"] != true),
+                "policy" | "set-policy" => {
+                    let (mode, key, chosen) = if k == "set-policy" {
+                        let (mode, rest) = idx()?;
+                        let (key, val) = rest.split_once(':')?;
+                        (mode, key, Some(val))
+                    } else {
+                        let (mode, key) = idx()?;
+                        (mode, key, None)
+                    };
+                    if !device_policy::is_valid_mode(mode) {
+                        return None;
+                    }
+                    let allowed = match key {
+                        "governor" => device_policy::VALID_GOVERNORS,
+                        "epp" => device_policy::VALID_EPP,
+                        "aspm" => device_policy::VALID_ASPM,
+                        _ => return None,
+                    };
+                    let advertised = array(vm.get(if key == "governor" {
+                        "GetAvailableGovernors"
+                    } else {
+                        "GetAvailableEPPs"
+                    }));
+                    let opts: Vec<_> = allowed
+                        .iter()
+                        .copied()
+                        .filter(|v| {
+                            !v.is_empty()
+                                && (key == "aspm"
+                                    || advertised.is_empty()
+                                    || advertised.iter().any(|a| a == *v))
+                        })
+                        .collect();
+                    if !data["cpu"].is_null() && !data["cpu"].is_object()
+                        || !data["cpu"][mode].is_null() && !data["cpu"][mode].is_object()
+                    {
+                        return None;
+                    }
+                    let val = match chosen {
+                        Some(v) if opts.contains(&v) => v,
+                        Some(_) => return None,
+                        None => next(&opts, &data["cpu"][mode][key])?,
+                    };
+                    data["cpu"][mode][key] = json!(val);
+                }
+                _ => {
+                    let (i, m, chosen) = if k == "set-device" {
+                        let (i, rest) = idx()?;
+                        let (m, val) = rest.split_once(':')?;
+                        (i, m, Some(val))
+                    } else {
+                        let (i, m) = idx()?;
+                        (i, m, None)
+                    };
+                    if !device_policy::is_valid_mode(m) {
+                        return None;
+                    }
+                    let device = data.get_mut("devices")?.get_mut(i.parse::<usize>().ok()?)?;
+                    let key = format!("{m}_val");
+                    let ty = device["type"].as_str()?;
+                    let path = device["path"].as_str()?;
+                    let opts: Vec<_> = ["on", "auto", "off", "active", "inactive", "0", "1"]
+                        .into_iter()
+                        .filter(|v| device_policy::is_valid_value(ty, path, v))
+                        .collect();
+                    let val = match chosen {
+                        Some(v) if opts.contains(&v) => v,
+                        Some(_) => return None,
+                        None => next(&opts, &device[&key])?,
+                    };
+                    device.as_object_mut()?.insert(key, json!(val));
+                }
+            }
+            vm.draft.policy = Some(data);
+            vm.draft.mark(3);
+        }
+        "save-policy" => {
+            let data = vm.draft.policy.as_ref()?;
+            device_policy::validate_settings_json(data).ok()?;
+            *call = Some(Call::Text(
+                "SetPowerDeviceSettingsJSON",
+                "json",
+                data.to_string(),
+            ))
+        }
+        "scan" => *call = Some(Call::Read("ScanPowerDevices")),
+        "hotkey" => {
+            if !ucc_core::VALID_HOTKEY_IDS.contains(&arg) {
+                return None;
+            }
+            let val = next(
+                ucc_core::VALID_HOTKEY_ACTIONS,
+                &vm.get("GetHotkeyActionsJSON")[arg],
+            )?;
+            *call = Some(Call::Pair("SetHotkeyAction", arg.into(), val.into()))
+        }
+        "set-hotkey" => {
+            let (key, val) = idx()?;
+            if !ucc_core::VALID_HOTKEY_IDS.contains(&key)
+                || !ucc_core::VALID_HOTKEY_ACTIONS.contains(&val)
+            {
+                return None;
+            }
+            *call = Some(Call::Pair("SetHotkeyAction", key.into(), val.into()))
+        }
+        "stop" => vm.confirmation = Some(cmd.into()),
+        "mux" => {
+            let mux = vm.get("GetMuxStateJSON");
+            if mux["bootMode"].as_str() == Some(arg) {
+                if vm
+                    .confirmation
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("mux:"))
+                {
+                    vm.confirmation = None;
+                }
+                return Some(Dispatch::Done);
+            }
+            if mux["writable"] != true || !array(&mux["supportedModes"]).iter().any(|m| m == arg) {
+                if vm
+                    .confirmation
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("mux:"))
+                {
+                    vm.confirmation = None;
+                }
+                return None;
+            }
+            vm.confirmation = Some(cmd.into());
+        }
+        "cancel" => {
+            if vm.curve_prompt.is_some() {
+                vm.cancel_curve_point();
+                return Some(Dispatch::Done);
+            }
+            vm.confirmation = None;
+            vm.confirm_removal = None;
+            vm.changes_open = false;
+        }
+        "confirm" if vm.confirm_removal.is_some() => vm.remove_or_restore(false, call)?,
+        "confirm" => {
+            let action = vm.confirmation.take()?;
+            let (op, s) = action.split_once(':')?;
+            if op == "stop" {
+                let (pid, start) = s.split_once(':')?;
+                let (pid, start) = (pid.parse::<i64>().ok()?, start.parse::<u64>().ok()?);
+                if vm.route != Route(9, 0)
+                    || !array(&vm.get("session")["processes"])
+                        .iter()
+                        .any(|p| p["pid"] == pid && p["startTime"] == start)
+                {
+                    return None;
+                }
+                *call = Some(Call::Terminate(pid, start))
+            } else if op == "mux"
+                && vm.get("GetMuxStateJSON")["writable"] == true
+                && vm.get("GetMuxStateJSON")["bootMode"].as_str() != Some(s)
+                && array(&vm.get("GetMuxStateJSON")["supportedModes"])
+                    .iter()
+                    .any(|m| m == s)
+            {
+                *call = Some(Call::Text("SetMuxBootMode", "mode", s.into()))
+            } else {
+                return None;
+            }
+        }
+        _ => return Some(Dispatch::Skip),
+    }
+    Some(Dispatch::Handled)
+}

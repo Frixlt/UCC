@@ -486,10 +486,28 @@ fn every_requested_wire_name_exists_on_both_dbus_interfaces() {
     let proxy = include_str!("../../ucc-dbus/src/proxy.rs");
     let mut methods = std::collections::BTreeSet::new();
     for file in [
-        include_str!("ipc.rs"),
-        include_str!("model.rs"),
-        include_str!("actions.rs"),
-        include_str!("keyboard.rs"),
+        include_str!("ipc/linux.rs"),
+        include_str!("ipc/mod.rs"),
+        include_str!("ipc/protocol.rs"),
+        include_str!("ipc/telemetry.rs"),
+        include_str!("ipc/windows.rs"),
+        include_str!("model/curve_points.rs"),
+        include_str!("model/curves.rs"),
+        include_str!("model/draft.rs"),
+        include_str!("model/mod.rs"),
+        include_str!("model/profiles.rs"),
+        include_str!("model/state.rs"),
+        include_str!("model/telemetry.rs"),
+        include_str!("actions/cooling.rs"),
+        include_str!("actions/io.rs"),
+        include_str!("actions/mod.rs"),
+        include_str!("actions/navigation.rs"),
+        include_str!("actions/peripherals.rs"),
+        include_str!("actions/power_dgpu.rs"),
+        include_str!("actions/profiles.rs"),
+        include_str!("keyboard/controls.rs"),
+        include_str!("keyboard/geometry.rs"),
+        include_str!("keyboard/mod.rs"),
     ] {
         for token in file.split('"').skip(1).step_by(2) {
             if token.chars().all(|c| c.is_ascii_alphanumeric())

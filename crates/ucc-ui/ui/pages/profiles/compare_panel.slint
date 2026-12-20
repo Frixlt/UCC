@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Comparison, Labels, Style } from "../../theme.slint";
+import { ActionButton, DropdownPicker } from "../../widgets.slint";
+
+export component ProfileComparePanel inherits Rectangle {
+    in property <Labels> t;
+    in property <Comparison> comparison;
+    in property <bool> dirty;
+
+    callback action(string);
+
+    border-radius: 10px;
+    background: Style.p.solid;
+    border-width: 1px;
+    border-color: Style.p.line;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "● " + root.comparison.title;
+                color: Style.p.accent;
+                font-size: 14px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: "vs";
+                color: Style.p.mut-fg;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+            DropdownPicker {
+                width: 220px;
+                compact: true;
+                value: root.comparison.other;
+                options: root.comparison.options;
+            }
+            if root.comparison.kit: ActionButton {
+                compact: true;
+                primary: true;
+                text: root.t.new-profile;
+                disabled: root.dirty;
+                clicked => { root.action("template-use"); }
+            }
+            ActionButton {
+                compact: true;
+                text: "×";
+                clicked => { root.action("template-close"); }
+            }
+        }
+
+        Rectangle {
+            height: 60px;
+            border-radius: 8px;
+            background: Style.p.window;
+            border-width: 1px;
+            border-color: Style.p.line;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 12px;
+                VerticalLayout {
+                    spacing: 3px;
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text { text: root.t.cooling-word + " · 20–100 °C"; font-size: 11px; color: Style.p.mut-fg; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text { text: "● " + root.comparison.title; font-size: 11px; font-weight: 600; color: Style.p.accent; overflow: elide; }
+                        Text { text: "● " + root.comparison.other; font-size: 11px; font-weight: 600; color: Style.p.info; overflow: elide; }
+                    }
+                }
+                Rectangle {
+                    width: 180px;
+                    height: 44px;
+                    for line[i] in [root.comparison.curve, root.comparison.other-curve]: Path {
+                        width: 180px;
+                        height: 44px;
+                        fit: fill;
+                        viewbox-width: 160;
+                        viewbox-height: 100;
+                        commands: line;
+                        stroke: i == 0 ? Style.p.accent : Style.p.info;
+                        stroke-width: 2px;
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 3px;
+            HorizontalLayout {
+                height: 24px;
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 8px;
+                Text { width: 148px; text: ""; font-size: 11px; color: Style.p.mut-fg; vertical-alignment: center; }
+                Text { horizontal-stretch: 1; text: root.comparison.title; font-size: 11px; font-weight: 600; color: Style.p.accent; vertical-alignment: center; overflow: elide; }
+                Text { horizontal-stretch: 1; text: root.comparison.other; font-size: 11px; font-weight: 600; color: Style.p.info; vertical-alignment: center; overflow: elide; }
+            }
+            Rectangle { height: 1px; background: Style.p.line; }
+            for row[i] in root.comparison.rows: Rectangle {
+                height: 28px;
+                border-radius: 6px;
+                background: row.different ? Style.p.accent.with-alpha(0.07) : transparent;
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    Text {
+                        width: 148px;
+                        horizontal-stretch: 0;
+                        text: (row.different ? "● " : "") + row.label;
+                        font-size: 12px;
+                        color: row.different ? Style.p.ink : Style.p.sub;
+                        font-weight: row.different ? 600 : 400;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        if i < 3 && root.comparison.limits[i] > 0: Rectangle {
+                            x: 0px;
+                            y: 3px;
+                            height: parent.height - 6px;
+                            width: parent.width * clamp(root.comparison.limits[i] / 420.0, 0.0, 1.0);
+                            background: Style.p.accent.with-alpha(0.15);
+                            border-radius: 4px;
+                        }
+                        Text {
+                            x: 6px;
+                            width: parent.width - 10px;
+                            height: parent.height;
+                            text: row.left == "" ? root.t.auto-word : row.left;
+                            font-size: 12px;
+                            font-weight: row.different ? 600 : 400;
+                            color: row.different ? Style.p.accent : Style.p.ink;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        if i < 3 && root.comparison.other-limits[i] > 0: Rectangle {
+                            x: 0px;
+                            y: 3px;
+                            height: parent.height - 6px;
+                            width: parent.width * clamp(root.comparison.other-limits[i] / 420.0, 0.0, 1.0);
+                            background: Style.p.info.with-alpha(0.15);
+                            border-radius: 4px;
+                        }
+                        Text {
+                            x: 6px;
+                            width: parent.width - 10px;
+                            height: parent.height;
+                            text: row.right == "" ? root.t.auto-word : row.right;
+                            font-size: 12px;
+                            font-weight: row.different ? 600 : 400;
+                            color: row.different ? Style.p.info : Style.p.ink;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

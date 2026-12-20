@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Choice, Icon, Style } from "../theme.slint";
+
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> chosen: false;
+    in property <bool> flat: false;
+    in property <bool> disabled: false;
+    in property <bool> danger: false;
+    in property <string> icon-d: "";
+    in property <bool> icon-right: false;
+    in property <bool> compact: false;
+    callback clicked();
+    callback hovered(bool);
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    min-height: root.compact ? 28px : 34px;
+    min-width: root.compact ? 32px : 40px;
+    border-radius: root.compact ? 6px : 8px;
+    border-width: root.flat && !area.has-hover ? 0px : 1px;
+    border-color: root.disabled ? Style.p.strong
+        : (root.primary || root.chosen) ? (area.has-hover ? Style.p.accent-hover : Style.p.accent)
+        : root.danger ? Style.p.bad
+        : area.has-hover ? Style.p.accent
+        : Style.p.line;
+    background: (root.primary || root.chosen) && !root.disabled ? (area.has-hover ? Style.p.accent-hover : Style.p.accent)
+        : root.flat && !area.has-hover ? transparent
+        : Style.p.solid;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: !root.disabled;
+    accessible-action-default => {
+        if !root.disabled { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: root.compact ? 9px : 12px;
+        padding-right: root.compact ? 9px : 12px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        spacing: 7px;
+        alignment: center;
+
+        if root.icon-d != "" && !root.icon-right: VerticalLayout {
+            alignment: center;
+            Icon {
+                d: root.icon-d;
+                size: root.compact ? 14px : 16px;
+                tint: root.disabled ? Style.p.mut-fg
+                    : (root.primary || root.chosen) ? Style.p.on
+                    : root.danger ? Style.p.bad
+                    : area.has-hover ? Style.p.accent
+                    : Style.p.sub;
+            }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            font-size: root.compact ? 12px : 13px;
+            font-weight: (root.primary || root.chosen) ? 600 : 500;
+            vertical-alignment: center;
+            color: root.disabled ? Style.p.mut-fg
+                : (root.primary || root.chosen) ? Style.p.on
+                : root.danger ? Style.p.bad
+                : area.has-hover ? Style.p.accent
+                : Style.p.ink;
+        }
+        if root.icon-d != "" && root.icon-right: VerticalLayout {
+            alignment: center;
+            Icon {
+                d: root.icon-d;
+                size: root.compact ? 14px : 15px;
+                tint: root.disabled ? Style.p.mut-fg
+                    : (root.primary || root.chosen) ? Style.p.on
+                    : area.has-hover ? Style.p.accent
+                    : Style.p.sub;
+            }
+        }
+    }
+
+    area := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => { root.hovered(self.has-hover); }
+    }
+}
+
+export component SegmentedControl inherits Rectangle {
+    in property <[Choice]> items;
+    in property <bool> compact: false;
+    callback selected(string);
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    background: Style.p.solid;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Style.p.line;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+        for item in root.items: seg-chip := Rectangle {
+            min-height: root.compact ? 26px : 28px;
+            border-radius: 6px;
+            background: item.active ? (seg-area.has-hover && !item.disabled ? Style.p.accent-hover : Style.p.accent)
+                : seg-area.has-hover && !item.disabled ? Style.p.card
+                : transparent;
+            border-width: item.active && item.disabled ? 1px : 0px;
+            border-color: Style.p.accent;
+
+            accessible-role: button;
+            accessible-label: item.title;
+            accessible-checkable: true;
+            accessible-checked: item.active;
+            accessible-enabled: !item.disabled;
+            accessible-action-default => {
+                if !item.disabled { root.selected(item.id); }
+            }
+
+            HorizontalLayout {
+                padding-left: root.compact ? 8px : 11px;
+                padding-right: root.compact ? 8px : 11px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                alignment: center;
+                Text {
+                    text: item.title;
+                    font-size: root.compact ? 12px : 13px;
+                    font-weight: item.active ? 600 : 500;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    color: item.disabled ? Style.p.mut-fg
+                        : item.active ? Style.p.on
+                        : seg-area.has-hover ? Style.p.accent
+                        : Style.p.sub;
+                }
+            }
+
+            if seg-area.has-hover && item.tip != "": Rectangle {
+                private property <length> tip-w: min(260px, max(160px, tip-lbl.preferred-width + 20px));
+                x: root.width >= self.tip-w
+                    ? clamp((parent.width - self.tip-w) / 2, -seg-chip.x, root.width - seg-chip.x - self.tip-w)
+                    : root.width - seg-chip.x - self.tip-w;
+                y: -self.height - 6px;
+                z: 40;
+                width: self.tip-w;
+                height: tip-lbl.preferred-height + 12px;
+                border-radius: 8px;
+                background: Style.p.solid.with-alpha(1.0);
+                border-width: 1px;
+                border-color: Style.p.strong;
+                tip-lbl := Text {
+                    x: 10px;
+                    y: 6px;
+                    width: parent.width - 20px;
+                    text: item.tip;
+                    font-size: 11px;
+                    color: Style.p.ink;
+                    wrap: word-wrap;
+                }
+            }
+
+            seg-area := TouchArea {
+                enabled: !item.disabled;
+                mouse-cursor: pointer;
+                clicked => { root.selected(item.id); }
+            }
+        }
+    }
+}
+
+export component ToggleSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> disabled: false;
+    in property <string> label: "";
+    in property <string> on-text: "On";
+    in property <string> off-text: "Off";
+    callback toggled();
+
+    min-height: 28px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    background: transparent;
+
+    accessible-role: switch;
+    accessible-label: root.label != "" ? root.label : (root.checked ? root.on-text : root.off-text);
+    accessible-checked: root.checked;
+    accessible-enabled: !root.disabled;
+    accessible-action-default => {
+        if !root.disabled { root.toggled(); }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        Text {
+            text: root.checked ? root.on-text : root.off-text;
+            font-size: 12px;
+            vertical-alignment: center;
+            color: root.disabled ? Style.p.mut-fg : Style.p.sub;
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 36px;
+                height: 20px;
+                border-radius: 10px;
+                background: root.checked && !root.disabled ? Style.p.accent : Style.p.solid;
+                border-width: 1px;
+                border-color: root.disabled ? Style.p.strong
+                    : root.checked ? Style.p.accent
+                    : area.has-hover ? Style.p.accent
+                    : Style.p.strong;
+
+                Rectangle {
+                    x: root.checked ? 19px : 3px;
+                    y: 3px;
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: root.checked && !root.disabled ? Style.p.on : Style.p.sub;
+                }
+            }
+        }
+    }
+
+    area := TouchArea {
+        enabled: !root.disabled;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+export component RangeSlider inherits Rectangle {
+    in property <int> low: 0;
+    in property <int> high: 100;
+    in-out property <int> value: 50;
+    in property <string> suffix: "%";
+    in property <bool> disabled: false;
+    in property <length> bar-width: 126px;
+    in property <string> label: "";
+    in property <bool> commit-on-release: false;
+    private property <bool> adjusting: false;
+    private property <int> preview;
+    private property <int> display-value: root.adjusting ? root.preview : root.value;
+    changed disabled => { if root.disabled { root.adjusting = false; } }
+    callback changed(int);
+
+    property <float> ratio: clamp((root.display-value - root.low) / max(1, root.high - root.low), 0, 1);
+    height: 26px;
+    min-width: root.bar-width + 58px;
+    background: transparent;
+
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value-minimum: root.low;
+    accessible-value-maximum: root.high;
+    accessible-value: root.display-value;
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: end;
+        track-wrap := Rectangle {
+            min-width: root.bar-width;
+            horizontal-stretch: 1;
+            height: 26px;
+            background: transparent;
+            Rectangle {
+                x: 0px;
+                y: 11px;
+                width: parent.width;
+                height: 4px;
+                border-radius: 2px;
+                background: Style.p.line;
+            }
+            Rectangle {
+                x: 0px;
+                y: 11px;
+                width: parent.width * root.ratio;
+                height: 4px;
+                border-radius: 2px;
+                background: root.disabled ? Style.p.mut-fg : Style.p.accent;
+            }
+            Rectangle {
+                x: clamp(parent.width * root.ratio - 7px, 0px, parent.width - 14px);
+                y: 6px;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: root.disabled ? Style.p.mut-fg : Style.p.accent;
+                border-width: 2px;
+                border-color: Style.p.solid;
+            }
+            TouchArea {
+                enabled: !root.disabled;
+                mouse-cursor: pointer;
+                function emit-at() {
+                    let frac = clamp(self.mouse-x / max(1px, self.width), 0, 1);
+                    let next = clamp(root.low + round(frac * (root.high - root.low)), root.low, root.high);
+                    if root.commit-on-release {
+                        root.preview = next;
+                    } else if next != root.value {
+                        root.value = next;
+                        root.changed(next);
+                    }
+                }
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        root.adjusting = root.commit-on-release;
+                        self.emit-at();
+                    } else if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.adjusting {
+                        self.emit-at();
+                        root.adjusting = false;
+                        if root.preview != root.value { root.changed(root.preview); }
+                    } else if e.kind == PointerEventKind.cancel {
+                        root.adjusting = false;
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        self.emit-at();
+                    }
+                }
+            }
+        }
+        Text {
+            width: 52px;
+            text: root.display-value + root.suffix;
+            font-size: 13px;
+            font-weight: 600;
+            color: root.disabled ? Style.p.mut-fg : Style.p.ink;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}

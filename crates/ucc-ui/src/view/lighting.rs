@@ -4,6 +4,7 @@ use crate::{
     effects::{Frame, Rgb, Scene, PRESETS},
     keyboard,
 };
+use slint::{Color, Model};
 use ucc_ui::{FxPreset, LightPanel};
 
 fn color([r, g, b]: Rgb) -> Color {

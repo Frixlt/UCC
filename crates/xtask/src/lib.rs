@@ -4,6 +4,7 @@ pub mod arch_check;
 pub mod maintenance;
 pub mod phase3_check;
 pub mod release;
+pub mod test_hygiene;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Error, ErrorKind, Read as _};

@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Choice, Icons, Labels, Style } from "../../theme.slint";
+import {
+    ActionButton,
+    DropdownPicker,
+    InputBox,
+    RangeSlider,
+    SegmentedControl,
+    ToggleSwitch,
+} from "../../widgets.slint";
+
+export component ProfileEditorParamsTab inherits VerticalLayout {
+    in property <Labels> t;
+    in property <bool> online;
+    in property <string> edit-name;
+    in property <bool> edit-builtin;
+    in property <bool> pro-mode;
+    in property <string> fan-preset-name;
+    in property <[Choice]> fan-preset-choices;
+    in property <bool> auto-wc;
+    in property <int> display-val;
+    in property <[Choice]> link-options;
+    in property <string> link-name;
+    in property <bool> kb-brightness-on;
+    in property <int> kb-brightness-max;
+    in property <int> kb-pct;
+    in property <bool> has-pl;
+    in property <int> pl1-val;
+    in property <int> pl2-val;
+    in property <int> pl4-val;
+    in property <int> pl1-max: 210;
+    in property <int> pl2-max: 210;
+    in property <int> pl4-max: 420;
+    in property <bool> ctgp-supported;
+    in property <int> ctgp-base: 140;
+    in property <int> ctgp-min: 90;
+    in property <int> ctgp-max: 175;
+    in property <int> ctgp-val: 140;
+    in property <string> adapter;
+    in property <int> boost-min;
+    in property <int> boost-max;
+    in property <int> boost-val;
+    in property <bool> ctgp-active;
+
+    callback action(string);
+    callback edit(string, string);
+
+    spacing: 12px;
+
+    HorizontalLayout {
+        Text { text: root.t.profile-name; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+        InputBox {
+            width: 240px;
+            value: root.edit-name;
+            disabled: root.edit-builtin;
+            edited(s) => { root.edit("name", s); }
+        }
+    }
+
+    HorizontalLayout {
+        Text { text: root.t.level-mode; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+        SegmentedControl {
+            compact: true;
+            items: [
+                { title: "Basic", id: "pro:0", active: !root.pro-mode, disabled: false, danger: false, tip: "" },
+                { title: "Pro", id: "pro:1", active: root.pro-mode, disabled: false, danger: false, tip: "" },
+            ];
+            selected(id) => { root.action(id); }
+        }
+    }
+
+    // Cooling preset selector + Manage ->
+    Rectangle { height: 1px; background: Style.p.line; }
+    HorizontalLayout {
+        Text { text: root.t.cooling-preset; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+        ActionButton {
+            text: root.t.manage;
+            flat: true;
+            compact: true;
+            icon-right: true;
+            icon-d: Icons.arrow;
+            clicked => { root.action("jump:2:1"); }
+        }
+    }
+    DropdownPicker {
+        value: root.fan-preset-name;
+        options: root.fan-preset-choices;
+        disabled: root.edit-builtin || !root.online;
+    }
+
+    Rectangle { height: 1px; background: Style.p.line; }
+
+    HorizontalLayout {
+        Text { text: root.t.auto-wc; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+        ToggleSwitch {
+            checked: root.auto-wc;
+            disabled: root.edit-builtin || !root.online;
+            on-text: root.t.on;
+            off-text: root.t.off;
+            toggled => { root.action("toggle-wc"); }
+        }
+    }
+
+    HorizontalLayout {
+        Text { text: root.t.display-brightness; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+        RangeSlider {
+            low: 0;
+            high: 100;
+            value: root.display-val;
+            suffix: "%";
+            disabled: root.edit-builtin;
+            changed(v) => { root.edit("display", "" + v); }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        Text { text: root.t.lighting-profiles; color: Style.p.ink; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; }
+        DropdownPicker { value: root.link-name; options: root.link-options; width: 195px; disabled: !root.online; }
+        ActionButton { text: "→"; compact: true; clicked => { root.action("jump:4:0"); } }
+    }
+    HorizontalLayout {
+        Text { text: root.t.set-kb-on-activate; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+        ToggleSwitch {
+            checked: root.kb-brightness-on;
+            disabled: root.edit-builtin || root.kb-brightness-max == 0;
+            on-text: root.t.on;
+            off-text: root.t.off;
+            toggled => { root.action("toggle-profile-kb"); }
+        }
+    }
+
+    if root.kb-brightness-on && root.kb-brightness-max > 0: HorizontalLayout {
+        spacing: 12px;
+        Text { text: root.t.brightness-colon; font-size: 13px; color: Style.p.sub; vertical-alignment: center; }
+        RangeSlider {
+            horizontal-stretch: 1;
+            bar-width: 220px;
+            low: 0;
+            high: 100;
+            value: root.kb-pct;
+            suffix: "%";
+            disabled: root.edit-builtin;
+            changed(v) => { root.action("keys-pct:" + v); }
+        }
+    }
+
+    if root.pro-mode: VerticalLayout {
+        spacing: 10px;
+        Rectangle { height: 1px; background: Style.p.line; }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: "PL1 / PL2 / PL4"; font-size: 13px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+            Text { text: root.adapter; font-size: 11px; color: Style.p.sub; vertical-alignment: center; }
+            if root.edit-builtin: Text { text: root.t.platform-defaults; font-size: 12px; color: Style.p.mut-fg; }
+            if !root.edit-builtin: ActionButton {
+                text: root.has-pl ? root.t.reset : root.t.customize;
+                compact: true;
+                clicked => { root.action("toggle-pl"); }
+            }
+        }
+        if root.has-pl: VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                Text { text: "PL1"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                RangeSlider { low: 5; high: root.pl1-max; value: root.pl1-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:0:" + v); } }
+            }
+            HorizontalLayout {
+                Text { text: "PL2"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                RangeSlider { low: 5; high: root.pl2-max; value: root.pl2-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:1:" + v); } }
+            }
+            HorizontalLayout {
+                Text { text: "PL4"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                RangeSlider { low: 5; high: root.pl4-max; value: root.pl4-val; suffix: " W"; disabled: root.edit-builtin; changed(v) => { root.action("pl-slider:2:" + v); } }
+            }
+        }
+
+        if root.ctgp-supported: VerticalLayout {
+            spacing: 8px;
+            Rectangle { height: 1px; background: Style.p.line; }
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text { text: root.t.gpu-tdp-title; font-size: 13px; font-weight: 600; color: Style.p.ink; }
+                    Text { text: root.t.gpu-base-label + ": " + root.ctgp-base + " W"; font-size: 11px; color: Style.p.mut-fg; }
+                }
+                if !root.edit-builtin: ActionButton {
+                    text: root.ctgp-active ? root.t.reset : root.t.customize;
+                    compact: true;
+                    clicked => { root.action("toggle-ctgp"); }
+                }
+            }
+            if root.ctgp-active: HorizontalLayout {
+                Text { text: "cTGP"; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                RangeSlider {
+                    low: root.ctgp-min;
+                    high: root.ctgp-max;
+                    value: root.ctgp-val;
+                    suffix: " W";
+                    disabled: root.edit-builtin;
+                    changed(v) => { root.action("ctgp-slider:" + v); }
+                }
+            }
+        }
+
+        if root.boost-max > 0 || root.boost-val >= 0: VerticalLayout {
+            spacing: 8px;
+            Rectangle { height: 1px; background: Style.p.line; }
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: "Dynamic Boost"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
+                Text { text: root.boost-val < 0 ? root.t.auto-word : root.boost-val + " W"; font-size: 12px; color: Style.p.sub; vertical-alignment: center; }
+                if !root.edit-builtin && root.boost-max > 0: ActionButton {
+                    text: root.boost-val < 0 ? root.t.customize : root.t.reset;
+                    compact: true;
+                    clicked => { root.action("profile-boost:" + (root.boost-val < 0 ? root.boost-min + "" : "default")); }
+                }
+            }
+            if root.boost-val >= 0 && root.boost-max > 0: HorizontalLayout {
+                Text { text: root.boost-min + "–" + root.boost-max + " W"; font-size: 12px; color: Style.p.mut-fg; horizontal-stretch: 1; vertical-alignment: center; }
+                RangeSlider {
+                    label: "Dynamic Boost";
+                    low: root.boost-min;
+                    high: root.boost-max;
+                    value: root.boost-val;
+                    suffix: " W";
+                    disabled: root.edit-builtin;
+                    changed(v) => { root.action("profile-boost:" + v); }
+                }
+            }
+        }
+    }
+}

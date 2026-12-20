@@ -197,6 +197,10 @@ pub struct Scene {
     start: Instant,
     pub flash: Option<Instant>,
 }
+pub(crate) fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
 impl Default for Scene {
     fn default() -> Self {
         Self {
@@ -215,7 +219,7 @@ impl Default for Scene {
             cycle: true,
             focus: None,
             origin: (0.36, 0.5),
-            start: Instant::now(),
+            start: monotonic_now(),
             flash: None,
         }
     }
@@ -229,7 +233,10 @@ impl Scene {
         }
     }
     pub fn restart(&mut self) {
-        self.start = Instant::now();
+        self.start = monotonic_now();
+    }
+    pub fn trigger_flash(&mut self) {
+        self.flash = Some(monotonic_now());
     }
     pub fn time(&self) -> f32 {
         self.start.elapsed().as_secs_f32() * [0.0, 0.28, 0.55, 0.9, 1.35, 2.1][self.speed]

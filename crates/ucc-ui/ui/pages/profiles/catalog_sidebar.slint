@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Choice, Labels, ProfileListItem, Style } from "../../theme.slint";
+import { ActionButton, Card, DropdownPicker, InputBox } from "../../widgets.slint";
+
+export component ProfileCatalogSidebar inherits Card {
+    in property <Labels> t;
+    in property <bool> online;
+    in property <[ProfileListItem]> profile-items;
+    in property <string> catalog-count;
+    in property <string> profile-search;
+    in property <bool> new-profile-open;
+    in property <string> new-profile-name;
+    in property <string> base-profile-name;
+    in property <[Choice]> base-profile-choices;
+    in property <bool> has-hidden-builtins;
+
+    callback action(string);
+    callback edit(string, string);
+    callback hovered-tip(bool, string, length, length);
+
+    width: 244px;
+    horizontal-stretch: 0;
+    dense: true;
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        ActionButton {
+            text: "+ " + root.t.new-profile;
+            primary: true;
+            chosen: root.new-profile-open;
+            height: 36px;
+            horizontal-stretch: 1;
+            disabled: !root.online;
+            clicked => { root.action("new-profile-toggle"); }
+            hovered(on) => {
+                root.hovered-tip(on, root.t.new-profile, self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 6px);
+            }
+        }
+        if root.new-profile-open: Rectangle {
+            border-radius: 8px;
+            background: Style.p.solid;
+            border-width: 1px;
+            border-color: Style.p.accent;
+            VerticalLayout {
+                padding: 8px;
+                spacing: 6px;
+                InputBox {
+                    value: root.new-profile-name;
+                    placeholder: root.t.profile-name;
+                    edited(s) => { root.edit("new-profile-name", s); }
+                }
+                Text { text: root.t.based-on; font-size: 11px; color: Style.p.mut-fg; }
+                DropdownPicker {
+                    compact: true;
+                    value: root.base-profile-name;
+                    options: root.base-profile-choices;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    ActionButton {
+                        text: root.t.close;
+                        compact: true;
+                        horizontal-stretch: 1;
+                        clicked => { root.action("new-profile-toggle"); }
+                    }
+                    ActionButton {
+                        text: root.t.create-word;
+                        primary: true;
+                        compact: true;
+                        horizontal-stretch: 1;
+                        disabled: root.new-profile-name == "";
+                        clicked => { root.action("create-profile"); }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            Text { text: root.t.catalog; font-size: 12px; color: Style.p.mut-fg; horizontal-stretch: 1; }
+            Text { text: root.catalog-count; font-size: 12px; color: Style.p.mut-fg; }
+        }
+        InputBox {
+            value: root.profile-search;
+            placeholder: root.t.search-profiles;
+            search-icon: true;
+            edited(s) => { root.edit("profile-search", s); }
+        }
+        VerticalLayout {
+            spacing: 5px;
+            for item in root.profile-items: Rectangle {
+                min-height: 50px;
+                border-radius: 8px;
+                background: Style.p.solid;
+                border-width: 1px;
+                border-color: item.selected ? Style.p.accent : item-area.has-hover ? Style.p.accent : Style.p.line;
+                VerticalLayout {
+                    padding: 9px;
+                    spacing: 3px;
+                    Text {
+                        text: (item.pinned ? "★ " : "") + item.name;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: item.selected ? Style.p.accent : Style.p.ink;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: item.sub;
+                        font-size: 11px;
+                        color: item.active ? Style.p.accent : Style.p.mut-fg;
+                        overflow: elide;
+                    }
+                }
+                item-area := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.action("pick:" + item.id); }
+                    changed has-hover => {
+                        root.hovered-tip(self.has-hover, item.name + " · " + item.sub, parent.absolute-position.x + parent.width + 8px, parent.absolute-position.y + parent.height / 2);
+                    }
+                }
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+        if root.has-hidden-builtins: ActionButton {
+            text: root.t.restore-builtins;
+            compact: true;
+            clicked => { root.action("restore-builtin-profiles"); }
+        }
+    }
+}

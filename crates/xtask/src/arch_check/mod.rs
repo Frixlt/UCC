@@ -2,12 +2,14 @@
 //! Architecture guardrails (`arch-check`), baseline verification, and Phase 2 safety gates.
 mod baseline;
 mod clock_hygiene;
+mod loc_limit;
 mod manifests;
 mod phase2;
 pub(crate) mod rust_ast;
 mod safety_contract;
 pub use baseline::{run_baseline_check, validate_perf_baseline_schema};
 pub use clock_hygiene::check_clock_hygiene;
+pub use loc_limit::{check_loc_limit_500, LOC_BASELINE_REL_PATH, LOC_LIMIT};
 pub use manifests::{
     check_no_sim_deps_in_lock_content, check_no_sim_deps_in_prod_lock, load_workspace_inventory,
     run_semantic_clippy_check,
@@ -77,10 +79,12 @@ pub fn run_arch_check(repo_root: &Path) -> Value {
     let a =
         clock_hygiene::check_clock_hygiene_with(repo_root, c["error"].is_null().then_some(&parsed));
     let b = check_no_sim_deps_in_prod_lock(repo_root);
-    let passed = [&a, &b, &c].iter().all(|x| x["passed"] == true);
+    let d = check_loc_limit_500(repo_root);
+    let passed = [&a, &b, &c, &d].iter().all(|x| x["passed"] == true);
     json!({
         "passed": passed, "clock_hygiene": a,
         "no_sim_deps_in_prod_lock": b, "no_hardcoded_o_nofollow_octal": c,
+        "loc_limit_500": d,
     })
 }
 pub fn run_phase2_check(repo_root: &Path) -> Value {

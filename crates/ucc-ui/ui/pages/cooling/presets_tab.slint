@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Choice, CoolPresetTileData, Icon, Icons, Labels, Style } from "../../theme.slint";
+import { ActionButton, Card, DropdownPicker, InputBox } from "../../widgets.slint";
+import { MiniCurvePreview } from "../../charts.slint";
+
+export component CoolingPresetsTab inherits VerticalLayout {
+    in property <Labels> t;
+    in property <bool> online;
+    in property <int> fan-preview: -1;
+    in property <int> fan-other;
+    in property <[Choice]> fan-compare;
+    in property <string> new-fan-name;
+    in property <string> fan-base-name;
+    in property <[Choice]> fan-base-choices;
+    in property <bool> has-hidden-builtins;
+    in property <[CoolPresetTileData]> presets;
+    in property <string> assigned-profiles-text;
+
+    callback action(string);
+    callback edit(string, string);
+
+    spacing: 14px;
+
+    Card {
+        dense: true;
+        HorizontalLayout {
+            padding: 14px;
+            spacing: 10px;
+            InputBox {
+                horizontal-stretch: 1;
+                value: root.new-fan-name;
+                placeholder: root.t.new-profile;
+                edited(s) => { root.edit("fan-name", s); }
+            }
+            Text { text: root.t.based-on; font-size: 12px; color: Style.p.sub; vertical-alignment: center; }
+            DropdownPicker {
+                width: 170px;
+                horizontal-stretch: 0;
+                value: root.fan-base-name;
+                options: root.fan-base-choices;
+                disabled: !root.online;
+            }
+            ActionButton {
+                text: root.t.create-word;
+                primary: true;
+                disabled: !root.online || root.new-fan-name == "" || root.fan-base-choices.length == 0;
+                clicked => { root.action("create-fan"); }
+            }
+        }
+    }
+
+    // Legend strip
+    HorizontalLayout {
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 6px;
+            Rectangle { width: 18px; height: 3px; y: 7px; background: Style.p.accent; }
+            Text { text: "CPU"; font-size: 12px; font-weight: 600; color: Style.p.accent; }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Rectangle { width: 18px; height: 3px; y: 7px; background: Style.p.gpu; }
+            Text { text: "dGPU"; font-size: 12px; font-weight: 600; color: Style.p.gpu; }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Rectangle { width: 18px; height: 3px; y: 7px; background: Style.p.warn; }
+            Text { text: root.t.ble-word; font-size: 12px; font-weight: 600; color: Style.p.warn; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if root.has-hidden-builtins: ActionButton {
+            text: root.t.restore-builtins;
+            compact: true;
+            clicked => { root.action("restore-builtin-fans"); }
+        }
+    }
+
+    if root.fan-preview >= 0 && root.fan-preview < root.presets.length: Card {
+        dense: true;
+        VerticalLayout {
+            padding: 14px; spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.presets[root.fan-preview].name; color: Style.p.accent; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                Text { text: root.t.compare; color: Style.p.sub; vertical-alignment: center; font-size: 12px; }
+                DropdownPicker { width: 166px; options: root.fan-compare; value: root.presets[root.fan-other].name; compact: true; }
+                ActionButton { text: root.t.edit-curve-word; compact: true; primary: true; clicked => { root.action("fan:" + root.presets[root.fan-preview].id); } }
+            }
+            Rectangle {
+                height: 100px;
+                for i in 2: MiniCurvePreview {
+                    height: 100px; width: 100%; opacity: i == 0 ? 0.35 : 1;
+                    property <int> idx: i == 0 ? root.fan-other : root.fan-preview;
+                    path-cpu: root.presets[idx].path-cpu; path-gpu: root.presets[idx].path-gpu; path-wc: root.presets[idx].path-wc;
+                }
+            }
+        }
+    }
+    // 3-column grid of preset tiles
+    for r in Math.ceil(root.presets.length / 3): HorizontalLayout {
+        spacing: 12px;
+        for c in 3: Rectangle {
+            horizontal-stretch: 1;
+            height: 138px;
+            background: transparent;
+            property <int> idx: r * 3 + c;
+            if idx < root.presets.length: Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                border-radius: 12px;
+                background: Style.p.solid;
+                border-width: root.presets[idx].selected ? 2px : 1px;
+                border-color: root.presets[idx].selected ? Style.p.accent : p-area.has-hover ? Style.p.accent : Style.p.line;
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 7px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: root.presets[idx].name;
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: root.presets[idx].selected ? Style.p.accent : Style.p.ink;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        if root.presets[idx].selected: VerticalLayout {
+                            alignment: center;
+                            Icon { d: Icons.check; size: 16px; tint: Style.p.accent; }
+                        }
+                        Rectangle { width: 24px; height: 24px; }
+                    }
+                    MiniCurvePreview {
+                        path-cpu: root.presets[idx].path-cpu;
+                        path-gpu: root.presets[idx].path-gpu;
+                        path-wc: root.presets[idx].path-wc;
+                    }
+                    Text {
+                        text: root.presets[idx].meta;
+                        font-size: 12px;
+                        color: Style.p.mut-fg;
+                        overflow: elide;
+                    }
+                }
+                p-area := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.action("fan-preview:" + root.presets[idx].id); }
+                }
+                del-btn := Rectangle {
+                    x: parent.width - 34px;
+                    y: 10px;
+                    width: 24px;
+                    height: 24px;
+                    border-radius: 6px;
+                    background: del-area.has-hover ? Style.p.bad.with-alpha(0.16) : transparent;
+                    border-width: del-area.has-hover ? 1px : 0px;
+                    border-color: Style.p.bad;
+                    Icon {
+                        x: 5px;
+                        y: 5px;
+                        d: Icons.close;
+                        size: 14px;
+                        tint: del-area.has-hover ? Style.p.bad : Style.p.mut-fg;
+                    }
+                    del-area := TouchArea {
+                        enabled: root.online;
+                        mouse-cursor: pointer;
+                        clicked => { root.action("delete-fan:" + root.presets[idx].id); }
+                    }
+                }
+            }
+        }
+    }
+
+    Card {
+        dense: true;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+            HorizontalLayout {
+                Text { text: root.t.assigned-to; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
+                ActionButton { text: root.t.catalog; compact: true; clicked => { root.action("jump:1:0"); } }
+            }
+            Text { text: root.assigned-profiles-text != "" ? root.assigned-profiles-text : root.t.assigned-hint; font-size: 13px; color: Style.p.sub; wrap: word-wrap; }
+        }
+    }
+}

@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Icon, Icons, Labels, LangOptionData, Style } from "../../theme.slint";
+import { ActionButton, Card, InputBox, SegmentedControl, ToggleSwitch } from "../../widgets.slint";
+
+export component SettingsGeneralTab inherits VerticalLayout {
+    in property <Labels> t;
+    in property <bool> highlight-lang;
+    in property <string> lang-filter;
+    in property <[LangOptionData]> languages;
+    in property <int> theme-idx;
+    in property <bool> theme-auto;
+    in property <int> motion-mode;
+    in property <bool> motion-battery-save;
+    in property <string> shortcut;
+    in property <bool> recorder;
+    in property <string> qt-path;
+
+    callback action(string);
+    callback edit(string, string);
+
+    spacing: 14px;
+
+    // Language Card (globe button target)
+    Card {
+        dense: true;
+        highlighted: root.highlight-lang;
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon { d: Icons.globe; size: 18px; tint: root.highlight-lang ? Style.p.accent : Style.p.ink; }
+                }
+                Text {
+                    text: root.t.language-title;
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: root.highlight-lang ? Style.p.accent : Style.p.ink;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                InputBox {
+                    width: 240px;
+                    value: root.lang-filter;
+                    placeholder: root.t.find-language + " · English, ru…";
+                    search-icon: true;
+                    edited(s) => { root.edit("lang-filter", s); }
+                }
+            }
+
+            if root.languages.length == 0: Text {
+                text: root.t.lang-not-found;
+                font-size: 13px;
+                color: Style.p.mut-fg;
+            }
+
+            if root.languages.length > 0: HorizontalLayout {
+                spacing: 10px;
+                for lang in root.languages: Rectangle {
+                    horizontal-stretch: 1;
+                    min-height: 44px;
+                    border-radius: 8px;
+                    background: lang.active ? Style.p.accent.with-alpha(0.08) : Style.p.solid;
+                    border-width: 1px;
+                    border-color: lang.active ? Style.p.accent : l-area.has-hover ? Style.p.accent : Style.p.line;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: lang.native + "  " + lang.other;
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: lang.active ? Style.p.accent : Style.p.ink;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: lang.tag;
+                            font-size: 12px;
+                            color: Style.p.mut-fg;
+                            vertical-alignment: center;
+                        }
+                        if lang.active: VerticalLayout {
+                            alignment: center;
+                            Icon { d: Icons.check; size: 16px; tint: Style.p.accent; }
+                        }
+                    }
+
+                    l-area := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.action(lang.cmd); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Interface Card
+    Card {
+        dense: true;
+        VerticalLayout {
+            padding: 18px;
+            spacing: 14px;
+            Text { text: root.t.interface-title; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+
+            HorizontalLayout {
+                Text { text: root.t.theme; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                SegmentedControl {
+                    items: [
+                        { title: root.t.dark, id: "theme:0", active: !root.theme-auto && root.theme-idx == 0, disabled: false, danger: false, tip: "" },
+                        { title: root.t.light, id: "theme:1", active: !root.theme-auto && root.theme-idx == 1, disabled: false, danger: false, tip: "" },
+                        { title: root.t.hc-dark, id: "theme:2", active: !root.theme-auto && root.theme-idx == 2, disabled: false, danger: false, tip: "" },
+                        { title: root.t.hc-light, id: "theme:3", active: !root.theme-auto && root.theme-idx == 3, disabled: false, danger: false, tip: "" },
+                        { title: root.t.theme-auto, id: "theme:4", active: root.theme-auto, disabled: false, danger: false, tip: "" },
+                    ];
+                    selected(id) => { root.action(id); }
+                }
+            }
+
+            Rectangle { height: 1px; background: Style.p.line; }
+
+            VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    Text { text: root.t.motion; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                    SegmentedControl {
+                        items: [
+                            { title: root.t.motion-off, id: "motion:0", active: root.motion-mode == 0, disabled: false, danger: false, tip: "" },
+                            { title: root.t.motion-economy, id: "motion:1", active: root.motion-mode == 1, disabled: false, danger: false, tip: "" },
+                            { title: root.t.motion-full, id: "motion:2", active: root.motion-mode == 2, disabled: false, danger: false, tip: "" },
+                        ];
+                        selected(id) => { root.action(id); }
+                    }
+                }
+                HorizontalLayout {
+                    Text { text: root.t.motion-battery-save; font-size: 13px; color: Style.p.sub; vertical-alignment: center; horizontal-stretch: 1; }
+                    ToggleSwitch {
+                        checked: root.motion-battery-save;
+                        on-text: root.t.on;
+                        off-text: root.t.off;
+                        toggled => { root.action("motion-battery"); }
+                    }
+                }
+                Text { text: root.t.motion-battery-hint; font-size: 12px; color: Style.p.mut-fg; wrap: word-wrap; }
+            }
+
+            Rectangle { height: 1px; background: Style.p.line; }
+
+            HorizontalLayout {
+                Text { text: root.t.opacity-density; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                ActionButton {
+                    text: root.t.appearance;
+                    icon-right: true;
+                    icon-d: Icons.arrow;
+                    clicked => { root.action("tab:1"); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.t.shortcut; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                ActionButton {
+                    text: root.recorder ? root.t.press-shortcut : root.shortcut;
+                    chosen: root.recorder;
+                    icon-d: Icons.search;
+                    clicked => { root.action("record"); }
+                }
+                if root.shortcut != "Ctrl+Space": ActionButton {
+                    text: root.t.reset;
+                    compact: true;
+                    clicked => { root.action("default-key"); }
+                }
+            }
+
+            Rectangle { height: 1px; background: Style.p.line; }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: "Qt QSettings · INI"; font-size: 13px; color: Style.p.sub; vertical-alignment: center; }
+                InputBox {
+                    horizontal-stretch: 1;
+                    value: root.qt-path;
+                    placeholder: "~/.config/uniwill/ucc-gui.conf";
+                    edited(s) => { root.edit("qt", s); }
+                }
+                ActionButton { text: root.t.import-qt; clicked => { root.action("import-qt"); } }
+            }
+        }
+    }
+}

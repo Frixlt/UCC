@@ -1,0 +1,20 @@
+# Workspace Clippy policy (valid for Clippy 1.89–1.99).
+# See docs/CODING_STANDARD.md for severity levels, ratchet baseline, and safe replacements.
+
+disallowed-methods = [
+    # --- Raw filesystem read/write helpers (use O_NOFOLLOW + atomic tmp/fsync/rename or SysfsRoot) ---
+    { path = "std::fs::read", reason = "Use O_NOFOLLOW open helper (Unix) or SysfsRoot abstraction instead of raw std::fs::read." },
+    { path = "std::fs::read_to_string", reason = "Use O_NOFOLLOW open helper (Unix) or SysfsRoot abstraction instead of raw std::fs::read_to_string." },
+    { path = "std::fs::write", reason = "Use atomic write helper (sibling temp file + sync_all + rename + O_NOFOLLOW) instead of raw std::fs::write." },
+    { path = "std::fs::File::open", reason = "Use O_NOFOLLOW open helper under #[cfg(unix)] or SysfsRoot abstraction instead of raw File::open." },
+    { path = "std::fs::File::create", reason = "Use O_NOFOLLOW + atomic temp/fsync/rename helper instead of raw File::create." },
+    { path = "std::fs::OpenOptions::open", reason = "Route file opens through the audited O_NOFOLLOW helper (or annotate the single wrapper with #[allow(clippy::disallowed_methods)])." },
+
+    # --- TOCTOU-prone Path existence probes ---
+    { path = "std::path::Path::is_file", reason = "Avoid TOCTOU check-then-open probes; open with O_NOFOLLOW and inspect fstat/ErrorKind on the open handle." },
+    { path = "std::path::Path::exists", reason = "Avoid TOCTOU check-then-open probes; open directly and handle ErrorKind::NotFound explicitly." },
+
+    # --- Raw wall/monotonic clocks (use injected Clock trait) ---
+    { path = "std::time::Instant::now", reason = "Use an injected ucc_hardware::traits::Clock (or centralized clock wrapper) instead of raw Instant::now()." },
+    { path = "std::time::SystemTime::now", reason = "Use an injected ucc_hardware::traits::Clock (or centralized clock wrapper) instead of raw SystemTime::now()." },
+]

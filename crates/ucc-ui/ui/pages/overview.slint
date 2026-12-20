@@ -18,159 +18,9 @@ import {
 } from "../theme.slint";
 import { ActionButton, Badge, Card, RangeSlider, SegmentedControl, ToggleSwitch } from "../widgets.slint";
 import { Sparkline, TimeSeriesChart } from "../charts.slint";
-
-component MetricTile inherits Card {
-    in property <MetricTileData> item;
-    callback switch-gpu();
-    callback open-dgpu();
-    in property <bool> narrow;
-    private property <color> tint: item.kind == 0 ? Style.p.accent : item.kind == 1 ? Style.p.gpu : Style.p.warn;
-    private property <bool> switchable: item.switch-label != "";
-    VerticalLayout {
-        padding: root.narrow ? 11px : 15px;
-        spacing: 5px;
-        HorizontalLayout {
-            spacing: 4px;
-            height: 23px;
-            heading := Rectangle {
-                width: heading-layout.preferred-width;
-                border-radius: 6px;
-                background: root.switchable && toggle.has-hover ? root.tint.with-alpha(0.13) : transparent;
-                heading-layout := HorizontalLayout {
-                    spacing: 6px;
-                    padding-right: root.switchable ? 4px : 0px;
-                    VerticalLayout {
-                        alignment: center;
-                        Icon {
-                            d: item.kind == 0 ? Icons.cpu : item.kind == 1 ? Icons.gpu : Icons.battery;
-                            size: 17px;
-                            tint: root.tint;
-                        }
-                    }
-                    Text {
-                        text: item.title;
-                        font-size: 14px;
-                        font-weight: 600;
-                        color: toggle.has-hover && root.switchable ? root.tint : Style.p.ink;
-                        vertical-alignment: center;
-                    }
-                    if root.switchable: VerticalLayout {
-                        alignment: center;
-                        Icon {
-                            d: "M3 8H21L16 3M21 16H3L8 21";
-                            size: 15px; tint: root.tint;
-                        }
-                    }
-                }
-                toggle := TouchArea {
-                    accessible-role: button;
-                    accessible-enabled: root.switchable;
-                    accessible-label: root.item.switch-label;
-                    accessible-action-default => { if root.switchable { root.switch-gpu(); } }
-                    enabled: root.switchable;
-                    mouse-cursor: pointer;
-                    clicked => { root.switch-gpu(); }
-                }
-            }
-            Text {
-                text: toggle.has-hover && root.switchable ? root.item.switch-label : root.item.badge;
-                horizontal-stretch: 1;
-                horizontal-alignment: right;
-                vertical-alignment: center;
-                font-size: 11px;
-                font-weight: 600;
-                color: root.tint;
-                overflow: elide;
-            }
-        }
-        Text {
-            text: root.item.model-name;
-            height: 16px;
-            font-size: 12px;
-            color: Style.p.mut-fg;
-            overflow: elide;
-        }
-        HorizontalLayout {
-            height: 44px;
-            spacing: 6px;
-            Text {
-                text: item.value;
-                width: max(root.narrow ? 55px : 64px, self.preferred-width);
-                horizontal-alignment: right;
-                font-size: root.narrow ? 28px : 32px;
-                font-weight: 700;
-                color: item.sleeping ? Style.p.mut-fg : root.tint;
-                vertical-alignment: center;
-                horizontal-stretch: 0;
-            }
-            Text {
-                text: item.unit;
-                font-size: 15px;
-                font-weight: 500;
-                color: Style.p.sub;
-                vertical-alignment: center;
-                horizontal-stretch: 0;
-            }
-            Rectangle { horizontal-stretch: 1; }
-            if !item.sleeping && item.spark-line != "": Sparkline {
-                width: clamp(root.width - (root.narrow ? 124px : 150px), 20px, root.narrow ? 64px : 96px);
-                height: 40px;
-                fill-path: item.spark-fill;
-                line-path: item.spark-line;
-                line-color: root.tint;
-            }
-        }
-        Text {
-            text: item.footer;
-            height: 16px;
-            font-size: 13px;
-            font-weight: 500;
-            color: Style.p.ink;
-            overflow: elide;
-        }
-        Text {
-            text: item.health;
-            height: 16px;
-            font-size: 12px;
-            color: Style.p.sub;
-            overflow: elide;
-        }
-        Rectangle { height: 1px; }
-        if item.stats.length > 0: Rectangle {
-            height: 49px;
-            background: details.has-hover && details.enabled ? root.tint.with-alpha(0.13) : Style.p.solid;
-            border-radius: 8px;
-            details := TouchArea {
-                enabled: root.item.title == "dGPU";
-                mouse-cursor: pointer;
-                clicked => { root.open-dgpu(); }
-            }
-            HorizontalLayout {
-                padding: 6px;
-                spacing: 3px;
-                for stat[i] in root.item.stats: Rectangle {
-                    horizontal-stretch: 1;
-                    if i > 0: Rectangle {
-                        x: 0px; width: 1px; y: 4px; height: parent.height - 8px;
-                        background: Style.p.line;
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        spacing: 2px;
-                        Text {
-                            text: stat.label; color: Style.p.mut-fg; font-size: 11px;
-                            horizontal-alignment: center; overflow: elide;
-                        }
-                        Text {
-                            text: stat.value; color: Style.p.ink; font-size: root.narrow ? 12px : 13px;
-                            font-weight: 600; horizontal-alignment: center; overflow: elide;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+import { MetricTile } from "./overview/metric_tile.slint";
+import { OverviewCoolingCard } from "./overview/cooling_card.slint";
+import { MonitorPanel } from "./overview/monitor_panel.slint";
 
 export component ProfileHeroCard inherits Card {
     in property <Labels> t;
@@ -392,7 +242,6 @@ export component OverviewSummaryView inherits VerticalLayout {
         for mod in row.cells: VerticalLayout {
             width: (root.width - 14px * (row.cells.length - 1)) * mod.fraction;
 
-            // Module 0: Active profile hero
             if mod.id == 0 && root.online && root.profile-name != "": ProfileHeroCard {
                 t: root.t;
                 online: root.online;
@@ -422,94 +271,14 @@ export component OverviewSummaryView inherits VerticalLayout {
                 link-clicked => { root.action("tab:1"); }
             }
 
-            if mod.id == 9 && root.online: Card {
-                horizontal-stretch: 1.0;
-                dense: true;
-                VerticalLayout {
-                    padding: 16px;
-                    spacing: 12px;
-                    HorizontalLayout {
-                        Text {
-                            text: root.t.cooling-word;
-                            font-size: 15px;
-                            font-weight: 600;
-                            color: Style.p.ink;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                        }
-                        ActionButton {
-                            text: "";
-                            flat: true;
-                            compact: true;
-                            icon-d: Icons.arrow;
-                            clicked => { root.action("hub:2"); }
-                        }
-                    }
-
-                    for meter in root.fan-meters: VerticalLayout {
-                        spacing: 7px;
-                        HorizontalLayout {
-                            spacing: 7px;
-                            VerticalLayout {
-                                alignment: center;
-                                Icon {
-                                    d: root.anim-active && meter.duty > 0 ? Style.fan-path(Math.mod(root.anim-tick * max(1, round(meter.duty / 10)), 90)) : Icons.fan;
-                                    size: 16px;
-                                    tint: meter.is-gpu ? Style.p.gpu : Style.p.accent;
-                                }
-                            }
-                            Text {
-                                text: meter.name;
-                                font-size: 13px;
-                                font-weight: 600;
-                                color: Style.p.ink;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                            }
-                            Text {
-                                text: meter.rpm + (meter.duty >= 0 ? " · " + meter.duty + "%" : "");
-                                font-size: 12px;
-                                color: Style.p.mut-fg;
-                                vertical-alignment: center;
-                            }
-                        }
-                        Rectangle {
-                            height: 5px;
-                            border-radius: 3px;
-                            background: Style.p.line;
-                            Rectangle {
-                                x: 0px;
-                                width: parent.width * clamp(meter.duty / 100, 0, 1);
-                                height: 100%;
-                                border-radius: 3px;
-                                background: meter.is-gpu ? Style.p.gpu : Style.p.accent;
-                            }
-                        }
-                    }
-
-                    Rectangle { height: 1px; background: Style.p.line; }
-
-                    HorizontalLayout {
-                        spacing: 8px;
-                        CoolantIcon {
-                            level: root.pump-level;
-                            tick: root.anim-active ? root.anim-tick : 0;
-                        }
-                        Text {
-                            text: root.t.ble-word + " · " + root.wc-status;
-                            font-size: 13px;
-                            color: Style.p.sub;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                            overflow: elide;
-                        }
-                        ActionButton {
-                            text: root.t.pump-word;
-                            compact: true;
-                            clicked => { root.action("jump:2:2"); }
-                        }
-                    }
-                }
+            if mod.id == 9 && root.online: OverviewCoolingCard {
+                t: root.t;
+                anim-tick: root.anim-tick;
+                anim-active: root.anim-active;
+                fan-meters: root.fan-meters;
+                wc-status: root.wc-status;
+                pump-level: root.pump-level;
+                action(a) => { root.action(a); }
             }
 
             if mod.id >= 11: Card {
@@ -533,7 +302,6 @@ export component OverviewSummaryView inherits VerticalLayout {
                 }
             }
 
-            // Module 3: Charge limit quick widget
             if mod.id == 3: Card {
                 dense: true;
                 VerticalLayout {
@@ -555,7 +323,6 @@ export component OverviewSummaryView inherits VerticalLayout {
                 }
             }
 
-            // Module 4: Fan boost quick widget
             if mod.id == 4: Card {
                 dense: true;
                 HorizontalLayout {
@@ -574,7 +341,6 @@ export component OverviewSummaryView inherits VerticalLayout {
                 }
             }
 
-            // Module 5: Backlight quick widget
             if mod.id == 5: Card {
                 dense: true;
                 HorizontalLayout {
@@ -595,7 +361,6 @@ export component OverviewSummaryView inherits VerticalLayout {
                 }
             }
 
-            // Module 6: Display brightness quick widget
             if mod.id == 6: Card {
                 dense: true;
                 HorizontalLayout {
@@ -655,289 +420,26 @@ export component MonitorView inherits VerticalLayout {
     in property <[ThreadTileData]> e-threads;
     callback action(string);
 
-    spacing: 12px;
-
-    // Top control bar card
-    Card {
-        dense: true;
-        VerticalLayout {
-            padding: 14px;
-            spacing: 10px;
-            HorizontalLayout {
-                spacing: 10px;
-                SegmentedControl {
-                    compact: true;
-                    items: root.mode-choices;
-                    selected(id) => { root.action(id); }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                if root.narrow: ToggleSwitch {
-                    checked: root.fast-focused;
-                    label: root.t.fast-focused;
-                    on-text: root.t.fast-focused;
-                    off-text: root.t.fast-focused;
-                    toggled => { root.action("fast"); }
-                }
-                if !root.narrow: Badge {
-                    text: !root.online ? root.t.offline : root.paused ? root.t.pause : "● Live";
-                    tone: !root.online ? 3 : root.paused ? 3 : 2;
-                }
-                ActionButton {
-                    text: root.paused ? root.t.resume : root.t.pause;
-                    compact: true;
-                    disabled: !root.online;
-                    clicked => { root.action("pause"); }
-                }
-            }
-            HorizontalLayout {
-                spacing: 10px;
-                SegmentedControl {
-                    compact: true;
-                    items: root.horizon-choices;
-                    selected(id) => { root.action(id); }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                if !root.narrow: Text {
-                    text: root.t.refresh-rate;
-                    font-size: 12px;
-                    color: Style.p.mut-fg;
-                    vertical-alignment: center;
-                }
-                SegmentedControl {
-                    compact: true;
-                    items: root.rate-choices;
-                    selected(id) => { root.action(id); }
-                }
-                if !root.narrow: ToggleSwitch {
-                    checked: root.fast-focused;
-                    label: root.t.fast-focused;
-                    on-text: root.t.fast-focused;
-                    off-text: root.t.fast-focused;
-                    toggled => { root.action("fast"); }
-                }
-            }
-        }
-    }
-
-    HorizontalLayout {
-        spacing: 12px;
-        if root.monitor-mode != 2: VerticalLayout {
-            width: 196px;
-            vertical-stretch: 0;
-            Card {
-                width: 196px;
-                dense: true;
-                VerticalLayout {
-                    padding: 14px;
-                    spacing: 5px;
-                    alignment: start;
-                Text { text: root.t.metrics-title; font-size: 14px; font-weight: 600; color: Style.p.ink; }
-                for item in root.filter-items: VerticalLayout {
-                    spacing: 2px;
-                    if item.id == 0 || item.id == 4: Text {
-                        text: item.group == 0 ? "CPU" : "dGPU";
-                        height: 22px;
-                        font-size: 12px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                        color: item.group == 0 ? Style.p.accent : Style.p.gpu;
-                    }
-                    Rectangle {
-                        height: 27px;
-                        border-radius: 5px;
-                        background: hit.has-hover ? Style.p.glass : transparent;
-                        accessible-role: checkbox;
-                        accessible-label: item.label;
-                        accessible-checkable: true;
-                        accessible-checked: item.checked;
-                        accessible-action-default => { root.action("monitor-series:" + item.id); }
-                        HorizontalLayout {
-                            padding-left: 3px; padding-right: 3px;
-                            spacing: 7px;
-                            VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 14px;
-                                    height: 14px;
-                                    border-radius: 3px;
-                                    border-width: 1px;
-                                    border-color: item.checked ? Style.p.accent : Style.p.strong;
-                                    background: item.checked ? Style.p.accent : transparent;
-                                    if item.checked: Icon { d: Icons.check; size: 12px; tint: Style.p.on; }
-                                }
-                            }
-                            Text {
-                                text: item.label;
-                                font-size: 12px;
-                                color: item.checked ? Style.p.ink : Style.p.mut-fg;
-                                vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                overflow: elide;
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 14px;
-                                    height: 3px;
-                                    background: Style.series-color(item.color-kind);
-                                }
-                            }
-                        }
-                        hit := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.action("monitor-series:" + item.id); }
-                        }
-                    }
-                }
-                Rectangle { height: 1px; background: Style.p.line; }
-                HorizontalLayout {
-                    spacing: 6px;
-                    ActionButton { horizontal-stretch: 1; text: root.t.all; compact: true; clicked => { root.action("monitor-all"); } }
-                    ActionButton { horizontal-stretch: 1; text: root.t.none-sel; compact: true; clicked => { root.action("monitor-none"); } }
-                }
-            }
-            }
-        }
-
-        // Right charts + CPU load grid
-        VerticalLayout {
-            horizontal-stretch: 1;
-            spacing: 12px;
-
-            if root.monitor-mode != 2 && root.charts.length == 0: Text {
-                text: root.t.choose-metrics;
-                color: Style.p.sub;
-                horizontal-alignment: center;
-            }
-            for c in root.charts: TimeSeriesChart {
-                bounds: root.chart-bounds;
-                chart: c;
-                tall: root.monitor-mode == 1;
-                narrow: root.narrow;
-                group-choices: root.monitor-mode == 2 ? root.thread-group-choices : [];
-                thread-avg-label: root.thread-avg-label;
-                thread-hint: root.t.thread-hint;
-                more-below-text: root.t.more-below;
-                action(a) => { root.action(a); }
-            }
-
-            if root.show-cores-card: Card {
-                dense: true;
-                VerticalLayout {
-                    padding: 16px;
-                    spacing: 10px;
-                    HorizontalLayout {
-                        Text { text: root.threads-title; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; }
-                        Text { text: root.threads-summary; font-size: 12px; color: Style.p.sub; }
-                    }
-                    if root.p-threads.length > 0: VerticalLayout {
-                        spacing: 6px;
-                        Text { text: "P-cores"; font-size: 13px; font-weight: 600; color: Style.p.sub; }
-                        for r in Math.ceil(root.p-threads.length / 4): HorizontalLayout {
-                            spacing: 6px;
-                            for c in 4: Rectangle {
-                                horizontal-stretch: 1;
-                                height: 32px;
-                                property <int> idx: r * 4 + c;
-                                if idx < root.p-threads.length: Rectangle {
-                                    width: 100%;
-                                    height: 100%;
-                                    border-radius: 7px;
-                                    background: Style.p.card;
-                                    border-width: 1px;
-                                    border-color: root.p-threads[idx].selected ? Style.series-color(root.p-threads[idx].color-kind) : Style.p.line;
-                                    HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
-                                        spacing: 6px;
-                                        Text {
-                                            text: root.p-threads[idx].label;
-                                            font-size: 12px;
-                                            font-weight: 600;
-                                            color: root.p-threads[idx].selected ? Style.series-color(root.p-threads[idx].color-kind) : Style.p.ink;
-                                            vertical-alignment: center;
-                                        }
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            alignment: center;
-                                            Rectangle {
-                                                height: 5px;
-                                                border-radius: 3px;
-                                                background: Style.p.line;
-                                                Rectangle {
-                                                    x: 0px;
-                                                    width: parent.width * clamp(root.p-threads[idx].load / 100, 0, 1);
-                                                    height: 100%;
-                                                    border-radius: 3px;
-                                                    background: Style.series-color(root.p-threads[idx].color-kind);
-                                                }
-                                            }
-                                        }
-                                        Text { text: root.p-threads[idx].load < 0 ? "—" : root.p-threads[idx].load + "%"; font-size: 12px; font-weight: 600; color: Style.p.sub; vertical-alignment: center; }
-                                    }
-                                    TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.action("thread-pick:" + root.p-threads[idx].id); }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if root.e-threads.length > 0: VerticalLayout {
-                        spacing: 6px;
-                        Text { text: "E-cores"; font-size: 13px; font-weight: 600; color: Style.p.sub; }
-                        for r in Math.ceil(root.e-threads.length / 4): HorizontalLayout {
-                            spacing: 6px;
-                            for c in 4: Rectangle {
-                                horizontal-stretch: 1;
-                                height: 32px;
-                                property <int> idx: r * 4 + c;
-                                if idx < root.e-threads.length: Rectangle {
-                                    width: 100%;
-                                    height: 100%;
-                                    border-radius: 7px;
-                                    background: Style.p.card;
-                                    border-width: 1px;
-                                    border-color: root.e-threads[idx].selected ? Style.series-color(root.e-threads[idx].color-kind) : Style.p.line;
-                                    HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
-                                        spacing: 6px;
-                                        Text {
-                                            text: root.e-threads[idx].label;
-                                            font-size: 12px;
-                                            font-weight: 600;
-                                            color: root.e-threads[idx].selected ? Style.series-color(root.e-threads[idx].color-kind) : Style.p.ink;
-                                            vertical-alignment: center;
-                                        }
-                                        VerticalLayout {
-                                            horizontal-stretch: 1;
-                                            alignment: center;
-                                            Rectangle {
-                                                height: 5px;
-                                                border-radius: 3px;
-                                                background: Style.p.line;
-                                                Rectangle {
-                                                    x: 0px;
-                                                    width: parent.width * clamp(root.e-threads[idx].load / 100, 0, 1);
-                                                    height: 100%;
-                                                    border-radius: 3px;
-                                                    background: Style.series-color(root.e-threads[idx].color-kind);
-                                                }
-                                            }
-                                        }
-                                        Text { text: root.e-threads[idx].load < 0 ? "—" : root.e-threads[idx].load + "%"; font-size: 12px; font-weight: 600; color: Style.p.sub; vertical-alignment: center; }
-                                    }
-                                    TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.action("thread-pick:" + root.e-threads[idx].id); }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    MonitorPanel {
+        narrow: root.narrow;
+        chart-bounds: root.chart-bounds;
+        t: root.t;
+        online: root.online;
+        paused: root.paused;
+        fast-focused: root.fast-focused;
+        monitor-mode: root.monitor-mode;
+        mode-choices: root.mode-choices;
+        horizon-choices: root.horizon-choices;
+        rate-choices: root.rate-choices;
+        filter-items: root.filter-items;
+        charts: root.charts;
+        thread-group-choices: root.thread-group-choices;
+        thread-avg-label: root.thread-avg-label;
+        show-cores-card: root.show-cores-card;
+        threads-title: root.threads-title;
+        threads-summary: root.threads-summary;
+        p-threads: root.p-threads;
+        e-threads: root.e-threads;
+        action(a) => { root.action(a); }
     }
 }

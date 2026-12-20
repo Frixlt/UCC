@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { ChartSample, CurveKnot, Palette, TimeSeriesItem, TipRow } from "types.slint";
+
+export global Style {
+    pure callback curve-hit([CurveKnot], bool, float, float, float, float) -> int;
+    pure callback curve-line-hit([CurveKnot], bool, bool, float, float, float, float) -> bool;
+    pure callback curve-readout([CurveKnot], bool, bool, int, bool, float) -> string;
+    pure callback sample-at([ChartSample], int) -> ChartSample;
+    pure callback clock-at(int) -> string;
+    pure callback tip-rows([TimeSeriesItem], int, string) -> [TipRow];
+    pure callback fan-path(int) -> string;
+    pure callback coolant-path(int, int) -> string;
+    public pure function series-color(kind: int) -> color {
+        return kind == 0 ? p.accent : kind == 1 ? p.gpu : kind == 2 ? p.warn
+            : kind == 3 ? p.ok : kind == 4 ? p.info : kind == 5 ? p.light-w
+            : kind == 6 ? p.bad : kind == 7 ? p.vram : p.fan-w;
+    }
+    in-out property <Palette> p: {
+        window: #0C1019,
+        sidebar: #0B111C,
+        window-guard: #0C101900,
+        side-guard: #0B111C00,
+        card: #181F2CE0,
+        solid: #101722,
+        line: #374254,
+        strong: #8496AC,
+        glass: #FFFFFF1F,
+        ink: #F4F8FF,
+        sub: #C7D4E5,
+        mut-fg: #B1C0D4,
+        accent: #66EED1,
+        accent-hover: #98FFE4,
+        on: #062722,
+        ok: #74E8B3,
+        warn: #FFC370,
+        bad: #FF999B,
+        info: #90CCFF,
+        gpu: #C2ACFF,
+        vram: #FFC370,
+        fan-w: #B8EB83,
+        light-w: #FF97C5,
+        cursor: #FF996D,
+        sleep: #81E9DF,
+        lease: #CCB7FF,
+        hw-locked: #C1CBDA,
+    };
+}
+
+export global Icons {
+    out property <string> logo: "M2 5h6v13l8 5 8-5V5h6v16l-14 9L2 21zM12 2h8v13l-4 3-4-3z";
+    out property <string> home: "M3 3h7v8H3z M14 3h7v5h-7z M3 15h7v6H3z M14 12h7v9h-7z";
+    out property <string> cpu: "M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3";
+    out property <string> fan: "M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0 M10 10Q4 1 13 2q6 0 0 8 M14 10q9-6 8 3 0 6-8 0 M14 14q6 9-3 8-6 0 0-8 M10 14q-9 6-8-3 0-6 8 0";
+    out property <string> power: "M14 2 4 14h7l-1 8 10-12h-7z";
+    out property <string> key: "M2 5h20v14H2z M6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M8 15h8";
+    out property <string> auto: "M3 3h6v6H3z M15 15h6v6h-6z M6 9v6q0 3 3 3h6 M15 6h6m-3-3v6";
+    out property <string> system: "M3 7h5m5 0h8M3 17h10m5 0h3 M13 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0 M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0";
+    out property <string> graph: "M2 13h5l4-9 4 16 3-7h4";
+    out property <string> search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6";
+    out property <string> bell: "M4 17h16l-2-4V9a6 6 0 0 0-12 0v4zM10 20q2 3 4 0";
+    out property <string> sun: "M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1";
+    out property <string> moon: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z";
+    out property <string> sun-moon: "M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9z M12 5v14a7 7 0 0 1 0-14z";
+    out property <string> globe: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M2 12h20M12 2c-6 5-6 15 0 20 6-5 6-15 0-20Z";
+    out property <string> info: "M12 7.5a0.75 0.75 0 1 1 0 1.5a0.75 0.75 0 0 1 0-1.5z M12 11v6";
+    out property <string> laptop: "M4 5h16v12H4z M2 19h20";
+    out property <string> arrow: "M5 12h14m-6-6 6 6-6 6";
+    out property <string> back: "M19 12H5m6-6-6 6 6 6";
+    out property <string> down: "M6 9l6 6 6-6";
+    out property <string> up: "M6 15l6-6 6 6";
+    out property <string> lock: "M5 10h14v11H5z M8 10V7a4 4 0 1 1 8 0v3M12 14v3";
+    out property <string> check: "M4 12l5 5L20 6";
+    out property <string> drop: "M12 2Q5 11 5 15a7 7 0 0 0 14 0Q19 11 12 2z";
+    out property <string> battery: "M2 6h17v12H2z M22 10v4M6 10v4m4-4v4m4-4v4";
+    out property <string> gpu: "M2 5h20v13H2z M5 21h10 M16 11.5a4 4 0 1 1-8 0 4 4 0 0 1 8 0";
+    out property <string> menu: "M3 5h18M3 12h18M3 19h18";
+    out property <string> close: "M5 5l14 14M5 19 19 5";
+}
+
+export component Icon inherits Rectangle {
+    in property <string> d;
+    in property <color> tint: Style.p.ink;
+    in property <length> size: 18px;
+    in property <float> vw: 24;
+    in property <length> stroke-w: 1.6px;
+    in property <bool> filled: false;
+    width: root.size;
+    height: root.size;
+    background: transparent;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: root.vw;
+        viewbox-height: root.vw;
+        commands: root.d;
+        fill: root.filled ? root.tint : transparent;
+        stroke: root.filled ? transparent : root.tint;
+        stroke-width: root.filled ? 0px : root.stroke-w;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+}
+
+export component CoolantIcon inherits Rectangle {
+    in property <int> level;
+    in property <int> tick;
+    width: 22px;
+    height: 22px;
+    if root.level > 0: Icon {
+        d: Style.coolant-path(root.level, root.tick);
+        size: 22px;
+        tint: Style.p.accent.with-alpha(0.78);
+        filled: true;
+    }
+    Icon {
+        d: Icons.drop;
+        size: 22px;
+        tint: Style.p.accent;
+        stroke-w: 1.7px;
+    }
+}

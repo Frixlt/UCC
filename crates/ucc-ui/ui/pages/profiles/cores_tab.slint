@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { CoreClusterData, CoreSingleData, Labels, Style } from "../../theme.slint";
+import { ActionButton, Badge, Card } from "../../widgets.slint";
+
+export component ProfilesCoresTab inherits Card {
+    in property <Labels> t;
+    in property <bool> online;
+    in property <bool> dirty;
+    in property <string> cores-summary;
+    in property <[CoreSingleData]> p-cores;
+    in property <[CoreClusterData]> e-clusters;
+
+    callback action(string);
+
+    dense: true;
+    VerticalLayout {
+        padding: 18px;
+        spacing: 14px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: root.t.hubs[1] + " · " + root.cores-summary;
+                font-size: 16px;
+                font-weight: 600;
+                color: Style.p.ink;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            Badge { text: root.cores-summary; tone: 1; }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton { text: root.t.all; compact: true; clicked => { root.action("core:all"); } }
+            ActionButton { text: "P-cores"; compact: true; clicked => { root.action("core:P"); } }
+            ActionButton { text: "E-cores"; compact: true; clicked => { root.action("core:E"); } }
+            Rectangle { horizontal-stretch: 1; }
+            ActionButton { text: root.t.discard; compact: true; disabled: !root.dirty; clicked => { root.action("discard"); } }
+            ActionButton { text: root.t.save; primary: true; compact: true; disabled: !root.dirty || !root.online; clicked => { root.action("save-profile"); } }
+        }
+
+        if root.p-cores.length > 0: VerticalLayout {
+            spacing: 8px;
+            Text { text: root.t.private-l2; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+            for r in Math.ceil(root.p-cores.length / 4): HorizontalLayout {
+                spacing: 10px;
+                for c in 4: Rectangle {
+                    horizontal-stretch: 1;
+                    height: 48px;
+                    property <int> idx: r * 4 + c;
+                    if idx < root.p-cores.length: ActionButton {
+                        width: 100%;
+                        height: 100%;
+                        text: (root.p-cores[idx].enabled ? "✓ " : "○ ") + "P" + root.p-cores[idx].id + (root.p-cores[idx].l2 >= 0 ? "   ·   L2 #" + root.p-cores[idx].l2 : "");
+                        chosen: root.p-cores[idx].enabled;
+                        disabled: root.p-cores[idx].locked || !root.online;
+                        clicked => { root.action("core:" + root.p-cores[idx].id); }
+                    }
+                }
+            }
+        }
+
+        if root.e-clusters.length > 0: VerticalLayout {
+            spacing: 8px;
+            Text { text: root.t.shared-l2; font-size: 14px; font-weight: 600; color: Style.p.ink; }
+            for r in Math.ceil(root.e-clusters.length / 4): HorizontalLayout {
+                spacing: 10px;
+                for c in 4: Rectangle {
+                    horizontal-stretch: 1;
+                    height: 114px;
+                    property <int> idx: r * 4 + c;
+                    if idx < root.e-clusters.length: Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        border-radius: 10px;
+                        background: Style.p.solid;
+                        border-width: 1px;
+                        border-color: Style.p.line;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                Text {
+                                    text: root.e-clusters[idx].title;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: Style.p.ink;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: root.e-clusters[idx].ratio;
+                                    font-size: 12px;
+                                    color: Style.p.mut-fg;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 5px;
+                                for core in root.e-clusters[idx].cores: ActionButton {
+                                    horizontal-stretch: 1;
+                                    text: core.id;
+                                    compact: true;
+                                    chosen: core.enabled;
+                                    disabled: core.locked || !root.online;
+                                    clicked => { root.action("core:" + core.id); }
+                                }
+                            }
+                            ActionButton {
+                                text: root.e-clusters[idx].toggle-label;
+                                compact: true;
+                                disabled: !root.online;
+                                clicked => { root.action(root.e-clusters[idx].toggle-cmd); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { ColorSwatchItem, Icon, Icons, Style } from "../theme.slint";
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    // tone: 0=neutral, 1=accent, 2=ok, 3=warn, 4=bad, 5=gpu, 6=info
+    in property <int> tone: 0;
+    in property <bool> compact: false;
+
+    height: root.compact ? 22px : 26px;
+    border-radius: 13px;
+    background: Style.p.solid;
+    border-width: 1px;
+    border-color: root.tone == 1 ? Style.p.accent
+        : root.tone == 2 ? Style.p.ok
+        : root.tone == 3 ? Style.p.warn
+        : root.tone == 4 ? Style.p.bad
+        : root.tone == 5 ? Style.p.gpu
+        : root.tone == 6 ? Style.p.info
+        : Style.p.line;
+
+    HorizontalLayout {
+        padding-left: root.compact ? 8px : 10px;
+        padding-right: root.compact ? 8px : 10px;
+        alignment: center;
+        Text {
+            text: root.text;
+            font-size: root.compact ? 11px : 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: root.tone == 1 ? Style.p.accent
+                : root.tone == 2 ? Style.p.ok
+                : root.tone == 3 ? Style.p.warn
+                : root.tone == 4 ? Style.p.bad
+                : root.tone == 5 ? Style.p.gpu
+                : root.tone == 6 ? Style.p.info
+                : Style.p.sub;
+        }
+    }
+}
+
+export component Card inherits Rectangle {
+    in property <bool> dense: false;
+    in property <bool> highlighted: false;
+
+    border-radius: 14px;
+    background: root.dense ? Style.p.solid : Style.p.card;
+    border-width: root.highlighted ? 2px : 1px;
+    border-color: root.highlighted ? Style.p.accent : Style.p.glass;
+}
+
+export component InputBox inherits Rectangle {
+    in-out property <string> value;
+    in property <string> placeholder: "";
+    in property <bool> search-icon: false;
+    in property <bool> disabled: false;
+    callback edited(string);
+    callback submitted();
+
+    height: 38px;
+    vertical-stretch: 0;
+    border-radius: 8px;
+    background: Style.p.solid;
+    border-width: 1px;
+    border-color: edit.has-focus ? Style.p.accent : Style.p.strong;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        if root.search-icon: VerticalLayout {
+            alignment: center;
+            Icon {
+                d: Icons.search;
+                size: 16px;
+                tint: Style.p.mut-fg;
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+            background: transparent;
+            if root.value == "" && root.placeholder != "": Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.placeholder;
+                font-size: 13px;
+                color: Style.p.mut-fg;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            edit := TextInput {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                text <=> root.value;
+                enabled: !root.disabled;
+                font-size: 13px;
+                color: root.disabled ? Style.p.mut-fg : Style.p.ink;
+                vertical-alignment: center;
+                single-line: true;
+                edited => {
+                    root.edited(self.text);
+                }
+                accepted => { root.submitted(); }
+            }
+        }
+    }
+
+    public function focus-box() { edit.focus(); }
+    public function clear-box() { edit.text = ""; }
+}
+
+export component ColorSwatchBar inherits VerticalLayout {
+    in property <string> current-hex;
+    in property <[ColorSwatchItem]> custom-swatches;
+    in property <bool> disabled: false;
+    callback picked(string);
+    callback save-current();
+    callback remove-custom(string);
+
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 8px;
+        for hex-color in [
+            { label: "#66EED1", c: #66EED1 },
+            { label: "#8FB5FF", c: #8FB5FF },
+            { label: "#B193FF", c: #B193FF },
+            { label: "#FF839B", c: #FF839B },
+            { label: "#FFD06A", c: #FFD06A },
+            { label: "#FFFFFF", c: #FFFFFF },
+            { label: "#000000", c: #000000 },
+        ]: Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 8px;
+            background: hex-color.c;
+            border-width: root.current-hex == hex-color.label ? 2px : 1px;
+            border-color: root.current-hex == hex-color.label ? Style.p.accent : Style.p.strong;
+            TouchArea {
+                enabled: !root.disabled;
+                mouse-cursor: pointer;
+                clicked => { root.picked(hex-color.label); }
+            }
+        }
+        Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 8px;
+            background: add-area.has-hover ? Style.p.card : Style.p.solid;
+            border-width: 1px;
+            border-color: add-area.has-hover ? Style.p.accent : Style.p.strong;
+            Text {
+                text: "+";
+                font-size: 16px;
+                font-weight: 600;
+                color: Style.p.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            add-area := TouchArea {
+                enabled: !root.disabled;
+                mouse-cursor: pointer;
+                clicked => { root.save-current(); }
+            }
+        }
+    }
+
+    if root.custom-swatches.length > 0: HorizontalLayout {
+        spacing: 8px;
+        for sw in root.custom-swatches: Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 8px;
+            background: sw.c;
+            border-width: root.current-hex == sw.hex ? 2px : 1px;
+            border-color: root.current-hex == sw.hex ? Style.p.accent : Style.p.strong;
+            TouchArea {
+                enabled: !root.disabled;
+                mouse-cursor: pointer;
+                clicked => { root.picked(sw.hex); }
+            }
+            Rectangle {
+                x: parent.width - 10px;
+                y: -3px;
+                width: 13px;
+                height: 13px;
+                border-radius: 6.5px;
+                background: Style.p.solid;
+                border-width: 1px;
+                border-color: Style.p.strong;
+                Text {
+                    text: "×";
+                    font-size: 9px;
+                    font-weight: 700;
+                    color: Style.p.ink;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    enabled: !root.disabled;
+                    mouse-cursor: pointer;
+                    clicked => { root.remove-custom(sw.hex); }
+                }
+            }
+        }
+    }
+}

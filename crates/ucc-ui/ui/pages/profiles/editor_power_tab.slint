@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { Choice, Labels, PolicyTripleRow, Style } from "../../theme.slint";
+import { ActionButton, DropdownPicker, InputBox } from "../../widgets.slint";
+
+export component ProfileEditorPowerTab inherits VerticalLayout {
+    in property <Labels> t;
+    in property <bool> online;
+    in property <bool> edit-builtin;
+    in property <string> governor-val;
+    in property <[Choice]> governor-choices;
+    in property <string> epp-val;
+    in property <[Choice]> epp-choices;
+    in property <bool> policy-dirty;
+    in property <string> active-power-col;
+    in property <[PolicyTripleRow]> cpu-policy-rows;
+    in property <string> json-path;
+
+    callback action(string);
+    callback edit(string, string);
+
+    spacing: 12px;
+
+    HorizontalLayout {
+        spacing: 12px;
+        Text { text: "Governor"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; preferred-width: 0px; overflow: elide; vertical-alignment: center; }
+        DropdownPicker {
+            width: 240px;
+            horizontal-stretch: 0;
+            value: root.governor-val;
+            options: root.governor-choices;
+            disabled: root.edit-builtin;
+            clicked => { root.action("cycle-profile-gov"); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Text { text: "EPP"; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; preferred-width: 0px; overflow: elide; vertical-alignment: center; }
+        DropdownPicker {
+            width: 240px;
+            horizontal-stretch: 0;
+            value: root.epp-val;
+            options: root.epp-choices;
+            disabled: root.edit-builtin;
+            clicked => { root.action("cycle-profile-epp"); }
+        }
+    }
+
+    if root.cpu-policy-rows.length > 0: VerticalLayout {
+        spacing: 8px;
+        Rectangle { height: 1px; background: Style.p.line; }
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: root.t.cpu-pcie-matrix; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+            if root.policy-dirty: ActionButton { text: root.t.discard; compact: true; clicked => { root.action("discard-policy"); } }
+            if root.policy-dirty: ActionButton { text: root.t.save; primary: true; compact: true; disabled: !root.online; clicked => { root.action("save-policy"); } }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Text { text: ""; horizontal-stretch: 1; vertical-alignment: center; }
+            Text { text: "AC"; width: 132px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; vertical-alignment: center; color: root.active-power-col == "ac" ? Style.p.accent : Style.p.sub; }
+            Text { text: "Type-C"; width: 132px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; vertical-alignment: center; color: root.active-power-col == "type_c" ? Style.p.accent : Style.p.sub; }
+            Text { text: root.t.battery-word; width: 132px; horizontal-stretch: 0; font-size: 11px; font-weight: 600; vertical-alignment: center; color: root.active-power-col == "bat" ? Style.p.accent : Style.p.sub; }
+        }
+        for r in root.cpu-policy-rows: HorizontalLayout {
+            spacing: 6px;
+            Text { text: r.label; horizontal-stretch: 1; font-size: 12px; font-weight: 600; color: Style.p.ink; vertical-alignment: center; overflow: elide; }
+            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-ac; options: r.opts-ac; disabled: !root.online; clicked => { root.action(r.cmd-ac); } }
+            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-tc; options: r.opts-tc; disabled: !root.online; clicked => { root.action(r.cmd-tc); } }
+            DropdownPicker { width: 132px; horizontal-stretch: 0; compact: true; value: r.val-bat; options: r.opts-bat; disabled: !root.online; clicked => { root.action(r.cmd-bat); } }
+        }
+    }
+
+    Rectangle { height: 1px; background: Style.p.line; }
+    HorizontalLayout {
+        spacing: 8px;
+        InputBox {
+            horizontal-stretch: 1;
+            value: root.json-path;
+            placeholder: root.t.file-path;
+            edited(s) => { root.edit("path", s); }
+        }
+        ActionButton { text: root.t.import-word; clicked => { root.action("import"); } }
+        ActionButton { text: root.t.export-word; clicked => { root.action("export"); } }
+    }
+}

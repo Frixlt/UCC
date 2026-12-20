@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { CoolantIcon, FanMeterData, Icon, Icons, Labels, Style } from "../../theme.slint";
+import { ActionButton, Card } from "../../widgets.slint";
+
+export component OverviewCoolingCard inherits Card {
+    in property <Labels> t;
+    in property <int> anim-tick: 0;
+    in property <bool> anim-active: false;
+    in property <[FanMeterData]> fan-meters;
+    in property <string> wc-status;
+    in property <int> pump-level;
+    callback action(string);
+
+    horizontal-stretch: 1.0;
+    dense: true;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        HorizontalLayout {
+            Text {
+                text: root.t.cooling-word;
+                font-size: 15px;
+                font-weight: 600;
+                color: Style.p.ink;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            ActionButton {
+                text: "";
+                flat: true;
+                compact: true;
+                icon-d: Icons.arrow;
+                clicked => { root.action("hub:2"); }
+            }
+        }
+
+        for meter in root.fan-meters: VerticalLayout {
+            spacing: 7px;
+            HorizontalLayout {
+                spacing: 7px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        d: root.anim-active && meter.duty > 0 ? Style.fan-path(Math.mod(root.anim-tick * max(1, round(meter.duty / 10)), 90)) : Icons.fan;
+                        size: 16px;
+                        tint: meter.is-gpu ? Style.p.gpu : Style.p.accent;
+                    }
+                }
+                Text {
+                    text: meter.name;
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Style.p.ink;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: meter.rpm + (meter.duty >= 0 ? " · " + meter.duty + "%" : "");
+                    font-size: 12px;
+                    color: Style.p.mut-fg;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                height: 5px;
+                border-radius: 3px;
+                background: Style.p.line;
+                Rectangle {
+                    x: 0px;
+                    width: parent.width * clamp(meter.duty / 100, 0, 1);
+                    height: 100%;
+                    border-radius: 3px;
+                    background: meter.is-gpu ? Style.p.gpu : Style.p.accent;
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Style.p.line; }
+
+        HorizontalLayout {
+            spacing: 8px;
+            CoolantIcon {
+                level: root.pump-level;
+                tick: root.anim-active ? root.anim-tick : 0;
+            }
+            Text {
+                text: root.t.ble-word + " · " + root.wc-status;
+                font-size: 13px;
+                color: Style.p.sub;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            ActionButton {
+                text: root.t.pump-word;
+                compact: true;
+                clicked => { root.action("jump:2:2"); }
+            }
+        }
+    }
+}
