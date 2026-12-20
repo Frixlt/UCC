@@ -319,7 +319,7 @@ impl PowerDeviceController {
         }
     }
 
-    fn run_command(&self, program: &str, args: &[&str]) -> bool {
+    pub(super) fn run_command(&self, program: &str, args: &[&str]) -> bool {
         let runner = self
             .runner
             .read()
@@ -431,7 +431,7 @@ impl PowerDeviceController {
             }
 
             // 3. Apply individual device policies (bounded count & subprocess budget)
-            let explicit_pci_paths = super::pci_guard::collect_explicit_pci_paths(&config);
+            let mut live_index = super::device_identity::LiveDeviceIndex::new(self, &config);
             let mut device_results = Vec::new();
             const MAX_SUBPROCESS_CALLS: usize = 16;
             let mut subprocess_calls: usize = 0;
@@ -444,15 +444,18 @@ impl PowerDeviceController {
                     let path_str = path.as_ref();
                     let mut value = dev.get(m_key).and_then(|v| v.as_str()).unwrap_or("auto");
 
-                    if dev_type == "pci"
-                        && !super::pci_guard::pci_id_matches_live(self, dev, path_str)
-                    {
-                        device_results.push(json!({
-                            "path": path_str, "value": value, "ok": false,
-                            "guarded": true, "reason": "pci_id_mismatch"
-                        }));
-                        continue;
-                    }
+                    let (eff_path, migrated_from) =
+                        match live_index.resolve_target(self, dev_type, dev, path_str) {
+                            Ok(pair) => pair,
+                            Err(reason) => {
+                                device_results.push(json!({
+                                    "path": path_str, "value": value, "ok": false,
+                                    "guarded": true, "reason": reason
+                                }));
+                                continue;
+                            }
+                        };
+                    let eff_str = eff_path.as_str();
 
                     let mut guarded = false;
                     let mut wifi_pci_coord = None;
@@ -461,39 +464,45 @@ impl PowerDeviceController {
                             false
                         } else {
                             subprocess_calls += 1;
-                            self.run_command("iw", &["dev", path_str, "set", "power_save", value])
+                            self.run_command("iw", &["dev", eff_str, "set", "power_save", value])
                         };
                         wifi_pci_coord = super::pci_guard::coordinate_wifi_pci_pm(
                             self,
-                            path_str,
+                            eff_str,
                             value,
-                            &explicit_pci_paths,
+                            live_index.explicit_pci_paths(),
                         );
                         iw_ok
                     } else if dev_type == "service" {
-                        if subprocess_calls >= MAX_SUBPROCESS_CALLS {
-                            false
-                        } else {
-                            subprocess_calls += 1;
-                            let action = if value == "active" { "start" } else { "stop" };
-                            self.run_command("systemctl", &[action, "nvidia-powerd.service"])
-                        }
+                        super::device_identity::apply_service_policy(
+                            self,
+                            value,
+                            &mut subprocess_calls,
+                            MAX_SUBPROCESS_CALLS,
+                        )
                     } else if let Some(&wake_res) = (dev_type == "pci")
-                        .then(|| nvidia_gpus.get(path_str))
+                        .then(|| {
+                            nvidia_gpus
+                                .get(eff_str)
+                                .or_else(|| nvidia_gpus.get(path_str))
+                        })
                         .flatten()
                     {
                         if keep_awake {
                             value = "on";
                             guarded = true;
                         }
-                        wake_res.unwrap_or_else(|| self.write_file(path_str, value))
+                        wake_res.unwrap_or_else(|| self.write_file(eff_str, value))
                     } else {
-                        self.write_file(path_str, value)
+                        self.write_file(eff_str, value)
                     };
 
                     let mut entry = json!({
-                        "path": path_str, "value": value, "ok": ok, "guarded": guarded
+                        "path": eff_str, "value": value, "ok": ok, "guarded": guarded
                     });
+                    if let Some(old_path) = migrated_from {
+                        entry["migratedFrom"] = json!(old_path);
+                    }
                     if let Some((pci_ctrl, pci_val, pci_ok)) = wifi_pci_coord {
                         entry["pciControlPath"] = json!(pci_ctrl);
                         entry["pciControlValue"] = json!(pci_val);
@@ -538,6 +547,11 @@ impl PowerDeviceController {
             }
         }
         super::pci_guard::migrate_and_stamp_saved_pci_devices(self, &mut devices, &mut existing);
+        super::device_identity::migrate_and_stamp_saved_usb_devices(
+            self,
+            &mut devices,
+            &mut existing,
+        );
 
         fn append_device(
             existing: &mut HashSet<String>,
@@ -546,7 +560,7 @@ impl PowerDeviceController {
             path: &str,
             name: &str,
             modes: (&str, &str),
-            pci_id: Option<String>,
+            device_id: Option<(&str, String)>,
         ) {
             let (ac, bat) = modes;
             let normalized = normalize_device_path(dev_type, path);
@@ -559,8 +573,8 @@ impl PowerDeviceController {
                     "type": dev_type, "path": normalized.as_ref(), "name": &name[..end],
                     "ac_val": ac, "type_c_val": bat, "bat_val": bat
                 });
-                if let Some(id) = pci_id {
-                    entry["pci_id"] = json!(id);
+                if let Some((key, id)) = device_id {
+                    entry[key] = json!(id);
                 }
                 devices.push(entry);
             }
@@ -579,7 +593,7 @@ impl PowerDeviceController {
                     continue;
                 }
 
-                let (name, pci_id) = if *bus == "usb" {
+                let (name, device_id) = if *bus == "usb" {
                     let mfg = self.read_file(&format!("{dev_prefix}/manufacturer"));
                     let prod = self.read_file(&format!("{dev_prefix}/product"));
                     let combined = format!("{} {}", mfg.trim(), prod.trim()).trim().to_string();
@@ -588,11 +602,14 @@ impl PowerDeviceController {
                     } else {
                         combined
                     };
-                    (label, None)
+                    let uid = super::device_identity::read_usb_id(self, &dev_prefix)
+                        .map(|v| ("usb_id", v));
+                    (label, uid)
                 } else {
                     let vendor = self.read_file(&format!("{dev_prefix}/vendor"));
                     let device = self.read_file(&format!("{dev_prefix}/device"));
-                    let pid = super::pci_guard::read_pci_id(self, &dev_prefix);
+                    let pid =
+                        super::pci_guard::read_pci_id(self, &dev_prefix).map(|v| ("pci_id", v));
                     (
                         format!("pci {id} ({}:{})", vendor.trim(), device.trim()),
                         pid,
@@ -613,7 +630,7 @@ impl PowerDeviceController {
                     &sysfs_path,
                     &name,
                     ("on", if critical { "on" } else { "auto" }),
-                    pci_id,
+                    device_id,
                 );
             }
         }

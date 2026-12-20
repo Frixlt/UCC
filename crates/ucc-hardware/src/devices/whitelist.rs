@@ -55,6 +55,8 @@ pub struct DeviceEntry {
     pub bat_val: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pci_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_id: Option<String>,
 }
 
 /// Mode-specific CPU and ASPM tunables.
@@ -111,6 +113,27 @@ pub fn is_valid_pci_id(id: &str) -> bool {
         && b[7] == b'0'
         && (b[8] == b'x' || b[8] == b'X')
         && b[9..13].iter().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Validates a USB `idVendor:idProduct` or `idVendor:idProduct:serial` identifier.
+pub fn is_valid_usb_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    if b.len() < 9
+        || !b[0..4].iter().all(|c| c.is_ascii_hexdigit())
+        || b[4] != b':'
+        || !b[5..9].iter().all(|c| c.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    if b.len() == 9 {
+        return true;
+    }
+    b[9] == b':'
+        && b.len() > 10
+        && b.len() <= 138
+        && b[10..]
+            .iter()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, b'/' | b'\\' | b':'))
 }
 
 /// Normalizes a device path to its canonical form.
@@ -369,6 +392,20 @@ pub fn validate_settings_json(settings: &Value) -> Result<(), String> {
                         .ok_or_else(|| format!("Invalid pci_id for {}", path))?;
                     if !is_valid_pci_id(pci_id) {
                         return Err(format!("Invalid pci_id for {}", path));
+                    }
+                }
+            }
+
+            if let Some(usb_id_val) = dev_obj.get("usb_id") {
+                if !usb_id_val.is_null() {
+                    if dev_type != "usb" {
+                        return Err(format!("usb_id is only allowed for usb devices: {}", path));
+                    }
+                    let usb_id = usb_id_val
+                        .as_str()
+                        .ok_or_else(|| format!("Invalid usb_id for {}", path))?;
+                    if !is_valid_usb_id(usb_id) {
+                        return Err(format!("Invalid usb_id for {}", path));
                     }
                 }
             }

@@ -159,7 +159,9 @@ pub(super) fn migrate_and_stamp_saved_pci_devices(
     }
 }
 
-fn collect_live_pci_by_id(ctrl: &PowerDeviceController) -> HashMap<String, Vec<(String, String)>> {
+pub(super) fn collect_live_pci_by_id(
+    ctrl: &PowerDeviceController,
+) -> HashMap<String, Vec<(String, String)>> {
     let mut map: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for bdf in ctrl.list_bus_device_names("pci") {
         let dev_prefix = format!("/sys/bus/pci/devices/{bdf}");
