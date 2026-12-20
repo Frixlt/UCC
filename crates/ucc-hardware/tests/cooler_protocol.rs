@@ -86,11 +86,16 @@ fn test_packet_validation_errors() {
 #[test]
 fn test_ble_write_limiter() {
     let mut limiter = BleWriteLimiter::new(Duration::from_millis(50));
-    assert_eq!(limiter.required_delay(), Duration::ZERO);
+    let t0 = std::time::Instant::now();
+    assert_eq!(limiter.required_delay_at(t0), Duration::ZERO);
 
-    limiter.record_write();
-    let delay = limiter.required_delay();
-    assert!(delay > Duration::ZERO && delay <= Duration::from_millis(50));
+    limiter.record_write_at(t0);
+    let delay = limiter.required_delay_at(t0 + Duration::from_millis(10));
+    assert_eq!(delay, Duration::from_millis(40));
+    assert_eq!(
+        limiter.required_delay_at(t0 + Duration::from_millis(50)),
+        Duration::ZERO
+    );
 }
 
 #[test]
@@ -127,7 +132,7 @@ fn test_cooler_state_machine_reconnect_and_keepalive() {
 fn m12_5_fuzz_smoke_cooler_packet_decoder_never_panics() {
     for length in [0usize, 1, 7, 8, 9, 16] {
         let buf = vec![0xFFu8; length];
-        let _ = CoolerPacketEncoder::validate_packet(&buf);
+        assert!(CoolerPacketEncoder::validate_packet(&buf).is_err());
     }
     for byte in 0u8..=u8::MAX {
         let pkt = [
@@ -140,7 +145,8 @@ fn m12_5_fuzz_smoke_cooler_packet_decoder_never_panics() {
             0,
             byte ^ 0xef,
         ];
-        let _ = CoolerPacketEncoder::validate_packet(&pkt);
+        // When byte == 0xFE, pkt[7] is 0xFE ^ 0xEF == 0x11 != 0xEF, so framing always fails.
+        assert!(CoolerPacketEncoder::validate_packet(&pkt).is_err());
     }
     let mut state: u64 = 0xC001_ED42_1234_5678;
     for _ in 0..500 {
@@ -148,6 +154,7 @@ fn m12_5_fuzz_smoke_cooler_packet_decoder_never_panics() {
         state ^= state >> 7;
         state ^= state << 17;
         let pkt = state.to_le_bytes();
-        let _ = CoolerPacketEncoder::validate_packet(&pkt);
+        let res = CoolerPacketEncoder::validate_packet(&pkt);
+        assert_eq!(res.is_ok(), pkt[0] == 0xFE && pkt[7] == 0xEF);
     }
 }

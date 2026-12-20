@@ -1,7 +1,32 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Kbuild recipe for the uwcc-rs Rust-for-Linux kernel module (Linux 7.3+, CONFIG_RUST=y).
-
 obj-m := uwcc_rs.o
 uwcc_rs-y := src/uwcc_rs.o src/acpi_shim.o
-
 ccflags-y += -I$(src)/include -I$(src)/src -Wall -Werror=implicit-function-declaration
+UWCC_MOD_VERSION := $(shell sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p' $(src)/dkms.conf)
+ifneq ($(UWCC_MOD_VERSION),)
+ccflags-y += -DUWCC_MODULE_VERSION=\"$(UWCC_MOD_VERSION)\"
+endif
+
+# Do not use the implicit %.rs rule. It imports the kernel's libkernel and
+# libcore metadata, which are specific to the exact compiler used for Linux.
+uwcc_flags := -Cno-redzone=y -Ccode-model=kernel -Crelocation-model=static
+uwcc_flags += -Cpanic=abort -Cforce-unwind-tables=n -Coverflow-checks=y
+uwcc_flags += -Copt-level=2 -Ccodegen-units=1 -Cjump-tables=n
+uwcc_flags += -Zfunction-sections=n -Zmerge-functions=disabled
+uwcc_flags-$(CONFIG_FRAME_POINTER) += -Cforce-frame-pointers=y
+uwcc_flags-$(CONFIG_X86_KERNEL_IBT) += -Zcf-protection=branch
+uwcc_flags-$(CONFIG_MITIGATION_RETHUNK) += -Zfunction-return=thunk-extern
+uwcc_flags-$(CONFIG_MITIGATION_RETPOLINE) += -Zindirect-branch-cs-prefix
+uwcc_flags-$(CONFIG_CALL_PADDING) += -Zpatchable-function-entry=$(CONFIG_FUNCTION_PADDING_BYTES),$(CONFIG_FUNCTION_PADDING_BYTES)
+
+quiet_cmd_uwcc = RUST    $@
+      cmd_uwcc = RUSTC="$(RUSTC)" RUST_LIB_SRC="$(RUST_LIB_SRC)" \
+	CONFIG_X86_64="$(CONFIG_X86_64)" CONFIG_MITIGATION_SLS="$(CONFIG_MITIGATION_SLS)" \
+	CONFIG_MITIGATION_RETPOLINE="$(CONFIG_MITIGATION_RETPOLINE)" \
+	$(CONFIG_SHELL) $(src)/src/compile-core.sh $< $@ $(uwcc_flags) $(uwcc_flags-y) \
+	$(cmd_objtool)
+
+$(obj)/src/uwcc_rs.o: $(src)/src/uwcc_rs.rs $(src)/src/validation.rs \
+		$(src)/src/validation_gen.rs $(src)/src/ring_buffer.rs \
+		$(src)/src/compile-core.sh $(src)/Kbuild FORCE
+	$(call if_changed,uwcc)

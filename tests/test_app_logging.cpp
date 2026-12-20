@@ -6,9 +6,11 @@
 #include <QLoggingCategory>
 #include <QFile>
 #include <QDir>
+#include <QFileInfo>
 #include <QTemporaryDir>
 #include <QSettings>
 #include <QProcess>
+#include <QScopeGuard>
 #include <thread>
 #include <atomic>
 #include <vector>
@@ -21,7 +23,7 @@ static void sink(QtMsgType,const QMessageLogContext &,const QString &) {++forwar
 class TestAppLogging : public QObject {
  Q_OBJECT
 private slots:
- void init() {AppLogging::shutdown();QSettings("UniwillControlCenter","diagnostics").clear();if(!AppLogging::directory().isEmpty()) QDir(AppLogging::directory()).removeRecursively();}
+ void init() {AppLogging::shutdown();QSettings("UniwillControlCenter","diagnostics").clear();const QString dir=AppLogging::directory();if(!dir.isEmpty()){if(QFileInfo(dir).isDir()) QDir(dir).removeRecursively();else QFile::remove(dir);}}
  void cleanup() {AppLogging::shutdown();QLoggingCategory::setFilterRules(QString());}
  void freshInstallStartsLogging() {
   AppLogging::initialize();
@@ -43,11 +45,11 @@ private slots:
  }
  void concurrentWritesAndForwarding() {
   if(readOnlyPreview) QSKIP("Preview has no file logging");
-  const auto previous=qInstallMessageHandler(sink);forwarded=0;
+  const auto previous=qInstallMessageHandler(sink);auto restoreHandler=qScopeGuard([&]{AppLogging::shutdown();qInstallMessageHandler(previous);});forwarded=0;
   QVERIFY(AppLogging::setEnabled(true));
   std::vector<std::thread> threads;for(int t=0;t<4;++t) threads.emplace_back([t]{for(int i=0;i<50;++i) qDebug().noquote()<<QString("thread-%1-record-%2").arg(t).arg(i);});
   for(auto &thread:threads) thread.join();
-  AppLogging::shutdown();qInstallMessageHandler(previous);
+  AppLogging::shutdown();qInstallMessageHandler(previous);restoreHandler.dismiss();
   QCOMPARE(forwarded.load(),200);QFile file(AppLogging::currentFile());QVERIFY(file.open(QIODevice::ReadOnly));const auto data=file.readAll();
   for(int t=0;t<4;++t) for(int i=0;i<50;++i) QVERIFY(data.contains(QString("thread-%1-record-%2\n").arg(t).arg(i).toUtf8()));
  }
@@ -56,15 +58,16 @@ private slots:
   QDir().mkpath(AppLogging::directory());
   for(int i=0;i<12;++i) {QFile old(AppLogging::directory()+QString("/ucc-gui-old-%1.log").arg(i));QVERIFY(old.open(QIODevice::WriteOnly));old.write("old");old.setFileTime(QDateTime::fromSecsSinceEpoch(1),QFileDevice::FileModificationTime);}
   QFile unrelated(AppLogging::directory()+"/keep.txt");QVERIFY(unrelated.open(QIODevice::WriteOnly));unrelated.close();
-  const auto previous=qInstallMessageHandler(sink);QVERIFY(AppLogging::setEnabled(true));
+  const auto previous=qInstallMessageHandler(sink);auto restoreHandler=qScopeGuard([&]{AppLogging::shutdown();qInstallMessageHandler(previous);});QVERIFY(AppLogging::setEnabled(true));
   QVERIFY(QFile::exists(unrelated.fileName()));
   QCOMPARE(QDir(AppLogging::directory()).entryList({"ucc-gui-*.log"},QDir::Files).size(),AppLogging::maxFiles);
   const QString initial=AppLogging::currentFile();const QString record(256*1024,'x');
   for(int i=0;i<22;++i) qDebug().noquote()<<record;
-  QVERIFY(AppLogging::currentFile()!=initial);AppLogging::shutdown();qInstallMessageHandler(previous);
+  QVERIFY(AppLogging::currentFile()!=initial);AppLogging::shutdown();qInstallMessageHandler(previous);restoreHandler.dismiss();
   QVERIFY(QDir(AppLogging::directory()).entryList({"ucc-gui-*.log"},QDir::Files).size()<=AppLogging::maxFiles);
   QDir(AppLogging::directory()).removeRecursively();QFile obstruction(AppLogging::directory());QVERIFY(obstruction.open(QIODevice::WriteOnly));obstruction.close();
-  QVERIFY(!AppLogging::setEnabled(true));QVERIFY(!AppLogging::isEnabled());QVERIFY(!AppLogging::lastError().isEmpty());QFile::remove(AppLogging::directory());
+  const auto removeObstruction=qScopeGuard([&]{QFile::remove(AppLogging::directory());});
+  QVERIFY(!AppLogging::setEnabled(true));QVERIFY(!AppLogging::isEnabled());QVERIFY(!AppLogging::lastError().isEmpty());
  }
  void fatalMessageIsFlushed() {
   if(readOnlyPreview) QSKIP("Preview has no file logging");
@@ -87,7 +90,7 @@ int main(int argc,char **argv) {
   const rlimit coreLimit{0,0};setrlimit(RLIMIT_CORE,&coreLimit);
 #endif
   QCoreApplication app(argc,argv);app.setOrganizationName("UniwillControlCenter");app.setApplicationName("test_app_logging");if(!AppLogging::setEnabled(true)) return 2;qFatal("fatal-probe-marker");}
- QTemporaryDir home; qputenv("HOME",home.path().toUtf8());qputenv("XDG_DATA_HOME",(home.path()+"/data").toUtf8());qputenv("XDG_CONFIG_HOME",(home.path()+"/config").toUtf8());
+ QTemporaryDir home; if(!home.isValid()) return 1; qputenv("HOME",home.path().toUtf8());qputenv("XDG_DATA_HOME",(home.path()+"/data").toUtf8());qputenv("XDG_CONFIG_HOME",(home.path()+"/config").toUtf8());
  QCoreApplication app(argc,argv);app.setOrganizationName("UniwillControlCenter");app.setApplicationName("test_app_logging");
  TestAppLogging test;return QTest::qExec(&test,argc,argv);
 }

@@ -1,157 +1,270 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-
-//! Shared helpers for workspace `xtask` release and maintenance automation.
-
 #![forbid(unsafe_code)]
-
 pub mod arch_check;
 pub mod maintenance;
+pub mod phase3_check;
 pub mod release;
-
-use std::io;
-
-struct Sha256 {
-    h: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_len: u64,
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Error, ErrorKind, Read as _};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+pub const MAX_REGULAR_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) fn cargo_bin() -> std::ffi::OsString {
+    std::env::var_os("CARGO")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "cargo".into())
 }
-
-impl Sha256 {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    fn new() -> Self {
-        Self {
-            h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_len: 0,
-        }
+pub fn sha256_reader<R: io::Read>(reader: &mut R) -> io::Result<String> {
+    let mut c = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut w) = c.stdin.take() {
+        io::copy(reader, &mut w)?;
     }
-
-    fn compress_block(&mut self, chunk: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (slot, word) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
-            *slot = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let w15 = w[i - 15];
-            let w2 = w[i - 2];
-            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
-            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.h;
-        for (&k, &word) in Self::K.iter().zip(w.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(k)
-                .wrapping_add(word);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (slot, val) in self.h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *slot = slot.wrapping_add(val);
-        }
+    let out = c.wait_with_output()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let hex = s.split_whitespace().next().unwrap_or("").to_lowercase();
+    (out.status.success() && hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(hex)
+        .ok_or_else(|| {
+            let err_msg = String::from_utf8_lossy(&out.stderr);
+            Error::other(format!("sha256sum failed: {}", err_msg.trim()))
+        })
+}
+pub fn sha256_hex(data: &[u8]) -> io::Result<String> {
+    sha256_reader(&mut &*data)
+}
+pub fn resolve_cargo_target_dir(repo_root: &Path) -> Result<PathBuf, String> {
+    match std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        None => Ok(repo_root.join("target")),
+        Some(v) if Path::new(&v).is_absolute() => Ok(PathBuf::from(v)),
+        Some(v) => std::env::current_dir()
+            .map(|d| d.join(v))
+            .map_err(|e| e.to_string()),
     }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                self.compress_block(&block);
-                self.buf_len = 0;
+}
+pub fn read_regular_bytes_nofollow(path: &Path, max_bytes: Option<u64>) -> io::Result<Vec<u8>> {
+    let mut o = OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let f = o.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut buf = Vec::new();
+    if let Some(limit) = max_bytes {
+        f.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+        if buf.len() as u64 > limit {
+            return Err(Error::new(ErrorKind::InvalidData, "file too large"));
+        }
+    } else {
+        let mut f = f;
+        f.read_to_end(&mut buf)?;
+    }
+    Ok(buf)
+}
+pub fn read_regular_to_string_nofollow(path: &Path) -> io::Result<String> {
+    let buf = read_regular_bytes_nofollow(path, Some(MAX_REGULAR_TEXT_BYTES))?;
+    String::from_utf8(buf).map_err(|e| Error::new(ErrorKind::InvalidData, e))
+}
+pub fn load_toml(p: &Path) -> Result<toml_edit::DocumentMut, String> {
+    let raw = read_regular_to_string_nofollow(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    raw.parse().map_err(|e| format!("{}: {e}", p.display()))
+}
+pub fn walk_files_sorted(dir: &Path, ext: &str, skip_hidden: bool) -> Result<Vec<PathBuf>, String> {
+    let m = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if m.file_type().is_symlink() || !m.is_dir() {
+        return Err(format!("not a regular directory: {}", dir.display()));
+    }
+    let (mut out, mut stack) = (Vec::new(), vec![dir.to_path_buf()]);
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))? {
+            let e = e.map_err(|e| e.to_string())?;
+            let nm = e.file_name();
+            let n = nm.to_string_lossy();
+            let skip = (skip_hidden && n.starts_with('.'))
+                || matches!(n.as_ref(), "target" | "build" | "node_modules");
+            if skip {
+                continue;
+            }
+            let ft = e.file_type().map_err(|er| er.to_string())?;
+            if ft.is_symlink() {
+                return Err(format!("symlink forbidden: {}", e.path().display()));
+            }
+            if ft.is_dir() {
+                // Keep generated packages and local builds out of the repository
+                // JSON scan. A crate's own src/ must still be walked.
+                if skip_hidden && ext == "json" {
+                    let output = d == dir
+                        && (matches!(n.as_ref(), "pkg" | "src" | "artifacts" | "dist")
+                            || n.starts_with("build-"));
+                    let dkms_output = matches!(n.as_ref(), "pkg" | "src")
+                        && d == dir.join("kernel/uwcc-rs/packaging/arch");
+                    if output || dkms_output {
+                        continue;
+                    }
+                }
+                stack.push(e.path());
+            } else if ft.is_file() && Path::new(&nm).extension().is_some_and(|x| x == ext) {
+                out.push(e.path());
             }
         }
-        let (chunks, rem) = data.as_chunks::<64>();
-        for block in chunks {
-            self.compress_block(block);
-        }
-        if !rem.is_empty() {
-            self.buf[..rem.len()].copy_from_slice(rem);
-            self.buf_len = rem.len();
+    }
+    out.sort();
+    Ok(out)
+}
+pub fn atomic_write_bytes(dest: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
+    ucc_config::persistence::atomic_write_bytes_nofollow(dest, data, mode)
+}
+pub fn atomic_symlink(target: &Path, link_path: &Path) -> io::Result<()> {
+    ucc_config::persistence::atomic_symlink_nofollow(target, link_path)
+}
+fn tget<'a>(doc: &'a toml_edit::DocumentMut, path: &[&str]) -> Option<&'a toml_edit::Item> {
+    let mut it = doc.as_item();
+    for k in path {
+        it = it.get(k)?;
+    }
+    Some(it)
+}
+pub fn verify_workspace_msrv_and_members(repo_root: &Path) -> Result<(String, usize), String> {
+    let doc = load_toml(&repo_root.join("Cargo.toml"))?;
+    let msrv = tget(&doc, &["workspace", "package", "rust-version"])
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing rust-version")?;
+    let dirs = resolve_workspace_member_dirs(repo_root)?;
+    if dirs.is_empty() {
+        return Err("No members".into());
+    }
+    for d in &dirs {
+        let mdoc = load_toml(&d.join("Cargo.toml"))?;
+        let ok = tget(&mdoc, &["package", "rust-version", "workspace"]).and_then(|v| v.as_bool());
+        if ok != Some(true) {
+            return Err(format!(
+                "{}/Cargo.toml missing rust-version.workspace = true",
+                d.display()
+            ));
         }
     }
-
-    fn finalize_hex(mut self) -> String {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            let block = self.buf;
-            self.compress_block(&block);
-            self.buf[..56].fill(0);
+    Ok((msrv.into(), dirs.len()))
+}
+pub fn resolve_workspace_member_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let doc = load_toml(&root.join("Cargo.toml"))?;
+    let mut dirs = Vec::new();
+    let arr = tget(&doc, &["workspace", "members"])
+        .and_then(|m| m.as_array())
+        .ok_or("Missing members")?;
+    for item in arr {
+        let pat = item.as_str().ok_or("Non-string member")?;
+        if let Some(pre) = pat.strip_suffix("/*") {
+            for e in fs::read_dir(root.join(pre)).map_err(|e| e.to_string())? {
+                let p = e.map_err(|e| e.to_string())?.path();
+                if p.join("Cargo.toml").is_file() {
+                    dirs.push(p);
+                }
+            }
+        } else if root.join(pat).join("Cargo.toml").is_file() {
+            dirs.push(root.join(pat));
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    Ok(dirs)
+}
+pub type KvArgs<'a> = (BTreeMap<&'a str, &'a str>, BTreeSet<&'a str>, Vec<&'a str>);
+pub fn parse_kv<'a>(a: &'a [String], fl: &str, bl: &str) -> Result<KvArgs<'a>, String> {
+    let (mut kv, mut bs, mut p, mut raw, mut i) =
+        (BTreeMap::new(), BTreeSet::new(), Vec::new(), false, 0);
+    let has = |l: &str, s: &str| l.split_whitespace().any(|x| x == s);
+    while i < a.len() {
+        let s = a[i].as_str();
+        if !raw && s == "--" {
+            raw = true;
+        } else if !raw && has(bl, s) {
+            bs.insert(s)
+                .then_some(())
+                .ok_or_else(|| format!("Dup {s}"))?;
+        } else if !raw && has(fl, s) {
+            i += 1;
+            let v = a.get(i).filter(|x| !x.is_empty()).ok_or(format!("{s}?"))?;
+            if kv.insert(s, v.as_str()).is_some() {
+                return Err(format!("Dup {s}"));
+            }
+        } else if (!raw && s.starts_with('-')) || s.is_empty() {
+            return Err(format!("Invalid arg: {s}"));
         } else {
-            self.buf[self.buf_len..56].fill(0);
+            p.push(s);
         }
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        self.compress_block(&block);
-
-        let mut hex = String::with_capacity(64);
-        for word in self.h {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{word:08x}");
-        }
-        hex
+        i += 1;
     }
+    Ok((kv, bs, p))
 }
 
-/// Pure-Rust SHA-256 hex digest (zero external dependencies, works offline everywhere).
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize_hex()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Streams a reader in fixed-size chunks and returns `(bytes_read, lowercase_sha256_hex)`.
-pub fn sha256_reader<R: io::Read>(mut reader: R) -> io::Result<(u64, String)> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+    #[cfg(unix)]
+    #[test]
+    fn json_scan_skips_makepkg_output_but_rejects_source_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for base in [root.to_owned(), root.join("kernel/uwcc-rs/packaging/arch")] {
+            for stage in ["pkg", "src"] {
+                let output = base.join(stage);
+                fs::create_dir_all(&output).unwrap();
+                std::os::unix::fs::symlink("service", output.join("alias")).unwrap();
+            }
+        }
+        for stage in ["artifacts", "build-local", "dist"] {
+            let output = root.join(stage);
+            fs::create_dir(&output).unwrap();
+            fs::write(output.join("generated.json"), "{}").unwrap();
+        }
+        let source = root.join("crates/foo/src");
+        fs::create_dir_all(&source).unwrap();
+        let json = source.join("config.json");
+        fs::write(&json, "{}").unwrap();
+        assert_eq!(walk_files_sorted(root, "json", true).unwrap(), [json]);
+        std::os::unix::fs::symlink("config.json", source.join("alias")).unwrap();
+        assert!(walk_files_sorted(root, "json", true).is_err());
+    }
+
+    #[test]
+    fn sha256_and_atomic_write_work() {
+        assert_eq!(
+            sha256_hex(b"").unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc").unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sub/test.txt");
+        atomic_write_bytes(&file, b"hello", Some(0o644)).unwrap();
+        assert_eq!(read_regular_to_string_nofollow(&file).unwrap(), "hello");
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            atomic_symlink(&file, &link).unwrap();
+            assert!(read_regular_to_string_nofollow(&link).is_err());
+
+            // Symlinked parent directory must fail BEFORE overwriting the target file.
+            let real_dir = dir.path().join("real_dir");
+            fs::create_dir_all(&real_dir).unwrap();
+            let real_file = real_dir.join("keep.txt");
+            fs::write(&real_file, b"original").unwrap();
+            let dir_link = dir.path().join("dir_link");
+            std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+            assert!(atomic_write_bytes(&dir_link.join("keep.txt"), b"overwritten", None).is_err());
+            assert_eq!(fs::read(&real_file).unwrap(), b"original");
         }
     }
-    let total = hasher.total_len;
-    Ok((total, hasher.finalize_hex()))
 }

@@ -179,16 +179,16 @@ pub async fn run_keyboard(
             } else {
                 outln!()?;
                 outln!(
-                    "  {:<6} {:<6} {:<14} {:<12}",
+                    "  {:<6} {:<10} {:<14} {:<12}",
                     "Zone",
                     "Mode",
                     "Color",
                     "Brightness"
                 )?;
                 outln!(
-                    "  {:<6} {:<6} {:<14} {:<12}",
+                    "  {:<6} {:<10} {:<14} {:<12}",
                     "----",
-                    "----",
+                    "--------",
                     "-----------",
                     "----------"
                 )?;
@@ -206,7 +206,7 @@ pub async fn run_keyboard(
                         _ => "?",
                     };
                     let color = format!("({r},{g},{b})");
-                    outln!("  {:<6} {:<6} {:<14} {:<12}", i + 1, m_str, color, zb)?;
+                    outln!("  {:<6} {:<10} {:<14} {:<12}", i + 1, m_str, color, zb)?;
                 }
             }
 
@@ -244,6 +244,39 @@ pub async fn run_keyboard(
             let zones = parse_clamped_keyboard_zones(&cap_val);
             let br = resolve_keyboard_brightness(&cap_val, *brightness)
                 .map_err(|msg| err_json(&msg, json_mode, 1))?;
+            let mut all_zero_rgb = true;
+            let mut saw_any_rgb_cap = false;
+            for key in ["maxRed", "maxGreen", "maxBlue"] {
+                if let Some(raw_max) = cap_val.get(key).and_then(|v| v.as_i64()) {
+                    saw_any_rgb_cap = true;
+                    if raw_max.max(0) > 0 {
+                        all_zero_rgb = false;
+                    }
+                }
+            }
+            if saw_any_rgb_cap && all_zero_rgb {
+                return Err(err_json(
+                    "RGB color is not supported on monochrome keyboard hardware",
+                    json_mode,
+                    1,
+                ));
+            }
+            for (name, val, key) in [
+                ("red", *r, "maxRed"),
+                ("green", *g, "maxGreen"),
+                ("blue", *b, "maxBlue"),
+            ] {
+                if let Some(raw_max) = cap_val.get(key).and_then(|v| v.as_i64()) {
+                    let max_val = raw_max.max(0);
+                    if i64::from(val) > max_val {
+                        return Err(err_json(
+                            &format!("{name} value {val} exceeds capability {key} ({max_val})"),
+                            json_mode,
+                            1,
+                        ));
+                    }
+                }
+            }
 
             let zone = json!({
                 "mode": 0,
@@ -279,17 +312,21 @@ pub async fn run_keyboard(
                 emit_rpc_error(&err, "Could not retrieve keyboard profiles", json_mode)
             })?;
             let val = parse_daemon_json_mode(&raw, "keyboard profiles", json_mode)?;
+            let Some(arr) = val.as_array() else {
+                return Err(err_json(
+                    "Invalid keyboard profiles JSON from daemon: expected JSON array",
+                    json_mode,
+                    1,
+                ));
+            };
 
             if json_mode {
                 return print_json(&val);
             }
 
-            let arr = match val.as_array() {
-                Some(a) if !a.is_empty() => a,
-                _ => {
-                    return outln!("No custom keyboard profiles found.");
-                }
-            };
+            if arr.is_empty() {
+                return outln!("No custom keyboard profiles found.");
+            }
 
             outln!("Keyboard profiles:")?;
             for v in arr {
@@ -311,24 +348,53 @@ pub async fn run_keyboard(
                     emit_rpc_error(&err, "Could not retrieve keyboard profiles", json_mode)
                 })?;
             let val = parse_daemon_json_mode(&raw, "keyboard profiles", json_mode)?;
-            if let Some(arr) = val.as_array() {
-                for item in arr {
-                    if item.get("id").and_then(Value::as_str) == Some(id)
-                        || item.get("name").and_then(Value::as_str) == Some(id)
-                    {
-                        if let Some(json_content) = item.get("json").and_then(json_field_to_string)
-                        {
-                            return client
-                                .run_write_rpc(
-                                    client
-                                        .proxy()
-                                        .set_keyboard_backlight_states_json(&json_content),
-                                    json_mode,
-                                )
-                                .await;
+            let Some(arr) = val.as_array() else {
+                return Err(err_json(
+                    "Invalid keyboard profiles JSON from daemon: expected JSON array",
+                    json_mode,
+                    1,
+                ));
+            };
+            let matched = arr
+                .iter()
+                .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+                .or_else(|| {
+                    arr.iter()
+                        .find(|item| item.get("name").and_then(Value::as_str) == Some(id))
+                });
+            if let Some(item) = matched {
+                let resolved_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id.as_str());
+                if let Some(json_content) = item.get("json").and_then(json_field_to_string) {
+                    let payload = match serde_json::from_str::<Value>(&json_content) {
+                        Ok(Value::Array(states)) => json!({
+                            "keyboardProfileId": resolved_id,
+                            "states": states,
+                        })
+                        .to_string(),
+                        Ok(Value::Object(mut obj)) => {
+                            obj.insert(
+                                "keyboardProfileId".to_string(),
+                                Value::String(resolved_id.to_string()),
+                            );
+                            Value::Object(obj).to_string()
                         }
-                    }
+                        _ => json_content.into_owned(),
+                    };
+                    return client
+                        .run_write_rpc(
+                            client.proxy().set_keyboard_backlight_states_json(&payload),
+                            json_mode,
+                        )
+                        .await;
                 }
+                return Err(err_json(
+                    &format!("Keyboard profile '{id}' is missing valid backlight JSON"),
+                    json_mode,
+                    1,
+                ));
             }
             Err(err_json("Keyboard profile not found", json_mode, 1))
         }

@@ -94,6 +94,12 @@ impl DriverAlertState {
         }
         None
     }
+
+    pub fn on_notification_closed(&mut self, id: u32) {
+        if id != 0 && self.active_id == id {
+            self.active_id = 0;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,26 +152,30 @@ impl PowerSourceAlertState {
         self.on_policy_value(&val)
     }
 
+    pub fn has_pending_notice(&self, read_only_preview: bool) -> bool {
+        !read_only_preview && self.source != self.announced && !self.source.is_empty()
+    }
+
     pub fn take_pending_notice(&mut self, read_only_preview: bool) -> Option<PowerSourceNotice> {
-        if read_only_preview || self.source == self.announced || self.source.is_empty() {
+        if !self.has_pending_notice(read_only_preview) {
             return None;
         }
         self.announced = self.source;
         Some(match self.source {
             "bat" => PowerSourceNotice {
                 icon: "battery",
-                title: "Питание от батареи",
-                body: "Ноутбук работает от батареи.",
+                title: "Battery power",
+                body: "Running on battery power.",
             },
             "type_c" => PowerSourceNotice {
                 icon: "ac-adapter",
-                title: "Питание подключено",
-                body: "Подключено питание USB-C.",
+                title: "USB-C power connected",
+                body: "USB-C power is connected.",
             },
             _ => PowerSourceNotice {
                 icon: "ac-adapter",
-                title: "Питание подключено",
-                body: "Подключено питание от сети.",
+                title: "AC power connected",
+                body: "AC power is connected.",
             },
         })
     }

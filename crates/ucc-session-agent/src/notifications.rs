@@ -3,6 +3,8 @@
 //! D-Bus proxies and helper functions for desktop notifications, compositor
 //! refresh-rate planning, and login1/UPower lid display management.
 
+use crate::refresh_advisor::{hyprland_configuration, is_internal_panel, valid_output_name};
+use crate::{RefreshBackend, RefreshPlan};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -13,11 +15,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::watch;
-use tracing::warn;
-use ucc_session_agent::refresh_advisor::{
-    hyprland_configuration, is_internal_panel, valid_output_name,
-};
-use ucc_session_agent::{RefreshBackend, RefreshPlan};
+use tracing::{debug, warn};
 use zbus::export::futures_core::Stream;
 use zbus::zvariant::Value as ZValue;
 
@@ -192,13 +190,51 @@ pub async fn close_notify(
     }
 }
 
-fn compositor_cmd_timeout() -> std::time::Duration {
-    let ms = std::env::var("UCC_COMPOSITOR_CMD_TIMEOUT_MS")
-        .ok()
+/// Queries the desktop notification daemon's `Inhibited` DND property on
+/// `org.freedesktop.Notifications` via `org.freedesktop.DBus.Properties.Get`.
+///
+/// Defaults to `false` when no proxy is available, the daemon does not expose
+/// `Inhibited`, the call errors or times out, or shutdown is triggered.
+pub async fn notifications_inhibited(
+    proxy: Option<&NotificationsProxy<'_>>,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> bool {
+    if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+        return false;
+    }
+    let Some(proxy) = proxy else {
+        return false;
+    };
+    let res = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown_rx) => return false,
+        res = tokio::time::timeout(
+            Duration::from_millis(500),
+            proxy.inner().get_property::<bool>("Inhibited"),
+        ) => res,
+    };
+    matches!(res, Ok(Ok(true)))
+}
+
+const MAX_COMPOSITOR_CMD_TIMEOUT_MS: u64 = 300_000;
+
+fn parse_compositor_cmd_timeout(raw: Option<&str>) -> std::time::Duration {
+    let ms = raw
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|ms| ms.max(50))
+        .map(|ms| ms.clamp(50, MAX_COMPOSITOR_CMD_TIMEOUT_MS))
         .unwrap_or(1500);
     std::time::Duration::from_millis(ms)
+}
+
+fn compositor_cmd_timeout() -> std::time::Duration {
+    static CACHED: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        parse_compositor_cmd_timeout(
+            std::env::var("UCC_COMPOSITOR_CMD_TIMEOUT_MS")
+                .ok()
+                .as_deref(),
+        )
+    })
 }
 
 async fn run_compositor_command(
@@ -206,7 +242,6 @@ async fn run_compositor_command(
     args: &[&str],
     capture_stdout: bool,
 ) -> std::io::Result<std::process::Output> {
-    use std::os::unix::process::ExitStatusExt;
     use tokio::io::AsyncReadExt;
 
     let mut cmd = Command::new(prog);
@@ -231,10 +266,13 @@ async fn run_compositor_command(
         let read_fut = async move {
             let mut buf = Vec::with_capacity(8192);
             if let Some(pipe) = stdout_pipe {
-                let _ = pipe
+                if let Err(err) = pipe
                     .take(MAX_COMPOSITOR_STDOUT_BYTES)
                     .read_to_end(&mut buf)
-                    .await;
+                    .await
+                {
+                    warn!(%err, "Failed to read compositor helper stdout");
+                }
             }
             buf
         };
@@ -277,11 +315,10 @@ async fn run_compositor_command(
                 "Compositor helper `{prog} {:?}` timed out after {:?} and was killed",
                 args, timeout
             );
-            Ok(std::process::Output {
-                status: std::process::ExitStatus::from_raw(9),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            })
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("Compositor helper `{prog}` timed out"),
+            ))
         }
     }
 }
@@ -292,13 +329,26 @@ pub async fn query_compositor_config(backend: RefreshBackend) -> Option<Value> {
         RefreshBackend::Kde => ("kscreen-doctor", &["-j"]),
         RefreshBackend::Unsupported => return None,
     };
-    let output = run_compositor_command(cmd, args, true).await.ok()?;
+    let output = match run_compositor_command(cmd, args, true).await {
+        Ok(output) => output,
+        Err(err) => {
+            debug!(cmd, error = %err, "Compositor config query failed to run");
+            return None;
+        }
+    };
     if !output.status.success() {
+        debug!(cmd, status = ?output.status.code(), "Compositor config query exited non-zero");
         return None;
     }
     match backend {
         RefreshBackend::Hyprland => hyprland_configuration(&output.stdout),
-        RefreshBackend::Kde => serde_json::from_slice::<Value>(&output.stdout).ok(),
+        RefreshBackend::Kde => match serde_json::from_slice::<Value>(&output.stdout) {
+            Ok(val) => Some(val),
+            Err(err) => {
+                debug!(cmd, error = %err, "Failed to parse KDE compositor config JSON");
+                None
+            }
+        },
         RefreshBackend::Unsupported => None,
     }
 }
@@ -330,8 +380,17 @@ pub fn internal_monitors_from_config(cfg: Option<&Value>) -> Vec<String> {
 pub fn parse_policy_source_value(val: &Value) -> &str {
     val.get("effective_source")
         .and_then(Value::as_str)
-        .or_else(|| val.get("real_power_source").and_then(Value::as_str))
-        .or_else(|| val.get("current_mode").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            val.get("real_power_source")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            val.get("current_mode")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("ac")
 }
 
@@ -453,5 +512,21 @@ mod tests {
             ]
         });
         assert_eq!(internal_monitors_from_config(Some(&cfg)), vec!["eDP-1"]);
+    }
+
+    #[test]
+    fn compositor_cmd_timeout_clamps_extreme_values() {
+        assert_eq!(
+            parse_compositor_cmd_timeout(Some(&u64::MAX.to_string())),
+            std::time::Duration::from_millis(MAX_COMPOSITOR_CMD_TIMEOUT_MS)
+        );
+        assert_eq!(
+            parse_compositor_cmd_timeout(Some("1")),
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(
+            parse_compositor_cmd_timeout(None),
+            std::time::Duration::from_millis(1500)
+        );
     }
 }

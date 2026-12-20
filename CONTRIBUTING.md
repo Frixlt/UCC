@@ -37,6 +37,12 @@ cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
 cargo run -p xtask --locked --offline -- check-versions
 cargo run -p xtask --locked --offline -- parser-check
+cargo run -p xtask --locked --offline -- arch-check
+cargo run -p xtask --locked --offline -- baseline-check
+cargo run -p xtask --locked --offline -- phase2-check
+cargo run -p xtask --locked --offline -- phase3-check
+cargo clippy --manifest-path tools/Cargo.toml --workspace --all-targets --profile sim-mode-a --locked --offline -- -D warnings
+cargo test --manifest-path tools/Cargo.toml --workspace --profile sim-mode-a --locked --offline
 
 # Security and license auditing (requires cargo-audit and cargo-deny)
 cargo audit
@@ -63,15 +69,15 @@ bash scripts/check_gui_ldd.sh /tmp/ucc-build/bin/ucc-gui
 ctest --test-dir /tmp/ucc-build --output-on-failure
 ```
 
-When modifying `kernel/uwcc-rs/`, also run the `uwcc-rs` formatting check and `no_std` unit tests (`rustfmt --edition 2021 --check kernel/uwcc-rs/src/{uwcc_rs,ring_buffer,validation}.rs` and `rustc --edition 2021 --test` on `ring_buffer.rs` and `validation.rs`). When touching portable crates (`ucc-core`, `ucc-config`, `ucc-dbus`), CI also cross-checks `x86_64-pc-windows-gnu` and runs native `x86_64-pc-windows-msvc` clippy and tests.
+When modifying `kernel/uwcc-rs/`, also run the `uwcc-rs` formatting check and `no_std` unit tests (`rustfmt --edition 2021 --check kernel/uwcc-rs/src/{uwcc_rs,ring_buffer,validation}.rs` and `rustc --edition 2021 --test` on `ring_buffer.rs` and `validation.rs`). When touching portable crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-cli`, `ucc-e6-registry`, `ucc-stand-ui`), CI also cross-checks `x86_64-pc-windows-gnu` and runs native `x86_64-pc-windows-msvc` clippy and tests.
 
 ## Versioning & Release Procedure (SemVer + `xtask`)
 
 Versioning follows **Semantic Versioning 2.0.0**:
 
-- **`1.0.0-rcN` -> `1.0.0+`**: release candidates use `-rcN` in SemVer manifests (`Cargo.toml`, `CMakeLists.txt`, `package.nix`, `kernel/uwcc-rs/dkms.conf`), `1.0.0rcN` in Arch `PKGBUILD` `pkgver`, and `1.0.0~rcN` in RPM `ucc.spec` and `debian/changelog` so prereleases sort before `1.0.0`.
-- Eight repository manifests share the authoritative version string (verified by `cargo xtask check-versions`):
-  `Cargo.toml`, `CMakeLists.txt`, `PKGBUILD`, `ucc.spec`, `package.nix`, `debian/changelog`, `kernel/uwcc-rs/dkms.conf`, and `kernel/uwcc-rs/packaging/arch/PKGBUILD`.
+- **`1.0.0-rcN` -> `1.0.0+`**: release candidates use `-rcN` in SemVer manifests (`Cargo.toml`, `tools/Cargo.toml`, `CMakeLists.txt`, `libucc-dbus/CMakeLists.txt`, `package.nix`, `kernel/uwcc-rs/dkms.conf`), `1.0.0rcN` in Arch `PKGBUILD` `pkgver`, and `1.0.0~rcN` in RPM `ucc.spec` and `debian/changelog` so prereleases sort before `1.0.0`.
+- Ten repository manifests share the authoritative version string (verified by `cargo xtask check-versions`):
+  `Cargo.toml`, `tools/Cargo.toml`, `CMakeLists.txt`, `libucc-dbus/CMakeLists.txt`, `PKGBUILD`, `ucc.spec`, `package.nix`, `debian/changelog`, `kernel/uwcc-rs/dkms.conf`, and `kernel/uwcc-rs/packaging/arch/PKGBUILD`.
 
 ### Preparing a Release
 
@@ -84,7 +90,7 @@ Versioning follows **Semantic Versioning 2.0.0**:
    ```bash
    cargo run -p xtask --locked --offline -- release <X.Y.Z> --dry-run
    ```
-3. Apply version bump across all 8 manifests (and update `CHANGELOG.md` automatically if `git-cliff` is available on `PATH`). If the release tarball or its SHA-256 digest is already available, pass `--tarball <path>` or `--sha256 <hex>` to populate `_release_sha256` in `PKGBUILD` in the same step:
+3. Apply version bump across all 10 manifests (and update `CHANGELOG.md` automatically if `git-cliff` is available on `PATH`). If the release tarball or its SHA-256 digest is already available, pass `--tarball <path>` or `--sha256 <hex>` to populate `_release_sha256` in both `PKGBUILD` and `kernel/uwcc-rs/packaging/arch/PKGBUILD` in the same step:
    ```bash
    cargo run -p xtask --locked --offline -- release <X.Y.Z>
    # or, once dist/ucc-<X.Y.Z>.tar.gz has been built:
@@ -92,8 +98,8 @@ Versioning follows **Semantic Versioning 2.0.0**:
    ```
 4. Refresh `Cargo.lock` workspace version entries if needed, run the full Rust + security audit (`cargo audit`, `cargo deny --locked check`) + CMake/CTest verification gates, commit, and tag:
    ```bash
-   cargo update --workspace --offline
-   git add Cargo.toml Cargo.lock CMakeLists.txt PKGBUILD ucc.spec package.nix \
+   cargo update --workspace --offline && cargo update --manifest-path tools/Cargo.toml --workspace --offline
+   git add Cargo.toml Cargo.lock tools/Cargo.toml tools/Cargo.lock CMakeLists.txt libucc-dbus/CMakeLists.txt PKGBUILD ucc.spec package.nix \
      debian/changelog kernel/uwcc-rs/dkms.conf kernel/uwcc-rs/packaging/arch/PKGBUILD CHANGELOG.md
    git commit -m "chore(release): v<X.Y.Z>"
    git tag -a v<X.Y.Z> -m "v<X.Y.Z>"

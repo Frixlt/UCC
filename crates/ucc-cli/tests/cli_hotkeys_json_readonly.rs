@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![cfg(unix)]
+
 //! Live mock D-Bus tests covering:
 //! - `hotkeys list` and `hotkeys set` (typed `UccdProxy` methods, human & `--json`)
 //! - `--json` output for all write commands and `version --json`
@@ -11,12 +13,11 @@
 mod common;
 
 use common::{
-    cli_command_on_bus, connect_on_bus, run_cli_on_bus, run_cli_on_bus_timeout,
-    unique_service_name, PrivateDbusDaemon,
+    cli_async_command_on_bus, connect_and_serve_on_bus, connect_on_bus, run_cli_on_bus,
+    run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend, DBUS_PATH};
 
@@ -219,7 +220,7 @@ impl UccdBackend for FullWriteMockBackend {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_hotkeys_list_and_set_human_and_json() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(FullWriteMockBackend::with_default_hotkeys());
     let svc = unique_service_name("hotkeys");
     let _conn = connect_on_bus(&daemon.address, &svc).await;
@@ -228,7 +229,7 @@ async fn live_hotkeys_list_and_set_human_and_json() {
         .unwrap();
 
     // 1. Human hotkeys list
-    let list_out = run_cli_on_bus(&daemon.address, &svc, &["hotkeys", "list"]);
+    let list_out = run_cli_on_bus(&daemon.address, &svc, &["hotkeys", "list"]).await;
     assert!(list_out.status.success(), "{list_out:?}");
     let list_stdout = String::from_utf8_lossy(&list_out.stdout);
     assert!(list_stdout.contains("Hardware Hotkeys:"));
@@ -236,7 +237,7 @@ async fn live_hotkeys_list_and_set_human_and_json() {
     assert!(list_stdout.contains("firmware"));
 
     // 2. JSON hotkeys list
-    let list_json_out = run_cli_on_bus(&daemon.address, &svc, &["hotkeys", "list", "--json"]);
+    let list_json_out = run_cli_on_bus(&daemon.address, &svc, &["hotkeys", "list", "--json"]).await;
     assert!(list_json_out.status.success(), "{list_json_out:?}");
     let list_val: Value = serde_json::from_slice(&list_json_out.stdout).unwrap();
     assert_eq!(list_val["mode_button"], "firmware");
@@ -247,7 +248,8 @@ async fn live_hotkeys_list_and_set_human_and_json() {
         &daemon.address,
         &svc,
         &["hotkeys", "set", "fn_f2", "lock_screen"],
-    );
+    )
+    .await;
     assert!(set_out.status.success(), "{set_out:?}");
     assert_eq!(String::from_utf8_lossy(&set_out.stdout).trim(), "OK");
 
@@ -256,13 +258,14 @@ async fn live_hotkeys_list_and_set_human_and_json() {
         &daemon.address,
         &svc,
         &["hotkeys", "set", "mode_button", "emit_key_f20", "--json"],
-    );
+    )
+    .await;
     assert!(set_json_out.status.success(), "{set_json_out:?}");
     let set_val: Value = serde_json::from_slice(&set_json_out.stdout).unwrap();
     assert_eq!(set_val, json!({ "ok": true }));
 
     // 5. Verify updated state via list --json
-    let after = run_cli_on_bus(&daemon.address, &svc, &["hotkeys", "list", "--json"]);
+    let after = run_cli_on_bus(&daemon.address, &svc, &["hotkeys", "list", "--json"]).await;
     assert!(after.status.success());
     let after_val: Value = serde_json::from_slice(&after.stdout).unwrap();
     assert_eq!(after_val["fn_f2"], "lock_screen");
@@ -273,24 +276,31 @@ async fn live_hotkeys_list_and_set_human_and_json() {
         &daemon.address,
         &svc,
         &["hotkeys", "set", "fn_f2", "firmware"],
-    );
+    )
+    .await;
     assert!(!bad.status.success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn write_commands_and_version_emit_valid_json_when_json_flag_set() {
     // 1. version --json (offline)
-    let ver_out = Command::new(env!("CARGO_BIN_EXE_ucc-cli"))
-        .args(["version", "--json"])
-        .output()
-        .expect("run ucc-cli version --json");
+    let ver_out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-cli"))
+            .args(["version", "--json"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli version --json");
     assert!(ver_out.status.success(), "{ver_out:?}");
     let ver_val: Value =
         serde_json::from_slice(&ver_out.stdout).expect("version --json must emit valid JSON");
     assert_eq!(ver_val["version"], env!("CARGO_PKG_VERSION"));
 
     // 2. All write commands with --json
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(FullWriteMockBackend::with_default_hotkeys());
     let svc = unique_service_name("write_json");
     let _conn = connect_on_bus(&daemon.address, &svc).await;
@@ -320,7 +330,7 @@ async fn write_commands_and_version_emit_valid_json_when_json_flag_set() {
     ];
 
     for args in commands {
-        let out = run_cli_on_bus(&daemon.address, &svc, args);
+        let out = run_cli_on_bus(&daemon.address, &svc, args).await;
         assert!(
             out.status.success(),
             "command {args:?} failed: stderr={}",
@@ -338,7 +348,7 @@ async fn write_commands_and_version_emit_valid_json_when_json_flag_set() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_only_preview_blocks_writes_in_text_and_json_while_allowing_reads() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(FullWriteMockBackend::with_default_hotkeys());
     let svc = unique_service_name("readonly");
     let _conn = connect_on_bus(&daemon.address, &svc).await;
@@ -347,19 +357,29 @@ async fn read_only_preview_blocks_writes_in_text_and_json_while_allowing_reads()
         .unwrap();
 
     // Read command must still succeed under UCC_READ_ONLY_PREVIEW=1
-    let read_out = cli_command_on_bus(&daemon.address, &svc)
-        .args(["hotkeys", "list", "--json"])
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .output()
-        .expect("run read command");
+    let read_out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &svc)
+            .args(["hotkeys", "list", "--json"])
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run read command");
     assert!(read_out.status.success(), "{read_out:?}");
 
     // Write command in text mode must fail with clear stderr
-    let text_write = cli_command_on_bus(&daemon.address, &svc)
-        .args(["profile", "set", "balanced"])
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .output()
-        .expect("run write command text");
+    let text_write = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &svc)
+            .args(["profile", "set", "balanced"])
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run write command text");
     assert!(!text_write.status.success());
     let stderr = String::from_utf8_lossy(&text_write.stderr);
     assert!(
@@ -368,11 +388,16 @@ async fn read_only_preview_blocks_writes_in_text_and_json_while_allowing_reads()
     );
 
     // Write command in --json mode must fail AND emit valid JSON
-    let json_write = cli_command_on_bus(&daemon.address, &svc)
-        .args(["hotkeys", "set", "fn_f2", "lock_screen", "--json"])
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .output()
-        .expect("run write command json");
+    let json_write = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &svc)
+            .args(["hotkeys", "set", "fn_f2", "lock_screen", "--json"])
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run write command json");
     assert!(!json_write.status.success());
     let val: Value = serde_json::from_slice(&json_write.stdout)
         .expect("read-only error in --json mode must output valid JSON");
@@ -393,7 +418,7 @@ async fn read_only_preview_blocks_writes_in_text_and_json_while_allowing_reads()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fan_set_rejects_profile_without_curve_tables() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(FullWriteMockBackend::with_default_hotkeys());
     let svc = unique_service_name("fan_empty_curves");
     let _conn = connect_on_bus(&daemon.address, &svc).await;
@@ -401,7 +426,7 @@ async fn fan_set_rejects_profile_without_curve_tables() {
         .await
         .unwrap();
 
-    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "set", "empty_curves"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "set", "empty_curves"]).await;
     assert!(
         !out.status.success(),
         "fan set with no curve tables must fail"
@@ -416,7 +441,7 @@ async fn fan_set_rejects_profile_without_curve_tables() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broken_json_from_daemon_returns_nonzero_error() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(FullWriteMockBackend {
         broken_json: true,
         ..Default::default()
@@ -437,7 +462,7 @@ async fn broken_json_from_daemon_returns_nonzero_error() {
         &["fan", "list", "--json"][..],
         &["hotkeys", "list", "--json"][..],
     ] {
-        let out = run_cli_on_bus(&daemon.address, &svc, args);
+        let out = run_cli_on_bus(&daemon.address, &svc, args).await;
         assert!(
             !out.status.success(),
             "command {args:?} must fail on malformed JSON from daemon; stdout={}",
@@ -458,15 +483,12 @@ impl MonitorAllRpcFailService {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn monitor_exits_nonzero_when_all_rpcs_fail() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let svc = unique_service_name("monitor_fail");
-    let conn = connect_on_bus(&daemon.address, &svc).await;
-    conn.object_server()
-        .at(DBUS_PATH, MonitorAllRpcFailService)
-        .await
-        .unwrap();
+    let _conn =
+        connect_and_serve_on_bus(&daemon.address, &svc, DBUS_PATH, MonitorAllRpcFailService).await;
 
-    let out = run_cli_on_bus_timeout(&daemon.address, &svc, "5s", &["monitor", "-n", "1"]);
+    let out = run_cli_on_bus_timeout(&daemon.address, &svc, "5s", &["monitor", "-n", "1"]).await;
     assert!(
         !out.status.success(),
         "monitor must exit non-zero when all telemetry RPCs fail; stdout={}",
@@ -486,10 +508,16 @@ async fn json_errors_for_writes_clap_and_dbus_connect() {
         &["nonexistent_cmd", "--json"][..],
         &["fan", "apply", "{not-json", "-j"][..],
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_ucc-cli"))
-            .args(args)
-            .output()
-            .expect("run clap error with json");
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-cli"))
+                .args(args)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("ucc-cli command timed out")
+        .expect("run clap error with json");
         assert_eq!(out.status.code(), Some(1), "args={args:?}");
         let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
             panic!(
@@ -502,11 +530,16 @@ async fn json_errors_for_writes_clap_and_dbus_connect() {
     }
 
     // 2. D-Bus connection failure with --json emits {"ok":false,"error":"..."} and exits 2
-    let daemon = PrivateDbusDaemon::spawn();
-    let offline = cli_command_on_bus(&daemon.address, "com.uniwill.uccd.offline_json_test")
-        .args(["profile", "set", "balanced", "--json"])
-        .output()
-        .expect("run offline json");
+    let daemon = PrivateDbusDaemon::spawn().await;
+    let offline = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, "com.uniwill.uccd.offline_json_test")
+            .args(["profile", "set", "balanced", "--json"])
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run offline json");
     assert_eq!(offline.status.code(), Some(2));
     let off_val: Value = serde_json::from_slice(&offline.stdout)
         .expect("D-Bus connect error in --json mode must emit valid JSON");
@@ -533,7 +566,7 @@ async fn json_errors_for_writes_clap_and_dbus_connect() {
         &["cpu", "frequency", "800", "2500", "--json"][..],
         &["keyboard", "activate", "missing-kb", "--json"][..],
     ] {
-        let out = run_cli_on_bus(&daemon.address, &svc, args);
+        let out = run_cli_on_bus(&daemon.address, &svc, args).await;
         assert_eq!(out.status.code(), Some(1), "args={args:?}");
         let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
             panic!(
@@ -551,7 +584,7 @@ async fn json_errors_for_writes_clap_and_dbus_connect() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broken_json_in_fan_get_set_and_profile_get_reports_parse_error() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(FullWriteMockBackend {
         broken_json: true,
         ..Default::default()
@@ -563,7 +596,7 @@ async fn broken_json_in_fan_get_set_and_profile_get_reports_parse_error() {
         .unwrap();
 
     // fan get missing -> falls back to custom fan profiles -> must report invalid JSON, not "not found"
-    let fan_get = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "missing"]);
+    let fan_get = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "missing"]).await;
     assert!(!fan_get.status.success());
     let fg_err = String::from_utf8_lossy(&fan_get.stderr);
     assert!(
@@ -572,7 +605,7 @@ async fn broken_json_in_fan_get_set_and_profile_get_reports_parse_error() {
     );
 
     // fan set missing --json -> must report invalid JSON in both stderr and stdout JSON
-    let fan_set = run_cli_on_bus(&daemon.address, &svc, &["fan", "set", "missing", "--json"]);
+    let fan_set = run_cli_on_bus(&daemon.address, &svc, &["fan", "set", "missing", "--json"]).await;
     assert!(!fan_set.status.success());
     let fs_val: Value = serde_json::from_slice(&fan_set.stdout)
         .expect("fan set --json must emit valid JSON error on broken daemon JSON");
@@ -582,7 +615,7 @@ async fn broken_json_in_fan_get_set_and_profile_get_reports_parse_error() {
         .is_some_and(|s| s.contains("Invalid custom fan profiles JSON")));
 
     // profile get missing -> default profiles JSON is broken -> must report invalid JSON, not "not found"
-    let prof_get = run_cli_on_bus(&daemon.address, &svc, &["profile", "get", "missing"]);
+    let prof_get = run_cli_on_bus(&daemon.address, &svc, &["profile", "get", "missing"]).await;
     assert!(!prof_get.status.success());
     let pg_err = String::from_utf8_lossy(&prof_get.stderr);
     assert!(
@@ -593,7 +626,7 @@ async fn broken_json_in_fan_get_set_and_profile_get_reports_parse_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_only_preview_blocks_cpu_mutations() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(FullWriteMockBackend::with_default_hotkeys());
     let svc = unique_service_name("readonly_cpu");
     let _conn = connect_on_bus(&daemon.address, &svc).await;
@@ -606,11 +639,16 @@ async fn read_only_preview_blocks_cpu_mutations() {
         &["cpu", "epp", "power", "--json"][..],
         &["cpu", "frequency", "800", "2500", "--json"][..],
     ] {
-        let out = cli_command_on_bus(&daemon.address, &svc)
-            .args(args)
-            .env("UCC_READ_ONLY_PREVIEW", "1")
-            .output()
-            .expect("run cpu mutation under read-only preview");
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            cli_async_command_on_bus(&daemon.address, &svc)
+                .args(args)
+                .env("UCC_READ_ONLY_PREVIEW", "1")
+                .output(),
+        )
+        .await
+        .expect("ucc-cli command timed out")
+        .expect("run cpu mutation under read-only preview");
         assert!(!out.status.success(), "args={args:?}");
         let val: Value = serde_json::from_slice(&out.stdout)
             .expect("cpu mutation under read-only preview must emit valid JSON");

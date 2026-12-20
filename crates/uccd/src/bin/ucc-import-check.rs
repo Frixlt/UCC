@@ -13,9 +13,27 @@ use ucc_config::UccSettings;
 use ucc_hardware::PowerDeviceController;
 use ucc_lighting::LightbarSettings;
 
-const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IMPORT_BYTES: u64 = ucc_config::MAX_CONFIG_FILE_BYTES as u64;
 
 fn read_json(path: &str) -> Result<Value, String> {
+    let target = Path::new(path);
+    #[cfg(windows)]
+    {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ucc_config::verify_ancestors_no_reparse(parent)
+                .map_err(|_| format!("Input is not a regular file: {path}"))?;
+            let pmeta = std::fs::symlink_metadata(parent)
+                .map_err(|_| format!("Cannot open input: {path}"))?;
+            if ucc_config::is_reparse_point_or_symlink(&pmeta) || !pmeta.is_dir() {
+                return Err(format!("Input is not a regular file: {path}"));
+            }
+        }
+        let lmeta =
+            std::fs::symlink_metadata(target).map_err(|_| format!("Cannot open input: {path}"))?;
+        if ucc_config::is_reparse_point_or_symlink(&lmeta) || !lmeta.file_type().is_file() {
+            return Err(format!("Input is not a regular file: {path}"));
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -28,12 +46,23 @@ fn read_json(path: &str) -> Result<Value, String> {
                 .bits(),
         );
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        opts.custom_flags(ucc_config::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts
-        .open(Path::new(path))
+        .open(target)
         .map_err(|_| format!("Cannot open input: {path}"))?;
     let meta = file
         .metadata()
         .map_err(|_| format!("Cannot open input: {path}"))?;
+    #[cfg(windows)]
+    {
+        if ucc_config::is_reparse_point_or_symlink(&meta) {
+            return Err(format!("Input is not a regular file: {path}"));
+        }
+    }
     if !meta.is_file() {
         return Err(format!("Input is not a regular file: {path}"));
     }
@@ -106,12 +135,19 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
         }
     }
 
-    let validate_state_entry = |obj: &serde_json::Map<String, Value>| -> Result<(), String> {
+    let validate_state_entry = |obj: &serde_json::Map<String, Value>,
+                                default_brightness: Option<i64>|
+     -> Result<(), String> {
         for ch in ["red", "green", "blue", "brightness"] {
-            let v = obj
-                .get(ch)
-                .and_then(|n| n.as_i64())
-                .ok_or_else(|| format!("Invalid keyboard channel: {ch}"))?;
+            let v = match obj.get(ch) {
+                Some(n) => n
+                    .as_i64()
+                    .ok_or_else(|| format!("Invalid keyboard channel: {ch}"))?,
+                None if ch == "brightness" => {
+                    default_brightness.ok_or_else(|| format!("Invalid keyboard channel: {ch}"))?
+                }
+                None => return Err(format!("Invalid keyboard channel: {ch}")),
+            };
             let max = if ch == "brightness" {
                 effective_max_brightness
             } else {
@@ -135,19 +171,41 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
         let obj = st
             .as_object()
             .ok_or_else(|| "Invalid keyboard state entry".to_string())?;
-        validate_state_entry(obj)?;
+        validate_state_entry(obj, None)?;
     }
 
     if let Some(custom_kbd) = parsed_settings.custom_keyboard_profiles.as_ref() {
         for (id, entry) in custom_kbd {
-            let Some(states_val) = entry.json.get("states") else {
+            let (arr, default_brightness) = if let Some(flat) = entry.json.as_array() {
+                (flat, None)
+            } else if let Some(obj) = entry.json.as_object() {
+                let default_brightness = if let Some(b_val) = obj.get("brightness") {
+                    let b = b_val.as_i64().ok_or_else(|| {
+                        format!("Invalid 'brightness' in customKeyboardProfiles.{id}")
+                    })?;
+                    if b < 0 || b > effective_max_brightness {
+                        return Err(format!(
+                            "Brightness {b} out of range 0..={effective_max_brightness} in customKeyboardProfiles.{id}"
+                        ));
+                    }
+                    Some(b)
+                } else {
+                    None
+                };
+                let Some(states_val) = obj.get("states") else {
+                    return Err(format!(
+                        "Missing 'states' array in customKeyboardProfiles.{id}"
+                    ));
+                };
+                let states_arr = states_val.as_array().ok_or_else(|| {
+                    format!("Invalid 'states' (expected array) in customKeyboardProfiles.{id}")
+                })?;
+                (states_arr, default_brightness)
+            } else {
                 return Err(format!(
-                    "Missing 'states' array in customKeyboardProfiles.{id}"
+                    "Invalid customKeyboardProfiles.{id} (expected array or object with 'states')"
                 ));
             };
-            let arr = states_val.as_array().ok_or_else(|| {
-                format!("Invalid 'states' (expected array) in customKeyboardProfiles.{id}")
-            })?;
             if arr.len() as u64 != zones {
                 return Err(format!(
                     "Keyboard zone count mismatch in customKeyboardProfiles.{id}: got {}, expected {zones}",
@@ -158,7 +216,7 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
                 let obj = st
                     .as_object()
                     .ok_or_else(|| format!("Invalid state entry in customKeyboardProfiles.{id}"))?;
-                validate_state_entry(obj)?;
+                validate_state_entry(obj, default_brightness)?;
             }
         }
     }
@@ -183,19 +241,62 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
             "waterCoolerFan",
             "tablePump",
             "pump",
+            "manualPumpVoltage",
+            "manualFanSpeed",
         ];
         for (id, fan_entry) in custom_fans {
             if id.trim().is_empty() {
                 return Err("Invalid customFanProfiles entry: id must not be empty".to_string());
             }
-            let obj = fan_entry.json.as_object().ok_or_else(|| {
-                format!("Invalid customFanProfiles.{id}.json (expected JSON object)")
-            })?;
+            let owned_parsed;
+            let obj = match &fan_entry.json {
+                Value::Object(map) => map,
+                Value::String(raw_str) => {
+                    owned_parsed = serde_json::from_str::<Value>(raw_str)
+                        .map_err(|e| format!("Invalid customFanProfiles.{id}.json string: {e}"))?;
+                    owned_parsed.as_object().ok_or_else(|| {
+                        format!("Invalid customFanProfiles.{id}.json (expected JSON object)")
+                    })?
+                }
+                _ => {
+                    return Err(format!(
+                        "Invalid customFanProfiles.{id}.json (expected JSON object)"
+                    ));
+                }
+            };
             for key in obj.keys() {
                 if !ALLOWED_FAN_KEYS.contains(&key.as_str()) {
                     return Err(format!(
                         "Unknown key '{key}' in customFanProfiles.{id}.json"
                     ));
+                }
+            }
+            if let Some(raw_voltage) = obj.get("manualPumpVoltage") {
+                if !raw_voltage.is_null() {
+                    let Some(voltage) = raw_voltage.as_i64() else {
+                        return Err(format!(
+                            "Invalid manualPumpVoltage (expected integer) in customFanProfiles.{id}.json"
+                        ));
+                    };
+                    if !matches!(voltage, -1 | 0 | 2 | 3 | 4) {
+                        return Err(format!(
+                            "Invalid manualPumpVoltage {voltage} in customFanProfiles.{id}.json (allowed: -1, 0, 2, 3, 4; V12/1 is forbidden)"
+                        ));
+                    }
+                }
+            }
+            if let Some(raw_speed) = obj.get("manualFanSpeed") {
+                if !raw_speed.is_null() {
+                    let Some(speed) = raw_speed.as_i64() else {
+                        return Err(format!(
+                            "Invalid manualFanSpeed (expected integer) in customFanProfiles.{id}.json"
+                        ));
+                    };
+                    if speed != -1 && !(0..=100).contains(&speed) {
+                        return Err(format!(
+                            "Invalid manualFanSpeed {speed} in customFanProfiles.{id}.json (allowed: -1 or 0..=100)"
+                        ));
+                    }
                 }
             }
             for (curve_key, max_speed) in [
@@ -321,18 +422,29 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
     }))
 }
 
+use uccd::write_stderr_line;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 3 {
-        eprintln!("Usage: ucc-import-check SETTINGS CAPABILITIES");
+        write_stderr_line("Usage: ucc-import-check SETTINGS CAPABILITIES");
         std::process::exit(2);
     }
     match run_check(&args[1], &args[2]) {
         Ok(summary) => {
-            println!("{summary}");
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            if let Err(err) = writeln!(stdout, "{summary}") {
+                if err.kind() != std::io::ErrorKind::BrokenPipe {
+                    write_stderr_line(&format!(
+                        "ucc-import-check: failed writing to stdout: {err}"
+                    ));
+                    std::process::exit(1);
+                }
+            }
         }
         Err(err) => {
-            eprintln!("Import rejected: {err}");
+            write_stderr_line(&format!("Import rejected: {err}"));
             std::process::exit(1);
         }
     }

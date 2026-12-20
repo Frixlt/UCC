@@ -117,6 +117,7 @@ fn t_cfg_03_profile_cpu_zero_sentinel_does_not_fail_validation() {
     assert_eq!(cpu.online_cores, None);
     assert_eq!(cpu.min_freq_khz, None);
     assert_eq!(cpu.max_freq_khz, None);
+    assert!(cpu.validate(&[]).is_ok());
 }
 
 #[test]

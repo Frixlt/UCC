@@ -216,6 +216,7 @@ impl CoolerPacketEncoder {
 }
 
 /// BLE Write rate limiter ensuring at least `BLE_WRITE_GAP` (80 ms) between writes
+#[derive(Clone)]
 pub struct BleWriteLimiter {
     last_write: Option<Instant>,
     min_gap: Duration,
@@ -429,6 +430,7 @@ pub struct QueuedCoolerCommand {
 }
 
 /// Coalescing, generation-aware, 80ms rate-limited command queue (`M5.6`).
+#[derive(Clone)]
 pub struct CoolerCommandQueue {
     generation: u64,
     queue: VecDeque<QueuedCoolerCommand>,
@@ -599,6 +601,7 @@ pub enum RgbTarget {
     },
 }
 
+#[allow(deprecated)] // Defense-in-depth clamp for legacy PumpVoltage::V12 until uccd removes its match arm.
 fn from_core_pump_voltage(v: ucc_core::PumpVoltage) -> PumpVoltage {
     match v {
         ucc_core::PumpVoltage::V11 | ucc_core::PumpVoltage::V12 => PumpVoltage::V11,
@@ -781,12 +784,13 @@ impl PumpStabilizer {
                 } else {
                     (self.config.alpha_down, PUMP_TEMP_ALPHA_DOWN)
                 };
+                const MIN_ALPHA: f64 = 1e-4;
                 let alpha = if raw_alpha.is_finite() {
                     raw_alpha
                 } else {
                     fallback
                 }
-                .clamp(0.0, 1.0);
+                .clamp(MIN_ALPHA, 1.0);
                 prev + alpha * (raw_f - prev)
             }
         };
@@ -1116,7 +1120,7 @@ impl CoolerController {
             let next_fan = if curve_fan >= 0 {
                 FanTarget::Speed(curve_fan.clamp(0, 100) as u8)
             } else {
-                self.auto_fan
+                FanTarget::Unset
             };
 
             let next_pump = if !profile.table_pump.is_empty() {
@@ -1127,7 +1131,8 @@ impl CoolerController {
                     now,
                 ))
             } else {
-                self.auto_pump
+                self.pump_stabilizer.reset();
+                PumpTarget::Unset
             };
 
             fan_changed = next_fan != self.auto_fan;
@@ -1294,10 +1299,18 @@ impl CoolerController {
             return Err(CoolerError::OverheatProtectionActive);
         }
         if self.mode != CoolerMode::Manual {
-            self.queue.clear_fan_and_pump();
-            self.mode = CoolerMode::Manual;
             let pump = self.desired_pump_target();
-            let _ = Self::enqueue_pump_target(&mut self.queue, pump);
+            let mut next_queue = self.queue.clone();
+            next_queue.clear_fan_and_pump();
+            Self::enqueue_pump_target(&mut next_queue, pump)?;
+            next_queue.enqueue(cmd)?;
+            self.queue = next_queue;
+            self.mode = CoolerMode::Manual;
+            if !self.overheat_override {
+                self.manual_pump = pump;
+            }
+            self.manual_fan = target;
+            return Ok(());
         }
         self.manual_fan = target;
         self.queue.enqueue(cmd)
@@ -1313,10 +1326,18 @@ impl CoolerController {
             return Err(CoolerError::OverheatProtectionActive);
         }
         if self.mode != CoolerMode::Manual {
-            self.queue.clear_fan_and_pump();
-            self.mode = CoolerMode::Manual;
             let fan = self.desired_fan_target();
-            let _ = Self::enqueue_fan_target(&mut self.queue, fan);
+            let mut next_queue = self.queue.clone();
+            next_queue.clear_fan_and_pump();
+            Self::enqueue_fan_target(&mut next_queue, fan)?;
+            next_queue.enqueue(cmd)?;
+            self.queue = next_queue;
+            self.mode = CoolerMode::Manual;
+            if !self.overheat_override {
+                self.manual_fan = fan;
+            }
+            self.manual_pump = target;
+            return Ok(());
         }
         self.manual_pump = target;
         self.queue.enqueue(cmd)
@@ -1435,6 +1456,7 @@ impl CoolerController {
 
     /// Exposed for async BlueZ transport flushing without duplicating queue/state logic.
     #[cfg(feature = "bluez")]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn peek_ready_at(&mut self, now: Instant) -> Option<QueuedCoolerCommand> {
         if self.suspending || !self.state_machine.is_connected() {
             return None;
@@ -1443,6 +1465,7 @@ impl CoolerController {
     }
 
     #[cfg(feature = "bluez")]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn commit_sent_command_at(
         &mut self,
         expected: QueuedCoolerCommand,
@@ -1452,6 +1475,7 @@ impl CoolerController {
     }
 
     #[cfg(feature = "bluez")]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn record_write_attempt_at(&mut self, now: Instant) {
         self.queue.record_write_attempt_at(now);
     }
@@ -2001,6 +2025,7 @@ mod review_regression_tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn from_core_pump_voltage_and_sync_current_clamp_v12_to_v11() {
         assert_eq!(
             from_core_pump_voltage(ucc_core::PumpVoltage::V12),

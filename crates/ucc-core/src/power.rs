@@ -348,8 +348,11 @@ impl PowerPolicy {
             return false;
         }
 
-        let key = (owner.to_string(), name.to_string());
-        if let Some(existing) = self.requests.get_mut(&key) {
+        if let Some((_, existing)) = self
+            .requests
+            .iter_mut()
+            .find(|((o, n), _)| o == owner && n == name)
+        {
             if existing.reason != reason || existing.mode != mode {
                 existing.reason.clear();
                 existing.reason.push_str(reason);
@@ -369,7 +372,7 @@ impl PowerPolicy {
         }
 
         self.requests.insert(
-            key,
+            (owner.to_string(), name.to_string()),
             AppPowerRequest {
                 reason: reason.to_string(),
                 mode: mode.to_string(),
@@ -381,10 +384,9 @@ impl PowerPolicy {
 
     /// Unregisters an existing application request.
     pub fn unregister_request(&mut self, owner: &str, name: &str) -> bool {
-        let removed = self
-            .requests
-            .remove(&(owner.to_string(), name.to_string()))
-            .is_some();
+        let before = self.requests.len();
+        self.requests.retain(|k, _| !(k.0 == owner && k.1 == name));
+        let removed = self.requests.len() != before;
         if removed {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -450,11 +452,12 @@ impl PowerPolicy {
             }
         }
 
-        let profile_state = if !manual_overridden && water_cooler_connected {
-            ProfileState::Wc
-        } else {
-            effective
-        };
+        let profile_state =
+            if !manual_overridden && water_cooler_connected && effective != ProfileState::Bat {
+                ProfileState::Wc
+            } else {
+                effective
+            };
 
         PolicyStateDecision {
             source,
@@ -476,6 +479,43 @@ impl PowerPolicy {
                 "owner": owner,
                 "name": name,
                 "reason": req.reason,
+                "force_mode": req.mode,
+            }));
+        }
+
+        let status = serde_json::json!({
+            "real_power_source": state.source.mode_name(),
+            "current_mode": state.effective.mode_name(),
+            "manual_mode": state.manual_mode.as_str(),
+            "profile_state": state.profile_state.as_str(),
+            "water_cooler_connected": state.water_cooler_connected,
+            "registered_apps": registered_apps,
+            "revision": state.revision,
+        });
+
+        PolicyDecision {
+            source: state.source,
+            effective: state.effective,
+            profile_state: state.profile_state,
+            status,
+        }
+    }
+
+    /// Evaluates current effective power mode and profile state with cross-user sensitive fields
+    /// (`owner`, `name`, `reason`) redacted for public/broadcast D-Bus status surfaces.
+    pub fn evaluate_redacted(
+        &self,
+        source: ProfileState,
+        water_cooler_connected: bool,
+    ) -> PolicyDecision {
+        let state = self.evaluate_state(source, water_cooler_connected);
+        let mut registered_apps = Vec::with_capacity(self.requests.len());
+
+        for req in self.requests.values() {
+            registered_apps.push(serde_json::json!({
+                "owner": "redacted",
+                "name": "redacted",
+                "reason": "",
                 "force_mode": req.mode,
             }));
         }

@@ -1,11 +1,11 @@
-#![forbid(unsafe_code)]
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 
 //! Configuration crate for Frixit Control Center.
 //!
 //! Handles:
-//! - Loading and atomic saving of settings (`/etc/ucc/settings.json`, `~/.config/ucc/settings.json`).
-//! - Standard Built-in profiles (Quiet, Balanced, Performance) with canonical IDs.
+//! - Loading and atomic saving of settings (`/etc/ucc/settings`, `~/.config/ucc/settings`, with `.json` alternates).
+//! - Standard built-in profiles (`Max Energy Save`, `Quiet`, `Office`, `High Performance`) with canonical IDs.
 //! - Device-specific default profile catalogs.
 //! - Safe atomic file writes with `.bak` backup creation and permissions checking.
 //! - Read-only preview mode enforcement (`UCC_READ_ONLY_PREVIEW`).
@@ -16,6 +16,7 @@ pub mod error;
 pub mod import;
 pub mod legacy;
 pub mod manager;
+pub mod migration;
 pub mod persistence;
 pub mod platform_paths;
 pub mod settings;
@@ -25,6 +26,7 @@ pub use error::*;
 pub use import::*;
 pub use legacy::*;
 pub use manager::*;
+pub use migration::*;
 pub use persistence::*;
 pub use platform_paths::*;
 pub use settings::*;

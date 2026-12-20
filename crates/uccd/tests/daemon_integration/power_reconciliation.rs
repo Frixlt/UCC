@@ -563,10 +563,12 @@ fn custom_fan_profile_accepts_float_pump_temperatures_from_real_settings() {
     let root = tempfile::tempdir().unwrap();
     let settings_path = root.path().join("settings.json");
     let custom_fan_id = "frixit-tcc-l287pgdbmxpmks8k9ai";
+    let mut ac_profile = default_high_performance_profile();
+    ac_profile.id = "frixit-ac".into();
     let settings_json = serde_json::json!({
         "stateMap": { "power_ac": "frixit-ac" },
         "profiles": {
-            "frixit-ac": default_high_performance_profile()
+            "frixit-ac": ac_profile
         },
         "customFanProfiles": {
             custom_fan_id: {

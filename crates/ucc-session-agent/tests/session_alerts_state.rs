@@ -92,8 +92,8 @@ fn power_source_alert_state_reset_clears_state_and_re_seeds_next_source() {
         st.take_pending_notice(false),
         Some(PowerSourceNotice {
             icon: "battery",
-            title: "Питание от батареи",
-            body: "Ноутбук работает от батареи.",
+            title: "Battery power",
+            body: "Running on battery power.",
         })
     );
     assert_eq!(st.take_pending_notice(false), None);
@@ -113,8 +113,60 @@ fn power_source_alert_state_reset_clears_state_and_re_seeds_next_source() {
         st.take_pending_notice(false),
         Some(PowerSourceNotice {
             icon: "ac-adapter",
-            title: "Питание подключено",
-            body: "Подключено питание USB-C.",
+            title: "USB-C power connected",
+            body: "USB-C power is connected.",
         })
     );
+    assert_eq!(st.take_pending_notice(false), None);
+
+    // Subsequent transition to "ac" emits AC power notice.
+    assert!(st.on_policy_json(r#"{"real_power_source":"ac"}"#));
+    assert_eq!(
+        st.take_pending_notice(false),
+        Some(PowerSourceNotice {
+            icon: "ac-adapter",
+            title: "AC power connected",
+            body: "AC power is connected.",
+        })
+    );
+    assert_eq!(st.take_pending_notice(false), None);
+}
+
+#[test]
+fn driver_alert_state_reset_notifications_and_notification_closed() {
+    let mut st = DriverAlertState::default();
+
+    // Deliver initial notification with ID 501.
+    let (g1, act1) = st.evaluate(&json!({"healthy": false, "message": "tuxedo_io missing"}));
+    assert_eq!(act1, DriverAlertAction::Notify("tuxedo_io missing".into()));
+    assert_eq!(st.on_notify_finished(g1, Some(501)), None);
+
+    // Closing 0 or an unrelated ID leaves active_id 501 intact.
+    st.on_notification_closed(0);
+    st.on_notification_closed(999);
+    let (g2, act2) = st.evaluate(&json!({"healthy": false, "message": "EC firmware timeout"}));
+    assert_eq!(
+        act2,
+        DriverAlertAction::Replace {
+            close_id: 501,
+            problem: "EC firmware timeout".into(),
+        }
+    );
+    assert_eq!(st.on_notify_finished(g2, Some(502)), None);
+
+    // Closing the active notification ID clears active_id so recovery does not Close(502).
+    st.on_notification_closed(502);
+    let (_, act_healthy) = st.evaluate(&json!({"healthy": true}));
+    assert_eq!(act_healthy, DriverAlertAction::None);
+
+    // Raise a new pending notification, then call reset_notifications() before completion.
+    let (g3, act3) = st.evaluate(&json!({"healthy": false, "message": "tuxedo_io missing"}));
+    assert_eq!(act3, DriverAlertAction::Notify("tuxedo_io missing".into()));
+    st.reset_notifications();
+
+    // Stale completion from g3 is returned for cleanup; next evaluate re-emits Notify.
+    assert_eq!(st.on_notify_finished(g3, Some(503)), Some(503));
+    let (g4, act4) = st.evaluate(&json!({"healthy": false, "message": "tuxedo_io missing"}));
+    assert!(g4 > g3);
+    assert_eq!(act4, DriverAlertAction::Notify("tuxedo_io missing".into()));
 }

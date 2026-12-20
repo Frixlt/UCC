@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod common;
+
 use ucc_config::{
     create_default_settings, system_config_path, SettingsManager, TccSettings, UccSettings,
 };
 
 #[test]
 fn legacy_config_path_is_preserved() {
+    let _env_lock = common::lock_env();
     #[cfg(not(windows))]
     {
         assert_eq!(
@@ -15,29 +18,8 @@ fn legacy_config_path_is_preserved() {
 
     #[cfg(windows)]
     {
-        struct EnvVarGuard {
-            key: &'static str,
-            prev: Option<std::ffi::OsString>,
-        }
-        impl EnvVarGuard {
-            fn set(key: &'static str, val: &std::path::Path) -> Self {
-                let prev = std::env::var_os(key);
-                std::env::set_var(key, val);
-                Self { key, prev }
-            }
-        }
-        impl Drop for EnvVarGuard {
-            fn drop(&mut self) {
-                if let Some(ref prev) = self.prev {
-                    std::env::set_var(self.key, prev);
-                } else {
-                    std::env::remove_var(self.key);
-                }
-            }
-        }
-
         let dir = tempfile::tempdir().unwrap();
-        let _program_data = EnvVarGuard::set("PROGRAMDATA", dir.path());
+        let _program_data = common::EnvVarGuard::set("PROGRAMDATA", dir.path());
         let expected = dir.path().join("ucc-rusted").join("settings.json");
         assert_eq!(system_config_path(), expected);
         assert_eq!(
@@ -71,18 +53,22 @@ fn fresh_install_assignments_match_baseline_policy() {
 
 #[test]
 fn legacy_settings_writer_obeys_preview_guard() {
+    let _env_lock = common::lock_env();
     if std::env::var_os("UCC_TEST_PREVIEW_CHILD").is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "legacy_settings_writer_obeys_preview_guard",
-                "--nocapture",
-            ])
-            .env("UCC_TEST_PREVIEW_CHILD", "1")
-            .env("UCC_READ_ONLY_PREVIEW", "1")
-            .output()
-            .unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "legacy_settings_writer_obeys_preview_guard",
+            "--nocapture",
+        ])
+        .env("UCC_TEST_PREVIEW_CHILD", "1")
+        .env("UCC_READ_ONLY_PREVIEW", "1");
+        let out = run_output_with_timeout(&mut cmd, std::time::Duration::from_secs(15)).unwrap();
         assert!(out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "subprocess preview test did not execute expected test: {out:?}"
+        );
         return;
     }
     assert!(ucc_config::is_read_only_preview());
@@ -108,6 +94,7 @@ fn ycbcr_legacy_object_array_is_not_rejected() {
 #[cfg(unix)]
 #[test]
 fn restore_from_backup_preserves_private_mode() {
+    let _env_lock = common::lock_env();
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let primary = dir.path().join("settings.json");
@@ -120,4 +107,54 @@ fn restore_from_backup_preserves_private_mode() {
     ucc_config::ConfigManager::restore_from_backup(&primary).unwrap();
     let mode = std::fs::metadata(&primary).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "restored file mode drifted to {mode:04o}");
+}
+
+fn run_output_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "subprocess timed out",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }

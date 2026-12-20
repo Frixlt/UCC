@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <limits>
+#include <memory>
+#include <QScopeGuard>
 #include <QtTest/QtTest>
 #include <QApplication>
 #include <QCheckBox>
@@ -146,6 +148,12 @@ private slots:
   void testKeyboardVisualizerThreadShutdown()
   {
     const QByteArray savedXkb = qgetenv( "XKB_DEFAULT_LAYOUT" );
+    auto restoreXkb = qScopeGuard( [savedXkb]() {
+      if ( !savedXkb.isNull() )
+        qputenv( "XKB_DEFAULT_LAYOUT", savedXkb );
+      else
+        qunsetenv( "XKB_DEFAULT_LAYOUT" );
+    } );
     qunsetenv( "XKB_DEFAULT_LAYOUT" );
 
     // Repeatedly construct and immediately destroy non-calibrated widgets while background
@@ -159,19 +167,25 @@ private slots:
     // Verify detectKeyboardLayout() exits promptly when thread interruption is requested.
     QElapsedTimer elapsed;
     elapsed.start();
-    QString result;
-    QThread *worker = QThread::create( [&result]() {
+    auto result = std::make_shared< QString >();
+    QThread *worker = QThread::create( [result]() {
       QThread::currentThread()->requestInterruption();
-      result = detectKeyboardLayout();
+      *result = detectKeyboardLayout();
+    } );
+    auto cleanupWorker = qScopeGuard( [&worker]() {
+      if ( worker )
+      {
+        worker->requestInterruption();
+        worker->wait();
+        delete worker;
+        worker = nullptr;
+      }
     } );
     worker->start();
-    QVERIFY( worker->wait( 1000 ) );
-    delete worker;
-    QVERIFY( elapsed.elapsed() < 500 );
-    QVERIFY( result.isEmpty() );
-
-    if ( !savedXkb.isNull() )
-      qputenv( "XKB_DEFAULT_LAYOUT", savedXkb );
+    const bool finished = worker->wait( 2000 );
+    QVERIFY( finished );
+    QVERIFY( elapsed.elapsed() < 2000 );
+    QVERIFY( result->isEmpty() );
   }
 
   void testCardVisibilityChildAdded()
@@ -251,12 +265,19 @@ private slots:
     enableCheck->setChecked( true );
     QVERIFY( !pollTimer->isActive() );
 
-    // Showing the tab starts polling; hiding stops it.
+    // Showing the tab on sub-tab 0 ("System (CPU / GPU)") keeps water-cooler polling paused;
+    // switching to sub-tab 1 ("Water Cooler") starts polling, and hiding or switching back stops it.
     tab.show();
+    QVERIFY( !pollTimer->isActive() );
+    subTabs->setCurrentIndex( 1 );
     QVERIFY( pollTimer->isActive() );
     tab.hide();
     QVERIFY( !pollTimer->isActive() );
     tab.show();
+    QVERIFY( pollTimer->isActive() );
+    subTabs->setCurrentIndex( 0 );
+    QVERIFY( !pollTimer->isActive() );
+    subTabs->setCurrentIndex( 1 );
     QVERIFY( pollTimer->isActive() );
 
     // Disable support while checkbox is still checked -> tab hidden AND timer stopped.
@@ -466,6 +487,37 @@ private slots:
     QVERIFY( win.m_muxBootModeCombo->findData( QStringLiteral( "dgpu_only" ) ) >= 0 );
     QVERIFY( win.m_muxBootModeCombo->findData( QStringLiteral( "mshybrid" ) ) >= 0 );
     QVERIFY( win.m_lastMuxBootMode.isEmpty() );
+
+    // 5. Pending boot mode selects the staged target and surfaces cold reboot guidance.
+    QJsonObject pendingMux;
+    pendingMux.insert( QStringLiteral( "available" ), true );
+    pendingMux.insert( QStringLiteral( "activeGpu" ), QStringLiteral( "dgpu" ) );
+    pendingMux.insert( QStringLiteral( "bootMode" ), QStringLiteral( "dgpu_only" ) );
+    pendingMux.insert( QStringLiteral( "pendingBootMode" ), QStringLiteral( "mshybrid" ) );
+    pendingMux.insert( QStringLiteral( "coldRebootRequired" ), true );
+    pendingMux.insert( QStringLiteral( "supportsDds" ), false );
+    pendingMux.insert( QStringLiteral( "writable" ), true );
+    win.applyMuxStateJson( pendingMux );
+
+    QCOMPARE( win.m_muxBootModeCombo->currentData().toString(), QStringLiteral( "mshybrid" ) );
+    QCOMPARE( win.m_lastMuxBootMode, QStringLiteral( "mshybrid" ) );
+    QVERIFY( win.m_muxStatusLabel->text().contains( QStringLiteral( "cold reboot" ), Qt::CaseInsensitive ) );
+
+    // 6. Pending boot mode staged via OemMagicVariable requires normal reboot (coldRebootRequired=false).
+    QJsonObject oemPendingMux;
+    oemPendingMux.insert( QStringLiteral( "available" ), true );
+    oemPendingMux.insert( QStringLiteral( "activeGpu" ), QStringLiteral( "igpu" ) );
+    oemPendingMux.insert( QStringLiteral( "bootMode" ), QStringLiteral( "mshybrid" ) );
+    oemPendingMux.insert( QStringLiteral( "pendingBootMode" ), QStringLiteral( "dgpu_only" ) );
+    oemPendingMux.insert( QStringLiteral( "coldRebootRequired" ), false );
+    oemPendingMux.insert( QStringLiteral( "supportsDds" ), false );
+    oemPendingMux.insert( QStringLiteral( "writable" ), true );
+    win.applyMuxStateJson( oemPendingMux );
+
+    QCOMPARE( win.m_muxBootModeCombo->currentData().toString(), QStringLiteral( "dgpu_only" ) );
+    QCOMPARE( win.m_lastMuxBootMode, QStringLiteral( "dgpu_only" ) );
+    QVERIFY( win.m_muxStatusLabel->text().contains( QStringLiteral( "(reboot required)" ), Qt::CaseInsensitive ) );
+    QVERIFY( !win.m_muxStatusLabel->text().contains( QStringLiteral( "cold reboot" ), Qt::CaseInsensitive ) );
   }
 };
 

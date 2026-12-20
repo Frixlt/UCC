@@ -305,7 +305,7 @@ fn mock_sysfs_nested_dirs_missing_paths_and_write_journal() {
 #[test]
 fn test_scoped_sysfs_normalizes_root_prefixed_and_virtual_paths() {
     let tmp = tempfile::tempdir().unwrap();
-    let pci_dir = tmp.path().join("sys/bus/pci/devices/0000:01:00.0");
+    let pci_dir = tmp.path().join("sys/bus/pci/devices/pci_01_00_0");
     std::fs::create_dir_all(&pci_dir).unwrap();
     let vendor = pci_dir.join("vendor");
     std::fs::write(&vendor, "0x10de\n").unwrap();
@@ -321,7 +321,7 @@ fn test_scoped_sysfs_normalizes_root_prefixed_and_virtual_paths() {
     assert_eq!(scoped.read(&entries[0].join("vendor")).unwrap(), "0x10de");
 
     // Virtual /sys/... path mapped under tmp.path()
-    let virtual_vendor = Path::new("/sys/bus/pci/devices/0000:01:00.0/vendor");
+    let virtual_vendor = Path::new("/sys/bus/pci/devices/pci_01_00_0/vendor");
     assert!(scoped.exists(virtual_vendor));
     assert_eq!(scoped.read(virtual_vendor).unwrap(), "0x10de");
     scoped.write(virtual_vendor, "0x8086").unwrap();
@@ -333,4 +333,39 @@ fn test_scoped_sysfs_normalizes_root_prefixed_and_virtual_paths() {
         scoped.read(&escape).unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
     );
+}
+
+#[test]
+fn test_real_process_runner_rejects_unlisted_and_relative_paths() {
+    use std::io::ErrorKind;
+
+    let runner = RealProcessRunner::default();
+
+    // Relative path is rejected before spawn on all platforms.
+    let rel_err = runner.run("nvidia-smi", &["--version"]).unwrap_err();
+    assert_eq!(rel_err.kind(), ErrorKind::InvalidInput);
+
+    // Unlisted absolute path (/bin/true on Unix, cmd.exe on Windows) is rejected with PermissionDenied.
+    #[cfg(unix)]
+    {
+        let err = runner.run("/bin/true", &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+
+        let arbitrary = runner.run("/tmp/evil-nvidia-smi", &[]).unwrap_err();
+        assert_eq!(arbitrary.kind(), ErrorKind::PermissionDenied);
+
+        // Empty explicit allowlist denies even default trusted paths.
+        let strict = RealProcessRunner::with_allowlist(&[]);
+        let denied = strict.run("/usr/bin/nvidia-smi", &[]).unwrap_err();
+        assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(windows)]
+    {
+        let err = runner.run(r"C:\Windows\System32\cmd.exe", &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+
+        let unix_path = runner.run("/bin/true", &[]).unwrap_err();
+        assert_eq!(unix_path.kind(), ErrorKind::InvalidInput);
+    }
 }

@@ -126,8 +126,21 @@ impl Serialize for SeriesSlice<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let len = self.buf.len().saturating_sub(self.start);
         let mut seq = serializer.serialize_seq(Some(len))?;
-        for pt in self.buf.iter().skip(self.start) {
-            seq.serialize_element(&(pt.timestamp_ms, pt.value))?;
+        let (front, back) = self.buf.as_slices();
+        if self.start < front.len() {
+            for pt in &front[self.start..] {
+                seq.serialize_element(&(pt.timestamp_ms, pt.value))?;
+            }
+            for pt in back {
+                seq.serialize_element(&(pt.timestamp_ms, pt.value))?;
+            }
+        } else {
+            let back_start = self.start - front.len();
+            if back_start < back.len() {
+                for pt in &back[back_start..] {
+                    seq.serialize_element(&(pt.timestamp_ms, pt.value))?;
+                }
+            }
         }
         seq.end()
     }
@@ -286,6 +299,7 @@ impl MetricsHistoryStore {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let mut starts = [0usize; MetricId::COUNT];
         let mut non_empty_series = 0usize;
+        let mut total_points = 0usize;
         for id in MetricId::ALL {
             let idx = id as usize;
             let buf = &inner.buffers[idx];
@@ -293,14 +307,21 @@ impl MetricsHistoryStore {
             starts[idx] = start;
             if start < buf.len() {
                 non_empty_series += 1;
+                total_points += buf.len() - start;
             }
         }
-        serde_json::to_string(&HistoryJsonView {
+        let est_cap = 2 + non_empty_series * 24 + total_points * 24;
+        let mut buf = Vec::with_capacity(est_cap);
+        let view = HistoryJsonView {
             buffers: &inner.buffers,
             starts,
             non_empty_series,
-        })
-        .unwrap_or_else(|_| "{}".to_string())
+        };
+        if serde_json::to_writer(&mut buf, &view).is_ok() {
+            String::from_utf8(buf).unwrap_or_else(|_| "{}".to_string())
+        } else {
+            "{}".to_string()
+        }
     }
 
     /// Serializes points with `timestamp_ms >= since_ms` into C++ `MetricsHistoryStore` binary format.
@@ -324,6 +345,14 @@ impl MetricsHistoryStore {
         }
 
         let mut out = Vec::with_capacity(total_bytes);
+        let write_slice = |out: &mut Vec<u8>, pts: &[MetricDataPoint]| {
+            let mut rec = [0u8; 16];
+            for pt in pts {
+                rec[..8].copy_from_slice(&pt.timestamp_ms.to_le_bytes());
+                rec[8..].copy_from_slice(&pt.value.to_le_bytes());
+                out.extend_from_slice(&rec);
+            }
+        };
         for id in MetricId::ALL {
             let idx = id as usize;
             let (slice_start, count) = slices[idx];
@@ -332,10 +361,16 @@ impl MetricsHistoryStore {
             }
             let buf = &inner.buffers[idx];
             out.push(id as u8);
-            out.extend_from_slice(&(count as u32).to_ne_bytes());
-            for pt in buf.iter().skip(slice_start) {
-                out.extend_from_slice(&pt.timestamp_ms.to_ne_bytes());
-                out.extend_from_slice(&pt.value.to_ne_bytes());
+            out.extend_from_slice(&(count as u32).to_le_bytes());
+            let (front, back) = buf.as_slices();
+            if slice_start < front.len() {
+                write_slice(&mut out, &front[slice_start..]);
+                write_slice(&mut out, back);
+            } else {
+                let back_start = slice_start - front.len();
+                if back_start < back.len() {
+                    write_slice(&mut out, &back[back_start..]);
+                }
             }
         }
 
@@ -366,7 +401,7 @@ pub fn decode_history_binary(
         let count_bytes: [u8; 4] = bytes[offset + 1..offset + 5]
             .try_into()
             .map_err(|_| HistoryCodecError::TruncatedHeader)?;
-        let count_u32 = u32::from_ne_bytes(count_bytes);
+        let count_u32 = u32::from_le_bytes(count_bytes);
         offset += 5;
 
         let count = count_u32 as usize;
@@ -398,10 +433,10 @@ pub fn decode_history_binary(
             .iter()
             .enumerate()
         {
-            let ts = i64::from_ne_bytes([
+            let ts = i64::from_le_bytes([
                 chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
             ]);
-            let val = f64::from_ne_bytes([
+            let val = f64::from_le_bytes([
                 chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
                 chunk[15],
             ]);

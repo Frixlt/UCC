@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![cfg(unix)]
+
 //! Reproduction tests for confirmed `ucc-cli` findings on commit `1d07126`:
 //! - R07: `charging set-thresholds` must filter `< 0` baseline sentinels and inspect/report rollback failure
 //! - N20: `monitor --json` must output `null` (not `0`) for unavailable GPU metrics
@@ -51,7 +53,7 @@ impl UccdBackend for ChargingRollbackMockBackend {
 /// and must check the rollback `Result<bool>` and report when rollback fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r07_charging_set_thresholds_handles_minus_one_and_reports_rollback_failure() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
 
     // Case 1: baseline end threshold is sentinel -1 -> CLI must NOT call SetChargeEndThreshold(-1).
     let minus_one_backend = Arc::new(ChargingRollbackMockBackend {
@@ -79,7 +81,8 @@ async fn r07_charging_set_thresholds_handles_minus_one_and_reports_rollback_fail
         &daemon.address,
         &svc_sentinel,
         &["charging", "set-thresholds", "60", "85"],
-    );
+    )
+    .await;
     assert!(
         !out1.status.success(),
         "expected non-zero exit when start setter fails"
@@ -117,7 +120,8 @@ async fn r07_charging_set_thresholds_handles_minus_one_and_reports_rollback_fail
         &daemon.address,
         &svc_rb,
         &["charging", "set-thresholds", "60", "85"],
-    );
+    )
+    .await;
     assert!(!out2.status.success());
     let stderr2 = String::from_utf8_lossy(&out2.stderr).to_ascii_lowercase();
     assert!(
@@ -163,7 +167,7 @@ impl UccdBackend for SleepingGpuMockBackend {
 /// coercing `None` to `0` via `.unwrap_or(0)`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n20_monitor_json_outputs_null_for_unavailable_gpu_metrics() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let svc = unique_service_name("n20_monitor");
     let _conn = Builder::address(daemon.address.as_str())
         .unwrap()
@@ -180,7 +184,7 @@ async fn n20_monitor_json_outputs_null_for_unavailable_gpu_metrics() {
     .await
     .unwrap();
 
-    let out = run_cli_on_bus(&daemon.address, &svc, &["--json", "monitor", "-n", "1"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["--json", "monitor", "-n", "1"]).await;
     assert!(
         out.status.success(),
         "monitor --json -n 1 failed: {}",
@@ -220,7 +224,7 @@ impl UccdBackend for SlowPolkitWriteMockBackend {
 /// timeout (`DEFAULT_RPC_TIMEOUT`), which cuts off interactive Polkit prompts (up to 30s).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r24_cli_write_rpc_timeout_allows_polkit_interaction() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let svc = unique_service_name("r24_polkit_timeout");
     let _conn = Builder::address(daemon.address.as_str())
         .unwrap()
@@ -237,7 +241,7 @@ async fn r24_cli_write_rpc_timeout_allows_polkit_interaction() {
     .await
     .unwrap();
 
-    let out = run_cli_on_bus(&daemon.address, &svc, &["profile", "set", "default"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["profile", "set", "default"]).await;
     assert!(
         out.status.success(),
         "R24: `ucc-cli profile set` timed out at 1500ms instead of allowing Polkit interaction window; stderr={}",
@@ -328,7 +332,7 @@ async fn run_status_json_with_fan_backend(
         .await
         .unwrap();
 
-    let out = run_cli_on_bus(&daemon.address, &svc, &["status", "--json"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["status", "--json"]).await;
     assert!(
         out.status.success(),
         "status --json failed for {tag}: {}",
@@ -344,7 +348,7 @@ async fn run_status_json_with_fan_backend(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fan_metrics_real_rpm_valid_zero_and_stale_timestamp_edge_cases() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
 
     // 1. Valid realRpm overrides the estimated speed * 60 RPM calculation.
     let valid_rpm = run_status_json_with_fan_backend(
@@ -424,7 +428,7 @@ async fn fan_metrics_real_rpm_valid_zero_and_stale_timestamp_edge_cases() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fan_metrics_single_gpu_fan_vs_dual_gpu_fans() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
 
     // Single GPU fan (only gpu1 populated) with realRpm.
     let single_gpu1 = run_status_json_with_fan_backend(
@@ -486,4 +490,56 @@ async fn fan_metrics_single_gpu_fan_vs_dual_gpu_fans() {
     .await;
     assert_eq!(dual_gpu["gpu"]["fanPercent"].as_i64(), Some(60));
     assert_eq!(dual_gpu["gpu"]["fanRPM"].as_i64(), Some(3000));
+}
+
+#[derive(Default)]
+struct EmptyFanCurveMockBackend {
+    applied: Mutex<Vec<String>>,
+}
+
+impl UccdBackend for EmptyFanCurveMockBackend {
+    fn get_fan_profile(&self, _name: &str) -> String {
+        r#"{"tableCPU": []}"#.to_string()
+    }
+
+    fn apply_fan_profiles(&self, fan_profiles_json: &str) -> bool {
+        self.applied
+            .lock()
+            .unwrap()
+            .push(fan_profiles_json.to_string());
+        true
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_4_fan_set_rejects_empty_curve_array() {
+    let daemon = PrivateDbusDaemon::spawn().await;
+    let backend = Arc::new(EmptyFanCurveMockBackend::default());
+    let svc = unique_service_name("r5_4_empty_curve");
+    let _conn = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .name(svc.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    register_uccd_service(&_conn, Arc::clone(&backend), Arc::new(AllowAllAuthorizer))
+        .await
+        .unwrap();
+
+    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "set", "empty-curve"]).await;
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "fan set must reject empty tableCPU array with exit code 1: {out:?}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no fan curve tables"),
+        "expected 'no fan curve tables' on stderr, got: {stderr}"
+    );
+    assert!(
+        backend.applied.lock().unwrap().is_empty(),
+        "ApplyFanProfiles must not be called when curve arrays are empty"
+    );
 }

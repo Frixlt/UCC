@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "artifact_id": "linux_hil_x6ar55xy_1_2_0_rc1",
+  "target_release": "1.2.0",
+  "canary_tag": "v1.2.0-rc.1",
+  "git_revision": "f5a419a02e505ffbe2aa5bac486e89626ef9ddb8",
+  "status": "passed",
+  "host": {
+    "model": "MECHREVO YAOSHI Series-X6AR55xY",
+    "project_id": "0x1A",
+    "ec_version": "0x8600",
+    "kernel_active": "7.3.9-1-cachyos",
+    "kernel_lts_dkms": "6.18.68-1-cachyos-lts",
+    "uwcc_rs_srcversion": "9A919418AC1B4AC1A425704"
+  },
+  "checks": {
+    "dkms_both_kernels": "passed",
+    "uapi_probe_38_assertions": "passed",
+    "smrw_12_bytes": "passed",
+    "hwmon5_20x_poll": "passed",
+    "ucc_hardware_audit": "passed",
+    "emergency_fan_auto_0751_0x80_to_0x00": "passed",
+    "water_cooler_lct22002_roundtrip_and_v12_ban": "passed",
+    "hidraw_126zone_keyboard_and_lightbar": "passed",
+    "fnlock_and_webcam_roundtrips": "passed",
+    "live_s2idle_suspend_resume_825ms": "passed",
+    "qemu_kvm_deadman_and_pm_suites": true,
+    "ha_formal_model_check_present": true,
+    "loom_arbiter_fencing_present": true,
+    "nvidia_d3cold_02_00_1_suspended": true,
+    "nvidia_d3cold_02_00_0_note": "blocked only by active desktop processes holding /dev/nvidia*"
+  },
+  "requirements_covered": [
+    "M16.ARBITER",
+    "M16.LINUX-DEADMAN",
+    "STAND.PM"
+  ]
+}

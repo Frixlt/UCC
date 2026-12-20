@@ -7,6 +7,7 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
 pub mod backend;
+pub mod facade;
 pub mod lid;
 pub mod orchestrator;
 pub mod sleep_state;
@@ -19,6 +20,7 @@ pub use backend::{
     select_platform_backend_with_openers, DbusSignalEvent, LightingTransportKind, LiveUccdBackend,
     UccdDependencies, ENV_PLATFORM_BACKEND,
 };
+pub use facade::UccdFacade;
 pub use lid::{
     apply_wakeup_policy, is_allowed_wakeup_device, parse_lid_policy_from_json, LidAction,
     LidController, LidPolicyConfig, LidSourceAction, LidSourcePolicy, WakeupApplyResult,
@@ -234,3 +236,9 @@ mod pid_lock_unix {
 
 #[cfg(unix)]
 pub use pid_lock_unix::PidLock;
+
+/// Writes a single line to stderr, ignoring broken-pipe or I/O errors.
+pub fn write_stderr_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}

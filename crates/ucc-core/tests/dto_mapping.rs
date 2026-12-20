@@ -172,13 +172,18 @@ fn test_pump_speed_to_voltage_translator_finding_v2_04() {
     assert_eq!(pump_speed_to_voltage(1), Ok(PumpVoltage::V7)); // code 2
     assert_eq!(pump_speed_to_voltage(2), Ok(PumpVoltage::V8)); // code 3
     assert_eq!(pump_speed_to_voltage(3), Ok(PumpVoltage::V11)); // code 0
-    assert_eq!(pump_speed_to_voltage(4), Ok(PumpVoltage::V12)); // code 1
+    assert_eq!(
+        pump_speed_to_voltage(4),
+        Err(ValidationError::InvalidPumpSpeedLevel(4))
+    ); // code 1 / V12 is forbidden
 
     assert_eq!(voltage_to_pump_speed(PumpVoltage::Off), 0);
     assert_eq!(voltage_to_pump_speed(PumpVoltage::V7), 1);
     assert_eq!(voltage_to_pump_speed(PumpVoltage::V8), 2);
     assert_eq!(voltage_to_pump_speed(PumpVoltage::V11), 3);
-    assert_eq!(voltage_to_pump_speed(PumpVoltage::V12), 4);
+    #[allow(deprecated)]
+    let v12_speed = voltage_to_pump_speed(PumpVoltage::V12);
+    assert_eq!(v12_speed, 4);
 
     assert!(pump_speed_to_voltage(5).is_err());
 }

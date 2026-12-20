@@ -6,9 +6,7 @@
 //! unexpected crashes, or symlink TOCTOU races.
 
 use crate::error::ConfigError;
-#[cfg(unix)]
-use std::ffi::OsStr;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +38,35 @@ pub(crate) fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
+}
+
+/// Maximum filename length (bytes) targeted for generated temporary files (`NAME_MAX`).
+const MAX_TEMP_FILE_NAME_BYTES: usize = 255;
+
+/// Builds a hidden temporary filename `.{stem}{suffix}` bounded to `NAME_MAX` (255 bytes).
+/// Truncates the echoed stem on a UTF-8 char boundary (or falls back to `"cfg"` for oversized
+/// non-UTF-8 names) so long custom config names never trigger `ENAMETOOLONG`.
+pub(crate) fn bounded_temp_name(file_name: &OsStr, suffix: &str) -> OsString {
+    let budget = MAX_TEMP_FILE_NAME_BYTES.saturating_sub(1 + suffix.len());
+    let mut name = OsString::from(".");
+    let raw_bytes = file_name.as_encoded_bytes();
+    if raw_bytes.len() <= budget {
+        name.push(file_name);
+    } else if let Some(s) = file_name.to_str() {
+        let mut end = budget.min(s.len());
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end > 0 {
+            name.push(&s[..end]);
+        } else {
+            name.push("cfg");
+        }
+    } else {
+        name.push("cfg");
+    }
+    name.push(suffix);
+    name
 }
 
 /// Appends `suffix` to an `OsStr` file name losslessly via `OsString`.
@@ -100,6 +127,409 @@ impl Drop for TempFileGuard {
     }
 }
 
+#[cfg(windows)]
+pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(any(windows, test))]
+fn classify_windows_dir_sync_error(parent: &Path, err: std::io::Error) -> std::io::Result<()> {
+    // Windows FlushFileBuffers on directory handles commonly returns
+    // ERROR_INVALID_FUNCTION (1), ERROR_ACCESS_DENIED (5), or
+    // ERROR_NOT_SUPPORTED (50); the staged file was already flushed with
+    // FILE_FLAG_WRITE_THROUGH + sync_all() prior to atomic rename.
+    if matches!(err.raw_os_error(), Some(1 | 5 | 50)) {
+        tracing::debug!(
+            path = %parent.display(),
+            error = %err,
+            "Directory FlushFileBuffers unsupported on Windows; file already flushed with WRITE_THROUGH"
+        );
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn map_windows_dir_sync_result(
+    parent: &Path,
+    sync_res: std::io::Result<()>,
+) -> Result<(), ConfigError> {
+    match sync_res {
+        Ok(()) => Ok(()),
+        Err(io_err) => {
+            tracing::warn!(
+                path = %parent.display(),
+                error = %io_err,
+                "Failed to flush parent directory after atomic Windows config replace"
+            );
+            Err(ConfigError::DurabilityUncertain {
+                path: parent.to_path_buf(),
+                source: io_err,
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) mod windows_io {
+    use super::{is_reparse_point_or_symlink, ConfigError, FILE_FLAG_OPEN_REPARSE_POINT};
+    use std::fs;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::path::Path;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+
+    #[cfg(test)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum WindowsIoFault {
+        None,
+        DirSyncFailed,
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        static WINDOWS_IO_FAULT: std::cell::Cell<WindowsIoFault> =
+            const { std::cell::Cell::new(WindowsIoFault::None) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_windows_io_fault(fault: WindowsIoFault) {
+        WINDOWS_IO_FAULT.with(|c| c.set(fault));
+    }
+
+    #[cfg(test)]
+    fn take_windows_io_fault(expected: WindowsIoFault) -> bool {
+        WINDOWS_IO_FAULT.with(|c| {
+            if c.get() == expected {
+                c.set(WindowsIoFault::None);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Creates a new temporary file with `FILE_FLAG_WRITE_THROUGH` and `FILE_FLAG_OPEN_REPARSE_POINT`.
+    pub(crate) fn open_temp_write_through(path: &Path) -> std::io::Result<fs::File> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OPEN_REPARSE_POINT);
+        opts.open(path)
+    }
+
+    /// Replaces `dst` with `src` using Windows atomic rename semantics.
+    pub(crate) fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+        fs::rename(src, dst)
+    }
+
+    /// Attempts to open the parent directory via `CreateFileW` with `FILE_FLAG_BACKUP_SEMANTICS`
+    /// and flush directory metadata via `FlushFileBuffers` (`File::sync_all`).
+    ///
+    /// Tolerates `ERROR_INVALID_FUNCTION` (1), `ERROR_ACCESS_DENIED` (5), and
+    /// `ERROR_NOT_SUPPORTED` (50) on directory handles (where the staged file was already
+    /// flushed with `FILE_FLAG_WRITE_THROUGH` + `sync_all()` before rename), and returns
+    /// `Err(ConfigError::DurabilityUncertain)` for all other errors (`UCC-23`).
+    pub(crate) fn sync_parent_dir(parent: &Path) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        if take_windows_io_fault(WindowsIoFault::DirSyncFailed) {
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected Windows parent directory FlushFileBuffers failure",
+            );
+            tracing::warn!(
+                path = %parent.display(),
+                error = %io_err,
+                "Failed to flush parent directory after atomic Windows config replace"
+            );
+            return Err(ConfigError::DurabilityUncertain {
+                path: parent.to_path_buf(),
+                source: io_err,
+            });
+        }
+
+        let open_dir = |access_mode: u32| {
+            fs::OpenOptions::new()
+                .access_mode(access_mode)
+                .share_mode(FILE_SHARE_ALL)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(parent)
+        };
+
+        let sync_res = open_dir(GENERIC_READ | GENERIC_WRITE)
+            .or_else(|err| {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED)
+                ) {
+                    open_dir(GENERIC_READ)
+                } else {
+                    Err(err)
+                }
+            })
+            .and_then(|dir_file| {
+                let meta = dir_file.metadata()?;
+                if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Refusing to sync symlink/reparse-point or non-directory parent {}",
+                            parent.display()
+                        ),
+                    ));
+                }
+                match dir_file.sync_all() {
+                    Ok(()) => Ok(()),
+                    Err(err) => super::classify_windows_dir_sync_error(parent, err),
+                }
+            });
+
+        super::map_windows_dir_sync_result(parent, sync_res)
+    }
+}
+
+/// Returns `true` if `meta` describes a symlink or (on Windows) a reparse point.
+pub fn is_reparse_point_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    is_reparse_point_or_symlink(meta)
+}
+
+/// Verifies that no existing ancestor component of `dir` is a symlink, Windows reparse point,
+/// non-directory, or `..` traversal component.
+pub fn verify_ancestors_no_reparse(dir: &Path) -> Result<(), ConfigError> {
+    use std::path::Component;
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ConfigError::PermissionDenied(format!(
+            "Refusing to traverse parent-directory component in {}",
+            dir.display()
+        )));
+    }
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => cur.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to traverse parent-directory component in {}",
+                    dir.display()
+                )));
+            }
+            Component::Normal(_) => {
+                cur.push(comp);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                            return Err(ConfigError::PermissionDenied(format!(
+                                "Refusing to traverse symlink/reparse-point or non-directory ancestor {}",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return Err(ConfigError::PermissionDenied(format!(
+                            "Permission denied inspecting ancestor {}: {e}",
+                            cur.display()
+                        )));
+                    }
+                    Err(e) => return Err(ConfigError::Io(e)),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn create_dir_all_no_reparse(dir: &Path, unix_mode: u32) -> Result<(), ConfigError> {
+    use std::path::Component;
+    verify_ancestors_no_reparse(dir)?;
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => cur.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to traverse parent-directory component in {}",
+                    dir.display()
+                )));
+            }
+            Component::Normal(_) => {
+                cur.push(comp);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                            return Err(ConfigError::PermissionDenied(format!(
+                                "Refusing to traverse symlink/reparse-point or non-directory ancestor {}",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let res = {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::DirBuilderExt;
+                                let mut builder = fs::DirBuilder::new();
+                                builder.mode(unix_mode);
+                                builder.create(&cur)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = unix_mode;
+                                fs::create_dir(&cur)
+                            }
+                        };
+                        match res {
+                            Ok(()) => {}
+                            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let meta = fs::symlink_metadata(&cur).map_err(|me| {
+                                    if me.kind() == std::io::ErrorKind::PermissionDenied {
+                                        ConfigError::PermissionDenied(format!(
+                                            "Permission denied inspecting directory {}: {me}",
+                                            cur.display()
+                                        ))
+                                    } else {
+                                        ConfigError::Io(me)
+                                    }
+                                })?;
+                                if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
+                                    return Err(ConfigError::PermissionDenied(format!(
+                                        "Refusing to traverse symlink/reparse-point or non-directory {}",
+                                        cur.display()
+                                    )));
+                                }
+                            }
+                            Err(ce) if ce.kind() == std::io::ErrorKind::PermissionDenied => {
+                                return Err(ConfigError::PermissionDenied(format!(
+                                    "Cannot create configuration directory {}: {ce}",
+                                    cur.display()
+                                )));
+                            }
+                            Err(ce) => return Err(ConfigError::Io(ce)),
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return Err(ConfigError::PermissionDenied(format!(
+                            "Permission denied inspecting ancestor {}: {e}",
+                            cur.display()
+                        )));
+                    }
+                    Err(e) => return Err(ConfigError::Io(e)),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Opens a regular file for reading without following symlinks or Windows reparse points.
+///
+/// On Unix, pins the parent directory with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, opens the
+/// target with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC`, and verifies via
+/// `fstat` that it is a regular file.
+/// On non-Unix (including Windows), rejects symlink/reparse-point parents and targets, opens
+/// with `FILE_FLAG_OPEN_REPARSE_POINT` on Windows, and verifies `is_reparse_point_or_symlink`
+/// and `is_file()` on the opened handle.
+///
+/// TOCTOU limitation: non-Unix targets perform path-based `verify_ancestors_no_reparse` /
+/// `symlink_metadata` followed by path-based `OpenOptions::open` rather than handle-relative
+/// `NtCreateFile` (this crate uses `#![forbid(unsafe_code)]`), leaving an ancestor-directory-swap
+/// TOCTOU window between the check and the open.
+pub(crate) fn open_nofollow_read(path: &Path) -> Result<fs::File, ConfigError> {
+    #[cfg(unix)]
+    {
+        unix_io::open_nofollow_read_unix(path)
+    }
+
+    #[cfg(not(unix))]
+    {
+        // TOCTOU limitation: ancestor-directory-swap window exists between
+        // `verify_ancestors_no_reparse`/`symlink_metadata` and path-based `OpenOptions::open`.
+        // Handle-relative `NtCreateFile` is not used under `#![forbid(unsafe_code)]`.
+        let map_io_err = |e: std::io::Error, ctx: &str| -> ConfigError {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                ConfigError::PermissionDenied(format!("{ctx}: {e}"))
+            } else {
+                ConfigError::Io(e)
+            }
+        };
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            verify_ancestors_no_reparse(parent)?;
+            let pmeta = fs::symlink_metadata(parent).map_err(|e| {
+                map_io_err(
+                    e,
+                    &format!("Permission denied inspecting parent {}", parent.display()),
+                )
+            })?;
+            if is_reparse_point_or_symlink(&pmeta) || !pmeta.is_dir() {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to traverse symlink/reparse-point or non-directory parent {}",
+                    parent.display()
+                )));
+            }
+        }
+        let lmeta = fs::symlink_metadata(path).map_err(|e| {
+            map_io_err(
+                e,
+                &format!("Permission denied inspecting {}", path.display()),
+            )
+        })?;
+        if is_reparse_point_or_symlink(&lmeta) || !lmeta.file_type().is_file() {
+            return Err(ConfigError::PermissionDenied(format!(
+                "Refusing to read symlink/reparse-point or non-regular file {}",
+                path.display()
+            )));
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = opts
+            .open(path)
+            .map_err(|e| map_io_err(e, &format!("Permission denied opening {}", path.display())))?;
+        let meta = file.metadata().map_err(|e| {
+            map_io_err(
+                e,
+                &format!("Permission denied inspecting {}", path.display()),
+            )
+        })?;
+        if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
+            return Err(ConfigError::PermissionDenied(format!(
+                "Refusing to read symlink/reparse-point or non-regular file {}",
+                path.display()
+            )));
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) use self::unix_io::open_dir_nofollow;
+
 #[cfg(unix)]
 mod unix_io {
     use super::{clamp_file_mode, ConfigError, MAX_CONFIG_FILE_BYTES};
@@ -152,6 +582,38 @@ mod unix_io {
         }
     }
 
+    #[cfg(test)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum UnixIoFault {
+        None,
+        FileSyncEio,
+        RenameTargetEio,
+        DirSyncEio,
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        static UNIX_IO_FAULT: std::cell::Cell<UnixIoFault> =
+            const { std::cell::Cell::new(UnixIoFault::None) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_unix_io_fault(fault: UnixIoFault) {
+        UNIX_IO_FAULT.with(|c| c.set(fault));
+    }
+
+    #[cfg(test)]
+    fn take_unix_io_fault(expected: UnixIoFault) -> bool {
+        UNIX_IO_FAULT.with(|c| {
+            if c.get() == expected {
+                c.set(UnixIoFault::None);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
     pub(crate) fn map_errno(err: Errno, context: &str) -> ConfigError {
         match err {
             Errno::EACCES | Errno::EPERM | Errno::ELOOP | Errno::EROFS => {
@@ -161,11 +623,15 @@ mod unix_io {
         }
     }
 
-    /// Checks whether a directory is writable by the effective UID/GID via `faccessat(..., AT_EACCESS)`.
-    pub(crate) fn check_dir_writable(dir: &Path) -> Result<(), ConfigError> {
+    /// Checks whether a pinned directory fd is writable by the effective UID/GID via
+    /// `faccessat(dir_fd, ".", ..., AT_EACCESS)`.
+    pub(crate) fn check_dir_writable(
+        dir_fd: BorrowedFd<'_>,
+        dir: &Path,
+    ) -> Result<(), ConfigError> {
         if let Err(err) = faccessat(
-            AT_FDCWD,
-            dir,
+            dir_fd,
+            ".",
             AccessFlags::W_OK | AccessFlags::X_OK,
             AtFlags::AT_EACCESS,
         ) {
@@ -177,33 +643,82 @@ mod unix_io {
         Ok(())
     }
 
-    /// Opens `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+    /// Walks `dir` component-by-component with `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+    /// from `/` (for absolute paths) or `.` (for relative paths), returning the pinned final `Dir`
+    /// with no ancestor-symlink TOCTOU window.
     pub(crate) fn open_dir_nofollow(dir: &Path) -> Result<Dir, ConfigError> {
-        Dir::openat(
-            AT_FDCWD,
-            dir,
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|err| match err {
-            Errno::ENOTDIR => ConfigError::PermissionDenied(format!(
-                "Refusing to open non-directory or symlink directory {}: {}",
-                dir.display(),
+        use std::path::{Component, PathBuf};
+        let open_flags =
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let map_step_err = |err: Errno, step_path: &Path| match err {
+            Errno::ELOOP | Errno::ENOTDIR => ConfigError::PermissionDenied(format!(
+                "Refusing to traverse symlink or non-directory ancestor {}: {}",
+                step_path.display(),
                 std::io::Error::from(err)
             )),
             other => map_errno(
                 other,
-                &format!("Cannot safely open directory {}", dir.display()),
+                &format!("Cannot safely open directory {}", step_path.display()),
             ),
-        })
+        };
+        if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(ConfigError::PermissionDenied(format!(
+                "Refusing to traverse parent-directory component in {}",
+                dir.display()
+            )));
+        }
+        let mut cur_path = PathBuf::new();
+        let mut comps = dir.components().peekable();
+        let start = match comps.peek() {
+            Some(Component::RootDir) => {
+                comps.next();
+                cur_path.push("/");
+                Path::new("/")
+            }
+            _ => {
+                cur_path.push(".");
+                Path::new(".")
+            }
+        };
+        let mut cur_dir = Dir::openat(AT_FDCWD, start, open_flags, Mode::empty())
+            .map_err(|err| map_step_err(err, &cur_path))?;
+        for comp in comps {
+            match comp {
+                Component::CurDir | Component::Prefix(_) | Component::RootDir => {}
+                Component::ParentDir => {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Refusing to traverse parent-directory component in {}",
+                        dir.display()
+                    )));
+                }
+                Component::Normal(seg) => {
+                    cur_path.push(seg);
+                    cur_dir = Dir::openat(cur_dir.as_fd(), seg, open_flags, Mode::empty())
+                        .map_err(|err| map_step_err(err, &cur_path))?;
+                }
+            }
+        }
+        Ok(cur_dir)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    #[inline]
+    pub(crate) fn mode_bits_u32(mode: nix::sys::stat::mode_t) -> u32 {
+        mode as u32
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    #[inline]
+    pub(crate) fn u32_to_mode(mode: u32) -> Mode {
+        Mode::from_bits_truncate(mode as nix::sys::stat::mode_t)
     }
 
     pub(crate) fn is_symlink_mode(st_mode: u32) -> bool {
-        (st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFLNK.bits()
+        (st_mode & mode_bits_u32(SFlag::S_IFMT.bits())) == mode_bits_u32(SFlag::S_IFLNK.bits())
     }
 
     pub(crate) fn is_regular_mode(st_mode: u32) -> bool {
-        (st_mode & SFlag::S_IFMT.bits()) == SFlag::S_IFREG.bits()
+        (st_mode & mode_bits_u32(SFlag::S_IFMT.bits())) == mode_bits_u32(SFlag::S_IFREG.bits())
     }
 
     /// Inspects `name` inside `dir_fd` without following symlinks.
@@ -215,7 +730,7 @@ mod unix_io {
     ) -> Result<Option<u32>, ConfigError> {
         match fstatat(dir_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
             Ok(st) => {
-                let mode = st.st_mode;
+                let mode = mode_bits_u32(st.st_mode);
                 if is_symlink_mode(mode) {
                     return Err(ConfigError::PermissionDenied(format!(
                         "Refusing to operate on symlink target {}",
@@ -239,7 +754,7 @@ mod unix_io {
     }
 
     /// Reads up to `MAX_CONFIG_FILE_BYTES` from a regular file inside `dir_fd` via `openat(..., O_NOFOLLOW)`.
-    /// Returns `Ok(None)` if the entry does not exist or is a symlink/non-regular file.
+    /// Returns `Ok(None)` if the entry does not exist (`ENOENT`), and `Err(ConfigError::PermissionDenied)` if it is a symlink or non-regular file.
     pub(crate) fn read_bounded_in_dir(
         dir_fd: BorrowedFd<'_>,
         name: &OsStr,
@@ -274,7 +789,7 @@ mod unix_io {
         let st = nix::sys::stat::fstat(&owned_fd).map_err(|err| {
             map_errno(err, &format!("Failed to fstat {}", display_path.display()))
         })?;
-        if !is_regular_mode(st.st_mode) {
+        if !is_regular_mode(mode_bits_u32(st.st_mode)) {
             return Err(ConfigError::PermissionDenied(format!(
                 "Refusing to read non-regular file {}",
                 display_path.display()
@@ -317,10 +832,66 @@ mod unix_io {
         Ok(Some(buf))
     }
 
+    /// Opens a regular file via directory-anchored
+    /// `openat(..., O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_NOCTTY)`.
+    /// Rejects symlink/non-directory parents, symlink targets, and non-regular files with `PermissionDenied`.
+    pub(crate) fn open_nofollow_read_unix(path: &Path) -> Result<fs::File, ConfigError> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path.file_name().ok_or_else(|| {
+            ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid config file path {}", path.display()),
+            ))
+        })?;
+        let dir_handle = open_dir_nofollow(parent)?;
+        let dir_fd = dir_handle.as_fd();
+        let owned_fd = match openat(
+            dir_fd,
+            file_name,
+            OFlag::O_RDONLY
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_CLOEXEC
+                | OFlag::O_NONBLOCK
+                | OFlag::O_NOCTTY,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT) => {
+                return Err(ConfigError::Io(std::io::Error::from(Errno::ENOENT)));
+            }
+            Err(Errno::ELOOP) => {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to read through symlink {}",
+                    path.display()
+                )));
+            }
+            Err(err) => {
+                return Err(map_errno(
+                    err,
+                    &format!("Failed to open {}", path.display()),
+                ));
+            }
+        };
+
+        let st = nix::sys::stat::fstat(&owned_fd)
+            .map_err(|err| map_errno(err, &format!("Failed to fstat {}", path.display())))?;
+        if !is_regular_mode(mode_bits_u32(st.st_mode)) {
+            return Err(ConfigError::PermissionDenied(format!(
+                "Refusing to read non-regular file {}",
+                path.display()
+            )));
+        }
+        Ok(fs::File::from(owned_fd))
+    }
+
     /// Reads a regular file via directory-anchored `openat(..., O_NOFOLLOW | O_NOCTTY | O_NONBLOCK | O_CLOEXEC)`
-    /// and returns `(bytes, mode_bits)`. Rejects symlinks and non-regular files with `PermissionDenied`.
-    pub(crate) fn read_bounded_nofollow_unix(
+    /// up to `max_bytes` and returns `(bytes, mode_bits)`. Rejects symlinks and non-regular files with `PermissionDenied`.
+    pub(crate) fn read_bounded_nofollow_unix_with_limit(
         path: &Path,
+        max_bytes: usize,
     ) -> Result<(Vec<u8>, Option<u32>), ConfigError> {
         let parent = path
             .parent()
@@ -364,36 +935,36 @@ mod unix_io {
 
         let st = nix::sys::stat::fstat(&owned_fd)
             .map_err(|err| map_errno(err, &format!("Failed to fstat {}", path.display())))?;
-        if !is_regular_mode(st.st_mode) {
+        if !is_regular_mode(mode_bits_u32(st.st_mode)) {
             return Err(ConfigError::PermissionDenied(format!(
                 "Refusing to read non-regular file {}",
                 path.display()
             )));
         }
-        if st.st_size > MAX_CONFIG_FILE_BYTES as i64 {
+        if st.st_size > max_bytes.min(i64::MAX as usize) as i64 {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
                     "Configuration file {} exceeds maximum allowed size of {} bytes",
                     path.display(),
-                    MAX_CONFIG_FILE_BYTES
+                    max_bytes
                 ),
             )));
         }
 
-        let mut buf = Vec::with_capacity((st.st_size.max(0) as usize).min(MAX_CONFIG_FILE_BYTES));
+        let mut buf = Vec::with_capacity((st.st_size.max(0) as usize).min(max_bytes));
         let mut chunk = [0_u8; 32 * 1024];
         loop {
             match read(&owned_fd, &mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if buf.len().saturating_add(n) > MAX_CONFIG_FILE_BYTES {
+                    if buf.len().saturating_add(n) > max_bytes {
                         return Err(ConfigError::Io(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             format!(
                                 "Configuration file {} exceeds maximum allowed size of {} bytes",
                                 path.display(),
-                                MAX_CONFIG_FILE_BYTES
+                                max_bytes
                             ),
                         )));
                     }
@@ -403,7 +974,7 @@ mod unix_io {
                 Err(err) => return Err(ConfigError::Io(std::io::Error::from(err))),
             }
         }
-        Ok((buf, Some((st.st_mode as u32) & 0o777)))
+        Ok((buf, Some(mode_bits_u32(st.st_mode) & 0o777)))
     }
 
     /// Creates a uniquely-named temporary file in `dir_fd` via `openat`, writes `content`,
@@ -448,9 +1019,19 @@ mod unix_io {
         {
             let mut temp_file = fs::File::from(owned_fd);
             temp_file.write_all(content)?;
-            fchmod(&temp_file, Mode::from_bits_truncate(mode))
+            fchmod(&temp_file, u32_to_mode(mode))
                 .map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
-            fsync(&temp_file).map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
+            #[cfg(test)]
+            if take_unix_io_fault(UnixIoFault::FileSyncEio) {
+                return Err(ConfigError::Io(std::io::Error::from(Errno::EIO)));
+            }
+            loop {
+                match fsync(&temp_file) {
+                    Ok(()) => break,
+                    Err(Errno::EINTR) => continue,
+                    Err(e) => return Err(ConfigError::Io(std::io::Error::from(e))),
+                }
+            }
         }
 
         Ok(guard)
@@ -472,6 +1053,75 @@ mod unix_io {
         Ok(TempFileGuard::new(dir_fd, dst_name))
     }
 
+    /// Updates permissions on a guarded temporary regular file inside `dir_fd`
+    /// and syncs its metadata to disk.
+    pub(crate) fn chmod_temp_in_dir(
+        dir_fd: BorrowedFd<'_>,
+        temp_name: &OsStr,
+        mode: u32,
+        context_dir: &Path,
+    ) -> Result<(), ConfigError> {
+        let fd = openat(
+            dir_fd,
+            temp_name,
+            OFlag::O_RDONLY
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_CLOEXEC
+                | OFlag::O_NONBLOCK
+                | OFlag::O_NOCTTY,
+            Mode::empty(),
+        )
+        .map_err(|err| {
+            map_errno(
+                err,
+                &format!(
+                    "opening temporary file for mode update in {}",
+                    context_dir.display()
+                ),
+            )
+        })?;
+        let st = nix::sys::stat::fstat(&fd).map_err(|err| {
+            map_errno(
+                err,
+                &format!(
+                    "inspecting temporary file before mode update in {}",
+                    context_dir.display()
+                ),
+            )
+        })?;
+        if !is_regular_mode(mode_bits_u32(st.st_mode)) {
+            return Err(ConfigError::PermissionDenied(format!(
+                "Refusing to update permissions on non-regular temporary file in {}",
+                context_dir.display()
+            )));
+        }
+        fchmod(&fd, u32_to_mode(mode)).map_err(|err| {
+            map_errno(
+                err,
+                &format!(
+                    "updating temporary file permissions in {}",
+                    context_dir.display()
+                ),
+            )
+        })?;
+        loop {
+            match fsync(&fd) {
+                Ok(()) => break,
+                Err(Errno::EINTR) => continue,
+                Err(err) => {
+                    return Err(map_errno(
+                        err,
+                        &format!(
+                            "syncing temporary file after mode update in {}",
+                            context_dir.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Atomically renames a guarded temporary file over `dest_name` inside `dir_fd`
     /// and disarms the cleanup guard on success.
     pub(crate) fn rename_temp_in_dir(
@@ -480,6 +1130,15 @@ mod unix_io {
         dest_name: &OsStr,
         context_dir: &Path,
     ) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        {
+            let is_backup_dest = dest_name
+                .to_str()
+                .is_some_and(|s| s.ends_with(".bak") || s.ends_with(".backup"));
+            if !is_backup_dest && take_unix_io_fault(UnixIoFault::RenameTargetEio) {
+                return Err(ConfigError::Io(std::io::Error::from(Errno::EIO)));
+            }
+        }
         renameat(dir_fd, guard.name(), dir_fd, dest_name).map_err(|err| {
             map_errno(
                 err,
@@ -505,13 +1164,49 @@ mod unix_io {
         rename_temp_in_dir(dir_fd, &mut guard, dest_name, context_dir)
     }
 
-    pub(crate) fn sync_dir_logged(dir: &Dir, parent: &Path) {
-        if let Err(err) = fsync(dir) {
+    pub(crate) fn sync_dir(dir: &Dir, parent: &Path) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        if take_unix_io_fault(UnixIoFault::DirSyncEio) {
+            let io_err = std::io::Error::from(Errno::EIO);
             tracing::warn!(
                 path = %parent.display(),
-                error = %std::io::Error::from(err),
+                error = %io_err,
                 "Failed to sync parent directory after atomic config write"
             );
+            return Err(ConfigError::DurabilityUncertain {
+                path: parent.to_path_buf(),
+                source: io_err,
+            });
+        }
+        loop {
+            match fsync(dir) {
+                Ok(()) => return Ok(()),
+                Err(Errno::EINTR) => continue,
+                Err(errno @ (Errno::EINVAL | Errno::EOPNOTSUPP | Errno::ENOSYS)) => {
+                    let io_err = std::io::Error::from_raw_os_error(errno as i32);
+                    tracing::warn!(
+                        path = %parent.display(),
+                        error = %io_err,
+                        "Parent directory fsync unsupported on underlying filesystem; durability uncertain"
+                    );
+                    return Err(ConfigError::DurabilityUncertain {
+                        path: parent.to_path_buf(),
+                        source: io_err,
+                    });
+                }
+                Err(err) => {
+                    let io_err = std::io::Error::from(err);
+                    tracing::warn!(
+                        path = %parent.display(),
+                        error = %io_err,
+                        "Failed to sync parent directory after atomic config write"
+                    );
+                    return Err(ConfigError::DurabilityUncertain {
+                        path: parent.to_path_buf(),
+                        source: io_err,
+                    });
+                }
+            }
         }
     }
 
@@ -524,63 +1219,33 @@ mod unix_io {
 pub fn is_read_only_preview() -> bool {
     match std::env::var(ENV_READ_ONLY_PREVIEW) {
         Ok(val) => {
-            let lower = val.trim().to_lowercase();
-            !lower.is_empty() && lower != "0" && lower != "false" && lower != "no"
+            let trimmed = val.trim();
+            !trimmed.is_empty()
+                && trimmed != "0"
+                && !trimmed.eq_ignore_ascii_case("false")
+                && !trimmed.eq_ignore_ascii_case("no")
         }
         Err(_) => false,
     }
 }
 
-/// Reads up to `MAX_CONFIG_FILE_BYTES` from a regular file without following symlinks.
+/// Reads up to `max_bytes` from a regular file without following symlinks.
 /// Returns `(bytes, optional_unix_mode_bits)`.
-pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>), ConfigError> {
+pub(crate) fn read_bounded_nofollow_with_limit(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Option<u32>), ConfigError> {
     #[cfg(unix)]
     {
-        unix_io::read_bounded_nofollow_unix(path)
+        unix_io::read_bounded_nofollow_unix_with_limit(path, max_bytes)
     }
 
     #[cfg(not(unix))]
     {
         use std::io::Read as _;
-        let map_io_err = |e: std::io::Error, ctx: &str| -> ConfigError {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                ConfigError::PermissionDenied(format!("{ctx}: {e}"))
-            } else {
-                ConfigError::Io(e)
-            }
-        };
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                if pmeta.file_type().is_symlink() {
-                    return Err(ConfigError::PermissionDenied(format!(
-                        "Refusing to read inside symlink parent directory {}",
-                        parent.display()
-                    )));
-                }
-            }
-        }
-        let lmeta = fs::symlink_metadata(path).map_err(|e| {
-            map_io_err(
-                e,
-                &format!("Permission denied inspecting {}", path.display()),
-            )
-        })?;
-        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
-            return Err(ConfigError::PermissionDenied(format!(
-                "Refusing to read symlink or non-regular file {}",
-                path.display()
-            )));
-        }
-        let file = fs::File::open(path)
-            .map_err(|e| map_io_err(e, &format!("Permission denied opening {}", path.display())))?;
+        let file = open_nofollow_read(path)?;
         let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(ConfigError::PermissionDenied(format!(
-                "Refusing to read non-regular file {}",
-                path.display()
-            )));
-        }
-        let limit = MAX_CONFIG_FILE_BYTES as u64;
+        let limit = max_bytes as u64;
         if meta.len() > limit {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -591,8 +1256,8 @@ pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>
                 ),
             )));
         }
-        let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CONFIG_FILE_BYTES));
-        file.take(limit + 1).read_to_end(&mut buf)?;
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+        file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
         if buf.len() as u64 > limit {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -607,6 +1272,12 @@ pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>
     }
 }
 
+/// Reads up to `MAX_CONFIG_FILE_BYTES` from a regular file without following symlinks.
+/// Returns `(bytes, optional_unix_mode_bits)`.
+pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>), ConfigError> {
+    read_bounded_nofollow_with_limit(path, MAX_CONFIG_FILE_BYTES)
+}
+
 /// Atomically writes content to `target_path`.
 ///
 /// Workflow:
@@ -615,11 +1286,46 @@ pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>
 /// 3. Ensures parent directory exists and opens it with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
 /// 4. Inspects target via `fstatat(..., AT_SYMLINK_NOFOLLOW)` and clamps mode to `0o644` (root) / `0o600` (user).
 /// 5. Writes content to a uniquely-named hidden temporary file via `openat(..., O_NOFOLLOW)`,
-///    applies FD-based permissions (`fchmod`), flushes, and calls `sync_all()`.
-/// 6. If `target_path` already exists, atomically rotates `.bak` and `.backup` copies via `openat`/`renameat`.
+///    applies FD-based permissions (`fchmod`), and syncs the FD (`nix::unistd::fsync` with `EINTR`
+///    retry on Unix; `flush()` + `sync_all()` on non-Unix).
+/// 6. If `target_path` already exists, atomically rotates `.bak` and `.backup` copies (using
+///    `linkat` + `renameat` with `openat`/`renameat` fallback on Unix).
 /// 7. Atomically replaces `target_path` using `renameat`.
-/// 8. Syncs the parent directory once and logs any sync failure via `tracing::warn!`.
+/// 8. Syncs the parent directory once; all non-`EINTR` parent-directory `fsync` failures (including `EINVAL`/`EOPNOTSUPP`/`ENOSYS` on filesystems that don't support directory fsync) are logged via `tracing::warn!` and returned as `ConfigError::DurabilityUncertain`.
 pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(), ConfigError> {
+    write_atomic_with_gate(target_path, content, || true).map(|_| ())
+}
+
+/// Atomically writes content to `target_path`, invoking `commit_gate` after the temporary
+/// file is staged and synced and before backups are rotated or `target_path` is replaced.
+///
+/// If `commit_gate()` returns `false`, the staged temporary file is unlinked without modifying
+/// `target_path` or its backups, and `Ok(false)` is returned.
+pub fn write_atomic_with_gate(
+    target_path: impl AsRef<Path>,
+    content: &[u8],
+    commit_gate: impl FnOnce() -> bool,
+) -> Result<bool, ConfigError> {
+    write_atomic_with_gate_inner(target_path.as_ref(), content, commit_gate, true)
+}
+
+/// Atomically writes content to `target_path` without following any symlink or reparse-point
+/// target (including in-directory symlinks), matching `read_bounded_nofollow` semantics for
+/// `ConfigManager::save*` / `load*` symmetry.
+pub(crate) fn write_atomic_with_gate_nofollow(
+    target_path: impl AsRef<Path>,
+    content: &[u8],
+    commit_gate: impl FnOnce() -> bool,
+) -> Result<bool, ConfigError> {
+    write_atomic_with_gate_inner(target_path.as_ref(), content, commit_gate, false)
+}
+
+fn write_atomic_with_gate_inner(
+    raw_target: &Path,
+    content: &[u8],
+    commit_gate: impl FnOnce() -> bool,
+    allow_in_dir_symlink: bool,
+) -> Result<bool, ConfigError> {
     // 1. Guard against writes during read-only preview mode
     if is_read_only_preview() {
         return Err(ConfigError::ReadOnlyPreview);
@@ -637,46 +1343,133 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
         )));
     }
 
-    // Resolve symlink targets only when they resolve to an existing file inside the
-    // same configuration directory; reject broken or escaping symlinks (`P0-08`).
+    // When `allow_in_dir_symlink` is enabled (`write_atomic` / `write_atomic_with_gate`),
+    // resolve symlink targets only when they resolve to an existing file inside the same
+    // configuration directory; reject broken, escaping, or reparse-point-parent symlinks (`P0-08`).
+    // When `allow_in_dir_symlink` is disabled (`ConfigManager::save*`), reject all symlink and
+    // reparse-point targets so `save()` and `load()` enforce symmetric no-follow semantics.
     let resolved_storage: PathBuf;
-    let raw_target = target_path.as_ref();
+    #[cfg(unix)]
+    let mut preopened_dir: Option<nix::dir::Dir> = None;
     let target_path = match fs::symlink_metadata(raw_target) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if is_reparse_point_or_symlink(&meta) => {
+            if !allow_in_dir_symlink {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to write through symlink/reparse-point target {}",
+                    raw_target.display()
+                )));
+            }
             let raw_parent = raw_target
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            if fs::symlink_metadata(raw_parent)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
+            #[cfg(not(unix))]
+            verify_ancestors_no_reparse(raw_parent)?;
+            #[cfg(unix)]
             {
-                return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to write through symlink parent directory {}",
-                    raw_parent.display()
-                )));
+                use std::os::fd::AsFd;
+                use std::os::unix::ffi::OsStrExt;
+                let dir_handle = unix_io::open_dir_nofollow(raw_parent)?;
+                let dir_fd = dir_handle.as_fd();
+                let mut cur_name = raw_target
+                    .file_name()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ConfigError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("Invalid config file path {}", raw_target.display()),
+                        ))
+                    })?
+                    .to_os_string();
+                let mut resolved = false;
+                for _ in 0..8 {
+                    match nix::fcntl::readlinkat(dir_fd, cur_name.as_os_str()) {
+                        Ok(link_target) => {
+                            let bytes = link_target.as_bytes();
+                            if bytes.is_empty()
+                                || bytes.contains(&b'/')
+                                || bytes == b"."
+                                || bytes == b".."
+                            {
+                                return Err(ConfigError::PermissionDenied(format!(
+                                    "Refusing to write through symlink {} escaping directory {}",
+                                    raw_target.display(),
+                                    raw_parent.display()
+                                )));
+                            }
+                            cur_name = link_target;
+                        }
+                        Err(nix::errno::Errno::EINVAL) => {
+                            resolved = true;
+                            break;
+                        }
+                        Err(nix::errno::Errno::ENOENT) => {
+                            return Err(ConfigError::PermissionDenied(format!(
+                                "Refusing to write through broken symlink {}",
+                                raw_target.display()
+                            )));
+                        }
+                        Err(err) => {
+                            return Err(unix_io::map_errno(
+                                err,
+                                &format!(
+                                    "Refusing to write through symlink {}",
+                                    raw_target.display()
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if !resolved {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Refusing to write through deeply chained symlink {}",
+                        raw_target.display()
+                    )));
+                }
+                if unix_io::stat_regular_in_dir(dir_fd, cur_name.as_os_str(), raw_target)?.is_none()
+                {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Refusing to write through broken symlink {}",
+                        raw_target.display()
+                    )));
+                }
+                resolved_storage = raw_parent.join(&cur_name);
+                preopened_dir = Some(dir_handle);
+                resolved_storage.as_path()
             }
-            let canonical = fs::canonicalize(raw_target).map_err(|_| {
-                ConfigError::PermissionDenied(format!(
-                    "Refusing to write through broken symlink {}",
-                    raw_target.display()
-                ))
-            })?;
-            let canon_parent = fs::canonicalize(raw_parent).map_err(|_| {
-                ConfigError::PermissionDenied(format!(
-                    "Refusing to write through symlink with unresolvable parent {}",
-                    raw_target.display()
-                ))
-            })?;
-            if !canonical.starts_with(&canon_parent) || canonical == canon_parent {
-                return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to write through symlink {} escaping directory {}",
-                    raw_target.display(),
-                    canon_parent.display()
-                )));
+            #[cfg(not(unix))]
+            {
+                if fs::symlink_metadata(raw_parent)
+                    .map(|pmeta| is_reparse_point_or_symlink(&pmeta))
+                    .unwrap_or(false)
+                {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Refusing to write through symlink/reparse-point parent directory {}",
+                        raw_parent.display()
+                    )));
+                }
+                let canonical = fs::canonicalize(raw_target).map_err(|_| {
+                    ConfigError::PermissionDenied(format!(
+                        "Refusing to write through broken symlink {}",
+                        raw_target.display()
+                    ))
+                })?;
+                let canon_parent = fs::canonicalize(raw_parent).map_err(|_| {
+                    ConfigError::PermissionDenied(format!(
+                        "Refusing to write through symlink with unresolvable parent {}",
+                        raw_target.display()
+                    ))
+                })?;
+                if canonical.parent() != Some(canon_parent.as_path()) || canonical == canon_parent {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Refusing to write through symlink {} escaping directory {}",
+                        raw_target.display(),
+                        canon_parent.display()
+                    )));
+                }
+                resolved_storage = canonical;
+                resolved_storage.as_path()
             }
-            resolved_storage = canonical;
-            resolved_storage.as_path()
         }
         _ => raw_target,
     };
@@ -696,27 +1489,22 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    // 2. Ensure parent directory exists (rejecting live or dangling symlink parents)
+    // 2. Ensure parent directory exists (rejecting `..`, symlink/reparse-point ancestors, and parents)
+    verify_ancestors_no_reparse(parent)?;
     match fs::symlink_metadata(parent) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        Ok(meta) if is_reparse_point_or_symlink(&meta) => {
             return Err(ConfigError::PermissionDenied(format!(
-                "Refusing to write inside symlink parent directory {}",
+                "Refusing to write inside symlink/reparse-point parent directory {}",
                 parent.display()
             )));
         }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(parent).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    ConfigError::PermissionDenied(format!(
-                        "Cannot create configuration directory {}: {}",
-                        parent.display(),
-                        e
-                    ))
-                } else {
-                    ConfigError::Io(e)
-                }
-            })?;
+            #[cfg(unix)]
+            let mode = if is_root_euid() { 0o755 } else { 0o700 };
+            #[cfg(not(unix))]
+            let mode = 0o700;
+            create_dir_all_no_reparse(parent, mode)?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             return Err(ConfigError::PermissionDenied(format!(
@@ -732,12 +1520,16 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
     {
         use std::os::fd::AsFd;
 
-        // 3. Permission verification: check effective UID/GID writability on parent directory
-        unix_io::check_dir_writable(parent)?;
-
-        // Open parent directory with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        let dir_handle = unix_io::open_dir_nofollow(parent)?;
+        // Reuse fd-anchored parent directory when resolved from an in-dir symlink,
+        // otherwise open parent directory with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
+        let dir_handle = match preopened_dir.take() {
+            Some(d) => d,
+            None => unix_io::open_dir_nofollow(parent)?,
+        };
         let dir_fd = dir_handle.as_fd();
+
+        // 3. Permission verification: check effective UID/GID writability on the pinned directory fd
+        unix_io::check_dir_writable(dir_fd, parent)?;
 
         let is_root = is_root_euid();
 
@@ -759,11 +1551,34 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
         // 4. Stage, fchmod, and fsync the new target temp file BEFORE rotating backups so an
         // ENOSPC or I/O failure while writing the new payload never clobbers healthy .bak/.backup.
         let (pid, seq, nanos) = next_temp_id();
-        let mut temp_name = OsString::from(".");
-        temp_name.push(file_name);
-        temp_name.push(format!(".tmp.{pid}.{seq}.{nanos}"));
+        let temp_name = bounded_temp_name(file_name, &format!(".tmp.{pid}.{seq}.{nanos}"));
         let mut target_temp_guard =
             unix_io::write_temp_in_dir(dir_fd, temp_name, content, target_mode, parent)?;
+
+        if !commit_gate() {
+            return Ok(false);
+        }
+
+        // R20-R1-02: Re-stat target after commit_gate() so concurrent creation, replacement
+        // (e.g. symlink), or chmod(0444) before the gate is caught before backup rotation/rename.
+        let existing_mode = unix_io::stat_regular_in_dir(dir_fd, file_name, target_path)?;
+        if !is_root {
+            if let Some(m) = existing_mode {
+                if (m & 0o222) == 0 {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Target file {} is read-only",
+                        target_path.display()
+                    )));
+                }
+            }
+        }
+        let post_gate_mode = unix_io::target_mode_from_stat(existing_mode, is_root);
+        let target_mode = if post_gate_mode != target_mode {
+            unix_io::chmod_temp_in_dir(dir_fd, target_temp_guard.name(), post_gate_mode, parent)?;
+            post_gate_mode
+        } else {
+            target_mode
+        };
 
         // 5. Rotate backup of existing target file (both canonical .bak and legacy .backup)
         if existing_mode.is_some() {
@@ -790,9 +1605,10 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
 
                 let rotate_backup = |dest_name: &OsStr| -> Result<(), ConfigError> {
                     let (b_pid, b_seq, b_nanos) = next_temp_id();
-                    let mut bak_tmp = OsString::from(".");
-                    bak_tmp.push(dest_name);
-                    bak_tmp.push(format!(".bak.tmp.{b_pid}.{b_seq}.{b_nanos}"));
+                    let bak_tmp = bounded_temp_name(
+                        dest_name,
+                        &format!(".bak.tmp.{b_pid}.{b_seq}.{b_nanos}"),
+                    );
                     unix_io::write_temp_and_rename_in_dir(
                         dir_fd,
                         bak_tmp,
@@ -805,9 +1621,10 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
 
                 if target_is_valid {
                     let (b_pid, b_seq, b_nanos) = next_temp_id();
-                    let mut bak_tmp = OsString::from(".");
-                    bak_tmp.push(&bak_name);
-                    bak_tmp.push(format!(".bak.tmp.{b_pid}.{b_seq}.{b_nanos}"));
+                    let bak_tmp = bounded_temp_name(
+                        &bak_name,
+                        &format!(".bak.tmp.{b_pid}.{b_seq}.{b_nanos}"),
+                    );
 
                     let mut bak_guard = unix_io::write_temp_in_dir(
                         dir_fd,
@@ -818,9 +1635,10 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
                     )?;
 
                     let (b2_pid, b2_seq, b2_nanos) = next_temp_id();
-                    let mut backup_tmp = OsString::from(".");
-                    backup_tmp.push(&backup_name);
-                    backup_tmp.push(format!(".bak.tmp.{b2_pid}.{b2_seq}.{b2_nanos}"));
+                    let backup_tmp = bounded_temp_name(
+                        &backup_name,
+                        &format!(".bak.tmp.{b2_pid}.{b2_seq}.{b2_nanos}"),
+                    );
 
                     match unix_io::link_temp_in_dir(dir_fd, bak_guard.name(), backup_tmp) {
                         Ok(mut backup_guard) => {
@@ -891,48 +1709,67 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
         // 6. Atomically rename the pre-staged, fsynced temp file over the target
         unix_io::rename_temp_in_dir(dir_fd, &mut target_temp_guard, file_name, parent)?;
 
-        // 7. Ensure directory durability once and log any error
-        unix_io::sync_dir_logged(&dir_handle, parent);
-        Ok(())
+        // 7. Ensure directory durability and propagate any fsync uncertainty to callers (#72)
+        unix_io::sync_dir(&dir_handle, parent)?;
+        Ok(true)
     }
 
     #[cfg(not(unix))]
     {
+        // TOCTOU limitation: non-Unix/Windows targets lack handle-relative `NtCreateFile` under
+        // `#![forbid(unsafe_code)]`, so `verify_ancestors_no_reparse` / `symlink_metadata`
+        // followed by path-based `OpenOptions::open` / `fs::rename` leaves an
+        // ancestor-directory-swap TOCTOU window between check and use.
         use std::io::{Read as _, Write as _};
 
-        if let Ok(pmeta) = fs::symlink_metadata(parent) {
-            if pmeta.file_type().is_symlink() {
-                return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to write inside symlink parent directory {}",
-                    parent.display()
-                )));
-            }
-        }
-        if let Ok(meta) = fs::symlink_metadata(target_path) {
-            if !meta.is_file() {
-                return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to write non-regular target {}",
-                    target_path.display()
-                )));
-            }
-            if meta.permissions().readonly() {
-                return Err(ConfigError::PermissionDenied(format!(
-                    "Target file {} is read-only",
-                    target_path.display()
-                )));
-            }
-        }
+        let check_parent_and_target =
+            |parent: &Path, target_path: &Path| -> Result<(), ConfigError> {
+                verify_ancestors_no_reparse(parent)?;
+                if let Ok(pmeta) = fs::symlink_metadata(parent) {
+                    if is_reparse_point_or_symlink(&pmeta) {
+                        return Err(ConfigError::PermissionDenied(format!(
+                            "Refusing to write inside symlink/reparse-point parent directory {}",
+                            parent.display()
+                        )));
+                    }
+                }
+                if let Ok(meta) = fs::symlink_metadata(target_path) {
+                    if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
+                        return Err(ConfigError::PermissionDenied(format!(
+                            "Refusing to write non-regular or reparse-point target {}",
+                            target_path.display()
+                        )));
+                    }
+                    if meta.permissions().readonly() {
+                        return Err(ConfigError::PermissionDenied(format!(
+                            "Target file {} is read-only",
+                            target_path.display()
+                        )));
+                    }
+                }
+                Ok(())
+            };
+
+        check_parent_and_target(parent, target_path)?;
 
         let (pid, seq, nanos) = next_temp_id();
-        let mut temp_name = OsString::from(".");
-        temp_name.push(file_name);
-        temp_name.push(format!(".tmp.{pid}.{seq}.{nanos}"));
+        let temp_name = bounded_temp_name(file_name, &format!(".tmp.{pid}.{seq}.{nanos}"));
         let temp_path = parent.join(temp_name);
 
         let mut temp_guard = {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            let mut temp_file = opts.open(&temp_path).map_err(|e| {
+            let open_res = {
+                #[cfg(windows)]
+                {
+                    windows_io::open_temp_write_through(&temp_path)
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut opts = fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    opts.open(&temp_path)
+                }
+            };
+            let temp_file = open_res.map_err(|e| {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
                     ConfigError::PermissionDenied(format!(
                         "Permission denied writing temp file {}: {}",
@@ -944,26 +1781,61 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
                 }
             })?;
             let guard = TempFileGuard::new(temp_path.clone());
-            temp_file.write_all(content)?;
-            temp_file.flush()?;
-            temp_file.sync_all()?;
+            {
+                let mut temp_file = temp_file;
+                temp_file.write_all(content)?;
+                temp_file.flush()?;
+                temp_file.sync_all()?;
+            }
             guard
         };
 
+        if !commit_gate() {
+            return Ok(false);
+        }
+
+        check_parent_and_target(parent, target_path)?;
+
         let rotate_backup = |src_content: &[u8], dest_path: &Path| -> Result<(), std::io::Error> {
+            if let Ok(dest_meta) = fs::symlink_metadata(dest_path) {
+                if is_reparse_point_or_symlink(&dest_meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Refusing to overwrite symlink/reparse-point backup {}",
+                            dest_path.display()
+                        ),
+                    ));
+                }
+            }
             let bak_parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
             let (b_pid, b_seq, b_nanos) = next_temp_id();
-            let mut bak_tmp_name = OsString::from(".");
-            bak_tmp_name.push(dest_path.file_name().unwrap_or_default());
-            bak_tmp_name.push(format!(".bak.tmp.{b_pid}.{b_seq}.{b_nanos}"));
+            let bak_tmp_name = bounded_temp_name(
+                dest_path.file_name().unwrap_or_default(),
+                &format!(".bak.tmp.{b_pid}.{b_seq}.{b_nanos}"),
+            );
             let bak_tmp_path = bak_parent.join(bak_tmp_name);
             let mut bak_guard = {
-                let mut opts = fs::OpenOptions::new();
-                opts.write(true).create_new(true);
-                let mut f = opts.open(&bak_tmp_path)?;
+                let open_res = {
+                    #[cfg(windows)]
+                    {
+                        windows_io::open_temp_write_through(&bak_tmp_path)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let mut opts = fs::OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        opts.open(&bak_tmp_path)
+                    }
+                };
+                let f = open_res?;
                 let guard = TempFileGuard::new(bak_tmp_path.clone());
-                f.write_all(src_content)?;
-                f.sync_all()?;
+                {
+                    let mut f = f;
+                    f.write_all(src_content)?;
+                    f.flush()?;
+                    f.sync_all()?;
+                }
                 guard
             };
             fs::rename(bak_guard.path(), dest_path)?;
@@ -971,77 +1843,133 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
             Ok(())
         };
 
-        if let Ok(f) = fs::File::open(target_path) {
-            let is_regular = f.metadata().map(|m| m.is_file()).unwrap_or(false);
-            let mut target_bytes = Vec::new();
-            if is_regular {
-                f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
-                    .read_to_end(&mut target_bytes)?;
-            }
-            if is_regular && target_bytes.len() <= MAX_CONFIG_FILE_BYTES {
-                let target_is_valid = std::str::from_utf8(&target_bytes)
-                    .map(crate::manager::is_valid_settings_content)
-                    .unwrap_or(false);
-                let bak_path = append_suffix(target_path, ".bak");
-                let backup_path = append_suffix(target_path, ".backup");
-                if target_is_valid {
-                    rotate_backup(&target_bytes, &bak_path).map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::PermissionDenied {
-                            ConfigError::PermissionDenied(format!(
-                                "Permission denied rotating backup {}: {e}",
-                                bak_path.display()
-                            ))
-                        } else {
-                            ConfigError::Io(e)
-                        }
-                    })?;
-                    if let Err(err) = rotate_backup(&target_bytes, &backup_path) {
-                        tracing::warn!(
-                            path = %backup_path.display(),
-                            error = %err,
-                            "Failed to rotate legacy .backup copy"
-                        );
+        match open_nofollow_read(target_path) {
+            Ok(f) => {
+                let meta = f.metadata().map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        ConfigError::PermissionDenied(format!(
+                            "Permission denied inspecting {}: {e}",
+                            target_path.display()
+                        ))
+                    } else {
+                        ConfigError::Io(e)
+                    }
+                })?;
+                if is_reparse_point_or_symlink(&meta) {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Refusing to write symlink/reparse-point target {}",
+                        target_path.display()
+                    )));
+                }
+                let is_regular = meta.is_file();
+                let mut target_bytes = Vec::new();
+                let target_oversized = if is_regular {
+                    if meta.len() > MAX_CONFIG_FILE_BYTES as u64 {
+                        true
+                    } else {
+                        target_bytes.reserve((meta.len() as usize).min(MAX_CONFIG_FILE_BYTES));
+                        f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
+                            .read_to_end(&mut target_bytes)?;
+                        target_bytes.len() > MAX_CONFIG_FILE_BYTES
                     }
                 } else {
-                    let has_valid_backup = [&bak_path, &backup_path].iter().any(|p| {
-                        let Ok(lmeta) = fs::symlink_metadata(p) else {
-                            return false;
-                        };
-                        if lmeta.file_type().is_symlink()
-                            || !lmeta.file_type().is_file()
-                            || lmeta.len() > MAX_CONFIG_FILE_BYTES as u64
-                        {
-                            return false;
+                    false
+                };
+                if target_oversized {
+                    tracing::warn!(
+                        path = %target_path.display(),
+                        max_bytes = MAX_CONFIG_FILE_BYTES,
+                        "Existing target exceeds maximum config size; skipping backup rotation"
+                    );
+                } else if is_regular {
+                    let target_is_valid = std::str::from_utf8(&target_bytes)
+                        .map(crate::manager::is_valid_settings_content)
+                        .unwrap_or(false);
+                    let bak_path = append_suffix(target_path, ".bak");
+                    let backup_path = append_suffix(target_path, ".backup");
+                    if target_is_valid {
+                        rotate_backup(&target_bytes, &bak_path).map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                                ConfigError::PermissionDenied(format!(
+                                    "Permission denied rotating backup {}: {e}",
+                                    bak_path.display()
+                                ))
+                            } else {
+                                ConfigError::Io(e)
+                            }
+                        })?;
+                        if let Err(err) = rotate_backup(&target_bytes, &backup_path) {
+                            tracing::warn!(
+                                path = %backup_path.display(),
+                                error = %err,
+                                "Failed to rotate legacy .backup copy"
+                            );
                         }
-                        let Ok(f) = fs::File::open(p) else {
-                            return false;
-                        };
-                        let Ok(meta) = f.metadata() else {
-                            return false;
-                        };
-                        if !meta.is_file() || meta.len() > MAX_CONFIG_FILE_BYTES as u64 {
-                            return false;
+                    } else {
+                        let has_valid_backup = [&bak_path, &backup_path].iter().any(|p| {
+                            let Ok(lmeta) = fs::symlink_metadata(p) else {
+                                return false;
+                            };
+                            if is_reparse_point_or_symlink(&lmeta)
+                                || !lmeta.file_type().is_file()
+                                || lmeta.len() > MAX_CONFIG_FILE_BYTES as u64
+                            {
+                                return false;
+                            }
+                            let Ok(f) = open_nofollow_read(p) else {
+                                return false;
+                            };
+                            let Ok(meta) = f.metadata() else {
+                                return false;
+                            };
+                            if !meta.is_file()
+                                || is_reparse_point_or_symlink(&meta)
+                                || meta.len() > MAX_CONFIG_FILE_BYTES as u64
+                            {
+                                return false;
+                            }
+                            let mut buf = Vec::with_capacity(
+                                (meta.len() as usize).min(MAX_CONFIG_FILE_BYTES),
+                            );
+                            if f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
+                                .read_to_end(&mut buf)
+                                .is_err()
+                                || buf.len() > MAX_CONFIG_FILE_BYTES
+                            {
+                                return false;
+                            }
+                            std::str::from_utf8(&buf)
+                                .map(crate::manager::is_valid_settings_content)
+                                .unwrap_or(false)
+                        });
+                        if !has_valid_backup {
+                            if let Err(err) = rotate_backup(&target_bytes, &bak_path) {
+                                tracing::warn!(
+                                    path = %bak_path.display(),
+                                    error = %err,
+                                    "Failed to write fallback .bak copy"
+                                );
+                            }
                         }
-                        let mut buf = Vec::new();
-                        if f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
-                            .read_to_end(&mut buf)
-                            .is_err()
-                            || buf.len() > MAX_CONFIG_FILE_BYTES
-                        {
-                            return false;
-                        }
-                        std::str::from_utf8(&buf)
-                            .map(crate::manager::is_valid_settings_content)
-                            .unwrap_or(false)
-                    });
-                    if !has_valid_backup {
-                        let _ = rotate_backup(&target_bytes, &bak_path);
                     }
                 }
             }
+            Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
 
-        fs::rename(temp_guard.path(), target_path).map_err(|e| {
+        check_parent_and_target(parent, target_path)?;
+        let replace_res = {
+            #[cfg(windows)]
+            {
+                windows_io::replace_file(temp_guard.path(), target_path)
+            }
+            #[cfg(not(windows))]
+            {
+                fs::rename(temp_guard.path(), target_path)
+            }
+        };
+        replace_res.map_err(|e| {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 ConfigError::PermissionDenied(format!(
                     "Permission denied replacing {}: {e}",
@@ -1052,7 +1980,21 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
             }
         })?;
         temp_guard.disarm();
-        Ok(())
+        #[cfg(windows)]
+        {
+            windows_io::sync_parent_dir(parent)?;
+            Ok(true)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(ConfigError::DurabilityUncertain {
+                path: parent.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "parent directory durability cannot be verified on this target",
+                ),
+            })
+        }
     }
 }
 
@@ -1114,46 +2056,21 @@ pub(crate) fn write_atomic_restore(
         let mode = unix_io::target_mode_from_stat(existing_mode.or(fallback_mode), is_root);
 
         let (pid, seq, nanos) = next_temp_id();
-        let mut temp_name = OsString::from(".");
-        temp_name.push(file_name);
-        temp_name.push(format!(".tmp_restore.{pid}.{seq}.{nanos}"));
+        let temp_name = bounded_temp_name(file_name, &format!(".tmp_restore.{pid}.{seq}.{nanos}"));
 
         unix_io::write_temp_and_rename_in_dir(dir_fd, temp_name, file_name, content, mode, parent)?;
-        unix_io::sync_dir_logged(&dir_handle, parent);
+        unix_io::sync_dir(&dir_handle, parent)?;
         Ok(())
     }
 
     #[cfg(not(unix))]
     {
+        // TOCTOU limitation: non-Unix/Windows targets lack handle-relative `NtCreateFile` under
+        // `#![forbid(unsafe_code)]`, so `verify_ancestors_no_reparse` / `symlink_metadata`
+        // followed by path-based `OpenOptions::open` / `fs::rename` leaves an
+        // ancestor-directory-swap TOCTOU window between check and use.
         use std::io::Write as _;
         let _ = fallback_mode;
-        if let Ok(pmeta) = fs::symlink_metadata(parent) {
-            if pmeta.file_type().is_symlink() {
-                return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to restore backup inside symlink parent directory {}",
-                    parent.display()
-                )));
-            }
-        }
-        if let Ok(meta) = fs::symlink_metadata(target_path) {
-            if !meta.is_file() {
-                return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to restore backup over non-regular target {}",
-                    target_path.display()
-                )));
-            }
-            if meta.permissions().readonly() {
-                return Err(ConfigError::PermissionDenied(format!(
-                    "Target file {} is read-only",
-                    target_path.display()
-                )));
-            }
-        }
-        let (pid, seq, nanos) = next_temp_id();
-        let mut temp_name = OsString::from(".");
-        temp_name.push(file_name);
-        temp_name.push(format!(".tmp_restore.{pid}.{seq}.{nanos}"));
-        let temp_path = parent.join(temp_name);
         let map_io_err = |e: std::io::Error, ctx: &str| -> ConfigError {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
                 ConfigError::PermissionDenied(format!("{ctx}: {e}"))
@@ -1161,38 +2078,132 @@ pub(crate) fn write_atomic_restore(
                 ConfigError::Io(e)
             }
         };
+        let check_parent_and_target = |parent: &Path,
+                                       target_path: &Path|
+         -> Result<(), ConfigError> {
+            verify_ancestors_no_reparse(parent)?;
+            if let Ok(pmeta) = fs::symlink_metadata(parent) {
+                if is_reparse_point_or_symlink(&pmeta) {
+                    return Err(ConfigError::PermissionDenied(format!(
+                            "Refusing to restore backup inside symlink/reparse-point parent directory {}",
+                            parent.display()
+                        )));
+                }
+            }
+            if let Ok(meta) = fs::symlink_metadata(target_path) {
+                if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Refusing to restore backup over non-regular or reparse-point target {}",
+                        target_path.display()
+                    )));
+                }
+                if meta.permissions().readonly() {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Target file {} is read-only",
+                        target_path.display()
+                    )));
+                }
+            }
+            match open_nofollow_read(target_path) {
+                Ok(f) => {
+                    let meta = f.metadata().map_err(|e| {
+                        map_io_err(
+                            e,
+                            &format!("Permission denied inspecting {}", target_path.display()),
+                        )
+                    })?;
+                    if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
+                        return Err(ConfigError::PermissionDenied(format!(
+                                "Refusing to restore backup over non-regular or reparse-point target {}",
+                                target_path.display()
+                            )));
+                    }
+                    if meta.permissions().readonly() {
+                        return Err(ConfigError::PermissionDenied(format!(
+                            "Target file {} is read-only",
+                            target_path.display()
+                        )));
+                    }
+                }
+                Err(ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            Ok(())
+        };
+        check_parent_and_target(parent, target_path)?;
+        let (pid, seq, nanos) = next_temp_id();
+        let temp_name = bounded_temp_name(file_name, &format!(".tmp_restore.{pid}.{seq}.{nanos}"));
+        let temp_path = parent.join(temp_name);
         let mut guard = {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            let mut temp_file = opts.open(&temp_path).map_err(|e| {
+            let open_res = {
+                #[cfg(windows)]
+                {
+                    windows_io::open_temp_write_through(&temp_path)
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut opts = fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    opts.open(&temp_path)
+                }
+            };
+            let temp_file = open_res.map_err(|e| {
                 map_io_err(
                     e,
                     &format!("Permission denied creating {}", temp_path.display()),
                 )
             })?;
             let guard = TempFileGuard::new(temp_path.clone());
-            temp_file.write_all(content)?;
-            temp_file.flush()?;
-            temp_file.sync_all()?;
+            {
+                let mut temp_file = temp_file;
+                temp_file.write_all(content)?;
+                temp_file.flush()?;
+                temp_file.sync_all()?;
+            }
             guard
         };
-        fs::rename(guard.path(), target_path).map_err(|e| {
+        check_parent_and_target(parent, target_path)?;
+        let replace_res = {
+            #[cfg(windows)]
+            {
+                windows_io::replace_file(guard.path(), target_path)
+            }
+            #[cfg(not(windows))]
+            {
+                fs::rename(guard.path(), target_path)
+            }
+        };
+        replace_res.map_err(|e| {
             map_io_err(
                 e,
                 &format!("Permission denied replacing {}", target_path.display()),
             )
         })?;
         guard.disarm();
-        Ok(())
+        #[cfg(windows)]
+        {
+            windows_io::sync_parent_dir(parent)?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            Err(ConfigError::DurabilityUncertain {
+                path: parent.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "parent directory durability cannot be verified on this target",
+                ),
+            })
+        }
     }
 }
 
 /// Extracts the creator PID from a temporary file name (`.*.tmp.<pid>.*` or `.*.tmp_restore.<pid>.*`).
 fn extract_temp_pid(name: &str) -> Option<u32> {
     let rest = name
-        .split_once(".tmp_restore.")
+        .rsplit_once(".tmp_restore.")
         .map(|(_, r)| r)
-        .or_else(|| name.split_once(".tmp.").map(|(_, r)| r))?;
+        .or_else(|| name.rsplit_once(".tmp.").map(|(_, r)| r))?;
     let pid_str = rest.split('.').next()?;
     let pid = pid_str.parse::<u32>().ok()?;
     if pid == 0 {
@@ -1241,7 +2252,7 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
         Ok(m) => m,
         Err(_) => return Ok(0),
     };
-    if !dir_meta.file_type().is_dir() {
+    if is_reparse_point_or_symlink(&dir_meta) || !dir_meta.file_type().is_dir() {
         return Ok(0);
     }
 
@@ -1254,6 +2265,9 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
         use std::os::fd::AsFd;
         use std::os::unix::ffi::OsStrExt;
 
+        if verify_ancestors_no_reparse(dir).is_err() {
+            return Ok(0);
+        }
         let mut dir_handle = match unix_io::open_dir_nofollow(dir) {
             Ok(d) => d,
             Err(_) => return Ok(0),
@@ -1276,10 +2290,11 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
             {
                 continue;
             }
-            if let Some(pid) = extract_temp_pid(&name_str) {
-                if is_pid_alive(pid) {
-                    continue;
-                }
+            let Some(pid) = extract_temp_pid(&name_str) else {
+                continue;
+            };
+            if is_pid_alive(pid) {
+                continue;
             }
             candidates.push(name.to_os_string());
         }
@@ -1287,7 +2302,7 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
         for name in candidates {
             // Never follow symlinks and never remove non-regular entries.
             match fstatat(dir_fd, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
-                Ok(st) if unix_io::is_regular_mode(st.st_mode) => {
+                Ok(st) if unix_io::is_regular_mode(unix_io::mode_bits_u32(st.st_mode)) => {
                     if unlinkat(dir_fd, name.as_os_str(), UnlinkatFlags::NoRemoveDir).is_ok() {
                         count += 1;
                     }
@@ -1300,6 +2315,9 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
 
     #[cfg(not(unix))]
     {
+        if verify_ancestors_no_reparse(dir).is_err() {
+            return Ok(0);
+        }
         let mut count = 0;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -1314,23 +2332,24 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
             let Ok(meta) = fs::symlink_metadata(&entry_path) else {
                 continue;
             };
-            if !meta.file_type().is_file() {
+            if is_reparse_point_or_symlink(&meta) || !meta.file_type().is_file() {
                 continue;
             }
-            if let Some(pid) = extract_temp_pid(&name_str) {
-                if is_pid_alive(pid) {
-                    continue;
-                }
-                const FOREIGN_PID_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
-                let is_stale = meta
-                    .modified()
-                    .ok()
-                    .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
-                    .map(|age| age >= FOREIGN_PID_GRACE)
-                    .unwrap_or(false);
-                if !is_stale {
-                    continue;
-                }
+            let Some(pid) = extract_temp_pid(&name_str) else {
+                continue;
+            };
+            if is_pid_alive(pid) {
+                continue;
+            }
+            const FOREIGN_PID_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
+            let is_stale = meta
+                .modified()
+                .ok()
+                .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
+                .map(|age| age >= FOREIGN_PID_GRACE)
+                .unwrap_or(false);
+            if !is_stale {
+                continue;
             }
             if fs::remove_file(&entry_path).is_ok() {
                 count += 1;
@@ -1340,12 +2359,308 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
     }
 }
 
+/// Atomically writes `data` to `dest` using a directory-anchored `O_NOFOLLOW | O_DIRECTORY |
+/// O_CLOEXEC` parent file descriptor (`openat` + `renameat` + parent `fsync` on Unix) so
+/// path-based symlink swaps cannot race between creation and rename.
+pub fn atomic_write_bytes_nofollow(
+    dest: &Path,
+    data: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{openat, renameat, OFlag};
+        use nix::sys::stat::Mode;
+        use nix::unistd::{unlinkat, UnlinkatFlags};
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if parent != Path::new(".") {
+            let dir_mode = if is_root_euid() { 0o755 } else { 0o700 };
+            create_dir_all_no_reparse(parent, dir_mode).map_err(|e| match e {
+                ConfigError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            })?;
+        }
+        let dest_name = dest.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid destination file path {}", dest.display()),
+            )
+        })?;
+        let dir_handle = unix_io::open_dir_nofollow(parent).map_err(|e| match e {
+            ConfigError::Io(io_err) => io_err,
+            other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string()),
+        })?;
+        let dir_fd = dir_handle.as_fd();
+        let existing_mode =
+            unix_io::stat_regular_in_dir(dir_fd, dest_name, dest).map_err(|e| match e {
+                ConfigError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            })?;
+        let effective_mode = mode.or_else(|| existing_mode.map(|m| m & 0o777));
+        let create_flags =
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let create_mode = Mode::from_bits_truncate(effective_mode.unwrap_or(0o600));
+
+        let mut tmp_name = OsString::new();
+        let mut file_opt = None;
+        let mut last_err = None;
+        for attempt in 0u64..16 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = bounded_temp_name(
+                dest_name,
+                &format!(".tmp.{}.{attempt}.{nanos:x}", std::process::id()),
+            );
+            match openat(dir_fd, candidate.as_os_str(), create_flags, create_mode) {
+                Ok(owned_fd) => {
+                    tmp_name = candidate;
+                    file_opt = Some(fs::File::from(owned_fd));
+                    break;
+                }
+                Err(nix::errno::Errno::EEXIST) => {
+                    last_err = Some(std::io::Error::from_raw_os_error(
+                        nix::errno::Errno::EEXIST as i32,
+                    ));
+                }
+                Err(errno) => return Err(std::io::Error::from_raw_os_error(errno as i32)),
+            }
+        }
+        let mut file = file_opt.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp file collision")
+            })
+        })?;
+        use std::io::Write as _;
+        let write_res = file.write_all(data).and_then(|()| {
+            if let Some(m) = effective_mode {
+                file.set_permissions(fs::Permissions::from_mode(m & 0o777))?;
+            }
+            file.sync_all()
+        });
+        drop(file);
+        if let Err(e) = write_res {
+            let _ = unlinkat(dir_fd, tmp_name.as_os_str(), UnlinkatFlags::NoRemoveDir);
+            return Err(e);
+        }
+        if let Err(errno) = renameat(dir_fd, tmp_name.as_os_str(), dir_fd, dest_name) {
+            let _ = unlinkat(dir_fd, tmp_name.as_os_str(), UnlinkatFlags::NoRemoveDir);
+            return Err(std::io::Error::from_raw_os_error(errno as i32));
+        }
+        unix_io::sync_dir(&dir_handle, parent).map_err(|e| match e {
+            ConfigError::Io(io_err) => io_err,
+            other => std::io::Error::other(other.to_string()),
+        })?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write as _;
+
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if parent != Path::new(".") {
+            create_dir_all_no_reparse(parent, 0o700).map_err(|e| match e {
+                ConfigError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            })?;
+        }
+        let check_parent_and_dest = |parent: &Path, dest: &Path| -> std::io::Result<()> {
+            verify_ancestors_no_reparse(parent).map_err(|e| match e {
+                ConfigError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            })?;
+            if let Ok(meta) = fs::symlink_metadata(parent) {
+                if is_reparse_point_or_symlink(&meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Refusing to write inside symlink/reparse-point parent directory {}",
+                            parent.display()
+                        ),
+                    ));
+                }
+            }
+            match fs::symlink_metadata(dest) {
+                Ok(meta) => {
+                    if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "Refusing to write non-regular or reparse-point target {}",
+                                dest.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            Ok(())
+        };
+        check_parent_and_dest(parent, dest)?;
+        let dest_name = dest.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid destination file path {}", dest.display()),
+            )
+        })?;
+        let _ = mode;
+        let (pid, seq, nanos) = next_temp_id();
+        let tmp_name = bounded_temp_name(dest_name, &format!(".tmp.{pid}.{seq}.{nanos:x}"));
+        let tmp = parent.join(tmp_name);
+        let mut f = {
+            #[cfg(windows)]
+            {
+                windows_io::open_temp_write_through(&tmp)?
+            }
+            #[cfg(not(windows))]
+            {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?
+            }
+        };
+        let res = f
+            .write_all(data)
+            .and_then(|()| f.flush())
+            .and_then(|()| f.sync_all());
+        drop(f);
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = check_parent_and_dest(parent, dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        fs::rename(&tmp, dest).inspect_err(|_| drop(fs::remove_file(&tmp)))?;
+        #[cfg(windows)]
+        {
+            windows_io::sync_parent_dir(parent).map_err(|e| match e {
+                ConfigError::Io(io_err) => io_err,
+                ConfigError::DurabilityUncertain { source, .. } => {
+                    std::io::Error::new(source.kind(), source)
+                }
+                other => std::io::Error::other(other.to_string()),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Atomically creates or replaces a symlink at `link_path` pointing to `target` using a
+/// directory-anchored `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` parent fd (`symlinkat` + `renameat`
+/// + parent `fsync`).
+pub fn atomic_symlink_nofollow(target: &Path, link_path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::renameat;
+        use nix::unistd::{symlinkat, unlinkat, UnlinkatFlags};
+        use std::os::fd::AsFd;
+
+        let parent = link_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if parent != Path::new(".") {
+            let dir_mode = if is_root_euid() { 0o755 } else { 0o700 };
+            create_dir_all_no_reparse(parent, dir_mode).map_err(|e| match e {
+                ConfigError::Io(io_err) => io_err,
+                other => {
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                }
+            })?;
+        }
+        let link_name = link_path
+            .file_name()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Invalid symlink path {}", link_path.display()),
+                )
+            })?;
+        let dir_handle = unix_io::open_dir_nofollow(parent).map_err(|e| match e {
+            ConfigError::Io(io_err) => io_err,
+            other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string()),
+        })?;
+        let dir_fd = dir_handle.as_fd();
+        let mut tmp_name = OsString::new();
+        let mut created = false;
+        let mut last_err = None;
+        for attempt in 0u64..16 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = bounded_temp_name(
+                link_name,
+                &format!(".tmp.{}.{attempt}.{nanos:x}", std::process::id()),
+            );
+            match symlinkat(target, dir_fd, candidate.as_os_str()) {
+                Ok(()) => {
+                    tmp_name = candidate;
+                    created = true;
+                    break;
+                }
+                Err(nix::errno::Errno::EEXIST) => {
+                    last_err = Some(std::io::Error::from_raw_os_error(
+                        nix::errno::Errno::EEXIST as i32,
+                    ));
+                }
+                Err(errno) => return Err(std::io::Error::from_raw_os_error(errno as i32)),
+            }
+        }
+        if !created {
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp symlink collision")
+            }));
+        }
+        if let Err(errno) = renameat(dir_fd, tmp_name.as_os_str(), dir_fd, link_name) {
+            let _ = unlinkat(dir_fd, tmp_name.as_os_str(), UnlinkatFlags::NoRemoveDir);
+            return Err(std::io::Error::from_raw_os_error(errno as i32));
+        }
+        unix_io::sync_dir(&dir_handle, parent).map_err(|e| match e {
+            ConfigError::Io(io_err) => io_err,
+            other => std::io::Error::other(other.to_string()),
+        })?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, link_path);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks unsupported",
+        ))
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    static TEST_MUTEX: Mutex<()> = Mutex::new(());
+    pub(crate) static TEST_MUTEX: Mutex<()> = Mutex::new(());
 
     struct EnvVarGuard {
         key: &'static str,
@@ -1377,12 +2692,10 @@ mod tests {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
 
-        let temp_dir = std::env::temp_dir().join(format!("ucc_test_atomic_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&temp_dir);
-        fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
 
-        let target_file = temp_dir.join("test_settings.json");
-        let bak_file = temp_dir.join("test_settings.json.bak");
+        let target_file = temp_dir.path().join("test_settings.json");
+        let bak_file = temp_dir.path().join("test_settings.json.bak");
 
         // First write - creates file, no backup yet
         write_atomic(&target_file, b"{\"version\": 1}").expect("first write");
@@ -1403,8 +2716,7 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&bak_file).unwrap(), "{\"version\": 1}");
 
-        // Clean up
-        let _ = fs::remove_dir_all(&temp_dir);
+        drop(temp_dir);
     }
 
     #[test]
@@ -1414,8 +2726,8 @@ mod tests {
         let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, Some("1"));
         assert!(is_read_only_preview());
 
-        let temp_dir = std::env::temp_dir().join(format!("ucc_test_prev_{}", std::process::id()));
-        let target_file = temp_dir.join("should_not_exist.json");
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let target_file = temp_dir.path().join("should_not_exist.json");
 
         let res = write_atomic(&target_file, b"forbidden write");
         assert!(matches!(res, Err(ConfigError::ReadOnlyPreview)));
@@ -1483,6 +2795,20 @@ mod tests {
         let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
 
         if is_root_euid() {
+            let in_ci = ["CI", "GITHUB_ACTIONS"].iter().any(|k| {
+                matches!(
+                    std::env::var(k).ok().as_deref().map(str::trim),
+                    Some(v) if !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
+                )
+            });
+            if std::env::var("UCC_REQUIRE_NON_ROOT_TESTS").as_deref() == Ok("1") || in_ci {
+                panic!(
+                    "test_write_atomic_restore_rejects_readonly_target_for_non_root cannot be skipped under root when UCC_REQUIRE_NON_ROOT_TESTS=1 or in CI (CI/GITHUB_ACTIONS)"
+                );
+            }
+            eprintln!(
+                "SKIPPED (running as root): test_write_atomic_restore_rejects_readonly_target_for_non_root requires non-root EUID (set CI=1 or UCC_REQUIRE_NON_ROOT_TESTS=1 to fail)"
+            );
             return;
         }
 
@@ -1499,5 +2825,214 @@ mod tests {
         );
 
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+
+    #[cfg(unix)]
+    struct UnixIoFaultReset;
+
+    #[cfg(unix)]
+    impl Drop for UnixIoFaultReset {
+        fn drop(&mut self) {
+            unix_io::set_unix_io_fault(unix_io::UnixIoFault::None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_72_file_sync_failure_returns_io_error_without_touching_target() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
+        let _fault_reset = UnixIoFaultReset;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mgr = crate::manager::ConfigManager::with_custom_path(&path);
+
+        let initial = crate::settings::create_default_settings();
+        mgr.save(&initial).expect("initial save");
+        let before = fs::read_to_string(&path).expect("read initial");
+
+        let mut next = initial.clone();
+        next.fan_control_enabled = Some(false);
+        unix_io::set_unix_io_fault(unix_io::UnixIoFault::FileSyncEio);
+        let err = mgr.save(&next).expect_err("file fsync EIO must fail save");
+        assert!(
+            !err.is_durability_uncertain(),
+            "pre-rename file sync failure must NOT be classified as DurabilityUncertain: {err:?}"
+        );
+        assert!(
+            matches!(err, ConfigError::Io(_)),
+            "expected Io error, got {err:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read after"), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_72_rename_failure_returns_io_error_without_touching_target() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
+        let _fault_reset = UnixIoFaultReset;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mgr = crate::manager::ConfigManager::with_custom_path(&path);
+
+        let initial = crate::settings::create_default_settings();
+        mgr.save(&initial).expect("initial save");
+        let before = fs::read_to_string(&path).expect("read initial");
+
+        let mut next = initial.clone();
+        next.fan_control_enabled = Some(false);
+        unix_io::set_unix_io_fault(unix_io::UnixIoFault::RenameTargetEio);
+        let err = mgr.save(&next).expect_err("renameat EIO must fail save");
+        assert!(
+            !err.is_durability_uncertain(),
+            "rename failure must NOT be classified as DurabilityUncertain: {err:?}"
+        );
+        assert!(
+            matches!(err, ConfigError::Io(_)),
+            "expected Io error, got {err:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read after"), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_72_post_rename_dir_sync_failure_on_save_returns_durability_uncertain() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
+        let _fault_reset = UnixIoFaultReset;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mgr = crate::manager::ConfigManager::with_custom_path(&path);
+
+        let initial = crate::settings::create_default_settings();
+        mgr.save(&initial).expect("initial save");
+
+        let mut next = initial.clone();
+        next.fan_control_enabled = Some(false);
+        unix_io::set_unix_io_fault(unix_io::UnixIoFault::DirSyncEio);
+        let err = mgr
+            .save(&next)
+            .expect_err("post-rename dir fsync EIO must return DurabilityUncertain");
+        assert!(err.is_durability_uncertain(), "got {err:?}");
+        assert!(
+            matches!(err, ConfigError::DurabilityUncertain { ref path, .. } if path == dir.path()),
+            "expected DurabilityUncertain on {}, got {err:?}",
+            dir.path().display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_72_post_rename_dir_sync_failure_on_restore_returns_durability_uncertain() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
+        let _fault_reset = UnixIoFaultReset;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let mgr = crate::manager::ConfigManager::with_custom_path(&path);
+
+        let initial = crate::settings::create_default_settings();
+        mgr.save(&initial).expect("initial save");
+        let mut updated = initial.clone();
+        updated.fan_control_enabled = Some(false);
+        mgr.save(&updated).expect("rotate backup");
+        fs::write(&path, "{ invalid json").expect("corrupt target");
+
+        unix_io::set_unix_io_fault(unix_io::UnixIoFault::DirSyncEio);
+        let err = crate::manager::ConfigManager::restore_from_backup(&path)
+            .expect_err("post-rename dir fsync EIO on restore must return DurabilityUncertain");
+        assert!(err.is_durability_uncertain(), "got {err:?}");
+    }
+
+    #[cfg(windows)]
+    struct WindowsIoFaultReset;
+
+    #[cfg(windows)]
+    impl Drop for WindowsIoFaultReset {
+        fn drop(&mut self) {
+            windows_io::set_windows_io_fault(windows_io::WindowsIoFault::None);
+        }
+    }
+
+    #[test]
+    fn ucc_23_durability_uncertain_classification_and_dir_sync_error() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uncertain = ConfigError::DurabilityUncertain {
+            path: dir.path().to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "directory flush failed",
+            ),
+        };
+        assert!(uncertain.is_durability_uncertain());
+        assert!(!ConfigError::Io(std::io::Error::other("io")).is_durability_uncertain());
+        assert!(!ConfigError::PermissionDenied("denied".into()).is_durability_uncertain());
+
+        #[cfg(any(unix, windows))]
+        let target = dir.path().join("settings.json");
+
+        #[cfg(unix)]
+        {
+            let _fault_reset = UnixIoFaultReset;
+            unix_io::set_unix_io_fault(unix_io::UnixIoFault::DirSyncEio);
+            let err = write_atomic_with_gate(&target, b"{\"ucc23\":true}", || true)
+                .expect_err("post-rename dir sync failure must return DurabilityUncertain");
+            assert!(err.is_durability_uncertain(), "got {err:?}");
+            assert_eq!(
+                fs::read_to_string(&target).expect("read target after replace"),
+                "{\"ucc23\":true}"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let _fault_reset = WindowsIoFaultReset;
+            windows_io::set_windows_io_fault(windows_io::WindowsIoFault::DirSyncFailed);
+            let err = write_atomic_with_gate(&target, b"{\"ucc23\":true}", || true)
+                .expect_err("Windows dir FlushFileBuffers failure must return DurabilityUncertain");
+            assert!(err.is_durability_uncertain(), "got {err:?}");
+            assert_eq!(
+                fs::read_to_string(&target).expect("read target after replace"),
+                "{\"ucc23\":true}"
+            );
+
+            windows_io::set_windows_io_fault(windows_io::WindowsIoFault::DirSyncFailed);
+            let restore_err = write_atomic_restore(&target, b"{\"ucc23\":\"restored\"}", None)
+                .expect_err(
+                    "Windows restore dir FlushFileBuffers failure must return DurabilityUncertain",
+                );
+            assert!(restore_err.is_durability_uncertain(), "got {restore_err:?}");
+        }
+    }
+
+    #[test]
+    fn windows_dir_sync_error_classification_tolerates_expected_codes_only() {
+        let parent = Path::new("/tmp/ucc-win-dir-sync");
+        for code in [1, 5, 50] {
+            let res = super::classify_windows_dir_sync_error(
+                parent,
+                std::io::Error::from_raw_os_error(code),
+            );
+            super::map_windows_dir_sync_result(parent, res)
+                .unwrap_or_else(|e| panic!("raw_os_error {code} should be tolerated: {e}"));
+        }
+
+        for err in [
+            std::io::Error::from_raw_os_error(2),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unexpected"),
+        ] {
+            let res = super::classify_windows_dir_sync_error(parent, err);
+            let mapped = super::map_windows_dir_sync_result(parent, res)
+                .expect_err("non-tolerated error must return DurabilityUncertain");
+            assert!(mapped.is_durability_uncertain(), "got {mapped:?}");
+        }
     }
 }

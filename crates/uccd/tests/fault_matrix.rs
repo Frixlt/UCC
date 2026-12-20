@@ -9,27 +9,43 @@
 //! 6. Charging lane queue overload vs isolated Lighting lane (`DEEP-02`)
 //! 7. Sleep state handoff + shutdown deadline preemption (`DEEP-01`)
 
+#[cfg(unix)]
+mod common;
+
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::future::Future;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::pin::Pin;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::{Condvar, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 use ucc_config::{create_default_settings, ConfigManager};
-use ucc_dbus::{AllowAllAuthorizer, AuthAction, Authorizer, UccdBackend, UccdProxy, DBUS_PATH};
+use ucc_dbus::UccdBackend;
+#[cfg(unix)]
+use ucc_dbus::{AllowAllAuthorizer, AuthAction, Authorizer, UccdProxy, DBUS_PATH};
 use ucc_hardware::{
     default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
     PlatformBackendKind, PlatformCapabilities, PowerDeviceController, Sysfs, TelemetryConfig,
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
-use uccd::{
-    DaemonRuntime, LidPolicyConfig, LiveUccdBackend, SleepState, SleepStateStore, UccdDependencies,
-};
+#[cfg(unix)]
+use uccd::{DaemonRuntime, SleepState, SleepStateStore};
+use uccd::{LidPolicyConfig, LiveUccdBackend, UccdDependencies};
 
+#[cfg(unix)]
 static BUS_SEQ: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(unix)]
 fn next_bus_name(tag: &str) -> String {
     format!(
         "com.uniwill.uccd.FaultMatrix.{tag}.p{}.n{}",
@@ -128,12 +144,14 @@ fn seed_basic_sysfs(root: &Path) -> Arc<MockSysfs> {
     sysfs
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_7_case_1_restart_reacquires_bus_and_reloads_persisted_state() {
     let root = tempfile::tempdir().unwrap();
     let sysfs = seed_basic_sysfs(root.path());
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let bus_name = next_bus_name("restart");
-    let conn = zbus::Connection::session().await.unwrap();
+    let conn = daemon.connect().await;
 
     let (b1, _) = build_backend_with_sysfs(root.path(), DeviceVendor::Uniwill, sysfs.clone());
     let rt1 = DaemonRuntime::start_on_connection(
@@ -200,13 +218,15 @@ async fn m8_7_case_2_corrupt_config_recovers_from_backup() {
     assert_eq!(loaded["chargeEndThreshold"], json!(77));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_7_case_3_unavailable_device_runs_passive_with_zero_writes() {
     let root = tempfile::tempdir().unwrap();
     let sysfs = seed_basic_sysfs(root.path());
     let (backend, platform) =
         build_backend_with_sysfs(root.path(), DeviceVendor::Unsupported, sysfs.clone());
-    let conn = zbus::Connection::session().await.unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
     let bus_name = next_bus_name("unsupported");
     let runtime = DaemonRuntime::start_on_connection(
         conn.clone(),
@@ -245,13 +265,15 @@ async fn m8_7_case_3_unavailable_device_runs_passive_with_zero_writes() {
     runtime.shutdown(Duration::from_secs(1)).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reconnect() {
     let root = tempfile::tempdir().unwrap();
     let sysfs = seed_basic_sysfs(root.path());
     let (backend, _) = build_backend_with_sysfs(root.path(), DeviceVendor::Uniwill, sysfs);
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let bus_name = next_bus_name("client_drop");
-    let host_conn = zbus::Connection::session().await.unwrap();
+    let host_conn = daemon.connect().await;
     let runtime = DaemonRuntime::start_on_connection(
         host_conn,
         bus_name.clone(),
@@ -262,7 +284,7 @@ async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reco
     .await
     .unwrap();
 
-    let ephemeral_conn = zbus::Connection::session().await.unwrap();
+    let ephemeral_conn = daemon.connect().await;
     let eph_proxy = UccdProxy::builder(&ephemeral_conn)
         .destination(bus_name.clone())
         .unwrap()
@@ -279,12 +301,15 @@ async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reco
         serde_json::from_str(&eph_proxy.get_power_policy_json().await.unwrap()).unwrap();
     assert!(registered_policy["registered_apps"]
         .as_array()
-        .is_some_and(|a| a.iter().any(|r| r["name"] == "transient-game")));
+        .is_some_and(|a| a.len() == 1
+            && a[0]["force_mode"] == "ac"
+            && a[0]["name"] == "redacted"
+            && a[0]["owner"] == "redacted"));
     drop(eph_proxy);
     drop(ephemeral_conn);
 
     // Reconnect from a fresh client and verify the disconnected client's request is evicted.
-    let fresh_conn = zbus::Connection::session().await.unwrap();
+    let fresh_conn = daemon.connect().await;
     let fresh_proxy = UccdProxy::builder(&fresh_conn)
         .destination(bus_name)
         .unwrap()
@@ -311,10 +336,13 @@ async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reco
     runtime.shutdown(Duration::from_secs(1)).await;
 }
 
+#[cfg(unix)]
 struct SlowControlAuthorizer {
     delayed: Arc<AtomicBool>,
+    release: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(unix)]
 impl Authorizer for SlowControlAuthorizer {
     fn check_auth<'a>(
         &'a self,
@@ -323,30 +351,42 @@ impl Authorizer for SlowControlAuthorizer {
         action: AuthAction,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         let delayed = Arc::clone(&self.delayed);
+        let release = Arc::clone(&self.release);
         Box::pin(async move {
             if matches!(action, AuthAction::Control | AuthAction::ManageHardware) {
+                let notified = release.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 delayed.store(true, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(350)).await;
+                // Hold until explicitly released by the test (with a generous safety timeout)
+                // so concurrent read completion ordering is proven deterministically without CI jitter.
+                tokio::time::timeout(Duration::from_secs(5), notified)
+                    .await
+                    .expect("SlowControlAuthorizer release barrier timed out");
             }
             true
         })
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
     let root = tempfile::tempdir().unwrap();
     let sysfs = seed_basic_sysfs(root.path());
     let (backend, _) = build_backend_with_sysfs(root.path(), DeviceVendor::Uniwill, sysfs);
-    let conn = zbus::Connection::session().await.unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
     let bus_name = next_bus_name("slow_auth");
     let delayed = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
     let runtime = DaemonRuntime::start_on_connection(
         conn.clone(),
         bus_name.clone(),
         backend,
         Arc::new(SlowControlAuthorizer {
             delayed: Arc::clone(&delayed),
+            release: Arc::clone(&release),
         }),
         false,
     )
@@ -380,12 +420,21 @@ async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
         "slow auth branch must have entered before measuring concurrent read latency"
     );
     let t0 = Instant::now();
-    assert!(!read_proxy.get_device_name().await.unwrap().is_empty());
+    let device_name = tokio::time::timeout(Duration::from_secs(2), read_proxy.get_device_name())
+        .await
+        .expect("read RPC timed out while slow control auth was held")
+        .unwrap();
+    assert!(!device_name.is_empty());
     assert!(
-        t0.elapsed() < Duration::from_millis(150),
+        !slow_task.is_finished(),
+        "read RPC must complete while slow control auth is still blocked"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
         "read RPC blocked behind slow control auth ({:?})",
         t0.elapsed()
     );
+    release.notify_waiters();
     assert!(slow_task.await.unwrap().unwrap());
     assert!(
         delayed.load(Ordering::SeqCst),
@@ -394,6 +443,7 @@ async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
     runtime.shutdown(Duration::from_secs(1)).await;
 }
 
+#[cfg(unix)]
 struct BlockingChargeSysfs {
     inner: Arc<MockSysfs>,
     armed: Arc<AtomicBool>,
@@ -401,6 +451,7 @@ struct BlockingChargeSysfs {
     signal: Arc<(Mutex<bool>, Condvar)>,
 }
 
+#[cfg(unix)]
 impl Sysfs for BlockingChargeSysfs {
     fn read(&self, path: &Path) -> Result<String, std::io::Error> {
         if self.armed.load(Ordering::SeqCst) && path.ends_with("charge_control_start_threshold") {
@@ -435,6 +486,7 @@ impl Sysfs for BlockingChargeSysfs {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m8_7_case_6_queue_overload_rejects_excess_without_starving_independent_lanes() {
     let root = tempfile::tempdir().unwrap();
@@ -449,7 +501,8 @@ async fn m8_7_case_6_queue_overload_rejects_excess_without_starving_independent_
         signal: Arc::clone(&signal),
     });
     let (backend, _) = build_backend_with_sysfs(root.path(), DeviceVendor::Uniwill, blocking);
-    let conn = zbus::Connection::session().await.unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
     let bus_name = next_bus_name("overload");
     let runtime = DaemonRuntime::start_on_connection(
         conn.clone(),
@@ -491,11 +544,24 @@ async fn m8_7_case_6_queue_overload_rejects_excess_without_starving_independent_
         .await
         .unwrap();
     let t0 = Instant::now();
-    assert!(light_proxy
-        .set_lightbar_settings_json(&json!({ "managed": false, "mode": "solid" }).to_string(),)
-        .await
-        .unwrap());
-    assert!(t0.elapsed() < Duration::from_millis(250));
+    let light_ok = tokio::time::timeout(
+        Duration::from_secs(2),
+        light_proxy
+            .set_lightbar_settings_json(&json!({ "managed": false, "mode": "solid" }).to_string()),
+    )
+    .await
+    .expect("independent lightbar RPC timed out while charging lane was saturated")
+    .unwrap();
+    assert!(light_ok);
+    assert!(
+        sat.iter().all(|h| !h.is_finished()),
+        "independent lightbar lane must complete while saturated charging lane is still blocked"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "independent lightbar lane stalled under charging overload ({:?})",
+        t0.elapsed()
+    );
 
     let overflow_proxy = UccdProxy::builder(&conn)
         .destination(bus_name)
@@ -510,11 +576,12 @@ async fn m8_7_case_6_queue_overload_rejects_excess_without_starving_independent_
     *signal.0.lock().unwrap() = true;
     signal.1.notify_all();
     for h in sat {
-        let _ = h.await;
+        let _ = h.await.unwrap();
     }
     runtime.shutdown(Duration::from_secs(1)).await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
     let root = tempfile::tempdir().unwrap();
@@ -528,9 +595,13 @@ async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
         entered: Arc::clone(&entered),
         signal: Arc::clone(&signal),
     });
+    #[cfg(unix)]
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let sleep_path = root.path().join("sleep-state.json");
-    let uid = unsafe { nix::libc::geteuid() };
+    #[cfg(unix)]
+    let uid = nix::unistd::geteuid().as_raw();
+    #[cfg(not(unix))]
+    let uid = 0;
     let store = SleepStateStore::new(&sleep_path, uid);
     store
         .save(&SleepState {
@@ -550,7 +621,8 @@ async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
         "sleep handoff must restore persisted manual_mode"
     );
 
-    let conn = zbus::Connection::session().await.unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
     let bus_name = next_bus_name("shutdown");
     let runtime = DaemonRuntime::start_on_connection(
         conn,
@@ -596,5 +668,5 @@ async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
         *open = true;
         signal.1.notify_all();
     }
-    let _ = inflight.await;
+    let _ = inflight.await.unwrap();
 }

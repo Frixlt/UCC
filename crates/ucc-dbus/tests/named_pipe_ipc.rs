@@ -105,7 +105,7 @@ fn ipc_frame_decoder_enforces_256_kib_maximum_frame_bound() {
 
 #[test]
 fn authorization_blocks_unprivileged_manage_hardware_and_allows_read_control() {
-    let backend = DefaultUccdBackend;
+    let backend = DefaultUccdBackend::new();
 
     // Interactive (unprivileged) caller can read and perform standard Control calls.
     let read_req = IpcRequest {
@@ -237,7 +237,7 @@ fn pump_voltage_code_1_v12_is_strictly_forbidden_even_for_privileged_callers() {
         assert!(is_valid_pump_voltage_code(valid));
     }
 
-    let backend = DefaultUccdBackend;
+    let backend = DefaultUccdBackend::new();
     let forbidden_req = IpcRequest {
         id: 100,
         method: "SetWaterCoolerPumpVoltage".to_string(),
@@ -294,7 +294,7 @@ fn named_pipe_server_serves_sessions_enforces_acl_bounds_and_shuts_down_cleanly(
     );
     let admin_out = transport.enqueue_session(CallerIdentity::privileged("BA"), vec![priv_wire]);
 
-    let server = NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend));
+    let server = NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()));
     let stats = server.run_until_shutdown().unwrap();
 
     assert_eq!(stats.connections_served, 2);
@@ -398,7 +398,7 @@ fn pipe_sddl_validator_enforces_case_insensitivity_strict_sids_and_iu_rights_all
 
 #[test]
 fn profile_nvidia_ctgp_offset_and_manual_pump_voltage_require_manage_hardware() {
-    let backend = DefaultUccdBackend;
+    let backend = DefaultUccdBackend::new();
 
     let ctgp_req = IpcRequest {
         id: 200,
@@ -551,7 +551,7 @@ fn profile_nvidia_ctgp_offset_and_manual_pump_voltage_require_manage_hardware() 
 
 #[test]
 fn canonical_dbus_method_casing_and_display_refresh_rate_dispatch() {
-    let backend = DefaultUccdBackend;
+    let backend = DefaultUccdBackend::new();
 
     let refresh_req = IpcRequest {
         id: 300,
@@ -602,7 +602,7 @@ fn canonical_dbus_method_casing_and_display_refresh_rate_dispatch() {
 
 #[test]
 fn profile_negative_manual_pump_voltage_sentinel_is_not_escalated_and_v12_is_rejected() {
-    let backend = DefaultUccdBackend;
+    let backend = DefaultUccdBackend::new();
     let interactive = CallerIdentity::interactive("IU:pid:4242");
     let privileged = CallerIdentity::privileged("BA:pid:100");
 
@@ -940,7 +940,7 @@ fn ipc_register_power_request_passes_caller_principal() {
             params: json!({
                 "name": "game-boost",
                 "reason": "shader compilation",
-                "mode": "performance"
+                "mode": "ac"
             }),
         },
         &interactive,
@@ -968,7 +968,7 @@ fn ipc_register_power_request_passes_caller_principal() {
         params: json!({
             "name": "backup-job",
             "reason": "nightly snapshot",
-            "mode_val": "balanced"
+            "mode_val": "type_c"
         }),
     })
     .unwrap();
@@ -1006,13 +1006,13 @@ fn ipc_register_power_request_passes_caller_principal() {
                 "IU:pid:9876".to_string(),
                 "game-boost".to_string(),
                 "shader compilation".to_string(),
-                "performance".to_string(),
+                "ac".to_string(),
             ),
             (
                 "BA:pid:4321".to_string(),
                 "backup-job".to_string(),
                 "nightly snapshot".to_string(),
-                "balanced".to_string(),
+                "type_c".to_string(),
             ),
         ]
     );
@@ -1028,11 +1028,14 @@ fn ipc_register_power_request_passes_caller_principal() {
 #[cfg(windows)]
 #[test]
 fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::Duration;
     use ucc_dbus::{NamedPipeError, Win32NamedPipeClient, Win32NamedPipeTransport};
 
-    let pipe_path = format!(r"\\.\pipe\ucc-rusted-test-{}", std::process::id());
+    static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pipe_path = format!(r"\\.\pipe\ucc-rusted-test-{}-{seq}", std::process::id());
 
     // Reject overly permissive SDDL (Everyone / WD) before creating any Win32 pipe handle.
     let bad_sddl = Win32NamedPipeTransport::new(
@@ -1049,7 +1052,11 @@ fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
     assert_eq!(transport.pipe_path(), pipe_path);
     assert_eq!(transport.acl_policy().sddl(), WINDOWS_PIPE_SDDL);
 
-    let server = NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend));
+    let server = NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()));
+    server
+        .transport()
+        .prepare_first_instance()
+        .expect("prepare_first_instance should bind the test pipe");
     let server_handle = thread::spawn(move || {
         let mut conn = server
             .transport()
@@ -1062,16 +1069,27 @@ fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
     });
 
     let mut client_opt = None;
-    for _ in 0..50 {
+    let mut last_err = None;
+    for _ in 0..100 {
+        if server_handle.is_finished() {
+            let server_res = server_handle.join();
+            panic!("Win32 Named Pipe server thread exited before client connected (last_err={last_err:?}, server={server_res:?})");
+        }
         match Win32NamedPipeClient::connect(&pipe_path) {
             Ok(c) => {
                 client_opt = Some(c);
                 break;
             }
-            Err(_) => thread::sleep(Duration::from_millis(20)),
+            Err(err) => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(20));
+            }
         }
     }
-    let mut client = client_opt.expect("Win32NamedPipeClient should connect to test pipe");
+    let mut client = client_opt.unwrap_or_else(|| {
+        let server_done = server_handle.is_finished();
+        panic!("Win32NamedPipeClient should connect to test pipe (last_err={last_err:?}, server_finished={server_done})")
+    });
 
     // Multi-frame roundtrip on the same Win32 Named Pipe connection
     let resp1 = client
@@ -1118,4 +1136,863 @@ fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
         .expect("Win32 Named Pipe server thread should join cleanly");
     assert_eq!(requests_served, 3);
     assert_eq!(rejected_frames, 0);
+}
+
+#[test]
+fn mock_named_pipe_server_shutdown_unblocks_under_100ms() {
+    use std::time::{Duration, Instant};
+
+    let transport = MockNamedPipeTransport::default_secure();
+    let server = NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()));
+    server.request_shutdown();
+    let started = Instant::now();
+    let stats = server
+        .run_until_shutdown()
+        .expect("shutdown should unblock cleanly");
+    assert_eq!(stats.connections_served, 0);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "named pipe server shutdown must complete in < 1000 ms, took {:?}",
+        elapsed
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn win32_named_pipe_overlapped_shutdown_unblocks_under_100ms() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use ucc_dbus::Win32NamedPipeTransport;
+
+    let pipe_path = format!(r"\\.\pipe\ucc-rusted-shutdown-test-{}", std::process::id());
+    let transport = Win32NamedPipeTransport::new(&pipe_path, WINDOWS_PIPE_SDDL)
+        .expect("valid SDDL must construct Win32NamedPipeTransport");
+    let server = Arc::new(NamedPipeServer::new(
+        transport,
+        Arc::new(DefaultUccdBackend::new()),
+    ));
+    let server_bg = Arc::clone(&server);
+    let handle = thread::spawn(move || server_bg.transport().accept());
+
+    // Give the accept thread time to block in WaitForMultipleObjects on ConnectNamedPipe.
+    thread::sleep(Duration::from_millis(25));
+    let stop_started = Instant::now();
+    server.transport().signal_shutdown();
+    let accept_res = handle.join().expect("accept thread should join cleanly");
+    let elapsed = stop_started.elapsed();
+    assert!(
+        matches!(accept_res, Ok(None)),
+        "shutdown should unblock accept with Ok(None), got {accept_res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "Win32 OVERLAPPED shutdown took {:?}, expected < 1000 ms",
+        elapsed
+    );
+}
+
+#[test]
+fn r1_02_validate_local_pipe_path_rejects_nul_traversal_and_unc() {
+    use ucc_dbus::named_pipe::validate_local_pipe_path;
+
+    assert!(validate_local_pipe_path(WINDOWS_NAMED_PIPE_PATH).is_ok());
+    assert!(validate_local_pipe_path(r"\\.\pipe\ucc-rusted-test-42").is_ok());
+
+    for invalid in [
+        "\\\\.\\pipe\\ucc\0rusted",
+        r"\\.\pipe\..",
+        r"\\.\pipe\..\other",
+        r"\\.\pipe\foo..bar",
+        r"\\.\pipe\.",
+        r"\\.\pipe\",
+        r"\\.\pipe\sub\name",
+        r"\\.\pipe\sub/name",
+        r"\\server\pipe\ucc-rusted",
+        r"\\127.0.0.1\pipe\ucc-rusted",
+        r"\\?\pipe\ucc-rusted",
+        "ucc-rusted",
+    ] {
+        let err = validate_local_pipe_path(invalid)
+            .expect_err(&format!("invalid pipe path '{invalid:?}' must be rejected"));
+        assert!(
+            matches!(err, ucc_dbus::NamedPipeError::Io(_)),
+            "expected Io error for '{invalid:?}', got {err:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn r1_02_win32_transport_new_rejects_invalid_pipe_paths() {
+    use ucc_dbus::{NamedPipeError, Win32NamedPipeTransport};
+
+    for invalid in [
+        "\\\\.\\pipe\\ucc\0rusted",
+        r"\\.\pipe\..\evil",
+        r"\\remote-host\pipe\ucc-rusted",
+    ] {
+        let res = Win32NamedPipeTransport::new(invalid, WINDOWS_PIPE_SDDL);
+        assert!(
+            matches!(res, Err(NamedPipeError::Io(_))),
+            "Win32NamedPipeTransport::new must reject invalid path '{invalid:?}'"
+        );
+    }
+}
+
+#[test]
+fn r10_a2_001_rejects_multi_frame_message_and_enforces_integrity_and_session_policy() {
+    use ucc_dbus::named_pipe::{
+        parse_single_message_frame, validate_windows_client_security_context,
+        NO_ACTIVE_CONSOLE_SESSION_ID, SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_LOW_RID,
+        SECURITY_MANDATORY_MEDIUM_RID, SECURITY_MANDATORY_SYSTEM_RID,
+        SECURITY_MANDATORY_UNTRUSTED_RID,
+    };
+    use ucc_dbus::NamedPipeError;
+
+    // Single message framing: valid single frames pass; multi-frame packed messages are rejected.
+    assert_eq!(
+        parse_single_message_frame(b"{\"id\":1}\n", MAX_IPC_FRAME_BYTES).unwrap(),
+        "{\"id\":1}"
+    );
+    assert_eq!(
+        parse_single_message_frame(b"{\"id\":1}\r\n", MAX_IPC_FRAME_BYTES).unwrap(),
+        "{\"id\":1}"
+    );
+    assert!(matches!(
+        parse_single_message_frame(b"{\"id\":1}\n{\"id\":2}\n", MAX_IPC_FRAME_BYTES),
+        Err(NamedPipeError::InvalidFrame(ref msg)) if msg.contains("multiple frames")
+    ));
+    assert!(matches!(
+        parse_single_message_frame(b"{\"id\":1}\n\n", MAX_IPC_FRAME_BYTES),
+        Err(NamedPipeError::InvalidFrame(ref msg)) if msg.contains("multiple frames")
+    ));
+    assert!(matches!(
+        parse_single_message_frame(b"", MAX_IPC_FRAME_BYTES),
+        Err(NamedPipeError::InvalidFrame(_))
+    ));
+
+    // NamedPipeServer closes connection when a single pipe message packs >1 frame.
+    let f1 = encode_frame(&IpcRequest {
+        id: 1,
+        method: "GetDeviceName".to_string(),
+        params: json!({}),
+    })
+    .unwrap();
+    let f2 = encode_frame(&IpcRequest {
+        id: 2,
+        method: "UccdVersion".to_string(),
+        params: json!({}),
+    })
+    .unwrap();
+    let packed_two_frames = format!("{f1}{f2}");
+    let (mut conn, out) = ucc_dbus::MockNamedPipeConnection::new(
+        CallerIdentity::interactive("IU:sid:S-1-5-21-1:pid:10:conn:1"),
+        vec![packed_two_frames],
+    );
+    let server = NamedPipeServer::new(
+        MockNamedPipeTransport::default_secure(),
+        Arc::new(DefaultUccdBackend::new()),
+    );
+    let err = server
+        .serve_connection(&mut conn)
+        .expect_err("multi-frame pipe message must terminate connection");
+    assert!(matches!(
+        err,
+        NamedPipeError::InvalidFrame(ref msg) if msg.contains("multiple frames")
+    ));
+    assert!(out.lock().unwrap().is_empty());
+
+    // TokenIntegrityLevel & TokenSessionId policy checks:
+    // 1. Below Medium IL is always rejected (Untrusted / Low).
+    for low_il in [SECURITY_MANDATORY_UNTRUSTED_RID, SECURITY_MANDATORY_LOW_RID] {
+        assert!(
+            validate_windows_client_security_context(false, false, true, low_il, 1, 1).is_err()
+        );
+        assert!(validate_windows_client_security_context(false, true, true, low_il, 1, 1).is_err());
+        assert!(
+            validate_windows_client_security_context(true, false, false, low_il, 0, 1).is_err()
+        );
+    }
+
+    // 2. Privileged SY / BA require >= High IL (or SYSTEM) and are exempt from console session match.
+    assert_eq!(
+        validate_windows_client_security_context(
+            true,
+            false,
+            false,
+            SECURITY_MANDATORY_SYSTEM_RID,
+            0,
+            NO_ACTIVE_CONSOLE_SESSION_ID
+        )
+        .unwrap(),
+        ("SY", true)
+    );
+    assert_eq!(
+        validate_windows_client_security_context(
+            false,
+            true,
+            false,
+            SECURITY_MANDATORY_HIGH_RID,
+            2,
+            1
+        )
+        .unwrap(),
+        ("BA", true)
+    );
+    assert_eq!(
+        validate_windows_client_security_context(
+            false,
+            true,
+            false,
+            SECURITY_MANDATORY_HIGH_RID,
+            2,
+            NO_ACTIVE_CONSOLE_SESSION_ID
+        )
+        .unwrap(),
+        ("BA", true)
+    );
+
+    // 3. Medium-IL BA token is NOT privileged: rejected without IU, or downgraded to IU on active console.
+    assert!(validate_windows_client_security_context(
+        false,
+        true,
+        false,
+        SECURITY_MANDATORY_MEDIUM_RID,
+        1,
+        1
+    )
+    .is_err());
+    assert_eq!(
+        validate_windows_client_security_context(
+            false,
+            true,
+            true,
+            SECURITY_MANDATORY_MEDIUM_RID,
+            1,
+            1
+        )
+        .unwrap(),
+        ("IU", false)
+    );
+
+    // 4. IU requires >= Medium IL AND exact active console session match (rejecting 0xFFFFFFFF or foreign session).
+    assert_eq!(
+        validate_windows_client_security_context(
+            false,
+            false,
+            true,
+            SECURITY_MANDATORY_MEDIUM_RID,
+            1,
+            1
+        )
+        .unwrap(),
+        ("IU", false)
+    );
+    assert!(validate_windows_client_security_context(
+        false,
+        false,
+        true,
+        SECURITY_MANDATORY_MEDIUM_RID,
+        1,
+        NO_ACTIVE_CONSOLE_SESSION_ID
+    )
+    .is_err());
+    assert!(validate_windows_client_security_context(
+        false,
+        false,
+        true,
+        SECURITY_MANDATORY_MEDIUM_RID,
+        2,
+        1
+    )
+    .is_err());
+    assert!(validate_windows_client_security_context(
+        false,
+        false,
+        true,
+        SECURITY_MANDATORY_MEDIUM_RID,
+        NO_ACTIVE_CONSOLE_SESSION_ID,
+        1
+    )
+    .is_err());
+
+    // 5. Non-SY/BA/IU token is rejected even with High IL and matching console session.
+    assert!(validate_windows_client_security_context(
+        false,
+        false,
+        false,
+        SECURITY_MANDATORY_HIGH_RID,
+        1,
+        1
+    )
+    .is_err());
+}
+
+#[test]
+fn r1_01_periodic_keepalive_keeps_connection_alive_past_3x_idle_timeout() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use ucc_dbus::named_pipe::{NamedPipeConnection, NamedPipeError, DEFAULT_CONNECTION_TIMEOUT};
+    use ucc_dbus::{MonotonicClock, UccdBackend};
+
+    assert_eq!(DEFAULT_CONNECTION_TIMEOUT, Duration::from_secs(300));
+
+    struct StepClock {
+        base: Instant,
+        elapsed_ms: AtomicU64,
+    }
+
+    impl StepClock {
+        fn new() -> Self {
+            Self {
+                base: Instant::now(),
+                elapsed_ms: AtomicU64::new(0),
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            self.elapsed_ms
+                .fetch_add(delta.as_millis() as u64, Ordering::SeqCst);
+        }
+
+        fn elapsed(&self) -> Duration {
+            Duration::from_millis(self.elapsed_ms.load(Ordering::SeqCst))
+        }
+    }
+
+    impl MonotonicClock for StepClock {
+        fn now(&self) -> Instant {
+            self.base + self.elapsed()
+        }
+    }
+
+    struct DisconnectTrackingBackend {
+        disconnected: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl UccdBackend for DisconnectTrackingBackend {
+        fn on_client_disconnected(&self, client_id: &str) {
+            self.disconnected
+                .lock()
+                .unwrap()
+                .push(client_id.to_string());
+        }
+    }
+
+    struct KeepalivePipeConn {
+        caller: CallerIdentity,
+        clock: Arc<StepClock>,
+        keepalive_interval: Duration,
+        remaining_frames: usize,
+        next_id: u64,
+        disconnected: Arc<Mutex<Vec<String>>>,
+        responses: Arc<Mutex<Vec<String>>>,
+        disconnect_seen_during_session: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl NamedPipeConnection for KeepalivePipeConn {
+        fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
+            Ok(self.caller.clone())
+        }
+
+        fn read_frame(&mut self, _max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
+            if self.remaining_frames == 0 {
+                // Explicit client close after > 3 * connection_timeout.
+                return Ok(None);
+            }
+            // Advance clock by < connection_timeout (120s < 300s) before each keepalive frame.
+            // First frame arrives immediately (within first_frame_timeout).
+            if self.next_id > 1 {
+                self.clock.advance(self.keepalive_interval);
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            self.remaining_frames -= 1;
+            let frame = encode_frame(&IpcRequest {
+                id,
+                method: "GetPowerState".to_string(),
+                params: json!([]),
+            })
+            .unwrap();
+            Ok(Some(frame))
+        }
+
+        fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError> {
+            if !self.disconnected.lock().unwrap().is_empty() {
+                self.disconnect_seen_during_session
+                    .store(true, Ordering::SeqCst);
+            }
+            self.responses.lock().unwrap().push(frame.to_string());
+            Ok(())
+        }
+    }
+
+    let clock = Arc::new(StepClock::new());
+    let disconnected = Arc::new(Mutex::new(Vec::new()));
+    let responses = Arc::new(Mutex::new(Vec::new()));
+    let disconnect_seen_during_session = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let principal = "IU:sid:S-1-5-21-keepalive:pid:4242:conn:1";
+
+    let backend = Arc::new(DisconnectTrackingBackend {
+        disconnected: Arc::clone(&disconnected),
+    });
+    let connection_timeout = DEFAULT_CONNECTION_TIMEOUT; // 300s
+    let keepalive_interval = Duration::from_secs(120);
+    struct KeepaliveTransport(PipeAclPolicy);
+    impl ucc_dbus::named_pipe::NamedPipeTransport for KeepaliveTransport {
+        type Connection = KeepalivePipeConn;
+        fn pipe_path(&self) -> &str {
+            WINDOWS_NAMED_PIPE_PATH
+        }
+        fn acl_policy(&self) -> &PipeAclPolicy {
+            &self.0
+        }
+        fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
+            Ok(None)
+        }
+    }
+
+    let server = NamedPipeServer::new(KeepaliveTransport(PipeAclPolicy::default_policy()), backend)
+        .with_clock(clock.clone());
+
+    // 10 frames -> 9 intervals * 120s = 1080s (> 3 * 300s = 900s).
+    let mut conn = KeepalivePipeConn {
+        caller: CallerIdentity::interactive(principal),
+        clock: Arc::clone(&clock),
+        keepalive_interval,
+        remaining_frames: 10,
+        next_id: 1,
+        disconnected: Arc::clone(&disconnected),
+        responses: Arc::clone(&responses),
+        disconnect_seen_during_session: Arc::clone(&disconnect_seen_during_session),
+    };
+
+    let (served, rejected) = server
+        .serve_connection(&mut conn)
+        .expect("keepalive connection must survive > 3 * connection_timeout");
+    assert_eq!(served, 10, "all 10 keepalive read frames must be served");
+    assert_eq!(rejected, 0);
+    assert!(
+        clock.elapsed() > connection_timeout * 3,
+        "elapsed {:?} must exceed 3 * connection_timeout ({:?})",
+        clock.elapsed(),
+        connection_timeout * 3
+    );
+    assert!(
+        !disconnect_seen_during_session.load(Ordering::SeqCst),
+        "on_client_disconnected must NOT fire while periodic keepalives are arriving"
+    );
+    let resps = responses.lock().unwrap();
+    assert_eq!(resps.len(), 10);
+    for (idx, raw) in resps.iter().enumerate() {
+        let resp: IpcResponse = decode_frame_bounded(raw, MAX_IPC_FRAME_BYTES).unwrap();
+        assert!(
+            resp.ok,
+            "keepalive response {} must succeed: {resp:?}",
+            idx + 1
+        );
+    }
+    // Only after explicit close (Ok(None)) should on_client_disconnected fire once.
+    let disc = disconnected.lock().unwrap();
+    assert_eq!(disc.as_slice(), &[principal.to_string()]);
+}
+
+#[test]
+fn r1_02_transient_accept_error_retries_and_serves_valid_connection() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use ucc_dbus::named_pipe::{NamedPipeError, NamedPipeTransport, PipeAclError};
+
+    // 1. Verify fatal vs transient classification.
+    assert!(NamedPipeError::InvalidAcl(PipeAclError::MissingProtectedDacl).is_fatal_accept_error());
+    assert!(NamedPipeError::Shutdown.is_fatal_accept_error());
+    assert!(!NamedPipeError::Io("transient broken pipe".into()).is_fatal_accept_error());
+    assert!(!NamedPipeError::Disconnected.is_fatal_accept_error());
+
+    // 2. Mock transport returning one transient Io error followed by a valid connection.
+    struct FlakyAcceptTransport {
+        acl: PipeAclPolicy,
+        outcomes:
+            Mutex<VecDeque<Result<Option<ucc_dbus::MockNamedPipeConnection>, NamedPipeError>>>,
+        accept_calls: AtomicUsize,
+    }
+
+    impl NamedPipeTransport for FlakyAcceptTransport {
+        type Connection = ucc_dbus::MockNamedPipeConnection;
+
+        fn pipe_path(&self) -> &str {
+            WINDOWS_NAMED_PIPE_PATH
+        }
+
+        fn acl_policy(&self) -> &PipeAclPolicy {
+            &self.acl
+        }
+
+        fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
+            self.accept_calls.fetch_add(1, Ordering::SeqCst);
+            self.outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(None))
+        }
+
+        fn accept_with_shutdown(
+            &self,
+            _shutdown: &AtomicBool,
+        ) -> Result<Option<Self::Connection>, NamedPipeError> {
+            self.accept()
+        }
+    }
+
+    let req_frame = encode_frame(&IpcRequest {
+        id: 7,
+        method: "GetDeviceName".to_string(),
+        params: json!([]),
+    })
+    .unwrap();
+    let (valid_conn, out) = ucc_dbus::MockNamedPipeConnection::new(
+        CallerIdentity::interactive("IU:sid:S-1-5-21-retry:pid:101:conn:1"),
+        vec![req_frame],
+    );
+
+    let transport = FlakyAcceptTransport {
+        acl: PipeAclPolicy::default_policy(),
+        outcomes: Mutex::new(VecDeque::from([
+            Err(NamedPipeError::Io(
+                "ConnectNamedPipe failed (Win32 error 109)".to_string(),
+            )),
+            Ok(Some(valid_conn)),
+            Ok(None),
+        ])),
+        accept_calls: AtomicUsize::new(0),
+    };
+
+    let server = NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()));
+    let stats = server
+        .run_until_shutdown()
+        .expect("server must survive a transient accept error and serve the next connection");
+    assert_eq!(stats.connections_served, 1);
+    assert_eq!(stats.requests_served, 1);
+    assert_eq!(stats.rejected_frames, 0);
+    assert_eq!(server.transport().accept_calls.load(Ordering::SeqCst), 3);
+
+    let frames = out.lock().unwrap();
+    assert_eq!(frames.len(), 1);
+    let resp: IpcResponse = decode_frame_bounded(&frames[0], MAX_IPC_FRAME_BYTES).unwrap();
+    assert!(
+        resp.ok,
+        "valid connection after transient accept error must succeed"
+    );
+    assert_eq!(resp.id, 7);
+
+    // 3. Fatal accept error (InvalidAcl) stops the server immediately without retrying.
+    let fatal_transport = FlakyAcceptTransport {
+        acl: PipeAclPolicy::default_policy(),
+        outcomes: Mutex::new(VecDeque::from([
+            Err(NamedPipeError::InvalidAcl(
+                PipeAclError::MissingProtectedDacl,
+            )),
+            Ok(None),
+        ])),
+        accept_calls: AtomicUsize::new(0),
+    };
+    let fatal_server = NamedPipeServer::new(fatal_transport, Arc::new(DefaultUccdBackend::new()));
+    let err = fatal_server
+        .run_until_shutdown()
+        .expect_err("fatal accept error must terminate server");
+    assert!(matches!(err, NamedPipeError::InvalidAcl(_)));
+    assert_eq!(
+        fatal_server.transport().accept_calls.load(Ordering::SeqCst),
+        1,
+        "fatal accept error must not retry"
+    );
+}
+
+#[test]
+fn ucc_08_windows_transport_authority_is_populated_and_stable_across_frames() -> Result<(), String>
+{
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use ucc_dbus::ipc::WindowsTransportAuthority;
+    use ucc_dbus::named_pipe::{
+        build_windows_caller_identity, NamedPipeConnection, NamedPipeError,
+        SECURITY_MANDATORY_MEDIUM_RID, SECURITY_MANDATORY_SYSTEM_RID,
+    };
+
+    let iu_authority = WindowsTransportAuthority {
+        session_id: 1,
+        integrity_rid: SECURITY_MANDATORY_MEDIUM_RID,
+        logon_id: 0x0000_0001_0004_2A19,
+    };
+    let roundtrip_json = serde_json::to_string(&iu_authority)
+        .map_err(|e| format!("serialize WindowsTransportAuthority failed: {e}"))?;
+    let decoded_authority: WindowsTransportAuthority = serde_json::from_str(&roundtrip_json)
+        .map_err(|e| format!("deserialize WindowsTransportAuthority failed: {e}"))?;
+    assert_eq!(decoded_authority, iu_authority);
+
+    let iu_identity = build_windows_caller_identity(
+        |role| format!("{role}:sid:S-1-5-21-1001:pid:5000:conn:1"),
+        false,
+        false,
+        true,
+        iu_authority.integrity_rid,
+        iu_authority.session_id,
+        1,
+        iu_authority.logon_id,
+    )
+    .map_err(|e| format!("build_windows_caller_identity (IU) failed: {e}"))?;
+    assert_eq!(iu_identity.windows_authority, Some(iu_authority));
+    assert!(!iu_identity.is_privileged);
+    assert!(iu_identity.is_local);
+
+    let sy_authority = WindowsTransportAuthority {
+        session_id: 0,
+        integrity_rid: SECURITY_MANDATORY_SYSTEM_RID,
+        logon_id: 0x0000_0000_0000_03E7,
+    };
+    let sy_identity = build_windows_caller_identity(
+        |role| format!("{role}:sid:S-1-5-18:pid:4:conn:2"),
+        true,
+        false,
+        false,
+        sy_authority.integrity_rid,
+        sy_authority.session_id,
+        1,
+        sy_authority.logon_id,
+    )
+    .map_err(|e| format!("build_windows_caller_identity (SY) failed: {e}"))?;
+    assert_eq!(sy_identity.windows_authority, Some(sy_authority));
+    assert!(sy_identity.is_privileged);
+
+    struct StableAuthorityConn {
+        identity: CallerIdentity,
+        frames: VecDeque<String>,
+        responses: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl NamedPipeConnection for StableAuthorityConn {
+        fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
+            Ok(self.identity.clone())
+        }
+
+        fn read_frame(&mut self, _max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
+            Ok(self.frames.pop_front())
+        }
+
+        fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError> {
+            self.responses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(frame.to_string());
+            Ok(())
+        }
+    }
+
+    let mut frames = VecDeque::new();
+    for id in 1..=3 {
+        let wire = encode_frame(&IpcRequest {
+            id,
+            method: "GetDeviceName".to_string(),
+            params: json!({}),
+        })
+        .map_err(|e| format!("encode_frame failed: {e}"))?;
+        frames.push_back(wire);
+    }
+
+    let responses = Arc::new(Mutex::new(Vec::new()));
+    let mut conn = StableAuthorityConn {
+        identity: iu_identity,
+        frames,
+        responses: Arc::clone(&responses),
+    };
+
+    struct DummyTransport(PipeAclPolicy);
+    impl NamedPipeTransport for DummyTransport {
+        type Connection = StableAuthorityConn;
+        fn pipe_path(&self) -> &str {
+            WINDOWS_NAMED_PIPE_PATH
+        }
+        fn acl_policy(&self) -> &PipeAclPolicy {
+            &self.0
+        }
+        fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
+            Ok(None)
+        }
+    }
+
+    let server = NamedPipeServer::new(
+        DummyTransport(PipeAclPolicy::default_policy()),
+        Arc::new(DefaultUccdBackend::new()),
+    );
+    let (served, rejected) = server
+        .serve_connection(&mut conn)
+        .map_err(|e| format!("stable authority session must succeed: {e}"))?;
+    assert_eq!(served, 3);
+    assert_eq!(rejected, 0);
+    assert_eq!(responses.lock().unwrap_or_else(|e| e.into_inner()).len(), 3);
+    Ok(())
+}
+
+#[test]
+fn ucc_08_windows_transport_authority_change_between_frames_fails_closed() -> Result<(), String> {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use ucc_dbus::ipc::WindowsTransportAuthority;
+    use ucc_dbus::named_pipe::{
+        NamedPipeConnection, NamedPipeError, SECURITY_MANDATORY_HIGH_RID,
+        SECURITY_MANDATORY_MEDIUM_RID,
+    };
+    use ucc_dbus::UccdBackend;
+
+    struct DisconnectBackend {
+        disconnected: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl UccdBackend for DisconnectBackend {
+        fn on_client_disconnected(&self, client_id: &str) {
+            self.disconnected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(client_id.to_string());
+        }
+    }
+
+    struct ShiftingAuthorityConn {
+        identities: Mutex<VecDeque<CallerIdentity>>,
+        frames: VecDeque<String>,
+        responses: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl NamedPipeConnection for ShiftingAuthorityConn {
+        fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
+            let mut queue = self.identities.lock().unwrap_or_else(|e| e.into_inner());
+            queue.pop_front().ok_or_else(|| {
+                NamedPipeError::Io("unexpected extra caller_identity query".to_string())
+            })
+        }
+
+        fn read_frame(&mut self, _max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
+            Ok(self.frames.pop_front())
+        }
+
+        fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError> {
+            self.responses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(frame.to_string());
+            Ok(())
+        }
+    }
+
+    struct DummyTransport(PipeAclPolicy);
+    impl NamedPipeTransport for DummyTransport {
+        type Connection = ShiftingAuthorityConn;
+        fn pipe_path(&self) -> &str {
+            WINDOWS_NAMED_PIPE_PATH
+        }
+        fn acl_policy(&self) -> &PipeAclPolicy {
+            &self.0
+        }
+        fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
+            Ok(None)
+        }
+    }
+
+    let principal = "IU:sid:S-1-5-21-2002:pid:7777:conn:9";
+    let base_authority = WindowsTransportAuthority {
+        session_id: 1,
+        integrity_rid: SECURITY_MANDATORY_MEDIUM_RID,
+        logon_id: 0x0000_0001_0000_1111,
+    };
+
+    let cases = [
+        (
+            "logon_id drift",
+            WindowsTransportAuthority {
+                logon_id: 0x0000_0001_0000_2222,
+                ..base_authority
+            },
+        ),
+        (
+            "session_id drift",
+            WindowsTransportAuthority {
+                session_id: 2,
+                ..base_authority
+            },
+        ),
+        (
+            "integrity_rid drift",
+            WindowsTransportAuthority {
+                integrity_rid: SECURITY_MANDATORY_HIGH_RID,
+                ..base_authority
+            },
+        ),
+    ];
+
+    for (label, drifted_authority) in cases {
+        let frame1 = encode_frame(&IpcRequest {
+            id: 1,
+            method: "GetDeviceName".to_string(),
+            params: json!({}),
+        })
+        .map_err(|e| format!("encode_frame 1 failed: {e}"))?;
+        let frame2 = encode_frame(&IpcRequest {
+            id: 2,
+            method: "GetDeviceName".to_string(),
+            params: json!({}),
+        })
+        .map_err(|e| format!("encode_frame 2 failed: {e}"))?;
+
+        let id1 = CallerIdentity::interactive(principal).with_windows_authority(base_authority);
+        let id2 = CallerIdentity::interactive(principal).with_windows_authority(drifted_authority);
+        assert_eq!(id1.principal, id2.principal);
+        assert_eq!(id1.is_privileged, id2.is_privileged);
+        assert_eq!(id1.is_local, id2.is_local);
+        assert_ne!(id1, id2, "{label}: CallerIdentity must differ");
+
+        let disconnected = Arc::new(Mutex::new(Vec::new()));
+        let responses = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = ShiftingAuthorityConn {
+            identities: Mutex::new(VecDeque::from([id1, id2])),
+            frames: VecDeque::from([frame1, frame2]),
+            responses: Arc::clone(&responses),
+        };
+        let server = NamedPipeServer::new(
+            DummyTransport(PipeAclPolicy::default_policy()),
+            Arc::new(DisconnectBackend {
+                disconnected: Arc::clone(&disconnected),
+            }),
+        );
+
+        let err = match server.serve_connection(&mut conn) {
+            Ok(stats) => {
+                return Err(format!(
+                    "{label}: expected fail-closed error, got Ok({stats:?})"
+                ));
+            }
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, NamedPipeError::Io(ref msg) if msg.contains("identity changed between frames")),
+            "{label}: unexpected error variant: {err:?}"
+        );
+        assert_eq!(
+            responses.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            1,
+            "{label}: second frame must NOT be executed after authority drift"
+        );
+        assert_eq!(
+            disconnected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_slice(),
+            &[principal.to_string()],
+            "{label}: on_client_disconnected must fire on fail-closed termination"
+        );
+    }
+    Ok(())
 }

@@ -104,14 +104,20 @@ const MAX_TRACKED_AUTH_SENDERS: usize = 1024;
 const PER_SENDER_READ_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_PER_SENDER_INTERACTIVE_AUTH: usize = 2;
 const UNIX_USER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_CONCURRENT_UNIX_USER_LOOKUPS: usize = 32;
 const UNIX_USER_CACHE_TTL: Duration = Duration::from_secs(15);
 const MAX_CACHED_PROXY_CONNS: usize = 32;
+
+fn unix_user_lookup_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_UNIX_USER_LOOKUPS))
+}
 
 fn same_connection(a: &zbus::Connection, b: &zbus::Connection) -> bool {
     a.server_guid() == b.server_guid() && a.unique_name() == b.unique_name()
 }
 
-fn invalidate_dbus_proxy(conn: &zbus::Connection) {
+pub(crate) fn invalidate_dbus_proxy(conn: &zbus::Connection) {
     if conn.unique_name().is_none() {
         return;
     }
@@ -185,7 +191,23 @@ fn store_cached_unix_user(server_guid: &str, sender: &str, uid: u32, clock: &dyn
         });
         let remaining: usize = cache.values().map(HashMap::len).sum();
         if remaining >= MAX_TRACKED_AUTH_SENDERS {
-            cache.clear();
+            // Evict the oldest entry instead of wiping the entire cache.
+            let oldest = cache
+                .iter()
+                .flat_map(|(guid, inner)| {
+                    inner
+                        .iter()
+                        .map(move |(s, (_, ts))| (guid.clone(), s.clone(), *ts))
+                })
+                .min_by_key(|(_, _, ts)| *ts);
+            if let Some((guid, old_sender, _)) = oldest {
+                if let Some(inner) = cache.get_mut(&guid) {
+                    inner.remove(&old_sender);
+                    if inner.is_empty() {
+                        cache.remove(&guid);
+                    }
+                }
+            }
         }
     }
     if let Some(inner) = cache.get_mut(server_guid) {
@@ -199,6 +221,130 @@ fn store_cached_unix_user(server_guid: &str, sender: &str, uid: u32, clock: &dyn
         inner.insert(sender.to_string(), (uid, now));
         cache.insert(server_guid.to_string(), inner);
     }
+}
+
+async fn lookup_unix_user_with_deadline(
+    conn: &zbus::Connection,
+    sender: &str,
+    deadline: Option<Instant>,
+    clock: &dyn MonotonicClock,
+) -> Option<u32> {
+    let bus_name = match zbus::names::BusName::try_from(sender) {
+        Ok(name) => name,
+        Err(e) => {
+            let truncated: String = sender.chars().take(64).collect();
+            tracing::warn!("Invalid bus name {:?}: {e}", truncated);
+            return None;
+        }
+    };
+
+    let server_guid = conn.server_guid().as_str();
+    if let Some(cached_uid) = cached_unix_user(server_guid, sender, clock) {
+        return Some(cached_uid);
+    }
+
+    let permit_timeout = match deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(clock.now());
+            if rem.is_zero() {
+                return None;
+            }
+            PER_SENDER_READ_WAIT_TIMEOUT.min(rem)
+        }
+        None => PER_SENDER_READ_WAIT_TIMEOUT,
+    };
+    let Ok(Ok(_lookup_permit)) =
+        tokio::time::timeout(permit_timeout, unix_user_lookup_semaphore().acquire()).await
+    else {
+        tracing::warn!(
+            "Rejecting Unix UID lookup for sender '{sender}': concurrent GetConnectionUnixUser limit exceeded"
+        );
+        return None;
+    };
+
+    if let Some(cached_uid) = cached_unix_user(server_guid, sender, clock) {
+        return Some(cached_uid);
+    }
+
+    let proxy_timeout = match deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(clock.now());
+            if rem.is_zero() {
+                return None;
+            }
+            UNIX_USER_LOOKUP_TIMEOUT.min(rem)
+        }
+        None => UNIX_USER_LOOKUP_TIMEOUT,
+    };
+    let dbus_proxy = match tokio::time::timeout(proxy_timeout, get_or_create_dbus_proxy(conn)).await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            tracing::warn!("Failed to connect to D-Bus daemon for Unix UID lookup: {e}");
+            return None;
+        }
+        Err(_) => {
+            if proxy_timeout >= UNIX_USER_LOOKUP_TIMEOUT {
+                invalidate_dbus_proxy(conn);
+            }
+            tracing::warn!(
+                "Timed out connecting to D-Bus daemon for Unix UID lookup after {:?}",
+                proxy_timeout
+            );
+            return None;
+        }
+    };
+
+    let lookup_timeout = match deadline {
+        Some(dl) => {
+            let rem = dl.saturating_duration_since(clock.now());
+            if rem.is_zero() {
+                return None;
+            }
+            UNIX_USER_LOOKUP_TIMEOUT.min(rem)
+        }
+        None => UNIX_USER_LOOKUP_TIMEOUT,
+    };
+    let uid = match tokio::time::timeout(
+        lookup_timeout,
+        dbus_proxy.get_connection_unix_user(bus_name),
+    )
+    .await
+    {
+        Ok(Ok(u)) => u,
+        Ok(Err(e)) => {
+            if matches!(e, zbus::fdo::Error::ZBus(ref ze) if !matches!(ze, zbus::Error::MethodError(..)))
+            {
+                invalidate_dbus_proxy(conn);
+            }
+            tracing::warn!("Failed to query Unix UID for sender '{sender}': {e}");
+            return None;
+        }
+        Err(_) => {
+            if lookup_timeout >= UNIX_USER_LOOKUP_TIMEOUT {
+                invalidate_dbus_proxy(conn);
+            }
+            tracing::warn!(
+                "Timed out querying Unix UID for sender '{sender}' after {:?}",
+                lookup_timeout
+            );
+            return None;
+        }
+    };
+    store_cached_unix_user(server_guid, sender, uid, clock);
+    Some(uid)
+}
+
+/// Resolves a D-Bus sender's Unix UID using the shared `unix_user_cache` first, falling back
+/// to a semaphore-bounded `GetConnectionUnixUser` RPC (capped by `UNIX_USER_LOOKUP_TIMEOUT` and
+/// any remaining `deadline`) and populating the cache on success.
+pub(crate) async fn resolve_and_cache_unix_user(
+    conn: &zbus::Connection,
+    sender: &str,
+    deadline: Option<Instant>,
+    clock: &dyn MonotonicClock,
+) -> Option<u32> {
+    lookup_unix_user_with_deadline(conn, sender, deadline, clock).await
 }
 
 pub(crate) async fn get_or_create_dbus_proxy(
@@ -229,7 +375,7 @@ pub(crate) async fn get_or_create_dbus_proxy(
             *slot = proxy.clone();
         } else {
             if cache.len() >= MAX_CACHED_PROXY_CONNS {
-                cache.clear();
+                cache.remove(0);
             }
             cache.push(proxy.clone());
         }
@@ -267,7 +413,7 @@ async fn get_or_create_polkit_proxy(
             *slot = proxy.clone();
         } else {
             if cache.len() >= MAX_CACHED_PROXY_CONNS {
-                cache.clear();
+                cache.remove(0);
             }
             cache.push(proxy.clone());
         }
@@ -275,19 +421,19 @@ async fn get_or_create_polkit_proxy(
     Ok(proxy)
 }
 
-fn control_polkit_semaphore() -> &'static Arc<Semaphore> {
-    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| Arc::new(Semaphore::new(4)))
+fn control_polkit_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(4))
 }
 
-fn manage_hardware_polkit_semaphore() -> &'static Arc<Semaphore> {
-    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| Arc::new(Semaphore::new(4)))
+fn manage_hardware_polkit_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(4))
 }
 
-fn read_polkit_semaphore() -> &'static Arc<Semaphore> {
-    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_READ_POLKIT)))
+fn read_polkit_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_READ_POLKIT))
 }
 
 #[derive(Debug, Default)]
@@ -377,26 +523,26 @@ impl Drop for SenderQueueSlot {
 }
 
 impl SenderAuthGuard {
-    async fn acquire(uid_key: &str, action: AuthAction) -> Option<Self> {
+    async fn acquire(uid_key: String, action: AuthAction) -> Option<Self> {
         match action {
             AuthAction::Control => {
                 let mut map = sender_inflight_auth()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let entry = if let Some(entry) = map.get_mut(uid_key) {
+                let entry = if let Some(entry) = map.get_mut(&uid_key) {
                     entry
                 } else {
                     if map.len() >= MAX_TRACKED_AUTH_SENDERS {
                         return None;
                     }
-                    map.entry(uid_key.to_string()).or_default()
+                    map.entry(uid_key.clone()).or_default()
                 };
                 if entry.control >= MAX_PER_SENDER_INTERACTIVE_AUTH {
                     return None;
                 }
                 entry.control += 1;
                 return Some(Self {
-                    sender: uid_key.to_string(),
+                    sender: uid_key,
                     action,
                     _read_permit: None,
                 });
@@ -405,20 +551,20 @@ impl SenderAuthGuard {
                 let mut map = sender_inflight_auth()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let entry = if let Some(entry) = map.get_mut(uid_key) {
+                let entry = if let Some(entry) = map.get_mut(&uid_key) {
                     entry
                 } else {
                     if map.len() >= MAX_TRACKED_AUTH_SENDERS {
                         return None;
                     }
-                    map.entry(uid_key.to_string()).or_default()
+                    map.entry(uid_key.clone()).or_default()
                 };
                 if entry.manage_hardware >= MAX_PER_SENDER_INTERACTIVE_AUTH {
                     return None;
                 }
                 entry.manage_hardware += 1;
                 return Some(Self {
-                    sender: uid_key.to_string(),
+                    sender: uid_key,
                     action,
                     _read_permit: None,
                 });
@@ -430,20 +576,20 @@ impl SenderAuthGuard {
             let mut map = sender_read_inflight_auth()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let entry = if let Some(entry) = map.get_mut(uid_key) {
+            let entry = if let Some(entry) = map.get_mut(&uid_key) {
                 entry
             } else {
                 if map.len() >= MAX_TRACKED_AUTH_SENDERS {
                     return None;
                 }
-                map.entry(uid_key.to_string()).or_default()
+                map.entry(uid_key.clone()).or_default()
             };
             if entry.read_queued >= MAX_PER_SENDER_READ_QUEUED {
                 return None;
             }
             entry.read_queued += 1;
             SenderQueueSlot {
-                sender_key: uid_key.to_string(),
+                sender_key: uid_key,
                 sem: Arc::clone(&entry.read_sem),
                 transferred: false,
             }
@@ -645,54 +791,10 @@ impl PolkitAuthorizer {
             _ => return false,
         };
 
-        let bus_name = match zbus::names::BusName::try_from(sender) {
-            Ok(name) => name,
-            Err(e) => {
-                let truncated: String = sender.chars().take(64).collect();
-                tracing::warn!("Invalid bus name {:?}: {e}", truncated);
-                return false;
-            }
-        };
-
         let server_guid = conn.server_guid().as_str();
         let clock = RealDbusClock;
-        let uid = if let Some(cached_uid) = cached_unix_user(server_guid, sender, &clock) {
-            cached_uid
-        } else {
-            let dbus_proxy = match get_or_create_dbus_proxy(conn).await {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!("Failed to connect to D-Bus daemon for auth: {e}");
-                    return false;
-                }
-            };
-
-            let uid = match tokio::time::timeout(
-                UNIX_USER_LOOKUP_TIMEOUT,
-                dbus_proxy.get_connection_unix_user(bus_name),
-            )
-            .await
-            {
-                Ok(Ok(u)) => u,
-                Ok(Err(e)) => {
-                    if matches!(e, zbus::fdo::Error::ZBus(ref ze) if !matches!(ze, zbus::Error::MethodError(..)))
-                    {
-                        invalidate_dbus_proxy(conn);
-                    }
-                    tracing::warn!("Failed to query Unix UID for sender '{sender}': {e}");
-                    return false;
-                }
-                Err(_) => {
-                    invalidate_dbus_proxy(conn);
-                    tracing::warn!(
-                        "Timed out querying Unix UID for sender '{sender}' after {:?}",
-                        UNIX_USER_LOOKUP_TIMEOUT
-                    );
-                    return false;
-                }
-            };
-            store_cached_unix_user(server_guid, sender, uid, &clock);
-            uid
+        let Some(uid) = lookup_unix_user_with_deadline(conn, sender, None, &clock).await else {
+            return false;
         };
 
         // Root is always authorized
@@ -704,12 +806,16 @@ impl PolkitAuthorizer {
         // D-Bus connections cannot multiply interactive Polkit prompts (`M-SEC-03`), while keeping
         // non-interactive `Read` quotas scoped per D-Bus connection (plus a per-UID ceiling so one
         // UID opening many connections cannot exhaust all global Read permits) (`t_sec_ipc03`).
-        let uid_key = format!("{server_guid}:uid:{uid}");
+        let uid_key = if action == AuthAction::Read {
+            Some(format!("{server_guid}:uid:{uid}"))
+        } else {
+            None
+        };
         let quota_key = match action {
             AuthAction::Read => format!("{server_guid}:read:{sender}"),
-            AuthAction::Control | AuthAction::ManageHardware => uid_key.clone(),
+            AuthAction::Control | AuthAction::ManageHardware => format!("{server_guid}:uid:{uid}"),
         };
-        let Some(_sender_guard) = SenderAuthGuard::acquire(&quota_key, action).await else {
+        let Some(_sender_guard) = SenderAuthGuard::acquire(quota_key, action).await else {
             tracing::warn!(
                 "Rejecting Polkit check for uid {} (sender '{}'): concurrent {:?} limit exceeded",
                 uid,
@@ -718,8 +824,8 @@ impl PolkitAuthorizer {
             );
             return false;
         };
-        let _uid_read_guard = if action == AuthAction::Read {
-            let Some(guard) = UidReadAuthGuard::acquire(&uid_key).await else {
+        let _uid_read_guard = if let Some(ref uid_key) = uid_key {
+            let Some(guard) = UidReadAuthGuard::acquire(uid_key).await else {
                 tracing::warn!(
                     "Rejecting Polkit Read check for uid {} (sender '{}'): per-UID Read limit ({MAX_PER_UID_READ_AUTH}) exceeded",
                     uid,
@@ -754,7 +860,7 @@ impl PolkitAuthorizer {
             AuthAction::Control => {
                 match tokio::time::timeout(
                     Duration::from_secs(5),
-                    Arc::clone(control_polkit_semaphore()).acquire_owned(),
+                    control_polkit_semaphore().acquire(),
                 )
                 .await
                 {
@@ -765,7 +871,7 @@ impl PolkitAuthorizer {
             AuthAction::ManageHardware => {
                 match tokio::time::timeout(
                     Duration::from_secs(5),
-                    Arc::clone(manage_hardware_polkit_semaphore()).acquire_owned(),
+                    manage_hardware_polkit_semaphore().acquire(),
                 )
                 .await
                 {
@@ -773,11 +879,11 @@ impl PolkitAuthorizer {
                     _ => return false,
                 }
             }
-            AuthAction::Read => match Arc::clone(read_polkit_semaphore()).try_acquire_owned() {
+            AuthAction::Read => match read_polkit_semaphore().try_acquire() {
                 Ok(permit) => permit,
                 Err(_) => match tokio::time::timeout(
                     Duration::from_secs(2),
-                    Arc::clone(read_polkit_semaphore()).acquire_owned(),
+                    read_polkit_semaphore().acquire(),
                 )
                 .await
                 {
@@ -802,11 +908,18 @@ impl PolkitAuthorizer {
                     let authority = self.authority.clone();
                     let cancel_id = std::mem::take(&mut self.cancel_id);
                     handle.spawn(async move {
-                        let _ = tokio::time::timeout(
+                        match tokio::time::timeout(
                             Duration::from_secs(2),
                             authority.cancel_check_authorization(&cancel_id),
                         )
-                        .await;
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(zbus::Error::MethodError(..))) => {}
+                            Ok(Err(_)) | Err(_) => {
+                                invalidate_polkit_proxy(authority.inner().connection());
+                            }
+                        }
                     });
                 }
             }
@@ -858,13 +971,18 @@ impl PolkitAuthorizer {
                     "Polkit primary check timed out for '{}'",
                     action.action_id()
                 );
-                if let Ok(Err(e)) = tokio::time::timeout(
+                match tokio::time::timeout(
                     Duration::from_secs(2),
                     authority.cancel_check_authorization(&primary_guard.cancel_id),
                 )
                 .await
                 {
-                    if !matches!(e, zbus::Error::MethodError(..)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) if !matches!(e, zbus::Error::MethodError(..)) => {
+                        invalidate_polkit_proxy(conn);
+                    }
+                    Ok(Err(_)) => {}
+                    Err(_) => {
                         invalidate_polkit_proxy(conn);
                     }
                 }
@@ -911,13 +1029,18 @@ impl PolkitAuthorizer {
                     "Polkit fallback check timed out for '{}'",
                     action.legacy_action_id()
                 );
-                if let Ok(Err(e)) = tokio::time::timeout(
+                match tokio::time::timeout(
                     Duration::from_secs(2),
                     authority.cancel_check_authorization(&fallback_guard.cancel_id),
                 )
                 .await
                 {
-                    if !matches!(e, zbus::Error::MethodError(..)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) if !matches!(e, zbus::Error::MethodError(..)) => {
+                        invalidate_polkit_proxy(conn);
+                    }
+                    Ok(Err(_)) => {}
+                    Err(_) => {
                         invalidate_polkit_proxy(conn);
                     }
                 }
@@ -1017,7 +1140,7 @@ mod tests {
         let mut weak_sem: Option<Weak<Semaphore>> = None;
 
         for iter in 0..100 {
-            let guard = SenderAuthGuard::acquire(&sender_key, AuthAction::Read)
+            let guard = SenderAuthGuard::acquire(sender_key.clone(), AuthAction::Read)
                 .await
                 .expect("read auth guard acquire must succeed");
             if iter == 0 {
@@ -1049,7 +1172,7 @@ mod tests {
         for _ in 0..8 {
             let key = sender_key.clone();
             tasks.push(tokio::spawn(async move {
-                let guard = SenderAuthGuard::acquire(&key, AuthAction::Read).await;
+                let guard = SenderAuthGuard::acquire(key, AuthAction::Read).await;
                 if let Some(_g) = guard {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     true
@@ -1069,15 +1192,15 @@ mod tests {
             "8 concurrent read auth checks must all succeed within per-sender cap"
         );
 
-        let g1 = SenderAuthGuard::acquire(&sender_key, AuthAction::Control).await;
-        let g2 = SenderAuthGuard::acquire(&sender_key, AuthAction::Control).await;
-        let g3 = SenderAuthGuard::acquire(&sender_key, AuthAction::Control).await;
+        let g1 = SenderAuthGuard::acquire(sender_key.clone(), AuthAction::Control).await;
+        let g2 = SenderAuthGuard::acquire(sender_key.clone(), AuthAction::Control).await;
+        let g3 = SenderAuthGuard::acquire(sender_key.clone(), AuthAction::Control).await;
         assert!(g1.is_some() && g2.is_some());
         assert!(
             g3.is_none(),
             "interactive auth limit ({MAX_PER_SENDER_INTERACTIVE_AUTH}) must stay enforced"
         );
-        let mh1 = SenderAuthGuard::acquire(&sender_key, AuthAction::ManageHardware).await;
+        let mh1 = SenderAuthGuard::acquire(sender_key, AuthAction::ManageHardware).await;
         assert!(
             mh1.is_some(),
             "ManageHardware quota must stay isolated from saturated Control quota"

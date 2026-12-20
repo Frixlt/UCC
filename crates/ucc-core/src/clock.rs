@@ -305,7 +305,7 @@ pub struct MockDeterministicClock {
 
 impl Default for MockDeterministicClock {
     fn default() -> Self {
-        Self::new([0u8; 16], 0, 0, 0)
+        Self::new([1u8; 16], 0, 0, 0)
     }
 }
 
@@ -370,9 +370,78 @@ impl DeterministicClock for MockDeterministicClock {
     }
 }
 
+/// Real monotonic (`Awake`-axis) clock adapter for `DeterministicClock` (`CLOCK_HYGIENE`).
+///
+/// Because `ucc-core` forbids `unsafe` FFI and `std::time::Instant` maps to `CLOCK_MONOTONIC`
+/// (which pauses during S3/S0ix suspend), `boot_now()` intentionally fails closed with a zero
+/// `boot_id` (`[0u8; 16]`) so `OpDeadline::Boot` callers can never mistake process-local
+/// monotonic time for `CLOCK_BOOTTIME`. Production `Boot`-axis callers must use
+/// `ucc_hardware::RealClock` (`CLOCK_BOOTTIME`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MonotonicDeterministicClock;
+
+impl MonotonicDeterministicClock {
+    /// Creates a new `MonotonicDeterministicClock` anchored at a process-global monotonic origin.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    fn origin() -> std::time::Instant {
+        static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+        // CLOCK_HYGIENE: RealClock adapter
+        *ORIGIN.get_or_init(std::time::Instant::now)
+    }
+}
+
+impl DeterministicClock for MonotonicDeterministicClock {
+    fn awake_now(&self) -> AwakeInstant {
+        // CLOCK_HYGIENE: RealClock adapter
+        let elapsed_ns = u64::try_from(Self::origin().elapsed().as_nanos()).unwrap_or(u64::MAX);
+        AwakeInstant(elapsed_ns)
+    }
+
+    fn boot_now(&self) -> BootTimestamp {
+        // Fail closed: `std::time::Instant` is `CLOCK_MONOTONIC` (pauses on suspend) and
+        // process-local, so returning a non-zero `boot_id` would violate `CLOCK_BOOTTIME`
+        // (`C02`/`C08`). Zero `boot_id` ensures `BootTimestamp::is_expired_relative_to` fails closed.
+        BootTimestamp::new([0u8; 16], 0)
+    }
+
+    fn calendar_now(&self) -> CalendarTimestamp {
+        // CLOCK_HYGIENE: RealClock adapter
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_nanos()).ok())
+            .unwrap_or(0);
+        CalendarTimestamp(ns)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monotonic_deterministic_clock_awake_is_monotonic_and_boot_fails_closed() {
+        let clock = MonotonicDeterministicClock::new();
+        let a0 = clock.awake_now();
+        let a1 = clock.awake_now();
+        assert!(a1 >= a0, "awake_now must be monotonic");
+
+        let boot = clock.boot_now();
+        assert_eq!(
+            boot.boot_id, [0u8; 16],
+            "MonotonicDeterministicClock::boot_now must fail closed with zero boot_id"
+        );
+        assert_eq!(boot.boot_ns, 0);
+        let synthetic_deadline = BootTimestamp::new([0xAA; 16], u64::MAX);
+        assert!(
+            synthetic_deadline.is_expired_relative_to(boot),
+            "Boot deadline must fail closed when evaluated against MonotonicDeterministicClock"
+        );
+    }
 
     #[test]
     fn awake_instant_conversions_saturation_and_checked_add() {

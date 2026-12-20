@@ -15,7 +15,7 @@ use std::fs::File;
 #[cfg(unix)]
 use std::fs::OpenOptions;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -218,17 +218,19 @@ where
     T: Copy + Default + PartialOrd,
     F: FnMut() -> T,
 {
-    loop {
+    const MAX_EINTR_RETRIES: usize = 16;
+    for attempt in 0..=MAX_EINTR_RETRIES {
         let ret = f();
         if ret < T::default() {
             let err = nix::Error::last();
-            if err == nix::errno::Errno::EINTR {
+            if err == nix::errno::Errno::EINTR && attempt < MAX_EINTR_RETRIES {
                 continue;
             }
             return Err(err);
         }
         return Ok(ret);
     }
+    Err(nix::errno::Errno::EINTR)
 }
 
 /// Retries a Unix syscall returning `ssize_t` (such as `libc::read`) while it fails with `EINTR`.
@@ -244,7 +246,6 @@ where
 pub struct TuxedoIoDevice {
     #[cfg(unix)]
     file: File,
-    #[allow(dead_code)]
     path: PathBuf,
 }
 
@@ -264,6 +265,19 @@ impl TuxedoIoDevice {
                 path: path_buf.clone(),
                 source: e,
             })?;
+        let meta = file.metadata().map_err(|e| IoctlError::OpenDevice {
+            path: path_buf.clone(),
+            source: e,
+        })?;
+        if !meta.file_type().is_char_device() {
+            return Err(IoctlError::OpenDevice {
+                path: path_buf,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path is not a character device",
+                ),
+            });
+        }
         Ok(Self {
             file,
             path: path_buf,
@@ -302,6 +316,10 @@ impl TuxedoIoDevice {
         Ok(val)
     }
 
+    /// Non-Unix stub for [`Self::read_i32`] (always returns `DeviceUnavailable`).
+    ///
+    /// # Safety
+    /// Matches the Unix `read_i32` safety contract; performs no unsafe operations on non-Unix targets.
     #[cfg(not(unix))]
     pub unsafe fn read_i32(&self, _request: u64) -> Result<i32, IoctlError> {
         Err(IoctlError::DeviceUnavailable)
@@ -327,6 +345,10 @@ impl TuxedoIoDevice {
         Ok(())
     }
 
+    /// Non-Unix stub for [`Self::write_i32`] (always returns `DeviceUnavailable`).
+    ///
+    /// # Safety
+    /// Matches the Unix `write_i32` safety contract; performs no unsafe operations on non-Unix targets.
     #[cfg(not(unix))]
     pub unsafe fn write_i32(&self, _request: u64, _val: i32) -> Result<(), IoctlError> {
         Err(IoctlError::DeviceUnavailable)
@@ -352,6 +374,10 @@ impl TuxedoIoDevice {
         Ok(())
     }
 
+    /// Non-Unix stub for [`Self::call_none`] (always returns `DeviceUnavailable`).
+    ///
+    /// # Safety
+    /// Matches the Unix `call_none` safety contract; performs no unsafe operations on non-Unix targets.
     #[cfg(not(unix))]
     pub unsafe fn call_none(&self, _request: u64) -> Result<(), IoctlError> {
         Err(IoctlError::DeviceUnavailable)
@@ -419,6 +445,10 @@ impl TuxedoIoDevice {
         Ok(c_str.to_str()?.to_string())
     }
 
+    /// Non-Unix stub for [`Self::read_str`] (always returns `DeviceUnavailable`).
+    ///
+    /// # Safety
+    /// Matches the Unix `read_str` safety contract; performs no unsafe operations on non-Unix targets.
     #[cfg(not(unix))]
     pub unsafe fn read_str(&self, _request: u64, _max_len: usize) -> Result<String, IoctlError> {
         Err(IoctlError::DeviceUnavailable)
@@ -454,8 +484,16 @@ impl TuxedoIoDevice {
     }
 
     /// Checks whether the character device file exists on the filesystem.
+    #[cfg(unix)]
     pub fn is_device_available(path: impl AsRef<Path>) -> bool {
-        path.as_ref().exists()
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(path.as_ref()).is_ok_and(|m| m.file_type().is_char_device())
+    }
+
+    /// Non-Unix stub for [`Self::is_device_available`] (always returns `false`).
+    #[cfg(not(unix))]
+    pub fn is_device_available(_path: impl AsRef<Path>) -> bool {
+        false
     }
 
     // ========================================================================
@@ -571,8 +609,43 @@ pub fn set_clevo_fan_speed(
                 2 => requests::R_CL_FANINFO3,
                 _ => unreachable!(),
             };
-            let info = hw.read_i32(req)?;
-            *slot = info & 0xff;
+            // On 1- or 2-fan Clevo chassis, non-target slots 1..=2 may be unpopulated and
+            // return a negative sentinel or ENODEV/ENXIO/EOPNOTSUPP. Never swallow errors on
+            // slot 0 (primary CPU fan) or transient EC errors on slots 1..=2, which would write
+            // 0% PWM to an active fan.
+            *slot = match hw.read_i32(req) {
+                Ok(info) if info >= 0 => info & 0xff,
+                Ok(_) if i > 0 => 0,
+                Ok(_) => {
+                    return Err(IoctlError::PreconditionFailed(
+                        "Clevo primary fan slot returned negative sentinel",
+                    ));
+                }
+                Err(IoctlError::IoctlFailed { ref source, .. }) if i > 0 => {
+                    let is_unpopulated = {
+                        #[cfg(unix)]
+                        {
+                            matches!(
+                                source.raw_os_error(),
+                                Some(libc::ENODEV | libc::ENXIO | libc::EOPNOTSUPP)
+                            )
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            source.kind() == std::io::ErrorKind::Unsupported
+                        }
+                    };
+                    if is_unpopulated {
+                        0
+                    } else {
+                        return Err(IoctlError::IoctlFailed {
+                            request: req,
+                            source: std::io::Error::new(source.kind(), source.to_string()),
+                        });
+                    }
+                }
+                Err(err) => return Err(err),
+            };
         }
     }
 
@@ -600,6 +673,9 @@ pub fn read_clevo_fan_speed_percent(hw: &dyn HardwareIo, fan_idx: usize) -> Resu
         _ => unreachable!(),
     };
     let info = hw.read_i32(req)?;
+    if info < 0 {
+        return Err(IoctlError::DeviceUnavailable);
+    }
     let raw = info & 0xff;
     let pct = (raw as f64 * 100.0 / 255.0).round() as u8;
     Ok(pct.min(100))
@@ -652,7 +728,12 @@ pub fn read_uniwill_fan_speed_percent(
     fan_idx: usize,
 ) -> Result<u8, IoctlError> {
     let raw = read_uniwill_fan_speed(hw, fan_idx)?;
-    if raw <= 0 {
+    // Valid Uniwill EC duty is 0..=200; negative payloads and out-of-range values (201..=254,
+    // 0xFF bus-fault sentinel, >= 256) must fail closed rather than clamping to Ok(0) or Ok(100).
+    if !(0..=200).contains(&raw) {
+        return Err(IoctlError::DeviceUnavailable);
+    }
+    if raw == 0 {
         Ok(0)
     } else {
         let pct = ((raw as f64) * 100.0 / 200.0).ceil() as u8;
@@ -802,4 +883,84 @@ pub fn read_uniwill_tdp_limits(
         ));
     }
     Ok((min, max))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_rejects_non_char_device_and_accepts_char_device() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = dir.path().join("not_a_char_dev");
+        std::fs::write(&reg, b"data").expect("write regular file");
+
+        let err = match TuxedoIoDevice::open(&reg) {
+            Ok(_) => panic!("regular file must be rejected by TuxedoIoDevice::open"),
+            Err(e) => e,
+        };
+        match err {
+            IoctlError::OpenDevice { path, source } => {
+                assert_eq!(path, reg);
+                assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput);
+                assert!(
+                    source.to_string().contains("not a character device"),
+                    "unexpected error message: {source}"
+                );
+            }
+            other => panic!("expected OpenDevice error, got {other:?}"),
+        }
+
+        let dev_null = TuxedoIoDevice::open("/dev/null")
+            .expect("/dev/null is a character device and must open cleanly");
+        assert_eq!(dev_null.path(), Path::new("/dev/null"));
+    }
+
+    #[test]
+    fn rc044_read_uniwill_fan_speed_percent_rejects_0xff_and_negative_sentinels() {
+        struct StubIo(std::sync::atomic::AtomicI32);
+        impl HardwareIo for StubIo {
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn read_i32(&self, _request: u64) -> Result<i32, IoctlError> {
+                Ok(self.0.load(std::sync::atomic::Ordering::Acquire))
+            }
+            fn write_i32(&self, _request: u64, _value: i32) -> Result<(), IoctlError> {
+                Ok(())
+            }
+            fn read_str(&self, _request: u64, _max_len: usize) -> Result<String, IoctlError> {
+                Ok(String::new())
+            }
+            fn call_none(&self, _request: u64) -> Result<(), IoctlError> {
+                Ok(())
+            }
+        }
+        let stub = StubIo(std::sync::atomic::AtomicI32::new(0xFF));
+        assert!(matches!(
+            read_uniwill_fan_speed_percent(&stub, 0),
+            Err(IoctlError::DeviceUnavailable)
+        ));
+        stub.0.store(-1, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            read_uniwill_fan_speed_percent(&stub, 0),
+            Err(IoctlError::DeviceUnavailable)
+        ));
+        for bad in [201, 254, 256, 1024] {
+            stub.0.store(bad, std::sync::atomic::Ordering::Release);
+            assert!(
+                matches!(
+                    read_uniwill_fan_speed_percent(&stub, 0),
+                    Err(IoctlError::DeviceUnavailable)
+                ),
+                "expected DeviceUnavailable for raw={bad}"
+            );
+        }
+        stub.0.store(0, std::sync::atomic::Ordering::Release);
+        assert_eq!(read_uniwill_fan_speed_percent(&stub, 0).unwrap(), 0);
+        stub.0.store(100, std::sync::atomic::Ordering::Release);
+        assert_eq!(read_uniwill_fan_speed_percent(&stub, 0).unwrap(), 50);
+        stub.0.store(200, std::sync::atomic::Ordering::Release);
+        assert_eq!(read_uniwill_fan_speed_percent(&stub, 0).unwrap(), 100);
+    }
 }

@@ -68,9 +68,39 @@ where
     W: FnOnce(u16, u8) -> Result<(), PlatformError>,
 {
     let prev = read(addr)?;
+    // Reject 0xFF (unmapped EC register / transient bus-fault sentinel) fail-closed so a
+    // bit-clear RMW never writes back `0xFF & !clear_mask` and asserts reserved/control bits.
+    if prev == u8::MAX {
+        return Err(PlatformError::Unavailable);
+    }
     let next = (prev & !clear_mask) | set_mask;
     if next != prev {
         write(addr, next)?;
     }
     Ok(prev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rc043_rmw_ec_byte_rejects_0xff_without_writing() {
+        let mut wrote = false;
+        let res = rmw_ec_byte(
+            |_| Ok(u8::MAX),
+            |_, _| {
+                wrote = true;
+                Ok(())
+            },
+            0x07C6,
+            0,
+            0x04,
+        );
+        assert!(matches!(res, Err(PlatformError::Unavailable)));
+        assert!(
+            !wrote,
+            "rmw_ec_byte must never write back on 0xFF bus-fault read"
+        );
+    }
 }

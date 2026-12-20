@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use serde_json::json;
-use std::{fs, os::unix::fs::symlink};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use ucc_core::UccProfile;
 use ucc_hardware::{
-    requests, set_clevo_fan_speed, set_uniwill_fan_speed, set_uniwill_tdp, CpuWorker, HardwareIo,
-    HardwareIoWrite, IoctlError, MockHardwareIo, PowerDeviceController, SysfsRoot, TuxedoIoDevice,
+    requests, set_clevo_fan_speed, set_uniwill_fan_speed, set_uniwill_tdp, CpuWorker,
+    HardwareIoWrite, MockHardwareIo, PowerDeviceController,
 };
+#[cfg(unix)]
+use ucc_hardware::{HardwareIo, IoctlError, SysfsRoot, TuxedoIoDevice};
 
+#[cfg(unix)]
 #[test]
 fn safe_trait_rejects_incompatible_ioctl_before_syscall() {
-    // Ordinary temporary file. ENOTTY proves the malformed call reached ioctl;
-    // this test never opens a hardware device.
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let device = TuxedoIoDevice::open(file.path()).unwrap();
+    // `/dev/null` is a benign character device; ENOTTY would prove the malformed call reached
+    // ioctl instead of being rejected by pre-validation.
+    let device = TuxedoIoDevice::open("/dev/null").unwrap();
     let result = HardwareIo::read_i32(&device, requests::R_MOD_VERSION);
     assert!(
         matches!(result, Err(IoctlError::PreconditionFailed(_))),
@@ -84,6 +88,7 @@ fn short_device_path_is_rejected_without_panicking() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn sysfs_root_rejects_symlink_escape() {
     let dir = tempfile::tempdir().unwrap();
@@ -94,7 +99,11 @@ fn sysfs_root_rejects_symlink_escape() {
     symlink(&outside, root_path.join("node")).unwrap();
     let root = SysfsRoot::custom(root_path);
     let result = root.write_string("/node", "changed");
-    assert_eq!(fs::read_to_string(outside).unwrap(), "before", "{result:?}");
+    assert!(
+        result.is_err(),
+        "symlink escape write must fail: {result:?}"
+    );
+    assert_eq!(fs::read_to_string(outside).unwrap(), "before");
 }
 
 fn cpu_fixture() -> tempfile::TempDir {

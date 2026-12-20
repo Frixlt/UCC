@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::fs;
 use ucc_core::UccProfile;
-use ucc_hardware::{
-    requests, set_uniwill_tdp, CpuWorker, HardwareIo, IoctlError, MockHardwareIo, TuxedoIoDevice,
-};
+use ucc_hardware::{requests, set_uniwill_tdp, CpuWorker, MockHardwareIo};
+#[cfg(unix)]
+use ucc_hardware::{HardwareIo, IoctlError, TuxedoIoDevice};
 
+#[cfg(unix)]
 #[test]
 fn unknown_integer_read_cannot_reach_ioctl() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let dev = TuxedoIoDevice::open(file.path()).unwrap();
+    let dev = TuxedoIoDevice::open("/dev/null").unwrap();
     // BLKGETSIZE64 expects u64* and is unrelated to /dev/tuxedo_io.
-    // The call here uses only the temporary regular file.
+    // Pre-validation rejects unknown ioctl codes before issuing any syscall on `/dev/null`.
     let res = HardwareIo::read_i32(&dev, 0x80081272);
     assert!(
         matches!(res, Err(IoctlError::PreconditionFailed(_))),
@@ -18,10 +18,10 @@ fn unknown_integer_read_cannot_reach_ioctl() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn string_ioctl_with_high_bits_cannot_bypass_prevalidation() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let dev = TuxedoIoDevice::open(file.path()).unwrap();
+    let dev = TuxedoIoDevice::open("/dev/null").unwrap();
     let res = HardwareIo::read_i32(&dev, requests::R_MOD_VERSION | (1_u64 << 32));
     assert!(
         matches!(res, Err(IoctlError::PreconditionFailed(_))),

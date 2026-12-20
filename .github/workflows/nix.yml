@@ -5,41 +5,69 @@ permissions:
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'phase3/**']
     paths:
       - '.github/workflows/nix.yml'
-      - 'flake.nix'
       - 'flake.lock'
-      - 'package.nix'
-      - 'treefmt.nix'
-      - 'nix/**'
+      - '**/*.nix'
+      - 'LICENSE'
+      - 'COPYING'
+      - 'THIRD_PARTY.md'
+      - 'PROJECT_ORIGINS.md'
+      - 'README.md'
+      - 'README.ru.md'
+      - 'CHANGELOG.md'
       - 'Cargo.toml'
-      - 'crates/**/Cargo.toml'
       - 'Cargo.lock'
-      - 'crates/ucc-hardware/src/devices/controller.rs'
-      - 'crates/uccd/src/sleep_state.rs'
-      - 'tests/CMakeLists.txt'
+      - '.cargo/**'
+      - 'crates/**'
       - 'CMakeLists.txt'
+      - 'packaging/**'
+      - 'ucc-gui/**'
+      - 'libucc-dbus/**'
+      - 'include/**'
+      - 'ucc-gnome/**'
+      - 'ucc-desktop/**'
+      - 'ucc-session/**'
+      - 'uccd/**'
+      - 'icons/**'
+      - 'docs/BUILDING.md'
+      - 'docs/COMPARISON.md'
+      - 'docs/TESTING.md'
   pull_request:
     paths:
       - '.github/workflows/nix.yml'
-      - 'flake.nix'
       - 'flake.lock'
-      - 'package.nix'
-      - 'treefmt.nix'
-      - 'nix/**'
+      - '**/*.nix'
+      - 'LICENSE'
+      - 'COPYING'
+      - 'THIRD_PARTY.md'
+      - 'PROJECT_ORIGINS.md'
+      - 'README.md'
+      - 'README.ru.md'
+      - 'CHANGELOG.md'
       - 'Cargo.toml'
-      - 'crates/**/Cargo.toml'
       - 'Cargo.lock'
-      - 'crates/ucc-hardware/src/devices/controller.rs'
-      - 'crates/uccd/src/sleep_state.rs'
-      - 'tests/CMakeLists.txt'
+      - '.cargo/**'
+      - 'crates/**'
       - 'CMakeLists.txt'
+      - 'packaging/**'
+      - 'ucc-gui/**'
+      - 'libucc-dbus/**'
+      - 'include/**'
+      - 'ucc-gnome/**'
+      - 'ucc-desktop/**'
+      - 'ucc-session/**'
+      - 'uccd/**'
+      - 'icons/**'
+      - 'docs/BUILDING.md'
+      - 'docs/COMPARISON.md'
+      - 'docs/TESTING.md'
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   nix-check-and-build:
@@ -48,6 +76,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@c5a866b6ab867e88becbed4467b93592bce69f8a # v21
@@ -60,7 +90,7 @@ jobs:
 
       - name: Evaluate NixOS module
         run: |
-          nix eval .#nixosModules.uccd --apply 'm: builtins.isFunction m || builtins.isAttrs m'
+          nix eval .#nixosModules.uccd --apply 'm: let mod = if builtins.isPath m then import m else m; in assert (builtins.isFunction mod || builtins.isAttrs mod); true'
 
       - name: Run flake checks (build, formatting)
         run: nix flake check --print-build-logs

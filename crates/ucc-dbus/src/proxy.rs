@@ -37,7 +37,7 @@ pub mod primary {
         #[zbus(signal)]
         fn water_cooler_status_changed(&self, status: String) -> zbus::Result<()>;
 
-        // Methods (122)
+        // Methods (137)
         #[zbus(name = "GetDeviceName")]
         fn get_device_name(&self) -> zbus::Result<String>;
 
@@ -151,6 +151,9 @@ pub mod primary {
 
         #[zbus(name = "TriggerLightbarAnimation")]
         fn trigger_lightbar_animation(&self, force: bool) -> zbus::Result<bool>;
+
+        #[zbus(name = "TriggerLightbarNotification")]
+        fn trigger_lightbar_notification(&self, dnd_active: bool) -> zbus::Result<bool>;
 
         #[zbus(name = "SetManualPowerMode")]
         fn set_manual_power_mode(&self, mode_val: &str) -> zbus::Result<bool>;
@@ -446,6 +449,24 @@ pub mod primary {
 
         #[zbus(name = "SetHotkeyAction")]
         fn set_hotkey_action(&self, key: &str, action: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetLightbarPowerLimitPercent")]
+        fn get_lightbar_power_limit_percent(&self) -> zbus::Result<i32>;
+
+        #[zbus(name = "SetLightbarPowerLimitPercent")]
+        fn set_lightbar_power_limit_percent(&self, percent: i32) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetCapabilitiesJSON")]
+        fn get_capabilities_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "ExecuteActionJSON")]
+        fn execute_action_json(&self, request_json: &str) -> zbus::Result<String>;
+
+        #[zbus(name = "GetActiveLeasesJSON")]
+        fn get_active_leases_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "GetDiagnosticsJSON")]
+        fn get_diagnostics_json(&self) -> zbus::Result<String>;
     }
 }
 
@@ -455,8 +476,8 @@ pub mod legacy {
 
     #[zbus::proxy(
         interface = "de.uniwill.uccd",
-        default_service = "com.uniwill.uccd",
-        default_path = "/com/uniwill/uccd"
+        default_service = "de.uniwill.uccd",
+        default_path = "/de/uniwill/uccd"
     )]
     pub trait UccdLegacy {
         #[zbus(signal)]
@@ -485,7 +506,7 @@ pub mod legacy {
         #[zbus(signal)]
         fn water_cooler_status_changed(&self, status: String) -> zbus::Result<()>;
 
-        // Methods (122)
+        // Methods (137)
         #[zbus(name = "GetDeviceName")]
         fn get_device_name(&self) -> zbus::Result<String>;
 
@@ -599,6 +620,9 @@ pub mod legacy {
 
         #[zbus(name = "TriggerLightbarAnimation")]
         fn trigger_lightbar_animation(&self, force: bool) -> zbus::Result<bool>;
+
+        #[zbus(name = "TriggerLightbarNotification")]
+        fn trigger_lightbar_notification(&self, dnd_active: bool) -> zbus::Result<bool>;
 
         #[zbus(name = "SetManualPowerMode")]
         fn set_manual_power_mode(&self, mode_val: &str) -> zbus::Result<bool>;
@@ -894,6 +918,24 @@ pub mod legacy {
 
         #[zbus(name = "SetHotkeyAction")]
         fn set_hotkey_action(&self, key: &str, action: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetLightbarPowerLimitPercent")]
+        fn get_lightbar_power_limit_percent(&self) -> zbus::Result<i32>;
+
+        #[zbus(name = "SetLightbarPowerLimitPercent")]
+        fn set_lightbar_power_limit_percent(&self, percent: i32) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetCapabilitiesJSON")]
+        fn get_capabilities_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "ExecuteActionJSON")]
+        fn execute_action_json(&self, request_json: &str) -> zbus::Result<String>;
+
+        #[zbus(name = "GetActiveLeasesJSON")]
+        fn get_active_leases_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "GetDiagnosticsJSON")]
+        fn get_diagnostics_json(&self) -> zbus::Result<String>;
     }
 }
 

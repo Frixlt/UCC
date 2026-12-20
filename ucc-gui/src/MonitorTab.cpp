@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "PreviewMode.hpp"
-#include "FluentTheme.hpp"
 /*
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,6 +15,9 @@
  */
 
 #include "MonitorTab.hpp"
+#include <QSignalBlocker>
+#include "PreviewMode.hpp"
+#include "FluentTheme.hpp"
 #include "AsyncRead.hpp"
 #include "../libucc-dbus/UccdClient.hpp"
 #include <QDateTime>
@@ -25,7 +26,6 @@
 #include <QScrollArea>
 #include <QGridLayout>
 #include <QStackedWidget>
-#include <QToolTip>
 #include <QDir>
 #include <QSettings>
 #include <QRegularExpression>
@@ -37,6 +37,7 @@
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QtEndian>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -149,12 +150,13 @@ void MonitorTab::initializeMaxPowerFromHardware()
     return;
   }
 
+  const auto gen = m_maxPowerOp.beginRead();
   QPointer< MonitorTab > self( this );
   readUccdBatch( this,
     { QStringLiteral( "GetNVIDIAPowerCTRLMaxPowerLimit" ),
       QStringLiteral( "ODMPowerLimitsJSON" ) },
-    [this, self]( const QVariantMap &data ) {
-      if ( !self )
+    [this, self, gen]( const QVariantMap &data ) {
+      if ( !self || !m_maxPowerOp.isCurrentRead( gen ) )
         return;
 
       int maxGpuTgp = 0;
@@ -179,7 +181,9 @@ void MonitorTab::initializeMaxPowerFromHardware()
               if ( obj.contains( QStringLiteral( "max" ) ) && obj[ QStringLiteral( "max" ) ].isDouble() )
               {
                 const double d = obj[ QStringLiteral( "max" ) ].toDouble();
-                if ( std::isfinite( d ) )
+                if ( std::isfinite( d )
+                     && d >= static_cast< double >( std::numeric_limits< int >::min() )
+                     && d <= static_cast< double >( std::numeric_limits< int >::max() ) )
                   limits.push_back( qRound( d ) );
               }
             }
@@ -261,10 +265,9 @@ static QDateTimeAxis *createXAxis()
   return axis;
 }
 
-static QValueAxis *createYAxis( const QString &title, double min, double max )
+static QValueAxis *createYAxis( double min, double max )
 {
   auto *axis = new QValueAxis();
-  Q_UNUSED(title);
   axis->setTitleText(QString());
   axis->setTickCount(3);
   axis->setRange( min, max );
@@ -376,6 +379,11 @@ void MonitorTab::showEvent( QShowEvent *event )
     updateStickyMarkPositions();
     sampleAndUpdateCoreLoad();
   }
+  else if ( m_lastAxisTimestamp == 0 )
+  {
+    m_lastAxisStackIndex = -1;
+    updateAxes();
+  }
 }
 
 void MonitorTab::hideEvent( QHideEvent *event )
@@ -400,35 +408,37 @@ void MonitorTab::setMonitoringActive( bool active )
   m_monitoringActive = active;
   syncFrameTimer();
   updateMonitorStatus();
-  ++m_fetchGeneration;
-  m_fetchPending = false;
+  m_fetchOp.reset();
   if ( active )
   {
-    // Clear all in-memory buffers and series to avoid overlapping time ranges
-    // (which cause crossed lines when the same timestamps appear twice).
-    for ( auto &info : m_series )
+    if ( !m_paused )
     {
-      info.buffer.clear();
-      info.lastTimestamp = 0;
-      info.dirty = false;
-      info.uniDirty = false;
-      info.series->clear();
+      // Clear all in-memory buffers and series to avoid overlapping time ranges
+      // (which cause crossed lines when the same timestamps appear twice).
+      for ( auto &info : m_series )
+      {
+        info.buffer.clear();
+        info.lastTimestamp = 0;
+        info.dirty = false;
+        info.uniDirty = false;
+        info.series->clear();
 
-      if ( info.uniSeries )
-        info.uniSeries->clear();
+        if ( info.uniSeries )
+          info.uniSeries->clear();
+      }
+      m_prevCoreSamples.clear();
+      if ( m_coreLoadGrid )
+        m_coreLoadGrid->clearLoads();
+
+      // Only fetch data that fits in the current visible window - not the full
+      // daemon history horizon (which can be 30 minutes). This bounds the
+      // initial render cost to m_windowSeconds worth of points.
+      const qint64 now = QDateTime::currentMSecsSinceEpoch();
+      m_lastTimestamp = now - m_fetchTimer.interval() - static_cast< qint64 >( m_windowSeconds ) * 1000;
+      if ( !m_client )
+        sampleAndUpdateCoreLoad();
+      fetchData();
     }
-    m_prevCoreSamples.clear();
-    if ( m_coreLoadGrid )
-      m_coreLoadGrid->clearLoads();
-
-    // Only fetch data that fits in the current visible window - not the full
-    // daemon history horizon (which can be 30 minutes). This bounds the
-    // initial render cost to m_windowSeconds worth of points.
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    m_lastTimestamp = now - m_fetchTimer.interval() - static_cast< qint64 >( m_windowSeconds ) * 1000;
-    if ( !m_client )
-      sampleAndUpdateCoreLoad();
-    fetchData();
     m_fetchTimer.start();
     m_unifiedChartView->setFocus();  // Immediate key events (crosshair Ctrl)
   }
@@ -559,15 +569,15 @@ void MonitorTab::setupUI()
     connect(m_client, &UccdClient::connectionStatusChanged, this, [this](bool connected) {
       syncFrameTimer();
       updateMonitorStatus();
+      m_fetchOp.reset();
+      m_maxPowerOp.reset();
+      m_cpuTopoOp.reset();
       if (connected) {
         if (m_coreTypes.isEmpty())
           fetchCpuTopology();
         initializeMaxPowerFromHardware();
         if (m_monitoringActive && !m_paused)
           fetchData();
-      } else {
-        ++m_fetchGeneration;
-        m_fetchPending = false;
       }
     });
   }
@@ -578,7 +588,7 @@ void MonitorTab::setupUI()
   legendBoxOuter->addWidget( legendScroll );
   mainLayout->addWidget(legendBox);
 
-  // Per-group page (4 charts filling available space)
+  // Per-group page (5 charts + core-load card filling available space)
   auto *chartsWidget = new QWidget();
   auto *chartsLayout = new QVBoxLayout( chartsWidget );
   chartsLayout->setContentsMargins( 0, 0, 0, 0 );
@@ -628,7 +638,7 @@ void MonitorTab::setupUI()
     chartsLayout->addWidget( m_coreLoadCard, 1 );
 
   // Wrap the per-group charts in a scroll area so the window can be
-  // resized smaller than the combined minimum height of 4 charts.
+  // resized smaller than the combined minimum height of 5 charts and core-load card.
   auto *scrollArea = new QScrollArea();
   scrollArea->setObjectName( QStringLiteral("monitorChartsScroll") );
   scrollArea->setWidget( chartsWidget );
@@ -701,9 +711,12 @@ void MonitorTab::setupUI()
 
 void MonitorTab::setTimeWindow( int seconds )
 {
-  m_windowSeconds = std::clamp( seconds, 60, 1800 );
-  ++m_fetchGeneration;
-  m_fetchPending = false;
+  const int clamped = std::clamp( seconds, 60, 1800 );
+  if ( clamped == m_windowSeconds )
+    return;
+
+  m_windowSeconds = clamped;
+  m_fetchOp.reset();
 
   // Update the main window status bar
   if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
@@ -790,7 +803,7 @@ void MonitorTab::setupUnifiedChart()
 {
   m_unifiedChart = createChart();
   m_unifiedXAxis = createXAxis();
-  m_unifiedYAxis = createYAxis( "%", 0, 100 );
+  m_unifiedYAxis = createYAxis( 0, 100 );
   m_unifiedChart->addAxis( m_unifiedXAxis, Qt::AlignBottom );
   m_unifiedChart->addAxis( m_unifiedYAxis, Qt::AlignLeft );
   m_unifiedChart->legend()->setVisible( false );
@@ -798,6 +811,7 @@ void MonitorTab::setupUnifiedChart()
   // Add an invisible anchor series so that the axes render their labels
   // even before the real (lazy) shadow series are created.
   auto *anchor = new QLineSeries();
+  anchor->setProperty( "_isAnchor", true );
   anchor->setVisible( false );
   anchor->setPen( QPen( Qt::transparent ) );
   m_unifiedChart->addSeries( anchor );
@@ -966,7 +980,7 @@ void MonitorTab::installHoverCallout( QChart *chart )
   for ( auto *abstractSeries : chart->series() )
   {
     auto *ls = qobject_cast< QLineSeries * >( abstractSeries );
-    if ( !ls )
+    if ( !ls || ls->property( "_isAnchor" ).toBool() || ls->name().isEmpty() )
       continue;
 
     connect( ls, &QLineSeries::hovered,
@@ -1168,6 +1182,7 @@ void MonitorTab::addStickyMarkGroup( qint64 ts, double clickDataY,
                                      const std::vector< StickyMetricEntry > &entries )
 {
   StickyMark mark;
+  mark.id            = m_nextStickyMarkId++;
   mark.timestamp     = ts;
   mark.clickDataY    = clickDataY;
   mark.timestampText = QDateTime::fromMSecsSinceEpoch( ts ).toString( QStringLiteral( "HH:mm:ss" ) );
@@ -1176,6 +1191,7 @@ void MonitorTab::addStickyMarkGroup( qint64 ts, double clickDataY,
   for ( auto &entry : mark.entries )
   {
     const int idx = metricIndexForKey( entry.metricKey );
+    entry.metricIndex = idx;
     if ( idx < 0 )
       continue;
     const auto &md = kMetrics[ idx ];
@@ -1189,14 +1205,14 @@ void MonitorTab::addStickyMarkGroup( qint64 ts, double clickDataY,
   }
 
   // Build a remove callback
-  const qint64 capturedTs = ts;
+  const quint64 capturedId = mark.id;
   QPointer< MonitorTab > self( this );
-  auto removeCb = [self, capturedTs]() {
+  auto removeCb = [self, capturedId]() {
     if ( !self )
       return;
     for ( auto it = self->m_stickyMarks.begin(); it != self->m_stickyMarks.end(); ++it )
     {
-      if ( it->timestamp == capturedTs )
+      if ( it->id == capturedId )
       {
         self->removeStickyMark( it );
         return;
@@ -1295,7 +1311,7 @@ void MonitorTab::updateStickyMarkPositions()
         const auto &entry = mark.entries[ e ];
         auto &gfx = mark.groupGfxList[ e ];
 
-        const int idx = metricIndexForKey( entry.metricKey );
+        const int idx = entry.metricIndex;
         if ( idx < 0 )
           continue;
 
@@ -1322,7 +1338,7 @@ void MonitorTab::updateStickyMarkPositions()
     bool anyVisible = false;
     for ( const auto &entry : mark.entries )
     {
-      const int idx = metricIndexForKey( entry.metricKey );
+      const int idx = entry.metricIndex;
       if ( idx >= 0 && m_series[ static_cast< size_t >( idx ) ].toggle->isChecked() )
       {
         anyVisible = true;
@@ -1353,10 +1369,12 @@ void MonitorTab::updateStickyMarkPositions()
     constexpr qreal rowGap = 1.0;
     qreal totalH = 0;
     qreal maxW   = 0;
+    std::array< qreal, METRIC_COUNT + 1 > rowHeights{};
 
     // Measure timestamp row
     {
       const QRectF r = mark.uniTexts[ 0 ]->boundingRect();
+      rowHeights[ 0 ] = r.height();
       totalH += r.height() + rowGap;
       maxW = std::max( maxW, r.width() );
     }
@@ -1368,7 +1386,7 @@ void MonitorTab::updateStickyMarkPositions()
       if ( txtIdx >= mark.uniTexts.size() )
         break;
 
-      const int idx = metricIndexForKey( entry.metricKey );
+      const int idx = entry.metricIndex;
       if ( idx < 0 ) { ++txtIdx; continue; }
 
       const bool vis = m_series[ static_cast< size_t >( idx ) ].toggle->isChecked();
@@ -1385,6 +1403,8 @@ void MonitorTab::updateStickyMarkPositions()
       mark.uniTexts[ txtIdx ]->show();
 
       const QRectF r = mark.uniTexts[ txtIdx ]->boundingRect();
+      if ( txtIdx < rowHeights.size() )
+        rowHeights[ txtIdx ] = r.height();
       totalH += r.height() + rowGap;
       maxW = std::max( maxW, r.width() );
       ++txtIdx;
@@ -1418,7 +1438,7 @@ void MonitorTab::updateStickyMarkPositions()
         txt->show();
 
       txt->setPos( bx + pad, rowY );
-      rowY += txt->boundingRect().height() + rowGap;
+      rowY += ( t < rowHeights.size() ? rowHeights[ t ] : txt->boundingRect().height() ) + rowGap;
     }
 
     // Vertical line from bottom of box to X axis
@@ -1437,14 +1457,14 @@ void MonitorTab::createUnifiedMarkGfx()
     if ( mark.uniBg )
       continue;  // Already has unified graphics
 
-    const qint64 capturedTs = mark.timestamp;
+    const quint64 capturedId = mark.id;
     QPointer< MonitorTab > self( this );
-    auto removeCb = [self, capturedTs]() {
+    auto removeCb = [self, capturedId]() {
       if ( !self )
         return;
       for ( auto it = self->m_stickyMarks.begin(); it != self->m_stickyMarks.end(); ++it )
       {
-        if ( it->timestamp == capturedTs )
+        if ( it->id == capturedId )
         {
           self->removeStickyMark( it );
           return;
@@ -1516,13 +1536,13 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       // Rubber-band zoom drag in progress
       if ( m_zoomDragging )
       {
-        m_zoomBand->setGeometry( QRect( m_zoomOrigin, me->pos() ).normalized() );
+        m_zoomBand->setGeometry( QRect( m_zoomOrigin, me->position().toPoint() ).normalized() );
         return true;
       }
 
-      m_lastCrosshairPos = me->pos();
+      m_lastCrosshairPos = me->position();
       m_cursorInPlot = true;
-      updateCrosshair( me->pos(), m_annotationsVisible );
+      updateCrosshair( me->position(), m_annotationsVisible );
       break;
     }
     case QEvent::MouseButtonPress:
@@ -1533,7 +1553,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       if ( me->button() == Qt::LeftButton
            && ( me->modifiers() & Qt::ControlModifier ) )
       {
-        m_zoomOrigin = me->pos();
+        m_zoomOrigin = me->position().toPoint();
         if ( !m_zoomBand )
           m_zoomBand = new QRubberBand( QRubberBand::Rectangle, m_unifiedChartView->viewport() );
         m_zoomBand->setGeometry( QRect( m_zoomOrigin, QSize() ) );
@@ -1545,9 +1565,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       if ( me->button() == Qt::LeftButton && m_annotationsVisible )
       {
         // Check if the click is on a sticky mark graphics item
-        const QPointF scenePos = m_unifiedChartView->mapToScene(
-            static_cast< int >( me->pos().x() ),
-            static_cast< int >( me->pos().y() ) );
+        const QPointF scenePos = m_unifiedChartView->mapToScene( me->position().toPoint() );
         const auto items = m_unifiedChart->scene()->items( scenePos );
         
         // If a graphics item was clicked (mark bg rect), let it through
@@ -1558,7 +1576,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
         }
         
         // No mark clicked; create a new one on empty space
-        crosshairClick( me->pos() );
+        crosshairClick( me->position() );
         return true;
       }
       break;
@@ -1572,7 +1590,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       {
         m_zoomDragging = false;
         m_zoomBand->hide();
-        const QRect rect = QRect( m_zoomOrigin, me->pos() ).normalized();
+        const QRect rect = QRect( m_zoomOrigin, me->position().toPoint() ).normalized();
         if ( rect.width() > 4 && rect.height() > 4 )
           applyZoomRect( rect );
         return true;
@@ -1581,7 +1599,7 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
       if ( me->button() == Qt::RightButton )
       {
         m_annotationsVisible = !m_annotationsVisible;
-        updateCrosshair( me->pos(), m_annotationsVisible );
+        updateCrosshair( me->position(), m_annotationsVisible );
         return true;  // suppress context menu
       }
       break;
@@ -1691,6 +1709,11 @@ void MonitorTab::updateCrosshair( const QPointF &widgetPos, bool ctrlHeld )
 
   // Map scenePos to a data-space X (timestamp)
   const QPointF dataPos = m_unifiedChart->mapToValue( scenePos );
+  if ( !std::isfinite( dataPos.x() ) || !std::isfinite( dataPos.y() ) )
+  {
+    hideCrosshair();
+    return;
+  }
   const qint64 cursorTs = static_cast< qint64 >( dataPos.x() );
 
   // Pre-count visible metrics so we can center the label stack on the cursor Y
@@ -1821,6 +1844,8 @@ void MonitorTab::crosshairClick( const QPointF &widgetPos )
     return;
 
   const QPointF dataPos = m_unifiedChart->mapToValue( scenePos );
+  if ( !std::isfinite( dataPos.x() ) || !std::isfinite( dataPos.y() ) )
+    return;
   const qint64 cursorTs = static_cast< qint64 >( dataPos.x() );
 
   if ( static_cast< int >( m_stickyMarks.size() ) >= MAX_STICKY_MARKS )
@@ -1903,6 +1928,9 @@ void MonitorTab::applyZoomRect( const QRect &viewportRect )
 
   const QPointF dataMin = m_unifiedChart->mapToValue( clampedTL );
   const QPointF dataMax = m_unifiedChart->mapToValue( clampedBR );
+  if ( !std::isfinite( dataMin.x() ) || !std::isfinite( dataMin.y() )
+       || !std::isfinite( dataMax.x() ) || !std::isfinite( dataMax.y() ) )
+    return;
 
   // dataMin.y() is the top of the rect -> higher value (Y axis is inverted in screen coords)
   // dataMax.y() is the bottom of the rect -> lower value
@@ -1910,6 +1938,9 @@ void MonitorTab::applyZoomRect( const QRect &viewportRect )
   const qreal yHi = std::max( dataMin.y(), dataMax.y() );
   const qint64 tLo = static_cast< qint64 >( std::min( dataMin.x(), dataMax.x() ) );
   const qint64 tHi = static_cast< qint64 >( std::max( dataMin.x(), dataMax.x() ) );
+
+  if ( !( tHi > tLo && yHi > yLo ) )
+    return;
 
   // Pause data fetching
   m_paused = true;
@@ -1944,7 +1975,7 @@ void MonitorTab::setupTemperatureChart()
 {
   m_tempChart = createChart();
   m_tempXAxis = createXAxis();
-  m_tempYAxis = createYAxis( "Temperature (°C)", 0, 105 );
+  m_tempYAxis = createYAxis( 0, 105 );
   m_tempChart->addAxis( m_tempXAxis, Qt::AlignBottom );
   m_tempChart->addAxis( m_tempYAxis, Qt::AlignLeft );
 
@@ -1963,7 +1994,7 @@ void MonitorTab::setupDutyChart()
 {
   m_dutyChart = createChart();
   m_dutyXAxis = createXAxis();
-  m_dutyYAxis = createYAxis( "Fan Duty (%)", 0, 100 );
+  m_dutyYAxis = createYAxis( 0, 100 );
   m_dutyChart->addAxis( m_dutyXAxis, Qt::AlignBottom );
   m_dutyChart->addAxis( m_dutyYAxis, Qt::AlignLeft );
 
@@ -1982,7 +2013,7 @@ void MonitorTab::setupPowerChart()
 {
   m_powerChart = createChart();
   m_powerXAxis = createXAxis();
-  m_powerYAxis = createYAxis( QStringLiteral( "Power (W)" ), 0, 250 );
+  m_powerYAxis = createYAxis( 0, 250 );
   m_powerChart->addAxis( m_powerXAxis, Qt::AlignBottom );
   m_powerChart->addAxis( m_powerYAxis, Qt::AlignLeft );
 
@@ -2001,7 +2032,7 @@ void MonitorTab::setupFrequencyChart()
 {
   m_freqChart = createChart();
   m_freqXAxis = createXAxis();
-  m_freqYAxis = createYAxis( "Frequency (MHz)", 0, 6000 );
+  m_freqYAxis = createYAxis( 0, 6000 );
   m_freqChart->addAxis( m_freqXAxis, Qt::AlignBottom );
   m_freqChart->addAxis( m_freqYAxis, Qt::AlignLeft );
 
@@ -2020,7 +2051,7 @@ void MonitorTab::setupVoltageChart()
 {
   m_voltChart = createChart();
   m_voltXAxis = createXAxis();
-  m_voltYAxis = createYAxis( "Core Voltage (mV)", 0, 1500 );
+  m_voltYAxis = createYAxis( 0, 1500 );
   m_voltChart->addAxis( m_voltXAxis, Qt::AlignBottom );
   m_voltChart->addAxis( m_voltYAxis, Qt::AlignLeft );
 
@@ -2410,7 +2441,10 @@ void MonitorTab::setupCoreLoadCard()
 
 void MonitorTab::fetchCpuTopology()
 {
-  readUccdAsync( this, QStringLiteral( "GetCpuTopologyJSON" ), {}, [this]( std::optional< QVariant > reply ) {
+  const auto gen = m_cpuTopoOp.beginRead();
+  readUccdAsync( this, QStringLiteral( "GetCpuTopologyJSON" ), {}, [this, gen]( std::optional< QVariant > reply ) {
+    if ( !m_cpuTopoOp.isCurrentRead( gen ) )
+      return;
     if ( !reply )
       return;
     const QJsonArray arr = QJsonDocument::fromJson( reply->toString().toUtf8() ).array();
@@ -2566,11 +2600,10 @@ void MonitorTab::sampleAndUpdateCoreLoad()
 
 void MonitorTab::fetchData()
 {
-  if (!m_client || m_paused || !m_monitoringActive || m_fetchPending) return;
+  if (!m_client || m_paused || !m_monitoringActive || m_fetchOp.busy) return;
   sampleAndUpdateCoreLoad();
   if (!m_client->isConnected()) return;
-  m_fetchPending = true;
-  const auto generation = m_fetchGeneration;
+  const auto generation = m_fetchOp.begin();
   // Query with a small overlap window so late samples from asynchronous daemon producers
   // (e.g. fan ticks vs CPU/GPU telemetry polls) are never skipped by a single global cursor (`TA-19`).
   static constexpr qint64 kFetchOverlapMs = 2000;
@@ -2579,8 +2612,8 @@ void MonitorTab::fetchData()
     : 0;
   readUccdAsync(this, "GetMonitorDataSince", {QVariant::fromValue<qlonglong>(fetchSince)},
     [this, generation](std::optional<QVariant> result) {
-      if (generation != m_fetchGeneration) return;
-      m_fetchPending = false;
+      if (!m_fetchOp.isCurrent(generation)) return;
+      m_fetchOp.finish(generation);
       if (!m_monitoringActive || m_paused ||
           !result || result->toByteArray().isEmpty()) return;
       applyBinaryData(result->toByteArray());
@@ -2661,8 +2694,7 @@ void MonitorTab::applyBinaryData( const QByteArray &data )
 
     const uint8_t metricId = *p++;
 
-    uint32_t count = 0;
-    std::memcpy( &count, p, sizeof( count ) );
+    const uint32_t count = qFromLittleEndian<quint32>( p );
     p += sizeof( count );
 
     if ( count > static_cast<size_t>(end - p) / kPointSize )
@@ -2680,10 +2712,10 @@ void MonitorTab::applyBinaryData( const QByteArray &data )
 
     for ( uint32_t j = 0; j < count; ++j )
     {
-      int64_t ts  = 0;
-      double  val = 0.0;
-      std::memcpy( &ts,  p,             sizeof( ts ) );
-      std::memcpy( &val, p + sizeof(ts), sizeof( val ) );
+      const int64_t ts = qFromLittleEndian<qint64>( p );
+      const uint64_t rawVal = qFromLittleEndian<quint64>( p + sizeof( ts ) );
+      double val = 0.0;
+      std::memcpy( &val, &rawVal, sizeof( val ) );
       p += kPointSize;
 
       if ( std::isfinite( val ) )

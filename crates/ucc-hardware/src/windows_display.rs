@@ -353,6 +353,7 @@ mod win32 {
     use std::ptr;
 
     const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+    const MAX_DISPLAY_MODES: u32 = 8192;
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
     const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
     const CDS_TEST: u32 = 0x0000_0002;
@@ -426,7 +427,7 @@ mod win32 {
             }
         }
 
-        fn to_spec(&self) -> DisplayModeSpec {
+        fn to_spec(self) -> DisplayModeSpec {
             DisplayModeSpec {
                 width: self.dm_pels_width,
                 height: self.dm_pels_height,
@@ -479,33 +480,144 @@ mod win32 {
         fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
     }
 
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetLastError() -> u32;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn GetProcAddress(
+            h_module: *mut c_void,
+            lp_proc_name: *const std::ffi::c_char,
+        ) -> *const c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
     }
 
-    #[link(name = "dxva2")]
-    extern "system" {
-        fn GetNumberOfPhysicalMonitorsFromHMONITOR(
-            h_monitor: *mut c_void,
-            pdw_number_of_physical_monitors: *mut u32,
-        ) -> i32;
-        fn GetPhysicalMonitorsFromHMONITOR(
-            h_monitor: *mut c_void,
-            dw_physical_monitor_array_size: u32,
-            p_physical_monitor_array: *mut PhysicalMonitor,
-        ) -> i32;
-        fn DestroyPhysicalMonitors(
-            dw_physical_monitor_array_size: u32,
-            p_physical_monitor_array: *mut PhysicalMonitor,
-        ) -> i32;
-        fn GetMonitorBrightness(
-            h_monitor: *mut c_void,
-            pdw_minimum_brightness: *mut u32,
-            pdw_current_brightness: *mut u32,
-            pdw_maximum_brightness: *mut u32,
-        ) -> i32;
-        fn SetMonitorBrightness(h_monitor: *mut c_void, dw_new_brightness: u32) -> i32;
+    struct LibraryGuard(*mut c_void);
+
+    impl LibraryGuard {
+        fn disarm(mut self) {
+            self.0 = ptr::null_mut();
+        }
+    }
+
+    impl Drop for LibraryGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is a valid HMODULE returned by `LoadLibraryExW`.
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    type FnGetNumPhysicalMonitors = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    type FnGetPhysicalMonitors =
+        unsafe extern "system" fn(*mut c_void, u32, *mut PhysicalMonitor) -> i32;
+    type FnDestroyPhysicalMonitors = unsafe extern "system" fn(u32, *mut PhysicalMonitor) -> i32;
+    type FnGetMonitorBrightness =
+        unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32, *mut u32) -> i32;
+    type FnSetMonitorBrightness = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+
+    /// Lazily loaded `dxva2.dll` DDC/CI function table.
+    ///
+    /// Loaded on demand from `System32` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) so binaries linking
+    /// `Win32DisplayTransport` still start cleanly on headless Windows Server SKUs where
+    /// `dxva2.dll` is absent, while avoiding DLL search-order hijacking.
+    #[derive(Clone, Copy)]
+    struct Dxva2Api {
+        get_num_physical_monitors: FnGetNumPhysicalMonitors,
+        get_physical_monitors: FnGetPhysicalMonitors,
+        destroy_physical_monitors: FnDestroyPhysicalMonitors,
+        get_monitor_brightness: FnGetMonitorBrightness,
+        set_monitor_brightness: FnSetMonitorBrightness,
+    }
+
+    impl Dxva2Api {
+        fn load() -> Option<&'static Self> {
+            static API: std::sync::OnceLock<Option<Dxva2Api>> = std::sync::OnceLock::new();
+            API.get_or_init(|| {
+                // UTF-16 "dxva2.dll\0"
+                const DXVA2_W: [u16; 10] = [
+                    b'd' as u16,
+                    b'x' as u16,
+                    b'v' as u16,
+                    b'a' as u16,
+                    b'2' as u16,
+                    b'.' as u16,
+                    b'd' as u16,
+                    b'l' as u16,
+                    b'l' as u16,
+                    0,
+                ];
+                // SAFETY: `DXVA2_W` is a valid NUL-terminated UTF-16 string; module handle is kept
+                // resident for the process lifetime inside the static `OnceLock`.
+                let hmod = unsafe {
+                    LoadLibraryExW(
+                        DXVA2_W.as_ptr(),
+                        ptr::null_mut(),
+                        LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    )
+                };
+                if hmod.is_null() {
+                    return None;
+                }
+                let guard = LibraryGuard(hmod);
+                let p_num = unsafe {
+                    GetProcAddress(hmod, c"GetNumberOfPhysicalMonitorsFromHMONITOR".as_ptr())
+                };
+                let p_get =
+                    unsafe { GetProcAddress(hmod, c"GetPhysicalMonitorsFromHMONITOR".as_ptr()) };
+                let p_destroy =
+                    unsafe { GetProcAddress(hmod, c"DestroyPhysicalMonitors".as_ptr()) };
+                let p_get_b = unsafe { GetProcAddress(hmod, c"GetMonitorBrightness".as_ptr()) };
+                let p_set_b = unsafe { GetProcAddress(hmod, c"SetMonitorBrightness".as_ptr()) };
+                if p_num.is_null()
+                    || p_get.is_null()
+                    || p_destroy.is_null()
+                    || p_get_b.is_null()
+                    || p_set_b.is_null()
+                {
+                    return None;
+                }
+                // SAFETY: All pointers are non-null exports resolved from `System32\dxva2.dll`
+                // with exact Win32 `extern "system"` signatures. Keep the module resident for
+                // the lifetime of the static `OnceLock`.
+                let api = unsafe {
+                    Self {
+                        get_num_physical_monitors: std::mem::transmute::<
+                            *const c_void,
+                            FnGetNumPhysicalMonitors,
+                        >(p_num),
+                        get_physical_monitors: std::mem::transmute::<
+                            *const c_void,
+                            FnGetPhysicalMonitors,
+                        >(p_get),
+                        destroy_physical_monitors: std::mem::transmute::<
+                            *const c_void,
+                            FnDestroyPhysicalMonitors,
+                        >(p_destroy),
+                        get_monitor_brightness: std::mem::transmute::<
+                            *const c_void,
+                            FnGetMonitorBrightness,
+                        >(p_get_b),
+                        set_monitor_brightness: std::mem::transmute::<
+                            *const c_void,
+                            FnSetMonitorBrightness,
+                        >(p_set_b),
+                    }
+                };
+                guard.disarm();
+                Some(api)
+            })
+            .as_ref()
+        }
     }
 
     const CCHDEVICENAME: usize = 32;
@@ -517,10 +629,15 @@ mod win32 {
     }
 
     impl WideDeviceName {
-        fn encode(device_name: Option<&str>) -> Self {
+        fn encode(device_name: Option<&str>) -> Result<Self, WindowsDisplayError> {
             let Some(name) = device_name else {
-                return Self::None;
+                return Ok(Self::None);
             };
+            if name.contains('\0') {
+                return Err(WindowsDisplayError::InvalidArgument(
+                    "display device_name must not contain NUL characters",
+                ));
+            }
             let mut buf = [0u16; CCHDEVICENAME];
             let mut len = 0usize;
             let mut iter = name.encode_utf16();
@@ -534,11 +651,11 @@ mod win32 {
                     heap.push(unit);
                     heap.extend(iter);
                     heap.push(0);
-                    return Self::Heap(heap);
+                    return Ok(Self::Heap(heap));
                 }
             }
             buf[len] = 0;
-            Self::Stack(buf)
+            Ok(Self::Stack(buf))
         }
 
         fn as_ptr(&self) -> *const u16 {
@@ -551,35 +668,38 @@ mod win32 {
     }
 
     struct PhysicalMonitorsGuard {
+        api: &'static Dxva2Api,
         monitors: Vec<PhysicalMonitor>,
     }
 
     impl PhysicalMonitorsGuard {
         fn for_primary() -> Result<Self, WindowsDisplayError> {
+            let api = Dxva2Api::load().ok_or(WindowsDisplayError::Unavailable)?;
             let hmon = unsafe { MonitorFromPoint(Point { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
             if hmon.is_null() {
                 return Err(WindowsDisplayError::Unavailable);
             }
             let mut count: u32 = 0;
-            let ok = unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) };
+            let ok = unsafe { (api.get_num_physical_monitors)(hmon, &mut count) };
             if ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {
                     api: "GetNumberOfPhysicalMonitorsFromHMONITOR",
                     code: unsafe { GetLastError() } as i32,
                 });
             }
-            if count == 0 {
+            const MAX_PHYSICAL_MONITORS: u32 = 64;
+            if count == 0 || count > MAX_PHYSICAL_MONITORS {
                 return Err(WindowsDisplayError::Unavailable);
             }
             let mut monitors = vec![PhysicalMonitor::zeroed(); count as usize];
-            let ok = unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, count, monitors.as_mut_ptr()) };
+            let ok = unsafe { (api.get_physical_monitors)(hmon, count, monitors.as_mut_ptr()) };
             if ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {
                     api: "GetPhysicalMonitorsFromHMONITOR",
                     code: unsafe { GetLastError() } as i32,
                 });
             }
-            Ok(Self { monitors })
+            Ok(Self { api, monitors })
         }
 
         fn primary_handle(&self) -> Option<*mut c_void> {
@@ -594,7 +714,7 @@ mod win32 {
         fn drop(&mut self) {
             if !self.monitors.is_empty() {
                 unsafe {
-                    let _ = DestroyPhysicalMonitors(
+                    let _ = (self.api.destroy_physical_monitors)(
                         self.monitors.len() as u32,
                         self.monitors.as_mut_ptr(),
                     );
@@ -639,7 +759,7 @@ mod win32 {
             &self,
             device_name: Option<&str>,
         ) -> Result<DisplayModeSpec, WindowsDisplayError> {
-            let wide = WideDeviceName::encode(device_name);
+            let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
             let mut mode = DevModeW::zeroed();
             let ok =
@@ -657,23 +777,21 @@ mod win32 {
             &self,
             device_name: Option<&str>,
         ) -> Result<Vec<DisplayModeSpec>, WindowsDisplayError> {
-            let wide = WideDeviceName::encode(device_name);
+            let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
             let mut modes = Vec::new();
-            let mut mode = DevModeW::zeroed();
             let mut idx: u32 = 0;
-            loop {
+            while idx < MAX_DISPLAY_MODES {
+                let mut mode = DevModeW::zeroed();
                 mode.dm_size = size_of::<DevModeW>() as u16;
                 mode.dm_driver_extra = 0;
+                // SAFETY: `dev_ptr` is null or NUL-terminated UTF-16, and `mode` is valid writable `DevModeW`.
                 let ok = unsafe { EnumDisplaySettingsExW(dev_ptr, idx, &mut mode, 0) };
                 if ok == 0 {
                     break;
                 }
                 modes.push(mode.to_spec());
                 idx = idx.saturating_add(1);
-                if idx == u32::MAX {
-                    break;
-                }
             }
             if modes.is_empty() {
                 return Err(WindowsDisplayError::Unavailable);
@@ -686,14 +804,15 @@ mod win32 {
             device_name: Option<&str>,
             target: DisplayModeSpec,
         ) -> Result<bool, WindowsDisplayError> {
-            let wide = WideDeviceName::encode(device_name);
+            let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
-            let mut mode = DevModeW::zeroed();
             let mut saw_any = false;
             let mut idx: u32 = 0;
-            loop {
+            while idx < MAX_DISPLAY_MODES {
+                let mut mode = DevModeW::zeroed();
                 mode.dm_size = size_of::<DevModeW>() as u16;
                 mode.dm_driver_extra = 0;
+                // SAFETY: `dev_ptr` is null or NUL-terminated UTF-16, and `mode` is valid writable `DevModeW`.
                 let ok = unsafe { EnumDisplaySettingsExW(dev_ptr, idx, &mut mode, 0) };
                 if ok == 0 {
                     break;
@@ -703,9 +822,6 @@ mod win32 {
                     return Ok(true);
                 }
                 idx = idx.saturating_add(1);
-                if idx == u32::MAX {
-                    break;
-                }
             }
             if !saw_any {
                 return Err(WindowsDisplayError::Unavailable);
@@ -718,7 +834,7 @@ mod win32 {
             device_name: Option<&str>,
             refresh_hz: u32,
         ) -> Result<(), WindowsDisplayError> {
-            let wide = WideDeviceName::encode(device_name);
+            let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
             let mut mode = DevModeW::zeroed();
             let ok =
@@ -773,8 +889,11 @@ mod win32 {
 
         fn read_brightness(&self) -> Result<u8, WindowsDisplayError> {
             if let Some(ref wmi) = self.wmi_brightness {
-                if let Ok(val) = wmi.read_wmi_brightness() {
-                    return Ok(val.min(100));
+                match wmi.read_wmi_brightness() {
+                    Ok(val) => return Ok(val.min(100)),
+                    Err(err) => {
+                        tracing::warn!(%err, "WMI brightness read failed; falling back to DDC/CI");
+                    }
                 }
             }
             let guard = PhysicalMonitorsGuard::for_primary()?;
@@ -784,7 +903,9 @@ mod win32 {
             let mut min_b: u32 = 0;
             let mut cur_b: u32 = 0;
             let mut max_b: u32 = 0;
-            let ok = unsafe { GetMonitorBrightness(handle, &mut min_b, &mut cur_b, &mut max_b) };
+            let ok = unsafe {
+                (guard.api.get_monitor_brightness)(handle, &mut min_b, &mut cur_b, &mut max_b)
+            };
             if ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {
                     api: "GetMonitorBrightness",
@@ -804,8 +925,11 @@ mod win32 {
         fn write_brightness(&self, percent: u8) -> Result<(), WindowsDisplayError> {
             let pct = percent.min(100);
             if let Some(ref wmi) = self.wmi_brightness {
-                if wmi.write_wmi_brightness(pct).is_ok() {
-                    return Ok(());
+                match wmi.write_wmi_brightness(pct) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        tracing::warn!(%err, percent = pct, "WMI brightness write failed; falling back to DDC/CI");
+                    }
                 }
             }
             let guard = PhysicalMonitorsGuard::for_primary()?;
@@ -815,7 +939,9 @@ mod win32 {
             let mut min_b: u32 = 0;
             let mut cur_b: u32 = 0;
             let mut max_b: u32 = 0;
-            let ok = unsafe { GetMonitorBrightness(handle, &mut min_b, &mut cur_b, &mut max_b) };
+            let ok = unsafe {
+                (guard.api.get_monitor_brightness)(handle, &mut min_b, &mut cur_b, &mut max_b)
+            };
             if ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {
                     api: "GetMonitorBrightness",
@@ -833,7 +959,7 @@ mod win32 {
             if cur_b == target {
                 return Ok(());
             }
-            let set_ok = unsafe { SetMonitorBrightness(handle, target) };
+            let set_ok = unsafe { (guard.api.set_monitor_brightness)(handle, target) };
             if set_ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {
                     api: "SetMonitorBrightness",

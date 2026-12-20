@@ -9,6 +9,7 @@ fi
 
 PYTHON_BIN="$1"
 SOURCE_DIR="$2"
+SOURCE_DIR="$(cd "$SOURCE_DIR" && pwd)"
 
 # shellcheck source=tests/lib_test_env.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib_test_env.sh"
@@ -24,19 +25,27 @@ resolve_bin() {
     triple_sub="$(ucc_cargo_triple_sub)"
     local dbg="${target_dir}${triple_sub}/debug/ucc-import-check"
     local rel="${target_dir}${triple_sub}/release/ucc-import-check"
-    if [[ -x "${rel}" && -x "${dbg}" ]]; then
-        if [[ "${rel}" -nt "${dbg}" ]]; then
+    if [[ -f "${rel}" && -x "${rel}" && -f "${dbg}" && -x "${dbg}" ]]; then
+        if [[ "${UCC_TEST_PROFILE:-}" == "release" ]]; then
             printf '%s\n' "${rel}"
-        else
+            return 0
+        elif [[ "${UCC_TEST_PROFILE:-}" == "debug" ]]; then
             printf '%s\n' "${dbg}"
+            return 0
         fi
+        if [[ -n "${CI:-}" && "${CI,,}" != "0" && "${CI,,}" != "false" && "${CI,,}" != "no" ]]; then
+            echo "ERROR: Both release and debug ucc-import-check exist in CI. Set UCC_IMPORT_CHECK_BIN or UCC_TEST_PROFILE=release|debug." >&2
+            return 1
+        fi
+        echo "WARNING: Both release and debug ucc-import-check exist; defaulting to debug (set UCC_TEST_PROFILE=release|debug to override)." >&2
+        printf '%s\n' "${dbg}"
         return 0
     fi
-    if [[ -x "${rel}" ]]; then
+    if [[ -f "${rel}" && -x "${rel}" ]]; then
         printf '%s\n' "${rel}"
         return 0
     fi
-    if [[ -x "${dbg}" ]]; then
+    if [[ -f "${dbg}" && -x "${dbg}" ]]; then
         printf '%s\n' "${dbg}"
         return 0
     fi
@@ -45,7 +54,7 @@ resolve_bin() {
 
 BIN=""
 if [[ -n "${UCC_IMPORT_CHECK_BIN:-}" ]]; then
-    if [[ ! -x "${UCC_IMPORT_CHECK_BIN}" ]]; then
+    if [[ ! -f "${UCC_IMPORT_CHECK_BIN}" || ! -x "${UCC_IMPORT_CHECK_BIN}" ]]; then
         echo "ERROR: UCC_IMPORT_CHECK_BIN is set to '${UCC_IMPORT_CHECK_BIN}', which is not an executable file." >&2
         exit 1
     fi
@@ -77,7 +86,7 @@ else
     fi
 fi
 
-if [[ ! -x "${BIN}" ]]; then
+if [[ ! -f "${BIN}" || ! -x "${BIN}" ]]; then
     echo "ERROR: resolved ucc-import-check binary '${BIN}' is not executable." >&2
     exit 1
 fi

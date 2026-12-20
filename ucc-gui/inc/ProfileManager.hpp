@@ -35,7 +35,7 @@ namespace ucc
 {
 
 /**
- * @brief Profile management for QML interface
+ * @brief Profile management for Qt Widgets UI
  *
  * Provides profile operations with Qt signals/slots integration.
  * All profile references use IDs; names are used only for display.
@@ -46,7 +46,7 @@ class ProfileManager : public QObject
   friend class ::TestV1GuiFeatures;
 
 public:
-  explicit ProfileManager( UccdClient *client = nullptr, QObject *parent = nullptr );
+  explicit ProfileManager( UccdClient *client = nullptr, QObject *parent = nullptr, bool deferInitialLoad = false );
   ~ProfileManager() override = default;
 
   // Name list for display (parallel to ID list)
@@ -56,7 +56,8 @@ public:
   QString activeProfileId() const { return m_activeProfileId; }
   QString activeProfileName() const;
   QString activeKeyboardProfileId() const { return m_activeKeyboardProfileId; }
-  QString activeFanProfileId() const { return m_activeFanProfileId; }
+  QString resolveFanProfileId( const QString &reference ) const;
+  QString activeFanProfileId() const { return resolveFanProfileId( m_activeFanProfileId ); }
   std::optional< bool > activeAutoControlWC() const { return m_activeAutoControlWC; }
   int activeProfileIndex() const { return m_activeProfileIndex; }
   bool isConnected() const { return m_connected; }
@@ -74,6 +75,9 @@ public:
 
   const QJsonObject &stateMap() const { return m_stateMap; }
   std::optional< QJsonObject > profileObjectById( const QString &profileId ) const;
+  std::optional< QJsonObject > activeProfileSnapshot( const QString &profileId = QString() ) const;
+  std::optional< QString > cachedFanProfile( const QString &fanProfileId ) const;
+  void fetchBuiltinFanProfileAsync( const QString &fanProfileId, QObject *context, std::function< void( const QString & ) > callback );
 
   void saveProfileAsync( const QString &profileJSON, QObject *context, std::function< void( bool, const QString & ) > callback );
   void deleteProfileAsync( const QString &profileId, QObject *context, std::function< void( bool, const QString & ) > callback );
@@ -87,6 +91,7 @@ public:
 
 public slots:
   void refresh( bool reloadSettings = true );
+  void refreshAsync( bool reloadSettings = true );
   void setActiveProfile( const QString &profileId );
   bool saveProfile( const QString &profileJSON );
   void deleteProfile( const QString &profileId );
@@ -101,7 +106,6 @@ public slots:
 
   // Keyboard profiles (by ID)
   QString getKeyboardProfile( const QString &keyboardProfileId );
-  QStringList customKeyboardProfiles() const { return m_customKeyboardProfiles; }
 
   QString resolveStateMapToProfileId( const QString &state );
 
@@ -112,10 +116,14 @@ signals:
   void activeFanProfileChanged( const QString &fanProfileId );
   void activeProfileIndexChanged();
   void customKeyboardProfilesChanged();
+  void refreshCompleted();
   void error( const QString &message );
 
 private:
-  void updateProfiles( bool forceRefresh = false );
+  void applyActiveProfileState( bool hasActiveProfileJson,
+                                const QString &activeProfileJsonStr,
+                                bool allowStateMapFallback );
+  void updateProfiles();
   void onProfileChanged( const std::string &profileId,
                          const std::string &keyboardProfileId,
                          const std::string &fanProfileId );
@@ -126,9 +134,11 @@ private:
   void loadBuiltinFanProfiles();
   void loadCustomFanProfilesFromSettings();
   void loadCustomKeyboardProfilesFromSettings();
+  void prefetchBuiltinFanProfilesAsync( quint64 refreshGen, std::function< void() > done = {} );
   void reloadCustomProfilesAsync( std::function< void() > done = {} );
   void reloadCustomFanProfilesAsync( std::function< void() > done = {} );
   void reloadCustomKeyboardProfilesAsync( std::function< void() > done = {} );
+  void drainPendingUnknownProfile();
 
   std::unique_ptr< UccdClient > m_ownedClient;
   UccdClient *m_client = nullptr;
@@ -137,12 +147,13 @@ private:
   QStringList m_allProfiles;
   QStringList m_allProfileIds;      ///< parallel to m_allProfiles
 
-  // Sub-profile names (for display)
-  QStringList m_customKeyboardProfiles;
-
   QString m_activeProfileId;
+  QString m_activeProfileDisplayName;
+  QJsonObject m_activeProfileSnapshot;
+  QString m_activeProfileSnapshotId;
   QString m_activeKeyboardProfileId;
   QString m_activeFanProfileId;
+  QString m_pendingUnknownProfileId;
   std::optional< bool > m_activeAutoControlWC;
   QString m_powerState;
   QString m_keyboardLayout;
@@ -161,11 +172,13 @@ private:
   quint64 m_profileMutationSeq = 0;
   int m_inFlightProfileMutations = 0;
   int m_inFlightCustomProfilesReloads = 0;
+  int m_inFlightFullRefreshes = 0;
   quint64 m_stateMapSeq = 0;
   int m_inFlightStateMapMutations = 0;
   quint64 m_customProfilesGen = 0;
   quint64 m_customFanProfilesGen = 0;
   quint64 m_customKeyboardProfilesGen = 0;
+  quint64 m_refreshGen = 0;
 };
 
 } // namespace ucc

@@ -6,12 +6,20 @@ use super::{DbusSignalEvent, LiveUccdBackend};
 use crate::lid::{parse_lid_policy_from_json, LidSourcePolicy, WakeupPolicy};
 use serde_json::Value;
 
-pub(super) const MAX_CUSTOM_KEYBOARD_PROFILES: usize = 64;
+use super::MAX_CUSTOM_PROFILES as MAX_CUSTOM_KEYBOARD_PROFILES;
 
 pub(super) type KeyboardRollbackSnapshot = (
     ucc_lighting::KeyboardHardwareSnapshot,
     Option<Vec<ucc_core::KeyboardBacklightState>>,
 );
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyboardRollbackOutcome {
+    Restored,
+    Superseded,
+    Aborted,
+    HardwareFailed,
+}
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -22,9 +30,11 @@ use ucc_hardware::{
     CoolerState, PlatformBackend, PlatformBackendKind, PlatformError, PowerDeviceController,
     RgbTarget, Sysfs,
 };
+#[cfg(not(windows))]
+use ucc_lighting::HidrawDeviceTransport;
 use ucc_lighting::{
-    EcLidLogoHook, EcLightbarPowerHook, HidrawDeviceTransport, LightingError, LightingTransport,
-    SysfsLedTransport, UniwillHidTransport,
+    EcLidLogoHook, EcLightbarPowerHook, LightingError, LightingTransport, SysfsLedTransport,
+    UniwillHidTransport,
 };
 
 /// Checks whether `tuxedo-drivers` / `ite_8291` sysfs LED class nodes are present under `sys_root`.
@@ -57,17 +67,41 @@ pub fn lighting_transport_kind_for(
     sysfs: &dyn Sysfs,
     sys_root: &Path,
 ) -> LightingTransportKind {
-    if backend_kind == PlatformBackendKind::Uwcc || !has_ite_sysfs_leds(sysfs, sys_root) {
+    if matches!(
+        backend_kind,
+        PlatformBackendKind::Uwcc | PlatformBackendKind::WindowsWmi
+    ) || (cfg!(windows) && matches!(backend_kind, PlatformBackendKind::Unsupported))
+        || !has_ite_sysfs_leds(sysfs, sys_root)
+    {
         LightingTransportKind::Hidraw
     } else {
         LightingTransportKind::Sysfs
     }
 }
 
+fn build_native_hid_lighting_transport(sys_root: &Path) -> UniwillHidTransport {
+    #[cfg(windows)]
+    {
+        let _ = sys_root;
+        let win_hid = Arc::new(ucc_lighting::WindowsHidTransport::new(Arc::new(
+            ucc_lighting::LiveWinHidSysApi::new(),
+        )));
+        UniwillHidTransport::new(win_hid)
+    }
+    #[cfg(not(windows))]
+    {
+        UniwillHidTransport::new(Arc::new(HidrawDeviceTransport::with_roots(
+            sys_root.join("sys/class/hidraw"),
+            sys_root.join("dev"),
+        )))
+    }
+}
+
 /// Selects the lighting transport for keyboard backlight and front lightbar (`M14` / `ADR-05`).
 ///
-/// Prefers direct USB `hidraw` ([`UniwillHidTransport`] + [`HidrawDeviceTransport`]) when
-/// [`PlatformBackendKind::Uwcc`] is active or when `ite_8291` sysfs LED nodes are absent,
+/// Prefers direct USB HID ([`UniwillHidTransport`] over native `WindowsHidTransport` on Windows
+/// or Linux `HidrawDeviceTransport`) when [`PlatformBackendKind::Uwcc`] or
+/// [`PlatformBackendKind::WindowsWmi`] is active, or when `ite_8291` sysfs LED nodes are absent,
 /// while preserving [`SysfsLedTransport`] when running on `tuxedo-drivers`.
 pub fn select_lighting_transport(
     backend_kind: PlatformBackendKind,
@@ -75,15 +109,13 @@ pub fn select_lighting_transport(
     sys_root: &Path,
 ) -> Arc<dyn LightingTransport> {
     match lighting_transport_kind_for(backend_kind, sysfs, sys_root) {
-        LightingTransportKind::Hidraw => Arc::new(UniwillHidTransport::new(Arc::new(
-            HidrawDeviceTransport::new(),
-        ))),
+        LightingTransportKind::Hidraw => Arc::new(build_native_hid_lighting_transport(sys_root)),
         LightingTransportKind::Sysfs => Arc::new(SysfsLedTransport::default()),
     }
 }
 
 /// Selects the lighting transport and wires the EC Lightbar power rail hook (`0x0748`)
-/// to `platform` when using direct USB `hidraw` (`M14.6` / `ADR-05`).
+/// to `platform` when using direct USB HID (`M14.6` / `ADR-05`).
 pub fn select_lighting_transport_with_platform(
     platform: &Arc<dyn PlatformBackend>,
     sysfs: &dyn Sysfs,
@@ -92,8 +124,11 @@ pub fn select_lighting_transport_with_platform(
     if lighting_transport_kind_for(platform.kind(), sysfs, sys_root)
         == LightingTransportKind::Hidraw
     {
-        let transport = UniwillHidTransport::new(Arc::new(HidrawDeviceTransport::new()));
-        if platform.kind() == PlatformBackendKind::Uwcc {
+        let transport = build_native_hid_lighting_transport(sys_root);
+        if matches!(
+            platform.kind(),
+            PlatformBackendKind::Uwcc | PlatformBackendKind::WindowsWmi
+        ) {
             let platform_ref = Arc::clone(platform);
             let ec_power_hook: EcLightbarPowerHook =
                 Arc::new(
@@ -124,6 +159,12 @@ pub fn select_lighting_transport_with_platform(
 
 impl LiveUccdBackend {
     pub(super) fn discover_fn_lock_path(&self) -> Option<PathBuf> {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
+            return None;
+        }
         let base = self.sys_root.join("sys/devices/platform");
         for rel in [
             "tuxedo_keyboard/fn_lock",
@@ -170,6 +211,145 @@ impl LiveUccdBackend {
     }
 
     /// Serializes read-modify-save-commit under `config_manager` lock (`M8-RECHECK-06`),
+    /// returning `(Option<T>, needs_mark_journal_durability_unknown)` after dropping
+    /// `config_manager` so callers holding outer locks (`hw_reconcile_lock` / `lightbar_ctrl`)
+    /// can defer `facade.mark_journal_durability_unknown()` until all outer locks are released (`W7-04`).
+    pub(super) fn update_settings_with_commit_deferred<T, F, C>(
+        &self,
+        mutate: F,
+        on_commit: C,
+    ) -> (Option<T>, bool)
+    where
+        F: FnOnce(&mut UccSettings) -> Option<T>,
+        C: FnOnce(),
+    {
+        if self.write_aborted_by_shutdown() || self.is_tx_journal_blocked() {
+            tracing::warn!("update_settings aborted by shutdown or journal durability block");
+            return (None, false);
+        }
+        let mgr = self.lock_mutex(&self.config_manager);
+        if self.write_aborted_by_shutdown() || self.is_tx_journal_blocked() {
+            tracing::warn!("update_settings aborted by shutdown or journal durability block");
+            return (None, false);
+        }
+        let mut candidate = self.read_rw(&self.settings).clone();
+        let Some(outcome) = mutate(&mut candidate) else {
+            return (None, false);
+        };
+        let changed = {
+            let cur = self.read_rw(&self.settings);
+            candidate != *cur
+        };
+        let mut durability_unknown = false;
+        if changed {
+            let save_res = match mgr.save(&candidate) {
+                Ok(saved_path) if self.take_injected_settings_durability_uncertain() => {
+                    Err(ucc_config::ConfigError::DurabilityUncertain {
+                        path: saved_path,
+                        source: std::io::Error::other(
+                            "injected post-rename parent-dir fsync DurabilityUncertain",
+                        ),
+                    })
+                }
+                other => other,
+            };
+            if let Err(err) = save_res {
+                if err.is_durability_uncertain() {
+                    tracing::warn!(
+                        "update_settings: ConfigManager::save durability uncertain after rename: {err}"
+                    );
+                    let tx_id = {
+                        let mut cur = self.next_journal_tx_id.load(Ordering::Acquire);
+                        loop {
+                            let Some(next) =
+                                (cur != u64::MAX).then(|| cur.checked_add(1)).flatten()
+                            else {
+                                tracing::warn!("TxJournal tx_id space exhausted; latching journal recovery blocked");
+                                break None;
+                            };
+                            match self.next_journal_tx_id.compare_exchange_weak(
+                                cur,
+                                next,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => break Some(cur),
+                                Err(actual) => cur = actual,
+                            }
+                        }
+                    };
+                    if let Some(tx_id) = tx_id {
+                        let entry = ucc_contracts::JournalEntry {
+                            op_id: ucc_contracts::OpId(1),
+                            resource: ucc_contracts::ResourceKey::new("settings:config"),
+                            expected_resource_rev: self
+                                .facade
+                                .state_store()
+                                .load()
+                                .published_revision,
+                            baseline_value: ucc_contracts::ResourceValue::Text(
+                                "settings.json".to_string(),
+                            ),
+                            target_value: ucc_contracts::ResourceValue::Text(
+                                "settings.json".to_string(),
+                            ),
+                            state: ucc_contracts::WriteState::OutcomeUnknown,
+                        };
+                        let mut io_state = self.lock_mutex(&self.tx_journal_io_lock);
+                        if !io_state.1 {
+                            if let Err(dir_err) = self.ensure_tx_journal_parent_dir() {
+                                io_state.1 = false;
+                                let parent_display = self
+                                    .tx_journal
+                                    .path()
+                                    .parent()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default();
+                                tracing::warn!(
+                                    path = %parent_display,
+                                    error = %dir_err,
+                                    "Cannot create TxJournal directory"
+                                );
+                            } else {
+                                io_state.1 = true;
+                            }
+                        }
+                        if io_state.1 {
+                            if let Err(jerr) = self
+                                .tx_journal
+                                .append_durable_batch(tx_id, std::slice::from_ref(&entry))
+                            {
+                                io_state.1 = false;
+                                tracing::warn!(
+                                    tx_id,
+                                    error = %jerr,
+                                    "Failed to persist OutcomeUnknown TxJournal record for settings.json"
+                                );
+                            } else {
+                                io_state.0 = io_state.0.saturating_add(1);
+                            }
+                        }
+                        drop(io_state);
+                    }
+                    // W8-01: Latch the atomic fence immediately before `on_commit()` and
+                    // `drop(mgr)` so no callback or concurrent writer observes an unblocked
+                    // journal before the caller flushes `StateStore` outside outer locks.
+                    self.facade.latch_journal_recovery_blocked();
+                    durability_unknown = true;
+                } else {
+                    tracing::warn!("update_settings: ConfigManager::save failed: {err}");
+                    return (None, false);
+                }
+            }
+            self.has_persisted_config.store(true, Ordering::Release);
+            *self.write_rw(&self.settings) = candidate;
+        }
+        on_commit();
+        drop(mgr);
+        (Some(outcome), durability_unknown)
+    }
+
+    /// Serializes read-modify-save-commit under `config_manager` lock (`M8-RECHECK-06`),
     /// ensuring concurrent callers never overwrite one another's changes and RAM never diverges from disk.
     /// Invokes `on_commit()` while still holding `config_manager` after a successful save
     /// or no-op (`candidate == current`).
@@ -178,28 +358,12 @@ impl LiveUccdBackend {
         F: FnOnce(&mut UccSettings) -> Option<T>,
         C: FnOnce(),
     {
-        let mgr = self.lock_mutex(&self.config_manager);
-        if self.write_aborted_by_shutdown() {
-            tracing::warn!("update_settings aborted by shutdown");
-            return None;
+        let (outcome, durability_unknown) =
+            self.update_settings_with_commit_deferred(mutate, on_commit);
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
         }
-        let mut candidate = self.read_rw(&self.settings).clone();
-        let outcome = mutate(&mut candidate)?;
-        let changed = {
-            let cur = self.read_rw(&self.settings);
-            candidate != *cur
-        };
-        if changed {
-            if let Err(err) = mgr.save(&candidate) {
-                tracing::warn!("update_settings: ConfigManager::save failed: {err}");
-                return None;
-            }
-            self.has_persisted_config.store(true, Ordering::Release);
-            *self.write_rw(&self.settings) = candidate;
-        }
-        on_commit();
-        drop(mgr);
-        Some(outcome)
+        outcome
     }
 
     /// Serializes read-modify-save-commit under `config_manager` lock (`M8-RECHECK-06`),
@@ -213,64 +377,85 @@ impl LiveUccdBackend {
 
     /// Persists a mutation to the currently active non-temporary profile in `settings.json`,
     /// optionally updating global `UccSettings` fields in the same atomic write.
-    pub(super) fn persist_active_profile_and_settings(
+    /// Variant of `persist_active_profile_and_settings` safe to call while holding
+    /// `hw_reconcile_lock`. Returns `(persisted, durability_unknown)`; the caller must invoke
+    /// `self.facade.mark_journal_durability_unknown()` after dropping `hw_reconcile_lock` when
+    /// `durability_unknown` is `true`.
+    pub(super) fn persist_active_profile_and_settings_deferred(
         &self,
         mutate_global: impl FnOnce(&mut UccSettings),
         mutate_profile: impl FnOnce(&mut UccProfile),
-    ) -> bool {
-        self.update_settings(|s| {
-            mutate_global(s);
-            let is_temp = self.read_rw(&self.temp_profile_name).is_some();
-            if !is_temp {
-                let active_id = self.read_rw(&self.active_profile).id.clone();
-                if let Some(prof) = s.profiles.get_mut(&active_id) {
-                    mutate_profile(prof);
+    ) -> (bool, bool) {
+        let (res, durability_unknown) = self.update_settings_with_commit_deferred(
+            |s| {
+                if self.cooler_suspending.load(Ordering::SeqCst) || !self.allows_runtime_mutation()
+                {
+                    return None;
                 }
-            }
-            Some(())
-        })
-        .is_some()
+                mutate_global(s);
+                let is_temp = self.read_rw(&self.temp_profile_name).is_some();
+                if !is_temp {
+                    let active_id = self.read_rw(&self.active_profile).id.clone();
+                    if let Some(prof) = s.profiles.get_mut(&active_id) {
+                        mutate_profile(prof);
+                    }
+                }
+                Some(())
+            },
+            || {},
+        );
+        (res.is_some(), durability_unknown)
     }
 
     pub(super) fn set_mode_reapply_pending(&self, pending: bool) {
-        let prev = self.mode_reapply_pending.swap(pending, Ordering::SeqCst);
-        if prev != pending {
+        let mut notice = self.lock_mutex(&self.mode_reapply_notice_pending);
+        self.mode_reapply_pending.store(pending, Ordering::SeqCst);
+        if *notice != pending {
+            *notice = pending;
             self.emit_signal(DbusSignalEvent::ModeReapplyPendingChanged { pending });
         }
     }
 
-    pub(super) fn detect_physical_power_source_for(
+    pub(super) fn detect_physical_power_source_from_entries(
         sysfs: &Arc<dyn Sysfs>,
-        sys_root: &Path,
+        entries: &[PathBuf],
     ) -> ProfileState {
-        let ps_dir = sys_root.join("sys/class/power_supply");
-        let Ok(entries) = sysfs.read_dir(&ps_dir) else {
-            return ProfileState::Ac;
-        };
         let mut saw_ac = false;
         let mut known_supply = false;
+        let mut path_buf = PathBuf::new();
         for entry in entries {
-            let Ok(kind_raw) = sysfs.read(&entry.join("type")) else {
-                continue;
-            };
-            let kind = kind_raw.trim();
+            path_buf.clear();
+            path_buf.push(entry);
+            path_buf.push("type");
+            let mut is_usb = false;
+            let mut is_mains = false;
+            let mut is_battery = false;
             let dir_name = entry
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
-            let is_usb = kind.starts_with("USB")
-                || dir_name.starts_with("ucsi")
-                || dir_name.starts_with("USB");
-            let is_mains = kind == "Mains";
-            known_supply |= is_usb || is_mains || kind == "Battery";
+            if sysfs
+                .read_with_str(&path_buf, &mut |kind_raw| {
+                    let kind = kind_raw.trim();
+                    is_usb = kind.starts_with("USB")
+                        || dir_name.starts_with("ucsi")
+                        || dir_name.starts_with("USB");
+                    is_mains = kind == "Mains";
+                    is_battery = kind == "Battery";
+                })
+                .is_err()
+            {
+                continue;
+            }
+            known_supply |= is_usb || is_mains || is_battery;
             if !(is_usb || is_mains) {
                 continue;
             }
 
-            let online = sysfs
-                .read(&entry.join("online"))
-                .ok()
-                .is_some_and(|v| v.trim() == "1");
+            path_buf.pop();
+            path_buf.push("online");
+            let mut online = false;
+            let _ = sysfs.read_with_str(&path_buf, &mut |v| online = v.trim() == "1");
             if !online {
                 continue;
             }
@@ -288,8 +473,93 @@ impl LiveUccdBackend {
         }
     }
 
+    pub(super) fn detect_physical_power_source_for(
+        sysfs: &Arc<dyn Sysfs>,
+        sys_root: &Path,
+    ) -> ProfileState {
+        let ps_dir = sys_root.join("sys/class/power_supply");
+        let Ok(entries) = sysfs.read_dir(&ps_dir) else {
+            return ProfileState::Ac;
+        };
+        Self::detect_physical_power_source_from_entries(sysfs, &entries)
+    }
+
+    pub(super) fn read_power_supply_entries_cached_arc(&self) -> Option<Arc<[PathBuf]>> {
+        const POWER_SUPPLY_DIR_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+        let start_epoch = {
+            let guard = self.lock_mutex(&self.power_supply_dir_cache);
+            if let Some((cached_at, entries)) = guard.1.as_ref() {
+                if self.clock.elapsed_since(*cached_at) < POWER_SUPPLY_DIR_CACHE_TTL {
+                    return Some(Arc::clone(entries));
+                }
+            }
+            guard.0
+        };
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return None;
+        }
+        let _op_guard = self.enter_worker_hw_op()?;
+        if sysfs_blocked() {
+            return None;
+        }
+        let ps_dir = self.sys_root.join("sys/class/power_supply");
+        let entries: Arc<[PathBuf]> = self.sysfs.read_dir(&ps_dir).ok()?.into();
+        let mut guard = self.lock_mutex(&self.power_supply_dir_cache);
+        if guard.0 == start_epoch {
+            guard.1 = Some((self.clock.now(), Arc::clone(&entries)));
+        }
+        Some(entries)
+    }
+
+    /// Reads `/sys/class/power_supply` directory entries with a 5-second TTL cache (`M15.9`).
+    pub fn read_power_supply_entries_cached(&self) -> Option<Vec<PathBuf>> {
+        self.read_power_supply_entries_cached_arc()
+            .map(|entries| entries.to_vec())
+    }
+
     pub(super) fn detect_physical_power_source(&self) -> ProfileState {
-        Self::detect_physical_power_source_for(&self.sysfs, &self.sys_root)
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return *self.lock_mutex(&self.last_physical_power_source);
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return *self.lock_mutex(&self.last_physical_power_source);
+        };
+        if sysfs_blocked() {
+            return *self.lock_mutex(&self.last_physical_power_source);
+        }
+        let observed = if self.uses_real_sysfs_root() {
+            match self.read_power_supply_entries_cached_arc() {
+                Some(entries) => {
+                    if sysfs_blocked() {
+                        return *self.lock_mutex(&self.last_physical_power_source);
+                    }
+                    Self::detect_physical_power_source_from_entries(&self.sysfs, &entries)
+                }
+                None => {
+                    if sysfs_blocked() {
+                        return *self.lock_mutex(&self.last_physical_power_source);
+                    }
+                    ProfileState::Ac
+                }
+            }
+        } else {
+            Self::detect_physical_power_source_for(&self.sysfs, &self.sys_root)
+        };
+        if sysfs_blocked() {
+            return *self.lock_mutex(&self.last_physical_power_source);
+        }
+        *self.lock_mutex(&self.last_physical_power_source) = observed;
+        observed
     }
 
     pub(super) fn current_decision_state_for(
@@ -314,19 +584,29 @@ impl LiveUccdBackend {
         val: &Value,
     ) -> Option<(Vec<KeyboardBacklightState>, Option<String>)> {
         if let Some(arr) = val.as_array() {
+            if arr.len() > 256 {
+                return None;
+            }
             let states: Vec<KeyboardBacklightState> =
                 serde_json::from_value(Value::Array(arr.clone())).ok()?;
             return (!states.is_empty()).then_some((states, None));
         }
         let obj = val.as_object()?;
         let default_brightness = obj.get("brightness").and_then(|v| v.as_i64());
-        let kb_profile_id = obj
-            .get("keyboardProfileId")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let kb_profile_id = match obj.get("keyboardProfileId") {
+            Some(v) => {
+                let s = v.as_str()?.trim();
+                if !ucc_dbus::is_valid_profile_label(s) {
+                    return None;
+                }
+                (!s.is_empty()).then(|| s.to_string())
+            }
+            None => None,
+        };
         let raw_states = obj.get("states")?.as_array()?;
+        if raw_states.len() > 256 {
+            return None;
+        }
         let mut normalized_arr = Vec::with_capacity(raw_states.len());
         for entry in raw_states {
             let mut item = entry.as_object()?.clone();
@@ -360,7 +640,12 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn snapshot_keyboard_rollback(&self) -> Option<KeyboardRollbackSnapshot> {
-        if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
+        if self.is_vendor_unsupported()
+            || ucc_config::is_read_only_preview()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::HidLighting)
+            || self.is_ec_poisoned()
+        {
             return None;
         }
         let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
@@ -374,14 +659,17 @@ impl LiveUccdBackend {
         snap: &KeyboardRollbackSnapshot,
         start_epoch: Option<u64>,
     ) -> bool {
-        self.restore_keyboard_rollback_inner(snap, start_epoch, None)
+        matches!(
+            self.restore_keyboard_rollback_inner(snap, start_epoch, None),
+            KeyboardRollbackOutcome::Restored
+        )
     }
 
     pub(super) fn restore_keyboard_rollback_if_seq(
         &self,
         snap: KeyboardRollbackSnapshot,
         expected_seq: u64,
-    ) -> bool {
+    ) -> KeyboardRollbackOutcome {
         self.restore_keyboard_rollback_inner(&snap, None, Some(expected_seq))
     }
 
@@ -390,30 +678,49 @@ impl LiveUccdBackend {
         snap: &KeyboardRollbackSnapshot,
         start_epoch: Option<u64>,
         expected_seq: Option<u64>,
-    ) -> bool {
-        let superseded =
-            start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) || superseded {
-            return false;
+    ) -> KeyboardRollbackOutcome {
+        let is_superseded = || {
+            start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e)
+                || expected_seq
+                    .is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq)
+        };
+        if is_superseded() {
+            return KeyboardRollbackOutcome::Superseded;
+        }
+        if self.rollback_aborted() {
+            return KeyboardRollbackOutcome::Aborted;
+        }
+        if self.is_ec_poisoned() || self.is_hid_lighting_poisoned() {
+            return KeyboardRollbackOutcome::HardwareFailed;
         }
         let blank_kb = self.effective_lid_lighting_policy().0;
         let (ok, blanked_under_lid) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if self.shutdown_wait_expired.load(Ordering::SeqCst)
-                || expected_seq
-                    .is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq)
-            {
-                return false;
+            if is_superseded() {
+                return KeyboardRollbackOutcome::Superseded;
+            }
+            if self.rollback_aborted() {
+                return KeyboardRollbackOutcome::Aborted;
+            }
+            if self.is_ec_poisoned() || self.is_hid_lighting_poisoned() {
+                return KeyboardRollbackOutcome::HardwareFailed;
             }
             self.apply_keyboard_rollback_locked(&mut ctrl, snap, blank_kb)
         };
         if ok && !blanked_under_lid {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if !self.write_aborted_by_shutdown() {
+            if !self.rollback_aborted()
+                && !self.is_hid_lighting_poisoned()
+                && !self.is_ec_poisoned()
+            {
                 lb.keyboard_changed();
             }
         }
-        ok
+        if ok {
+            KeyboardRollbackOutcome::Restored
+        } else {
+            KeyboardRollbackOutcome::HardwareFailed
+        }
     }
 
     fn apply_keyboard_rollback_locked(
@@ -483,7 +790,25 @@ impl LiveUccdBackend {
         &self,
         profile: &UccProfile,
         in_flight_tx_id: Option<u64>,
-    ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), Option<KeyboardRollbackSnapshot>> {
+        allow_during_resume: bool,
+    ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), (bool, Option<KeyboardRollbackSnapshot>)>
+    {
+        self.apply_profile_keyboard_for_reconcile(
+            profile,
+            in_flight_tx_id,
+            false,
+            allow_during_resume,
+        )
+    }
+
+    pub(super) fn apply_profile_keyboard_for_reconcile(
+        &self,
+        profile: &UccProfile,
+        in_flight_tx_id: Option<u64>,
+        allow_during_shutdown_rollback: bool,
+        allow_during_resume: bool,
+    ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), (bool, Option<KeyboardRollbackSnapshot>)>
+    {
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return Ok((false, None));
         }
@@ -513,11 +838,34 @@ impl LiveUccdBackend {
         let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy_for(profile);
         let (captured_snap, blanked_under_lid, hw_res) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if self.write_aborted_by_shutdown() {
-                return Ok((false, None));
+            let lifecycle_blocked = if allow_during_shutdown_rollback {
+                self.rollback_aborted() || self.is_hid_lighting_poisoned() || self.is_ec_poisoned()
+            } else if allow_during_resume {
+                self.write_aborted_by_shutdown()
+                    || self.is_ec_poisoned()
+                    || self.is_hid_lighting_poisoned()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.allows_runtime_resume_reconcile()
+            } else {
+                self.write_aborted_by_shutdown()
+                    || self.is_ec_poisoned()
+                    || self.is_hid_lighting_poisoned()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.allows_runtime_mutation()
+            };
+            if lifecycle_blocked {
+                return Err((false, None));
             }
             if !ctrl.is_available() {
-                let _ = ctrl.init();
+                if let Err(err) = ctrl.init() {
+                    if matches!(err, ucc_lighting::LightingError::Unavailable) {
+                        return Ok((false, None));
+                    }
+                    tracing::warn!(
+                        "Keyboard backlight init failed during profile reconcile: {err}"
+                    );
+                    return Err((false, None));
+                }
             }
             if !ctrl.is_available() {
                 return Ok((false, None));
@@ -558,11 +906,26 @@ impl LiveUccdBackend {
             (captured_snap, blanked_under_lid, hw_res)
         };
         if hw_res.is_err() {
-            return Err(captured_snap);
+            return Err((true, captured_snap));
         }
         if !blanked_under_lid {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if !self.write_aborted_by_shutdown() {
+            let lb_blocked = if allow_during_shutdown_rollback {
+                self.rollback_aborted() || self.is_hid_lighting_poisoned() || self.is_ec_poisoned()
+            } else if allow_during_resume {
+                self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || self.is_hid_lighting_poisoned()
+                    || !self.allows_runtime_resume_reconcile()
+            } else {
+                self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || self.is_hid_lighting_poisoned()
+                    || !self.allows_runtime_mutation()
+            };
+            if !lb_blocked {
                 lb.keyboard_changed();
             }
         }
@@ -628,97 +991,415 @@ impl LiveUccdBackend {
     }
 
     pub fn seed_initial_lid_state(&self, closed: bool) {
-        self.lid_closed.store(closed, Ordering::SeqCst);
+        {
+            let _lid_pub_guard = self.lock_mutex(&self.lid_publish_lock);
+            self.lid_closed.store(closed, Ordering::SeqCst);
+            let _ = self
+                .facade
+                .display_controller()
+                .set_lid_closed(self.is_lid_closed());
+        }
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.is_ec_poisoned()
+            || self.is_hid_lighting_poisoned()
+            || self.is_tx_journal_blocked()
+            || !self.allows_runtime_mutation()
+        {
+            return;
+        }
+        let run_seed = || {
+            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || ucc_config::is_read_only_preview()
+                || self.is_vendor_unsupported()
+                || self.is_ec_poisoned()
+                || self.is_hid_lighting_poisoned()
+                || self.is_tx_journal_blocked()
+                || !self.allows_runtime_mutation()
+            {
+                self.set_lightbar_animating(false);
+                return;
+            }
+            let effective_closed = self.publish_current_lid_state_to_display();
+            if let Err(err) = lb.set_lid_closed(effective_closed) {
+                tracing::warn!(
+                    "Failed to sync initial lid state ({effective_closed}) to lightbar: {err}"
+                );
+            }
+            self.set_lightbar_animating(lb.is_animating());
+        };
+        if self
+            .run_arbited_write(
+                ucc_daemon_core::HardwareDomain::HidLighting,
+                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                || {
+                    let Some(_op_guard) = self.enter_hardware_op() else {
+                        self.set_lightbar_animating(false);
+                        return;
+                    };
+                    run_seed();
+                },
+            )
+            .is_none()
+        {
+            self.set_lightbar_animating(false);
+        }
     }
 
     pub fn is_lid_closed(&self) -> bool {
         self.lid_closed.load(Ordering::SeqCst)
     }
 
-    /// Blanks keyboard backlight and optional water cooler LED in RAM on lid close (`M8.10`),
+    /// Atomically reads `lid_closed` and publishes it to `display_controller` under
+    /// `lid_publish_lock` so concurrent `on_lid_state_changed` and resume cannot publish
+    /// a stale lid state out of order (`R20-R5-02`).
+    pub(super) fn publish_current_lid_state_to_display(&self) -> bool {
+        let _lid_guard = self.lock_mutex(&self.lid_publish_lock);
+        let closed = self.lid_closed.load(Ordering::SeqCst);
+        let _ = self.facade.display_controller().set_lid_closed(closed);
+        closed
+    }
+
+    /// Blanks keyboard backlight, lid logo, and optional water cooler LED in RAM on lid close (`M8.10`),
     /// restoring previous live states when reopened without mutating `settings.json`.
     /// Returns `true` when the lid state actually transitioned.
     pub fn on_lid_state_changed(&self, closed: bool) -> bool {
-        if self.shutting_down.load(Ordering::SeqCst)
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
         {
+            let _lid_guard = self.lock_mutex(&self.lid_publish_lock);
             self.lid_closed.store(closed, Ordering::SeqCst);
+            let _ = self.facade.display_controller().set_lid_closed(closed);
             return false;
         }
-        let prev = self.lid_closed.swap(closed, Ordering::SeqCst);
+        let prev = {
+            let _lid_guard = self.lock_mutex(&self.lid_publish_lock);
+            let prev = self.lid_closed.swap(closed, Ordering::SeqCst);
+            let _ = self.facade.display_controller().set_lid_closed(closed);
+            prev
+        };
         if prev == closed {
             return false;
         }
         tracing::info!(closed, "Lid state changed");
-        let src = self.detect_physical_power_source();
-        let ac_online = matches!(src, ProfileState::Ac | ProfileState::TypeC);
         if !closed {
+            let src = self.detect_physical_power_source();
+            let ac_online = matches!(src, ProfileState::Ac | ProfileState::TypeC);
             self.lock_mutex(&self.lid_controller).evaluate_lid_event(
                 self.clock.now(),
                 ac_online,
                 false,
             );
+        }
+        if self.is_tx_journal_blocked() || !self.allows_runtime_mutation() {
+            if !closed
+                && !self.is_tx_journal_blocked()
+                && !self.is_ec_poisoned()
+                && !self.is_hid_lighting_poisoned()
+                && !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+                self.schedule_lightbar_recovery(epoch, false, true);
+                self.resume_deferred_lid_restore
+                    .store(true, Ordering::SeqCst);
+            } else if closed {
+                self.clear_lightbar_lid_open_recovery();
+                self.resume_deferred_lid_restore
+                    .store(false, Ordering::SeqCst);
+            }
+            return true;
+        }
+        if !closed {
+            let lid_lb_admitted = self
+                .run_arbited_write(
+                    ucc_daemon_core::HardwareDomain::HidLighting,
+                    ucc_daemon_core::ArbiterPriority::P2Interactive,
+                    || {
+                        let Some(_op_guard) = self.enter_hardware_op() else {
+                            return false;
+                        };
+                        let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                        if self.write_aborted_by_shutdown()
+                            || self.is_ec_poisoned()
+                            || self.is_hid_lighting_poisoned()
+                            || self.is_tx_journal_blocked()
+                            || self.cooler_suspending.load(Ordering::SeqCst)
+                            || !self.allows_runtime_mutation()
+                        {
+                            self.set_lightbar_animating(false);
+                            if !self.write_aborted_by_shutdown()
+                                && !self.is_ec_poisoned()
+                                && !self.is_hid_lighting_poisoned()
+                                && !self.is_tx_journal_blocked()
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                            {
+                                let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+                                self.schedule_lightbar_recovery(epoch, false, true);
+                            }
+                        } else if !self.is_lid_closed() {
+                            let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+                            let current_commit_seq =
+                                self.lightbar_commit_seq.load(Ordering::SeqCst);
+                            let had_resume_pending = {
+                                let st = self.lock_mutex(&self.lightbar_recovery);
+                                st.is_pending()
+                                    && st.needs_resume
+                                    && st.sleep_epoch == epoch
+                                    && st.commit_seq == current_commit_seq
+                            };
+                            let lid_res = lb.set_lid_closed(false);
+                            if let Err(ref err) = lid_res {
+                                tracing::warn!(
+                                    "Failed to restore lid-logo lighting on lid open: {err}"
+                                );
+                            }
+                            let resume_res = if had_resume_pending
+                                && !ucc_config::is_read_only_preview()
+                                && !self.is_vendor_unsupported()
+                            {
+                                let res = lb.on_resume();
+                                if let Err(ref err) = res {
+                                    tracing::warn!(
+                                        "Failed to restore lightbar on lid open after resume: {err}"
+                                    );
+                                }
+                                Some(res)
+                            } else {
+                                None
+                            };
+                            if matches!(resume_res, Some(Ok(()))) {
+                                let mut st = self.lock_mutex(&self.lightbar_recovery);
+                                if st.sleep_epoch == epoch && st.commit_seq == current_commit_seq {
+                                    st.needs_resume = false;
+                                }
+                            }
+                            let needs_lid_open = lid_res.is_err();
+                            let needs_resume = matches!(resume_res, Some(Err(_)));
+                            if self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+                                if needs_lid_open || needs_resume {
+                                    self.replace_lightbar_recovery(
+                                        epoch,
+                                        current_commit_seq,
+                                        needs_resume,
+                                        needs_lid_open,
+                                    );
+                                } else {
+                                    self.clear_lightbar_recovery_if_matches(
+                                        epoch,
+                                        current_commit_seq,
+                                    );
+                                }
+                            }
+                            self.set_lightbar_animating(lb.is_animating());
+                        }
+                        true
+                    },
+                )
+                .unwrap_or(false);
+            if !lid_lb_admitted {
+                self.set_lightbar_animating(false);
+                if !self.write_aborted_by_shutdown()
+                    && !self.is_ec_poisoned()
+                    && !self.is_hid_lighting_poisoned()
+                    && !self.is_tx_journal_blocked()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_lid_closed()
+                {
+                    let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+                    self.schedule_lightbar_recovery(epoch, false, true);
+                }
+            }
+            if self.keyboard_resume_pending.load(Ordering::SeqCst)
+                && !ucc_config::is_read_only_preview()
+                && !self.is_vendor_unsupported()
+                && !self.write_aborted_by_shutdown()
+                && !self.is_ec_poisoned()
+                && !self.is_hid_lighting_poisoned()
+                && !self.is_tx_journal_blocked()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.allows_runtime_mutation()
+                && !self.is_lid_closed()
+            {
+                let _ = self.run_arbited_write(
+                    ucc_daemon_core::HardwareDomain::HidLighting,
+                    ucc_daemon_core::ArbiterPriority::P2Interactive,
+                    || {
+                        let Some(_op_guard) = self.enter_hardware_op() else {
+                            return;
+                        };
+                        let mut kb = self.lock_mutex(&self.keyboard_ctrl);
+                        if !self.write_aborted_by_shutdown()
+                            && !self.is_ec_poisoned()
+                            && !self.is_hid_lighting_poisoned()
+                            && !self.is_tx_journal_blocked()
+                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                            && self.allows_runtime_mutation()
+                            && !self.is_lid_closed()
+                            && self.keyboard_resume_pending.load(Ordering::SeqCst)
+                        {
+                            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                            let kb_res = kb.on_resume();
+                            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                            match kb_res {
+                                Ok(()) => {
+                                    self.keyboard_resume_pending.store(false, Ordering::SeqCst);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "lid-open kb.on_resume failed; keeping keyboard_resume_pending armed");
+                                }
+                            }
+                        }
+                    },
+                );
+            }
             self.restore_lid_lighting();
             return true;
+        }
+
+        self.clear_lightbar_lid_open_recovery();
+        self.blank_lid_lighting();
+        true
+    }
+
+    /// Blanks lid-logo, keyboard backlight, and optional water cooler LED in RAM while `lid_closed == true`.
+    pub(super) fn blank_lid_lighting(&self) {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.is_tx_journal_blocked()
+            || !self.allows_runtime_mutation()
+            || !self.is_lid_closed()
+        {
+            return;
+        }
+        if self
+            .run_arbited_write(
+                ucc_daemon_core::HardwareDomain::HidLighting,
+                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                || {
+                    let Some(_op_guard) = self.enter_hardware_op() else {
+                        self.set_lightbar_animating(false);
+                        return;
+                    };
+                    let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                    if self.write_aborted_by_shutdown()
+                        || self.is_ec_poisoned()
+                        || self.is_hid_lighting_poisoned()
+                        || self.is_tx_journal_blocked()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                        || !self.allows_runtime_mutation()
+                    {
+                        self.set_lightbar_animating(false);
+                    } else if self.is_lid_closed() {
+                        if let Err(err) = lb.set_lid_closed(true) {
+                            tracing::warn!("Failed to blank lid-logo lighting on lid close: {err}");
+                        }
+                        self.set_lightbar_animating(lb.is_animating());
+                    }
+                },
+            )
+            .is_none()
+        {
+            self.set_lightbar_animating(false);
         }
 
         let (blank_kbd_on_lid_close, blank_wc_led_on_lid_close) =
             self.effective_lid_lighting_policy();
         if blank_kbd_on_lid_close {
-            let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if !self.write_aborted_by_shutdown() && self.is_lid_closed() {
-                if !ctrl.is_available() {
-                    let _ = ctrl.init();
-                }
-                if ctrl.is_available() && ctrl.current_states().is_empty() {
-                    ctrl.hydrate_from_hardware();
-                }
-                if ctrl.is_available() {
-                    let current = ctrl.current_states().to_vec();
-                    if !current.is_empty() && current.iter().any(|s| s.brightness > 0) {
-                        let dark = Self::blanked_keyboard_states(&current);
-                        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-                        let apply_res = ctrl.apply_states(&dark);
-                        if let Err(err) = apply_res {
-                            tracing::warn!(
-                                "Failed to blank keyboard backlight on lid close: {err}"
-                            );
-                            *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
-                        } else {
-                            let mut saved = self.lock_mutex(&self.lid_saved_keyboard_states);
-                            if saved.is_none() {
-                                *saved = Some(current);
-                            }
-                            tracing::info!(
-                                zones = dark.len(),
-                                "Blanked keyboard backlight in RAM on lid close"
-                            );
+            let _ = self.run_arbited_write(
+                ucc_daemon_core::HardwareDomain::HidLighting,
+                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                || {
+                    let Some(_op_guard) = self.enter_hardware_op() else {
+                        return;
+                    };
+                    let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+                    if !self.write_aborted_by_shutdown()
+                        && !self.is_ec_poisoned()
+                        && !self.is_hid_lighting_poisoned()
+                        && !self.is_tx_journal_blocked()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && self.allows_runtime_mutation()
+                        && self.is_lid_closed()
+                    {
+                        if !ctrl.is_available() {
+                            let _ = ctrl.init();
                         }
-                        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                        if ctrl.is_available() && ctrl.current_states().is_empty() {
+                            ctrl.hydrate_from_hardware();
+                        }
+                        if ctrl.is_available() {
+                            let current = ctrl.current_states().to_vec();
+                            if !current.is_empty() && current.iter().any(|s| s.brightness > 0) {
+                                let dark = Self::blanked_keyboard_states(&current);
+                                self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                                let apply_res = ctrl.apply_states(&dark);
+                                if let Err(err) = apply_res {
+                                    tracing::warn!(
+                                        "Failed to blank keyboard backlight on lid close: {err}"
+                                    );
+                                    *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
+                                } else {
+                                    let mut saved =
+                                        self.lock_mutex(&self.lid_saved_keyboard_states);
+                                    if saved.is_none() {
+                                        *saved = Some(current);
+                                    }
+                                    tracing::info!(
+                                        zones = dark.len(),
+                                        "Blanked keyboard backlight in RAM on lid close"
+                                    );
+                                }
+                                self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
                     }
-                }
-            }
+                },
+            );
         }
 
         if blank_wc_led_on_lid_close && self.is_water_cooler_connected_now() {
-            let mut cooler = self.lock_mutex(&self.cooler_controller);
-            if !self.write_aborted_by_shutdown() && self.is_lid_closed() {
-                let current_rgb = cooler.desired_rgb_target();
-                if current_rgb != RgbTarget::Off {
-                    if let Err(err) = cooler.turn_off_led() {
-                        tracing::warn!("Failed to blank water cooler LED on lid close: {err}");
-                        *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
-                    } else {
-                        let mut saved = self.lock_mutex(&self.lid_saved_wc_rgb);
-                        if saved.is_none() {
-                            *saved = Some(current_rgb);
+            let _ = self.run_arbited_write(
+                ucc_daemon_core::HardwareDomain::BleCooler,
+                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                || {
+                    let Some(_op_guard) = self.enter_hardware_op() else {
+                        return;
+                    };
+                    let mut cooler = self.lock_mutex(&self.cooler_controller);
+                    if !self.write_aborted_by_shutdown()
+                        && !self.is_ble_cooler_poisoned()
+                        && !self.is_tx_journal_blocked()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && self.allows_runtime_mutation()
+                        && self.is_lid_closed()
+                    {
+                        let current_rgb = cooler.desired_rgb_target();
+                        if current_rgb != RgbTarget::Off {
+                            if let Err(err) = cooler.turn_off_led() {
+                                tracing::warn!(
+                                    "Failed to blank water cooler LED on lid close: {err}"
+                                );
+                                *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
+                            } else {
+                                let mut saved = self.lock_mutex(&self.lid_saved_wc_rgb);
+                                if saved.is_none() {
+                                    *saved = Some(current_rgb);
+                                }
+                            }
                         }
                     }
-                }
-            }
+                },
+            );
         }
-        true
     }
 
     /// Returns `true` when `uccd` has a configured lid-close policy (either on the active profile
@@ -789,66 +1470,125 @@ impl LiveUccdBackend {
     /// Restores keyboard backlight and water cooler LED previously blanked by lid close (`M8.10`).
     pub fn restore_lid_lighting(&self) {
         if self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
+            || self.is_tx_journal_blocked()
+            || !self.allows_runtime_mutation()
         {
             return;
         }
-        {
-            let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if !self.write_aborted_by_shutdown() && !self.is_lid_closed() {
-                let saved_kbd = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
-                if let Some(states) = saved_kbd {
-                    if !ctrl.is_available() {
-                        let _ = ctrl.init();
-                    }
-                    if ctrl.is_available() {
-                        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-                        let apply_res = ctrl.apply_states(&states);
-                        if let Err(err) = apply_res {
-                            tracing::warn!(
-                                "Failed to restore keyboard backlight after lid open: {err}"
-                            );
-                        } else {
-                            *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
-                            tracing::info!(
-                                zones = states.len(),
-                                "Restored keyboard backlight from RAM after lid open"
-                            );
+        let _ = self.run_arbited_write(
+            ucc_daemon_core::HardwareDomain::HidLighting,
+            ucc_daemon_core::ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.try_enter_hardware_op() else {
+                    return;
+                };
+                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                if !self.write_aborted_by_shutdown()
+                    && !self.is_ec_poisoned()
+                    && !self.is_hid_lighting_poisoned()
+                    && !self.is_tx_journal_blocked()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.allows_runtime_mutation()
+                {
+                    let lid_closed = self.is_lid_closed();
+                    if let Err(err) = lb.set_lid_closed(lid_closed) {
+                        tracing::warn!(%err, lid_closed, "restore_lid_lighting: lightbar set_lid_closed failed");
+                        if !lid_closed {
+                            let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+                            self.schedule_lightbar_recovery(epoch, false, true);
+                            self.wake_lightbar_worker();
                         }
-                        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                    }
+                    self.set_lightbar_animating(lb.is_animating());
+                }
+            },
+        );
+        let _ = self.run_arbited_write(
+            ucc_daemon_core::HardwareDomain::HidLighting,
+            ucc_daemon_core::ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.try_enter_hardware_op() else {
+                    return;
+                };
+                let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+                if !self.write_aborted_by_shutdown()
+                    && !self.is_ec_poisoned()
+                    && !self.is_hid_lighting_poisoned()
+                    && !self.is_tx_journal_blocked()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.allows_runtime_mutation()
+                    && !self.is_lid_closed()
+                {
+                    let saved_kbd = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
+                    if let Some(states) = saved_kbd {
+                        if !ctrl.is_available() {
+                            let _ = ctrl.init();
+                        }
+                        if ctrl.is_available() {
+                            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                            let apply_res = ctrl.apply_states(&states);
+                            if let Err(err) = apply_res {
+                                tracing::warn!(
+                                    "Failed to restore keyboard backlight after lid open: {err}"
+                                );
+                            } else {
+                                *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
+                                tracing::info!(
+                                    zones = states.len(),
+                                    "Restored keyboard backlight from RAM after lid open"
+                                );
+                            }
+                            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
                 }
-            }
-        }
-        {
-            let mut cooler = self.lock_mutex(&self.cooler_controller);
-            if !self.write_aborted_by_shutdown() && !self.is_lid_closed() {
-                let saved_wc = self.lock_mutex(&self.lid_saved_wc_rgb).take();
-                if let Some(saved_wc_rgb) = saved_wc {
-                    match saved_wc_rgb {
-                        RgbTarget::Color {
-                            red,
-                            green,
-                            blue,
-                            state,
-                        } => {
-                            // Always restore `desired_rgb` even if BLE is currently disconnected so
-                            // `CoolerController::on_connected()` replays the saved color on reconnect (`TA-06`).
-                            let _ = cooler.set_rgb(red, green, blue, state);
+            },
+        );
+        let _ = self.run_arbited_write(
+            ucc_daemon_core::HardwareDomain::BleCooler,
+            ucc_daemon_core::ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.try_enter_hardware_op() else {
+                    return;
+                };
+                let mut cooler = self.lock_mutex(&self.cooler_controller);
+                if !self.write_aborted_by_shutdown()
+                    && !self.is_ble_cooler_poisoned()
+                    && !self.is_tx_journal_blocked()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.allows_runtime_mutation()
+                    && !self.is_lid_closed()
+                {
+                    let saved_wc = self.lock_mutex(&self.lid_saved_wc_rgb).take();
+                    if let Some(saved_wc_rgb) = saved_wc {
+                        match saved_wc_rgb {
+                            RgbTarget::Color {
+                                red,
+                                green,
+                                blue,
+                                state,
+                            } => {
+                                // Always restore `desired_rgb` even if BLE is currently disconnected so
+                                // `CoolerController::on_connected()` replays the saved color on reconnect (`TA-06`).
+                                let _ = cooler.set_rgb(red, green, blue, state);
+                            }
+                            RgbTarget::Unset => {
+                                // `TurnOffLed` was already sent over BLE on lid close, so merely clearing
+                                // `desired_rgb` to `Unset` would leave the hardware LED dark. Enqueue an
+                                // explicit default static white RGB command so the BLE loop wakes and
+                                // restores illumination immediately.
+                                let _ =
+                                    cooler.set_rgb(255, 255, 255, ucc_hardware::RgbState::Static);
+                            }
+                            RgbTarget::Off => {}
                         }
-                        RgbTarget::Unset => {
-                            // `TurnOffLed` was already sent over BLE on lid close, so merely clearing
-                            // `desired_rgb` to `Unset` would leave the hardware LED dark. Enqueue an
-                            // explicit default static white RGB command so the BLE loop wakes and
-                            // restores illumination immediately.
-                            let _ = cooler.set_rgb(255, 255, 255, ucc_hardware::RgbState::Static);
-                        }
-                        RgbTarget::Off => {}
                     }
                 }
-            }
-        }
+            },
+        );
     }
 
     pub(super) fn set_keyboard_backlight_states_json_impl(
@@ -892,8 +1632,17 @@ impl LiveUccdBackend {
             Superseded,
         }
 
+        if self.is_tx_journal_blocked() {
+            return false;
+        }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if self.write_aborted_by_shutdown() {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || self.is_hid_lighting_poisoned()
+            || !self.allows_runtime_mutation()
+            || self.is_tx_journal_blocked()
+        {
             return false;
         }
         let passive_mode = self.is_vendor_unsupported();
@@ -905,12 +1654,19 @@ impl LiveUccdBackend {
             my_seq,
             my_settings_seq,
             rb_notify_lightbar,
+            rb_degraded,
         ) = if passive_mode {
-            (None, None, false, Ok(()), None, None, false)
+            (None, None, false, Ok(()), None, None, false, false)
         } else {
             let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy();
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if self.write_aborted_by_shutdown() {
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
+                || self.is_hid_lighting_poisoned()
+                || !self.allows_runtime_mutation()
+                || self.is_tx_journal_blocked()
+            {
                 return false;
             }
             if !ctrl.is_available() {
@@ -951,10 +1707,16 @@ impl LiveUccdBackend {
                 } else {
                     None
                 };
-                let my_settings_seq =
-                    Some(self.kb_settings_commit_seq.fetch_add(1, Ordering::SeqCst) + 1);
+                let my_settings_seq = Some(
+                    self.kb_settings_commit_seq
+                        .fetch_add(1, Ordering::SeqCst)
+                        .wrapping_add(1),
+                );
                 self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-                let my_writer_seq = self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let my_writer_seq = self
+                    .kb_hw_writer_seq
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_add(1);
                 (
                     prev_kb,
                     post_snap,
@@ -963,10 +1725,17 @@ impl LiveUccdBackend {
                     Some(my_writer_seq),
                     my_settings_seq,
                     false,
+                    false,
                 )
             } else {
                 let mut rb_notify_lightbar = false;
-                if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                let mut rb_degraded = false;
+                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
+                    && !self.is_hid_lighting_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.allows_runtime_mutation()
+                {
                     if let Some(ref snap) = prev_kb {
                         let (rb_ok, rb_blanked) = self.apply_keyboard_rollback_locked(
                             &mut ctrl,
@@ -974,11 +1743,21 @@ impl LiveUccdBackend {
                             blank_kbd_on_lid_close,
                         );
                         rb_notify_lightbar = rb_ok && !rb_blanked;
+                        if !rb_ok {
+                            rb_degraded = true;
+                        }
                     } else {
                         self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                         self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst);
                     }
                 } else {
+                    if prev_kb.is_some()
+                        && !ucc_config::is_read_only_preview()
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        rb_degraded = true;
+                    }
                     self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                     self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst);
                 }
@@ -990,6 +1769,7 @@ impl LiveUccdBackend {
                     None,
                     None,
                     rb_notify_lightbar,
+                    rb_degraded,
                 )
             }
         };
@@ -999,9 +1779,30 @@ impl LiveUccdBackend {
             );
             if rb_notify_lightbar {
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-                if !self.write_aborted_by_shutdown() {
+                if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
+                    && !self.is_hid_lighting_poisoned()
+                    && self.allows_runtime_mutation()
+                {
                     lb.keyboard_changed();
                 }
+            }
+            drop(_reconcile_guard);
+            if rb_degraded
+                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                tracing::warn!(
+                    "set_keyboard_backlight_states_json immediate rollback failed or skipped due to EC poison; marking mode_reapply_pending and PartialDegraded"
+                );
+                self.set_mode_reapply_pending(true);
+                self.facade.state_store().commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                });
             }
             return false;
         }
@@ -1013,7 +1814,7 @@ impl LiveUccdBackend {
 
         let committed_active_id = std::cell::RefCell::new(None::<String>);
         let mut updated_profile: Option<UccProfile> = None;
-        match self.update_settings_with_commit(
+        let (kb_commit_res, durability_unknown) = self.update_settings_with_commit_deferred(
             |s| {
                 if is_superseded() {
                     return Some(KbSettingsOutcome::Superseded);
@@ -1070,7 +1871,8 @@ impl LiveUccdBackend {
                     }
                 }
             },
-        ) {
+        );
+        match kb_commit_res {
             Some(KbSettingsOutcome::Committed) => {
                 if let Some(ref snap) = post_kb {
                     *self.lock_mutex(&self.last_direct_kb_snapshot) = Some(snap.clone());
@@ -1083,35 +1885,86 @@ impl LiveUccdBackend {
                 }
                 self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
             }
-            Some(KbSettingsOutcome::Superseded) => return true,
+            Some(KbSettingsOutcome::Superseded) => {
+                drop(_reconcile_guard);
+                if durability_unknown {
+                    self.facade.mark_journal_durability_unknown();
+                }
+                return true;
+            }
             None => {
                 tracing::warn!(
                     "set_keyboard_backlight_states_json rejected: update_settings returned None"
                 );
+                let mut rollback_hw_failed = false;
                 if let (Some(snap), Some(seq)) = (prev_kb, my_seq) {
-                    if !self.restore_keyboard_rollback_if_seq(snap.clone(), seq) {
-                        for (_, existing) in
-                            self.lock_mutex(&self.in_flight_kb_baselines).iter_mut()
-                        {
-                            *existing = snap.clone();
+                    match self.restore_keyboard_rollback_if_seq(snap.clone(), seq) {
+                        KeyboardRollbackOutcome::Restored => {
+                            for (_, existing) in
+                                self.lock_mutex(&self.in_flight_kb_baselines).iter_mut()
+                            {
+                                *existing = snap.clone();
+                            }
+                            *self.lock_mutex(&self.last_direct_kb_snapshot) = Some(snap);
+                            self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
                         }
-                        *self.lock_mutex(&self.last_direct_kb_snapshot) = Some(snap);
-                        self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
+                        KeyboardRollbackOutcome::Superseded => {}
+                        KeyboardRollbackOutcome::HardwareFailed
+                        | KeyboardRollbackOutcome::Aborted => {
+                            rollback_hw_failed = true;
+                        }
                     }
+                } else if !passive_mode && !ucc_config::is_read_only_preview() {
+                    rollback_hw_failed = true;
+                }
+                drop(_reconcile_guard);
+                if rollback_hw_failed
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    tracing::warn!(
+                        "set_keyboard_backlight_states_json rollback failed; marking mode_reapply_pending and PartialDegraded"
+                    );
+                    self.set_mode_reapply_pending(true);
+                    self.facade.state_store().commit_transition(|st| {
+                        st.applied.mode_reapply_pending = true;
+                        if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                            *st.transition_status =
+                                ucc_daemon_core::TransitionStatus::PartialDegraded;
+                        }
+                    });
                 }
                 return false;
             }
         }
+        let journal_blocked = durability_unknown || self.is_tx_journal_blocked();
+        if !journal_blocked && !is_superseded() {
+            if let Some(updated) = updated_profile {
+                self.emit_profile_changed(&updated);
+            }
+        }
         drop(_reconcile_guard);
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
+        }
 
+        if journal_blocked || self.is_tx_journal_blocked() {
+            return false;
+        }
         if !passive_mode && !blanked_under_lid && !is_superseded() {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if !self.write_aborted_by_shutdown() {
+            if !self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_ec_poisoned()
+                && !self.is_hid_lighting_poisoned()
+                && !self.is_tx_journal_blocked()
+                && self.allows_runtime_mutation()
+            {
                 lb.keyboard_changed();
             }
         }
-        if let Some(updated) = updated_profile {
-            self.emit_profile_changed(&updated);
+        if self.is_tx_journal_blocked() {
+            return false;
         }
         true
     }
@@ -1122,14 +1975,18 @@ impl LiveUccdBackend {
         name: &str,
         json_str: &str,
     ) -> bool {
-        if ucc_config::is_read_only_preview()
-            || self.shutting_down.load(Ordering::SeqCst)
-            || json_str.len() > 1024 * 1024
-        {
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
+        if json_str.len() > 1024 * 1024 {
             return false;
         }
         let trimmed_id = id.trim();
-        if trimmed_id.is_empty() {
+        if trimmed_id.is_empty()
+            || !ucc_dbus::is_valid_profile_label(trimmed_id)
+            || !ucc_dbus::is_valid_profile_label(name.trim())
+            || name.chars().any(char::is_control)
+        {
             return false;
         }
         let Ok(parsed) = serde_json::from_str::<Value>(json_str) else {
@@ -1164,6 +2021,9 @@ impl LiveUccdBackend {
             }
         };
         self.update_settings(|s| {
+            if self.cooler_suspending.load(Ordering::SeqCst) || !self.allows_runtime_mutation() {
+                return None;
+            }
             let map = s
                 .custom_keyboard_profiles
                 .get_or_insert_with(std::collections::HashMap::new);
@@ -1186,12 +2046,169 @@ impl LiveUccdBackend {
             Some(())
         })
         .is_some()
+            && !self.is_tx_journal_blocked()
+    }
+
+    fn apply_lightbar_settings_mut<T, F>(&self, mutate: F) -> Option<T>
+    where
+        F: FnOnce(
+            &ucc_lighting::LightbarController,
+            &mut ucc_lighting::LightbarSettings,
+        ) -> Option<T>,
+    {
+        let _op_guard = self.enter_hardware_op()?;
+        if self.write_aborted_by_shutdown() {
+            return None;
+        }
+        // #58 / W-R3 P1-6..P1-8 / W5-01: Hold `lightbar_ctrl` across read-modify-merge,
+        // hardware apply, and `update_settings` so concurrent front-lightbar, lid-logo, and
+        // WMI toggle mutations serialize cleanly without TOCTOU lost updates.
+        let mut rollback_failed = false;
+        let mut durability_unknown = false;
+        let Some(result) = ('apply: {
+            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
+                || self.is_hid_lighting_poisoned()
+                || !self.allows_runtime_mutation()
+                || self.is_tx_journal_blocked()
+            {
+                return None;
+            }
+            let prev_cfg = lb.settings().clone();
+            let mut merged_cfg = prev_cfg.clone();
+            let out = mutate(&lb, &mut merged_cfg)?;
+            let normalized_json = merged_cfg.to_json();
+            let passive_mode = self.is_vendor_unsupported();
+            if passive_mode {
+                lb.seed_settings(&normalized_json);
+                self.set_lightbar_animating(false);
+            } else {
+                let res = lb.configure(&normalized_json);
+                if let Err(ref err) = res {
+                    if !matches!(err, ucc_lighting::LightingError::Unavailable) {
+                        if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                            && !self.cooler_suspending.load(Ordering::SeqCst)
+                            && !self.is_ec_poisoned()
+                            && !self.is_hid_lighting_poisoned()
+                            && self.allows_runtime_mutation()
+                        {
+                            let persisted_json = self.read_rw(&self.settings).lightbar.clone();
+                            let rollback_json =
+                                persisted_json.unwrap_or_else(|| prev_cfg.to_json());
+                            if let Err(rb_err) = lb.configure(&rollback_json) {
+                                if !matches!(rb_err, ucc_lighting::LightingError::Unavailable) {
+                                    rollback_failed = true;
+                                    lb.restore_config_preserving_error(prev_cfg);
+                                    tracing::warn!(
+                                        error = %rb_err,
+                                        "Lightbar hardware rollback failed after partial configure error"
+                                    );
+                                }
+                            }
+                            self.set_lightbar_animating(
+                                !rollback_failed
+                                    && !self.write_aborted_by_shutdown()
+                                    && lb.is_animating(),
+                            );
+                        } else {
+                            if !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                            {
+                                rollback_failed = true;
+                            }
+                            lb.restore_config_preserving_error(prev_cfg);
+                            self.set_lightbar_animating(false);
+                        }
+                        break 'apply None;
+                    }
+                }
+                self.set_lightbar_animating(lb.is_animating());
+            }
+            let mut my_seq = 0u64;
+            let (persisted_opt, settings_durability_unknown) = self
+                .update_settings_with_commit_deferred(
+                    |s| {
+                        s.lightbar = Some(normalized_json.clone());
+                        Some(())
+                    },
+                    || {
+                        my_seq = self
+                            .lightbar_commit_seq
+                            .fetch_add(1, Ordering::SeqCst)
+                            .wrapping_add(1);
+                        self.clear_lightbar_recovery();
+                    },
+                );
+            durability_unknown = settings_durability_unknown;
+            let persisted = persisted_opt.is_some();
+            if !persisted {
+                if !passive_mode
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.is_ec_poisoned()
+                    && !self.is_hid_lighting_poisoned()
+                    && self.allows_runtime_mutation()
+                {
+                    let persisted_json = self.read_rw(&self.settings).lightbar.clone();
+                    let rollback_json = persisted_json.unwrap_or_else(|| prev_cfg.to_json());
+                    if let Err(err) = lb.configure(&rollback_json) {
+                        if !matches!(err, ucc_lighting::LightingError::Unavailable) {
+                            rollback_failed = true;
+                            lb.restore_config_preserving_error(prev_cfg);
+                            tracing::warn!(
+                                error = %err,
+                                "Lightbar hardware rollback failed after settings persistence error"
+                            );
+                        }
+                    }
+                    self.set_lightbar_animating(
+                        !rollback_failed && !self.write_aborted_by_shutdown() && lb.is_animating(),
+                    );
+                } else {
+                    if !passive_mode
+                        && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        rollback_failed = true;
+                    }
+                    lb.restore_config_preserving_error(prev_cfg);
+                    self.lightbar_animating.store(false, Ordering::SeqCst);
+                }
+                None
+            } else if durability_unknown || self.is_tx_journal_blocked() {
+                None
+            } else {
+                if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
+                    self.emit_signal(DbusSignalEvent::LightbarSettingsChanged {
+                        json: lb.settings_json().to_string(),
+                    });
+                }
+                Some(out)
+            }
+        }) else {
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
+            }
+            if rollback_failed
+                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                self.set_mode_reapply_pending(true);
+                self.facade.state_store().commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                });
+            }
+            return None;
+        };
+        Some(result)
     }
 
     pub(super) fn set_lightbar_settings_json_impl(&self, json_str: &str) -> bool {
-        let Some(_op_guard) = self.enter_hardware_op() else {
-            return false;
-        };
         if json_str.len() > 1024 * 1024 {
             tracing::warn!(
                 len = json_str.len(),
@@ -1202,77 +2219,55 @@ impl LiveUccdBackend {
         let Ok(val) = serde_json::from_str::<Value>(json_str) else {
             return false;
         };
-        let Ok(normalized_cfg) = ucc_lighting::LightbarSettings::normalize_json(&val) else {
+        let Some(incoming_obj) = val.as_object() else {
             return false;
         };
-        if self.write_aborted_by_shutdown() {
+        let has_lid_logo = incoming_obj.contains_key("lid_logo");
+        let has_front_fields = incoming_obj.contains_key("power_settings")
+            || incoming_obj.contains_key("managed")
+            || incoming_obj.contains_key("silent_mode")
+            || incoming_obj.contains_key("welcome_anim");
+        if !has_front_fields && !has_lid_logo {
             return false;
         }
-        let normalized_json = normalized_cfg.to_json();
-        let (cfg_res, actual_json, prev_cfg, my_seq) = {
-            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            if self.write_aborted_by_shutdown() {
-                return false;
-            }
-            let prev_cfg = lb.settings().clone();
-            let res = lb.configure(&val);
-            if let Err(ref err) = res {
-                if !matches!(err, ucc_lighting::LightingError::Unavailable) {
-                    lb.restore_config_preserving_error(prev_cfg.clone());
-                }
-            }
-            self.set_lightbar_animating(lb.is_animating());
-            let json = lb.settings_json().to_string();
-            let seq = match &res {
-                Ok(()) | Err(ucc_lighting::LightingError::Unavailable) => {
-                    Some(self.lightbar_commit_seq.fetch_add(1, Ordering::SeqCst) + 1)
-                }
-                Err(_) => None,
+        let is_logo_only = has_lid_logo && !has_front_fields;
+        let is_front_only = has_front_fields && !has_lid_logo;
+        self.apply_lightbar_settings_mut(|_, merged_cfg| {
+            let merge_res = if has_front_fields && has_lid_logo {
+                merged_cfg
+                    .merge_front_from_json(&val)
+                    .and_then(|()| merged_cfg.merge_lid_logo_from_json(&val))
+            } else if is_logo_only {
+                merged_cfg.merge_lid_logo_from_json(&val)
+            } else if is_front_only {
+                merged_cfg.merge_front_from_json(&val)
+            } else {
+                return None;
             };
-            (res, json, prev_cfg, seq)
-        };
-        if let Err(err) = cfg_res {
-            if !matches!(err, ucc_lighting::LightingError::Unavailable) {
-                return false;
-            }
-        }
-        let Some(my_seq) = my_seq else {
-            return false;
-        };
-        let mut superseded = false;
-        if self
-            .update_settings(|s| {
-                if self.lightbar_commit_seq.load(Ordering::SeqCst) != my_seq {
-                    superseded = true;
-                    return None;
-                }
-                s.lightbar = Some(normalized_json.clone());
-                Some(())
-            })
-            .is_none()
-        {
-            if superseded {
-                return false;
-            }
-            if !self.write_aborted_by_shutdown()
-                && self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq
-            {
-                let persisted_json = self.read_rw(&self.settings).lightbar.clone();
-                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-                if self.write_aborted_by_shutdown() {
-                    self.lightbar_animating.store(false, Ordering::SeqCst);
-                } else if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
-                    let rollback_json = persisted_json.unwrap_or_else(|| prev_cfg.to_json());
-                    let _ = lb.configure(&rollback_json);
-                    self.set_lightbar_animating(lb.is_animating());
-                }
-            }
-            return false;
-        }
-        if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
-            self.emit_signal(DbusSignalEvent::LightbarSettingsChanged { json: actual_json });
-        }
-        true
+            merge_res.ok()
+        })
+        .is_some()
+    }
+
+    /// Atomically toggles the chassis lightbar `enabled` flag for the active power mode under
+    /// a single `lightbar_ctrl` lock acquisition while preserving `lid_logo` and all other fields (`W5-01`).
+    pub(super) fn toggle_lightbar_for_current_mode_impl(&self) -> Option<(&'static str, bool)> {
+        self.apply_lightbar_settings_mut(|lb, cfg| {
+            let status = lb.status_json();
+            let mode_key = match status.get("mode").and_then(|v| v.as_str()) {
+                Some("type_c") => "type_c",
+                Some("bat") => "bat",
+                _ => "ac",
+            };
+            cfg.managed = true;
+            let profile = match mode_key {
+                "type_c" => &mut cfg.type_c,
+                "bat" => &mut cfg.bat,
+                _ => &mut cfg.ac,
+            };
+            profile.enabled = !profile.enabled;
+            Some((mode_key, profile.enabled))
+        })
     }
 
     pub fn is_lightbar_animating(&self) -> bool {
@@ -1281,17 +2276,192 @@ impl LiveUccdBackend {
             && self.lightbar_animating.load(Ordering::SeqCst)
     }
 
-    /// Advances an active lightbar animation deterministically on periodic daemon ticks (`M8-REVIEW-18`).
-    pub fn tick_lightbar_animation(&self, started_at: &mut Option<std::time::Instant>) {
-        if self.shutting_down.load(Ordering::SeqCst) || ucc_config::is_read_only_preview() {
-            self.lightbar_animating.store(false, Ordering::SeqCst);
-            return;
+    /// Returns `true` when a bounded lightbar resume or lid-open recovery retry is pending for
+    /// the current `(sleep_epoch, lightbar_commit_seq)` (`UCC-13`).
+    pub fn has_pending_lightbar_recovery(&self) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || self.is_hid_lighting_poisoned()
+            || self.is_tx_journal_blocked()
+            || self.is_lid_closed()
+            || !self.allows_runtime_mutation()
+        {
+            return false;
         }
-        let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-        if self.write_aborted_by_shutdown() {
+        let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+        let commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
+        let st = self.lock_mutex(&self.lightbar_recovery);
+        st.is_pending() && st.sleep_epoch == epoch && st.commit_seq == commit_seq
+    }
+
+    /// Returns the remaining backoff duration before the next pending lightbar recovery retry,
+    /// or `None` when no recovery retry is pending (`UCC-13`).
+    pub(crate) fn lightbar_recovery_wait_duration(&self) -> Option<std::time::Duration> {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || self.is_hid_lighting_poisoned()
+            || self.is_tx_journal_blocked()
+            || self.is_lid_closed()
+        {
+            return None;
+        }
+        let now = self.clock.now();
+        let st = self.lock_mutex(&self.lightbar_recovery);
+        let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+        let commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
+        if !self.allows_runtime_mutation()
+            || !st.is_pending()
+            || st.sleep_epoch != epoch
+            || st.commit_seq != commit_seq
+        {
+            return None;
+        }
+        Some(st.next_retry_at.map_or(std::time::Duration::ZERO, |due| {
+            due.saturating_duration_since(now)
+        }))
+    }
+
+    /// Advances an active lightbar animation and executes bounded resume/lid-open recovery retries
+    /// deterministically on periodic daemon ticks (`M8-REVIEW-18`, `UCC-13`).
+    pub fn tick_lightbar_animation(&self, started_at: &mut Option<std::time::Instant>) {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || self.is_hid_lighting_poisoned()
+            || self.is_vendor_unsupported()
+            || self.is_tx_journal_blocked()
+            || ucc_config::is_read_only_preview()
+        {
             self.lightbar_animating.store(false, Ordering::SeqCst);
             *started_at = None;
             return;
+        }
+        if !self.allows_runtime_mutation() {
+            // During LifecycleState::Resuming, keep `lightbar_animating` intact so the
+            // lightbar worker resumes ticking once `mark_running()` completes.
+            if self.facade.state_store().snapshot().observed.lifecycle
+                != ucc_contracts::LifecycleState::Resuming
+            {
+                self.lightbar_animating.store(false, Ordering::SeqCst);
+                *started_at = None;
+            }
+            return;
+        }
+        let _ = self.run_arbited_write(
+            ucc_daemon_core::HardwareDomain::HidLighting,
+            ucc_daemon_core::ArbiterPriority::P4Telemetry,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return;
+                };
+                self.tick_lightbar_animation_arbited(started_at);
+            },
+        );
+    }
+
+    fn tick_lightbar_animation_arbited(&self, started_at: &mut Option<std::time::Instant>) {
+        let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || self.is_hid_lighting_poisoned()
+            || self.is_vendor_unsupported()
+            || self.is_tx_journal_blocked()
+            || ucc_config::is_read_only_preview()
+        {
+            self.lightbar_animating.store(false, Ordering::SeqCst);
+            *started_at = None;
+            return;
+        }
+        if !self.allows_runtime_mutation() {
+            if self.facade.state_store().snapshot().observed.lifecycle
+                != ucc_contracts::LifecycleState::Resuming
+            {
+                self.lightbar_animating.store(false, Ordering::SeqCst);
+                *started_at = None;
+            }
+            return;
+        }
+        let recovery_work = {
+            let epoch = self.sleep_epoch.load(Ordering::SeqCst);
+            let commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
+            let now = self.clock.now();
+            let mut st = self.lock_mutex(&self.lightbar_recovery);
+            if st.needs_resume || st.needs_lid_open {
+                if st.sleep_epoch != epoch || st.commit_seq != commit_seq {
+                    st.clear();
+                    None
+                } else if !self.is_lid_closed()
+                    && st.attempts < super::LIGHTBAR_RECOVERY_MAX_ATTEMPTS
+                    && st.next_retry_at.is_none_or(|due| now >= due)
+                {
+                    Some((epoch, commit_seq, st.needs_resume, st.needs_lid_open))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((epoch, commit_seq, do_resume, do_lid_open)) = recovery_work {
+            let lid_failed = if do_lid_open {
+                match lb.set_lid_closed(false) {
+                    Ok(()) => false,
+                    Err(err) => {
+                        tracing::warn!(%err, "Lightbar lid-open recovery retry failed");
+                        true
+                    }
+                }
+            } else {
+                false
+            };
+            let resume_failed = if do_resume {
+                match lb.on_resume() {
+                    Ok(()) => false,
+                    Err(err) => {
+                        tracing::warn!(%err, "Lightbar resume recovery retry failed");
+                        true
+                    }
+                }
+            } else {
+                false
+            };
+            let now = self.clock.now();
+            let mut st = self.lock_mutex(&self.lightbar_recovery);
+            let current_epoch = self.sleep_epoch.load(Ordering::SeqCst);
+            let current_commit_seq = self.lightbar_commit_seq.load(Ordering::SeqCst);
+            if current_epoch == epoch
+                && current_commit_seq == commit_seq
+                && st.sleep_epoch == epoch
+                && st.commit_seq == commit_seq
+            {
+                if !lid_failed && !resume_failed {
+                    st.clear();
+                } else {
+                    st.attempts = st.attempts.saturating_add(1);
+                    if st.attempts >= super::LIGHTBAR_RECOVERY_MAX_ATTEMPTS {
+                        tracing::warn!(
+                            attempts = st.attempts,
+                            "Lightbar recovery exhausted max retry attempts for current epoch"
+                        );
+                        st.needs_resume = false;
+                        st.needs_lid_open = false;
+                        st.next_retry_at = None;
+                    } else {
+                        st.needs_lid_open = lid_failed;
+                        st.needs_resume = resume_failed;
+                        let shift = u32::from(st.attempts.saturating_sub(1).min(5));
+                        let backoff_ms = 50u64.saturating_mul(1u64 << shift);
+                        st.next_retry_at = Some(now + std::time::Duration::from_millis(backoff_ms));
+                    }
+                }
+            }
         }
         if lb.is_animating() {
             lb.tick_now();
@@ -1312,21 +2482,36 @@ impl LiveUccdBackend {
         }
         if owner.starts_with(':') {
             let mut disconnected = self.lock_mutex(&self.disconnected_senders);
-            if disconnected.0.insert(owner.to_string()) {
-                disconnected.1.push_back(owner.to_string());
-                if disconnected.1.len() > 1024 {
-                    if let Some(oldest) = disconnected.1.pop_front() {
-                        disconnected.0.remove(&oldest);
+            disconnected.seq = disconnected.seq.saturating_add(1);
+            let seq = disconnected.seq;
+            for (_, in_flight_caller, flag) in &disconnected.in_flight_session_calls {
+                if in_flight_caller == owner {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            if disconnected.seen.insert(owner.to_string(), seq).is_none() {
+                disconnected.order.push_back(owner.to_string());
+                if disconnected.order.len() > 1024 {
+                    if let Some(oldest) = disconnected.order.pop_front() {
+                        disconnected.seen.remove(&oldest);
                     }
                 }
             }
         }
+        let revoked_leases = self.facade.revoke_session_leases(owner) > 0;
         let mut policy = self.write_rw(&self.power_policy);
+        {
+            let mut expiries = self.lock_mutex(&self.power_request_expiries);
+            expiries.retain(|(req_owner, _), _| req_owner != owner);
+            let next = expiries.values().copied().min().unwrap_or(u64::MAX);
+            self.next_power_request_expiry_ns
+                .store(next, Ordering::Release);
+        }
         let existed = policy.requests().keys().any(|(o, _)| o == owner);
         if existed {
             policy.remove_owner(owner);
         }
-        existed
+        existed || revoked_leases
     }
 
     /// Evicts any power requests owned by a departed D-Bus connection (`M8-REVIEW-19`).
@@ -1334,6 +2519,7 @@ impl LiveUccdBackend {
         if self.record_dbus_client_disconnected(owner) {
             if let Some(_op_guard) = self.enter_worker_hw_op() {
                 self.reconcile_power_state(false);
+                self.reconcile_expired_temp_profile_leases();
             }
         }
     }
@@ -1342,6 +2528,10 @@ impl LiveUccdBackend {
         if self.is_vendor_unsupported()
             || ucc_config::is_read_only_preview()
             || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            || self.is_tx_journal_blocked()
+            || !self.allows_runtime_resume_reconcile()
         {
             return;
         }
@@ -1355,7 +2545,15 @@ impl LiveUccdBackend {
                     self.sys_root.join("sys"),
                     self.sys_root.join("proc"),
                 );
-                let _ = policy.apply(true, self.sysfs.as_ref());
+                let res = policy.apply(true, self.sysfs.as_ref());
+                if res.failed > 0 {
+                    tracing::warn!(
+                        enabled = res.enabled,
+                        disabled = res.disabled,
+                        failed = res.failed,
+                        "failed to apply wakeup policy entries"
+                    );
+                }
             }
         }
     }
@@ -1364,6 +2562,9 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if !self.allows_runtime_mutation() || self.cooler_suspending.load(Ordering::SeqCst) {
+            return false;
+        }
         if json_str.len() > 1024 * 1024 {
             tracing::warn!(
                 len = json_str.len(),
@@ -1379,9 +2580,17 @@ impl LiveUccdBackend {
         }
         let mut set_ok = false;
         let mut committed_pd_rev = 0u64;
+        let mut prev_settings_pd: Option<Value> = None;
+        let prev_ctrl_pd = self.power_devices.settings();
         if self
             .update_settings_with_commit(
                 |s| {
+                    if self.cooler_suspending.load(Ordering::SeqCst)
+                        || !self.allows_runtime_mutation()
+                    {
+                        return None;
+                    }
+                    prev_settings_pd = s.power_devices.clone();
                     s.power_devices = Some(val.clone());
                     Some(())
                 },
@@ -1397,44 +2606,153 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        let effective_mode = self.current_decision().effective;
-        if !self.is_vendor_unsupported() && !self.write_aborted_by_shutdown() {
-            self.power_devices.apply(effective_mode.mode_name());
-            self.apply_wakeup_policy_from_settings(&val);
+        if self.is_tx_journal_blocked() {
+            return false;
         }
-        if self.power_devices.revision() == committed_pd_rev {
-            *self.lock_mutex(&self.last_power_device_revision) = Some(committed_pd_rev);
-        }
-        if self.in_flight_profile_txs.load(Ordering::SeqCst) == 0 {
-            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
-                && self.power_devices.revision() == committed_pd_rev
+        let mut dev_applied = true;
+        if !self.is_vendor_unsupported() {
+            if self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+                || !self.allows_runtime_mutation()
+                || self.is_tx_journal_blocked()
             {
-                let active = self.read_rw(&self.active_profile).clone();
-                let locked_mode = self.current_decision().effective;
-                match self.apply_cpu_settings(&active) {
-                    Ok(res) if res.fully_applied => {
-                        if self.power_devices.revision() == committed_pd_rev {
-                            *self.lock_mutex(&self.cpu_policy_applied_rev) =
-                                Some((committed_pd_rev, locked_mode));
-                        }
-                    }
-                    _ => {
-                        *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
-                    }
-                }
+                dev_applied = false;
+            } else if self.power_devices.revision() == committed_pd_rev {
+                dev_applied = self
+                    .run_arbited_write(
+                        ucc_daemon_core::HardwareDomain::SysfsDevice,
+                        ucc_daemon_core::ArbiterPriority::P2Interactive,
+                        || {
+                            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                            if !self.is_vendor_unsupported()
+                                && !self.write_aborted_by_shutdown()
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                                && !self.is_domain_poisoned(
+                                    ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                )
+                                && self.allows_runtime_mutation()
+                                && !self.is_tx_journal_blocked()
+                                && self.power_devices.revision() == committed_pd_rev
+                            {
+                                let effective_mode = self.current_decision().effective;
+                                self.power_devices.apply(effective_mode.mode_name());
+                                if self.power_devices.revision() == committed_pd_rev
+                                    && self.current_decision().effective == effective_mode
+                                {
+                                    self.apply_wakeup_policy_from_settings(&val);
+                                    let mut last_rev =
+                                        self.lock_mutex(&self.last_power_device_revision);
+                                    if self.power_devices.revision() == committed_pd_rev {
+                                        *last_rev = Some(committed_pd_rev);
+                                    }
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    )
+                    .unwrap_or(false);
             }
+        }
+        let mut cpu_applied = true;
+        if !self.is_vendor_unsupported() {
+            if self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
+                || self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+                || !self.allows_runtime_mutation()
+                || self.is_tx_journal_blocked()
+            {
+                cpu_applied = false;
+            } else if self.power_devices.revision() == committed_pd_rev {
+                cpu_applied = self
+                    .run_arbited_write(
+                        ucc_daemon_core::HardwareDomain::SysfsCpu,
+                        ucc_daemon_core::ArbiterPriority::P2Interactive,
+                        || {
+                            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                            if !self.write_aborted_by_shutdown()
+                                && !self.cooler_suspending.load(Ordering::SeqCst)
+                                && !self
+                                    .is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu)
+                                && self.allows_runtime_mutation()
+                                && !self.is_tx_journal_blocked()
+                                && self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
+                            {
+                                if self.power_devices.revision() != committed_pd_rev {
+                                    // Superseded by a newer revision; no reapply needed for this one.
+                                    return true;
+                                }
+                                let active = self.read_rw(&self.active_profile).clone();
+                                let locked_mode = self.current_decision().effective;
+                                match self.apply_cpu_settings(&active) {
+                                    Ok(res) if res.fully_applied => {
+                                        if self.power_devices.revision() == committed_pd_rev {
+                                            *self.lock_mutex(&self.cpu_policy_applied_rev) =
+                                                Some((committed_pd_rev, locked_mode));
+                                        }
+                                        true
+                                    }
+                                    _ => {
+                                        *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            }
+                        },
+                    )
+                    .unwrap_or(false);
+                self.flush_pending_facade_partial_degraded();
+            }
+        }
+        if self.is_tx_journal_blocked() {
+            return false;
+        }
+        if !dev_applied && !cpu_applied {
+            let rolled_back = self
+                .update_settings_with_commit(
+                    |s| {
+                        if self.power_devices.revision() == committed_pd_rev
+                            && s.power_devices.as_ref() == Some(&val)
+                        {
+                            s.power_devices = prev_settings_pd.clone();
+                            Some(())
+                        } else {
+                            None
+                        }
+                    },
+                    || {
+                        let _ = self.power_devices.set_settings(prev_ctrl_pd.clone());
+                    },
+                )
+                .is_some();
+            if !rolled_back {
+                self.set_mode_reapply_pending(true);
+            }
+        } else if !dev_applied || !cpu_applied {
+            self.set_mode_reapply_pending(true);
         }
         self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
             json: self.power_devices.status().to_string(),
         });
-        true
+        dev_applied || cpu_applied
     }
 
     pub(super) fn scan_power_devices_impl(&self) -> bool {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if !self.allows_runtime_mutation()
+            || self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
+            return false;
+        }
         let scanned = self.power_devices.scan();
         if PowerDeviceController::validate(&scanned).is_err() {
             return false;
@@ -1444,6 +2762,11 @@ impl LiveUccdBackend {
         if self
             .update_settings_with_commit(
                 |s| {
+                    if self.cooler_suspending.load(Ordering::SeqCst)
+                        || !self.allows_runtime_mutation()
+                    {
+                        return None;
+                    }
                     let candidate = match s.power_devices.as_ref() {
                         Some(existing) if existing.is_object() => {
                             let mut merged = existing.clone();
@@ -1495,6 +2818,13 @@ impl LiveUccdBackend {
         {
             return false;
         }
+        if self.is_tx_journal_blocked() {
+            return false;
+        }
+        self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
+            json: self.power_devices.status().to_string(),
+        });
+        self.notify_power_event();
         true
     }
 }

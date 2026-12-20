@@ -160,7 +160,17 @@ pub fn parse_daemon_json_mode(raw: &str, label: &str, json_mode: bool) -> Result
 
 /// Validate a JSON payload string locally before invoking D-Bus, optionally emitting a JSON error.
 pub fn validate_json_payload_mode(raw: &str, json_mode: bool) -> Result<(), i32> {
-    if let Err(err) = serde_json::from_str::<Value>(raw) {
+    if raw.len() > ucc_dbus::MAX_JSON_PAYLOAD_BYTES {
+        return Err(err_json(
+            &format!(
+                "JSON payload exceeds maximum size of {} bytes",
+                ucc_dbus::MAX_JSON_PAYLOAD_BYTES
+            ),
+            json_mode,
+            1,
+        ));
+    }
+    if let Err(err) = serde_json::from_str::<serde::de::IgnoredAny>(raw) {
         return Err(err_json(
             &format!("Invalid JSON payload: {err}"),
             json_mode,

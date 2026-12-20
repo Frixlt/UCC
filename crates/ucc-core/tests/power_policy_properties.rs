@@ -165,12 +165,14 @@ fn assert_policy_invariants(
 
     // 4. Water cooler profile state (`power_wc`) is selected whenever connected in Auto mode
     //    (app elevation boosts effective rank without dropping water-cooler profile state).
-    let expected_profile_state =
-        if policy.manual_mode() == ManualPowerMode::Auto && water_cooler_connected {
-            ProfileState::Wc
-        } else {
-            expected_effective
-        };
+    let expected_profile_state = if policy.manual_mode() == ManualPowerMode::Auto
+        && water_cooler_connected
+        && expected_effective != ProfileState::Bat
+    {
+        ProfileState::Wc
+    } else {
+        expected_effective
+    };
     assert_eq!(decision.profile_state, expected_profile_state);
 
     // 5. Verify status JSON and LegacyPowerPolicyStatusDto parity.
@@ -412,7 +414,7 @@ fn prop_owner_disconnect_isolation() {
     policy.remove_owner(":1.mid");
     let d3 = policy.evaluate(ProfileState::Bat, true);
     assert_eq!(d3.effective, ProfileState::Bat);
-    assert_eq!(d3.profile_state, ProfileState::Wc);
+    assert_eq!(d3.profile_state, ProfileState::Bat);
 }
 
 #[test]
@@ -637,7 +639,7 @@ fn power_policy_owner_and_reason_utf8_boundaries() {
         .contains_key(&(owner_b.to_string(), name_mixed_ok)));
     let d_after_remove = policy.evaluate(ProfileState::Bat, true);
     assert_eq!(d_after_remove.effective, ProfileState::Bat);
-    assert_eq!(d_after_remove.profile_state, ProfileState::Wc);
+    assert_eq!(d_after_remove.profile_state, ProfileState::Bat);
 
     // 2. Policy revision starts at 5 (3 registers + 1 unregister + 1 remove_owner) and
     //    increments strictly on actual mode changes.

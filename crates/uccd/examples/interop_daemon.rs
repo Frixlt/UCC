@@ -25,11 +25,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_writer(std::io::stderr)
         .init();
 
-    let config_dir = std::env::var_os("UCC_INTEROP_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("ucc-interop-{}", std::process::id()))
-        });
+    let _owned_temp_dir: Option<tempfile::TempDir>;
+    let config_dir = match std::env::var_os("UCC_INTEROP_CONFIG_DIR") {
+        Some(dir) => {
+            _owned_temp_dir = None;
+            PathBuf::from(dir)
+        }
+        None => {
+            let td = tempfile::Builder::new().prefix("ucc-interop-").tempdir()?;
+            let path = td.path().to_path_buf();
+            _owned_temp_dir = Some(td);
+            path
+        }
+    };
     std::fs::create_dir_all(&config_dir)?;
     let tmp = config_dir.join("rootfs");
     std::fs::create_dir_all(&tmp)?;
@@ -179,11 +187,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("READY");
     std::io::stdout().flush()?;
 
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = sigint.recv() => {}
-        _ = sigterm.recv() => {}
+    #[cfg(unix)]
+    {
+        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = sigint.recv() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 
     runtime.shutdown(Duration::from_secs(2)).await;

@@ -10,6 +10,7 @@ pub mod gpu;
 pub mod hardware;
 pub mod hotkeys;
 pub mod keyboard;
+pub mod lifecycle;
 pub mod lightbar;
 pub mod monitor;
 pub mod power;
@@ -17,3 +18,6 @@ pub mod power_limits;
 pub mod profile;
 pub mod statemap;
 pub mod status;
+
+type KeepaliveFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + 'a>>;

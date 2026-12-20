@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! Reproduction tests for confirmed `ucc-session-agent` findings on commit `1d07126`:
 //! - R11: `NotificationMonitorParser` must not filter prefix-colliding unique bus names (`:1.7` vs `:1.70`, `:1.77`)
@@ -43,6 +44,7 @@ fn r11_notification_parser_does_not_filter_prefix_colliding_bus_name() {
 #[test]
 fn r12_lid_handler_and_detector_handle_dsi_consistently_without_fake_edp1() {
     let mut handler = LidDisplayHandler::new(RefreshBackend::Hyprland);
+    handler.device_settings_changed(r#"{"lid":{"ac":"screen_off"}}"#);
     let monitors = vec!["DSI-1".to_string(), "HDMI-A-1".to_string()];
 
     // Initial seed produces no commands.
@@ -57,17 +59,31 @@ fn r12_lid_handler_and_detector_handle_dsi_consistently_without_fake_edp1() {
     assert_eq!(close_cmds[0].0, "hyprctl");
     assert_eq!(close_cmds[0].1, vec!["dispatch", "dpms", "off", "DSI-1"]);
 
-    // Verify `internal_monitors_from_config` in `notifications.rs` does not synthesize fake "eDP-1".
-    let notif_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/notifications.rs");
-    let notif_src = std::fs::read_to_string(&notif_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", notif_path.display()));
-    let fn_start = notif_src
-        .find("pub fn internal_monitors_from_config")
-        .expect("internal_monitors_from_config must exist in notifications.rs");
-    let fn_body = &notif_src[fn_start..notif_src.len().min(fn_start + 900)];
+    // Behaviorally verify `internal_monitors_from_config` never synthesizes fake "eDP-1".
     assert!(
-        !fn_body.contains("monitors.push(\"eDP-1\".to_string())"),
-        "R12: internal_monitors_from_config must not fabricate fake \"eDP-1\" when config is None or has no internal panels"
+        ucc_session_agent::notifications::internal_monitors_from_config(None).is_empty(),
+        "R12: internal_monitors_from_config(None) must return empty vec without fabricating eDP-1"
+    );
+    let external_cfg = serde_json::json!({
+        "outputs": [
+            { "name": "HDMI-A-1", "connected": true, "enabled": true },
+            { "name": "DP-1", "connected": true, "enabled": true }
+        ]
+    });
+    assert!(
+        ucc_session_agent::notifications::internal_monitors_from_config(Some(&external_cfg))
+            .is_empty(),
+        "R12: external-only config must return empty vec"
+    );
+    let dsi_cfg = serde_json::json!({
+        "outputs": [
+            { "name": "HDMI-A-1", "connected": true, "enabled": true },
+            { "name": "DSI-1", "connected": true, "enabled": true }
+        ]
+    });
+    assert_eq!(
+        ucc_session_agent::notifications::internal_monitors_from_config(Some(&dsi_cfg)),
+        vec!["DSI-1".to_string()]
     );
 }
 
@@ -112,18 +128,27 @@ async fn r10_initial_dbus_monitor_spawn_failure_schedules_restart() {
     std::fs::create_dir_all(&drm_dir).unwrap();
     std::fs::create_dir_all(&bin_dir).unwrap();
 
-    let mut dbus = StdCommand::new("dbus-daemon")
-        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn private dbus-daemon");
-    let mut bus_addr = String::new();
-    BufReader::new(dbus.stdout.take().unwrap())
-        .read_line(&mut bus_addr)
-        .unwrap();
+    let mut dbus_guard = ChildGuard(
+        StdCommand::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn private dbus-daemon"),
+    );
+    let stdout = dbus_guard.0.stdout.take().unwrap();
+    let bus_addr = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let mut bus_addr = String::new();
+            BufReader::new(stdout).read_line(&mut bus_addr).unwrap();
+            bus_addr
+        }),
+    )
+    .await
+    .expect("timed out reading dbus-daemon address")
+    .expect("dbus-daemon address reader panicked");
     let bus_addr = bus_addr.trim().to_string();
-    let _dbus_guard = ChildGuard(dbus);
     let _monitor_guard = PidGuard(monitor_pid_file.clone());
 
     // Start agent with PATH pointing only to an empty directory so initial spawn_monitor() fails.
@@ -364,6 +389,7 @@ fn lid_handler_connector_matching_and_dpms_command_ordering() {
 
     // Hyprland backend: only internal connectors matched, preserving input slice ordering.
     let mut hypr = LidDisplayHandler::new(RefreshBackend::Hyprland);
+    hypr.device_settings_changed(r#"{"lid":{"ac":"screen_off"}}"#);
     assert!(!hypr.is_lid_closed());
     assert!(hypr.on_lid_state_changed(false, &monitors).is_empty());
 
@@ -442,6 +468,7 @@ fn lid_handler_connector_matching_and_dpms_command_ordering() {
 
     // KDE backend: kscreen-doctor disable/enable in matching connector order.
     let mut kde = LidDisplayHandler::new(RefreshBackend::Kde);
+    kde.device_settings_changed(r#"{"lid":{"ac":"screen_off"}}"#);
     assert!(kde.on_lid_state_changed(false, &monitors).is_empty());
     assert_eq!(
         kde.on_lid_state_changed(true, &monitors),

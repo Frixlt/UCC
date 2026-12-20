@@ -8,8 +8,8 @@ pub mod gpu;
 pub mod history;
 
 pub use collector::{
-    dgpu_to_legacy_json, igpu_to_legacy_json, TelemetryCollector, TelemetryConfig,
-    TelemetrySnapshot,
+    dgpu_to_legacy_json, dgpu_to_legacy_json_string, igpu_to_legacy_json,
+    igpu_to_legacy_json_string, TelemetryCollector, TelemetryConfig, TelemetrySnapshot,
 };
 pub use cpu::{CpuTelemetryReader, CpuTelemetrySnapshot, RaplEnergyCounter};
 pub use gpu::{

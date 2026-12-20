@@ -28,6 +28,8 @@
 #include <QComboBox>
 #include <QJsonObject>
 
+#include "AsyncOpSlot.hpp"
+
 class TestV1GuiFeatures;
 
 namespace ucc
@@ -47,21 +49,20 @@ namespace ucc
 
   public:
     explicit DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profileManager, bool waterCoolerSupported,
-                          const QString &laptopModel = {},
-                          const QString &cpuModel = {},
-                          const QString &dGpuModel = {},
-                          const QString &iGpuModel = {},
-                          QWidget *parent = nullptr );
+                           QWidget *parent = nullptr );
     ~DashboardTab() override = default;
 
     /** Update the water-cooler enable checkbox without re-triggering signals. */
     void setWaterCoolerEnabled( bool enabled );
+    bool isWaterCoolerEnabled() const { return m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : false; }
 
     /** Trigger an immediate water-cooler status query and emit waterCoolerStatusChanged. */
     void refreshWaterCoolerStatus();
     void refreshDriverHealth();
+    void setActive( bool active );
     void setWaterCoolerSupported( bool supported );
     void setDriverHealth(const QJsonObject &status);
+    void setSystemInfo( const QString &cpuModel, const QString &dGpuModel, const QString &iGpuModel );
 
     static QString formatCpuLimitsSummary( int pl1W, int pl2W, int pl4W, int tccLimitC, const QString &pmscMode );
     static QString formatDGpuLimitsSummary( int ctgpW, int dynamicBoostW );
@@ -72,6 +73,7 @@ namespace ucc
   signals:
     void waterCoolerManualChanged(bool automatic, const QString &message);
     void waterCoolerEnableChanged( bool enabled );
+    void waterCoolerEnableSynced( bool enabled );
     /** Emitted whenever the water-cooler status changes (rich-text, e.g. for the status bar). */
     void waterCoolerStatusChanged( const QString &richText );
 
@@ -104,7 +106,9 @@ private slots:
   private:
     void setupUI();
     void connectSignals();
+    void updateActiveProfileLabel();
     void updateWaterCoolerStatus();
+    void refreshWaterCoolerStatus(bool forceRefresh);
     void updateWaterCoolerPolling();
     void switchGpuView( bool showIGpu );
     void updateGpuSwitchVisibility();
@@ -114,12 +118,10 @@ private slots:
     ProfileManager *m_profileManager;
     UccdClient *m_uccdClient = nullptr;
     // DBus interface for water cooler status
-    bool m_waterCoolerReadPending = false;
-    quint64 m_waterCoolerReadGen = 0;
+    AsyncOpSlot m_waterCoolerReadOp;
     QTimer *m_waterCoolerPollTimer = nullptr;
 
-    bool m_driverHealthPending = false;
-    quint64 m_driverHealthReadGen = 0;
+    AsyncOpSlot m_driverHealthOp;
     QTimer *m_driverHealthTimer = nullptr;
     QLabel *m_driverHealthBanner = nullptr;
 
@@ -137,7 +139,6 @@ private slots:
     QLabel *m_cpuPowerLabel = nullptr;
     QLabel *m_gpuPowerLabel = nullptr;
     QLabel *m_iGpuTempLabel = nullptr;
-    QLabel *m_iGpuFanSpeedLabel = nullptr;
     QLabel *m_iGpuFrequencyLabel = nullptr;
     QLabel *m_iGpuPowerLabel = nullptr;
     // Extended dGPU metrics (second row, NVIDIA-only)
@@ -158,11 +159,9 @@ private slots:
     QComboBox *m_waterCoolerPumpSelector = nullptr;
     bool m_previewFanEdited = false;
     bool m_previewPumpEdited = false;
-    bool m_wcFanWriteBusy = false;
-    quint64 m_wcFanWriteGen = 0;
-    bool m_wcPumpWriteBusy = false;
-    quint64 m_wcPumpWriteGen = 0;
-    quint64 m_waterCoolerEnableGen = 0;
+    AsyncOpSlot m_wcFanWriteOp;
+    AsyncOpSlot m_wcPumpWriteOp;
+    AsyncOpSlot m_waterCoolerEnableOp;
     QString m_lastEmittedWaterCoolerStatus;
     bool m_wcEnableBusy = false;
     bool m_waterCoolerAutoControl = true;
@@ -175,6 +174,7 @@ private slots:
     bool m_waterCoolerSupported = false;
 
     // System hardware info strings
+    QLabel *m_cpuModelLabel = nullptr;
     QString m_cpuModel;
     QString m_dGpuModel;
     QString m_iGpuModel;

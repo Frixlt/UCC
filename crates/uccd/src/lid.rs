@@ -66,10 +66,6 @@ impl LidSourceAction {
             _ => None,
         }
     }
-
-    pub fn requires_inhibitor(self) -> bool {
-        self != Self::Suspend
-    }
 }
 
 /// Multi-source lid switch policy parsed from `powerDevices["lid"]`.
@@ -162,10 +158,6 @@ impl LidController {
 
     pub fn config(&self) -> LidPolicyConfig {
         self.config
-    }
-
-    pub fn set_config(&mut self, config: LidPolicyConfig) {
-        self.config = config;
     }
 
     /// Updates tracked physical AC online state whenever the power source changes so
@@ -376,31 +368,36 @@ pub fn is_allowed_wakeup_device(device_dir: &Path, devices_root: &Path, sysfs: &
     let Ok(rel) = device_dir.strip_prefix(devices_root) else {
         return false;
     };
-    let rel_str = rel.to_string_lossy();
-    let rel_str = rel_str.trim_start_matches('/');
-    if rel_str.is_empty() {
-        return false;
-    }
-
-    // 1. ACPI Lid Switch: platform/PNP0C0D:<id>
-    if let Some(lid_suffix) = rel_str.strip_prefix("platform/PNP0C0D:") {
-        if !lid_suffix.is_empty() && !lid_suffix.contains('/') {
-            return true;
-        }
-    }
-
-    // 2. Internal PS/2 keyboard on i8042: platform/i8042/serio<N> with "KBD" in description
-    if let Some(serio_suffix) = rel_str.strip_prefix("platform/i8042/serio") {
-        if !serio_suffix.is_empty() && !serio_suffix.contains('/') {
-            if let Ok(desc) = sysfs.read(&device_dir.join("description")) {
-                if desc.contains("KBD") {
-                    return true;
-                }
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return false;
+                };
+                parts.push(s);
             }
+            Component::CurDir => {}
+            _ => return false,
         }
     }
 
-    false
+    match parts.as_slice() {
+        // 1. ACPI Lid Switch: platform/PNP0C0D:<id>
+        ["platform", dev] => dev
+            .strip_prefix("PNP0C0D:")
+            .is_some_and(|lid_suffix| !lid_suffix.is_empty()),
+        // 2. Internal PS/2 keyboard on i8042: platform/i8042/serio<N> with "KBD" in description
+        ["platform", "i8042", serio] => {
+            serio
+                .strip_prefix("serio")
+                .is_some_and(|serio_suffix| !serio_suffix.is_empty())
+                && sysfs
+                    .read(&device_dir.join("description"))
+                    .is_ok_and(|desc| desc.contains("KBD"))
+        }
+        _ => false,
+    }
 }
 
 fn reject_if_symlink(path: &Path) -> Result<(), &'static str> {
@@ -443,10 +440,14 @@ pub fn apply_wakeup_policy(
                         if matches!(fname, "subsystem" | "driver" | "firmware_node") {
                             continue;
                         }
-                        if let Ok(meta) = std::fs::symlink_metadata(&child) {
-                            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                                continue;
+                        match std::fs::symlink_metadata(&child) {
+                            Ok(meta) => {
+                                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                                    continue;
+                                }
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) => continue,
                         }
                         stack.push((child, depth + 1));
                     }

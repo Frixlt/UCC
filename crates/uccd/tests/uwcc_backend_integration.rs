@@ -269,6 +269,15 @@ fn lighting_transport_selection_prefers_hidraw_on_uwcc_and_preserves_sysfs_on_tu
         LightingTransportKind::Hidraw
     );
     assert!(hid_uwcc_wired.detect_keyboard().is_ok());
+
+    let win_platform: Arc<dyn PlatformBackend> =
+        make_mock_platform(PlatformBackendKind::WindowsWmi);
+    let hid_win_wired = select_lighting_transport_with_platform(&win_platform, &sysfs, root);
+    assert_eq!(
+        lighting_transport_kind_for(win_platform.kind(), &sysfs, root),
+        LightingTransportKind::Hidraw
+    );
+    assert!(hid_win_wired.detect_keyboard().is_ok());
 }
 
 #[test]
@@ -310,6 +319,7 @@ fn uwcc_backend_reports_real_rpm_tcc_offset_and_backend_kind_without_breaking_db
     assert_eq!(health["healthy"], true);
 }
 
+#[cfg(not(windows))]
 #[test]
 fn uwcc_driver_health_reports_missing_dev_node_when_uwcc_rs_module_is_loaded() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -559,5 +569,211 @@ fn uwcc_system_info_handles_mux_active_dgpu_and_discrete_boot_mode() {
     assert!(
         no_mux_info.get("mux").is_none(),
         "system info must omit `mux` when MUX is unsupported, got: {no_mux_info}"
+    );
+}
+
+#[test]
+fn uwcc_mux_state_tracks_pending_boot_mode_and_cold_reboot_required() {
+    use ucc_hardware::{
+        UwccMuxState, UwccTransport, UWCC_MUX_ACTIVE_DGPU, UWCC_MUX_MODE_DGPU_ONLY,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sysfs = Arc::new(MockSysfs::new());
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    transport.set_mux_state(UwccMuxState {
+        active_gpu: UWCC_MUX_ACTIVE_DGPU,
+        boot_mode: UWCC_MUX_MODE_DGPU_ONLY,
+    });
+    let uwcc_platform: Arc<dyn PlatformBackend> = Arc::new(UwccBackend::new(
+        Arc::clone(&transport) as Arc<dyn UwccTransport>,
+        None,
+        Some(Arc::clone(&sysfs) as Arc<dyn Sysfs>),
+    ));
+    let backend = build_backend_with_platform(tmp.path(), uwcc_platform, sysfs);
+
+    let initial: Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux state json");
+    assert_eq!(initial["bootMode"], "dgpu_only");
+    assert_eq!(initial["pendingBootMode"], Value::Null);
+    assert_eq!(initial["coldRebootRequired"], false);
+
+    assert!(backend.set_mux_boot_mode("mshybrid"));
+    // Keep active DPMF/boot_mode as dgpu_only until cold reboot while tracking SDMF/pendingBootMode.
+    transport.set_mux_state(UwccMuxState {
+        active_gpu: UWCC_MUX_ACTIVE_DGPU,
+        boot_mode: UWCC_MUX_MODE_DGPU_ONLY,
+    });
+
+    let pending: Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux state json");
+    assert_eq!(pending["bootMode"], "dgpu_only");
+    assert_eq!(pending["pendingBootMode"], "mshybrid");
+    assert_eq!(pending["coldRebootRequired"], true);
+
+    assert!(backend.set_mux_boot_mode("dgpu_only"));
+    let cleared: Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux state json");
+    assert_eq!(cleared["pendingBootMode"], Value::Null);
+    assert_eq!(cleared["coldRebootRequired"], false);
+}
+
+#[test]
+fn uwcc_mux_prefers_uniwill_oem_magic_efivar_and_falls_back_on_mismatch() {
+    use ucc_hardware::{
+        efi_mux::{
+            UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET, UNIWILL_OEM_MAGIC_EFIVAR_ATTRS,
+            UNIWILL_OEM_MAGIC_EFIVAR_LEN, UNIWILL_OEM_MAGIC_EFIVAR_REL_PATH,
+        },
+        UwccMuxState, UwccTransport, UWCC_MUX_ACTIVE_IGPU, UWCC_MUX_MODE_MSHYBRID,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let efivar_path = tmp.path().join(UNIWILL_OEM_MAGIC_EFIVAR_REL_PATH);
+    std::fs::create_dir_all(efivar_path.parent().expect("efivar parent")).expect("mkdir");
+    let mut initial_bytes = [0x55u8; UNIWILL_OEM_MAGIC_EFIVAR_LEN];
+    initial_bytes[..4].copy_from_slice(&UNIWILL_OEM_MAGIC_EFIVAR_ATTRS);
+    initial_bytes[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET] = 3; // mshybrid
+    std::fs::write(&efivar_path, initial_bytes).expect("write OemMagicVariable");
+
+    let sysfs = Arc::new(MockSysfs::new());
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    transport.set_mux_state(UwccMuxState {
+        active_gpu: UWCC_MUX_ACTIVE_IGPU,
+        boot_mode: UWCC_MUX_MODE_MSHYBRID,
+    });
+    let uwcc_platform: Arc<dyn PlatformBackend> = Arc::new(UwccBackend::new(
+        Arc::clone(&transport) as Arc<dyn UwccTransport>,
+        None,
+        Some(Arc::clone(&sysfs) as Arc<dyn Sysfs>),
+    ));
+    let backend = build_backend_with_platform(tmp.path(), uwcc_platform, sysfs);
+
+    assert!(backend.set_mux_boot_mode("dgpu_only"));
+    let updated_bytes = std::fs::read(&efivar_path).expect("read updated OemMagicVariable");
+    assert_eq!(updated_bytes[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET], 2);
+    // MockUwccTransport::mux_set updates its internal state; verify it was NOT invoked.
+    assert_eq!(
+        transport.mux_get().expect("mux_get").boot_mode,
+        UWCC_MUX_MODE_MSHYBRID
+    );
+
+    let pending: Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux state json");
+    assert_eq!(pending["bootMode"], "mshybrid");
+    assert_eq!(pending["pendingBootMode"], "dgpu_only");
+    assert_eq!(pending["coldRebootRequired"], false);
+
+    // Reverting restores OemMagicVariable offset 0x66 to 3 and clears pendingBootMode.
+    assert!(backend.set_mux_boot_mode("mshybrid"));
+    let reverted_bytes = std::fs::read(&efivar_path).expect("read reverted OemMagicVariable");
+    assert_eq!(reverted_bytes[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET], 3);
+    let reverted: Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux state json");
+    assert_eq!(reverted["pendingBootMode"], Value::Null);
+    assert_eq!(reverted["coldRebootRequired"], false);
+
+    // Mismatched OemMagicVariable falls back to UWCC_IOC_MUX_SET and sets coldRebootRequired=true.
+    let mut mismatch_bytes = initial_bytes;
+    mismatch_bytes[UNIWILL_OEM_MAGIC_DISPLAY_MODE_OFFSET] = 1; // igpu_only != mshybrid
+    std::fs::write(&efivar_path, mismatch_bytes).expect("write mismatched OemMagicVariable");
+    assert!(backend.set_mux_boot_mode("dgpu_only"));
+    assert_eq!(transport.mux_get().expect("mux_get").boot_mode, 2);
+    // Keep active DPMF/boot_mode as mshybrid until cold reboot while tracking pendingBootMode.
+    transport.set_mux_state(UwccMuxState {
+        active_gpu: UWCC_MUX_ACTIVE_IGPU,
+        boot_mode: UWCC_MUX_MODE_MSHYBRID,
+    });
+    let fallback: Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux state json");
+    assert_eq!(fallback["pendingBootMode"], "dgpu_only");
+    assert_eq!(fallback["coldRebootRequired"], true);
+}
+
+#[test]
+fn uwcc_driver_health_accepts_hidraw_keyboard_and_lightbar_without_sysfs_leds() {
+    use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities};
+
+    let build_with_lighting = |lighting: Arc<MockLightingTransport>| {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sysfs = Arc::new(MockSysfs::new());
+        sysfs.set_file(tmp.path().join("sys/module/uwcc_rs/version"), "1.2.0");
+        sysfs.set_file(tmp.path().join("dev/uwcc"), "");
+        sysfs.set_file(
+            tmp.path().join("sys/class/dmi/id/board_name"),
+            "YAOSHI Series-X6AR55xY",
+        );
+        sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/type"), "Mains");
+        sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/online"), "1");
+        let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        let platform: Arc<dyn PlatformBackend> = Arc::new(UwccBackend::new(
+            transport,
+            None,
+            Some(Arc::clone(&sysfs) as Arc<dyn Sysfs>),
+        ));
+        let backend = LiveUccdBackend::new(UccdDependencies {
+            device_name: "MECHREVO YAOSHI Series-X6AR55xY".to_string(),
+            platform,
+            sysfs,
+            lighting_transport: lighting,
+            config_manager: ConfigManager::with_custom_path(tmp.path().join("settings.json")),
+            sys_root: tmp.path().to_path_buf(),
+            telemetry_config: TelemetryConfig {
+                sys_root: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            power_devices: PowerDeviceController::new(
+                tmp.path().join("sys"),
+                tmp.path().join("proc"),
+                default_process_runner(),
+                tmp.path().join("bin"),
+            ),
+            lid_policy: LidPolicyConfig {
+                ignore_lid_on_ac: true,
+                ac_unplug_debounce: Duration::from_secs(3),
+            },
+        });
+        backend.activate_hardware();
+        (tmp, backend)
+    };
+
+    let hid_lighting = Arc::new(MockLightingTransport::new());
+    hid_lighting.set_keyboard_caps(Some(KeyboardCapabilities {
+        zones: 126,
+        max_brightness: 255,
+        max_red: 255,
+        max_green: 255,
+        max_blue: 255,
+        led_ids: (0..126).collect(),
+    }));
+    hid_lighting.set_lightbar_caps(Some(LightbarCapabilities {
+        zones: 4,
+        max_brightness: 255,
+    }));
+    let (_tmp_ok, backend_ok) = build_with_lighting(hid_lighting);
+    let health_ok: Value =
+        serde_json::from_str(&backend_ok.get_driver_health_json()).expect("valid driver health");
+    assert_eq!(health_ok["healthy"], true, "unexpected issues: {health_ok}");
+    assert_eq!(health_ok["issues"], serde_json::json!([]));
+
+    let (_tmp_missing, backend_missing) =
+        build_with_lighting(Arc::new(MockLightingTransport::new()));
+    let health_missing: Value = serde_json::from_str(&backend_missing.get_driver_health_json())
+        .expect("valid driver health");
+    assert_eq!(health_missing["healthy"], false);
+    let issues = health_missing["issues"]
+        .as_array()
+        .expect("issues must be an array");
+    assert!(
+        issues
+            .iter()
+            .any(|v| v.as_str() == Some("Не обнаружен драйвер RGB-клавиатуры ITE 8291.")),
+        "expected missing keyboard diagnostic, got: {health_missing}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|v| v.as_str() == Some("Не обнаружен аппаратный интерфейс Lightbar.")),
+        "expected missing lightbar diagnostic, got: {health_missing}"
     );
 }

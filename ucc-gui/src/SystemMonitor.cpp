@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <numeric>
 
 namespace ucc
 {
@@ -44,7 +45,12 @@ SystemMonitor::SystemMonitor( UccdClient *client, QObject *parent )
     {
       qInfo() << "[SystemMonitor] uccd reconnected — refreshing metrics";
       ++m_monitorGeneration;
+      ++m_controlWriteGen;
       m_metricsPending = false;
+      m_brightnessPending = m_webcamPending = m_fnLockPending = false;
+      m_queuedBrightness = -1;
+      m_queuedWebcamEnabled.reset();
+      m_queuedFnLock.reset();
       m_controlsAge.invalidate();
       refreshAll();
       if ( m_monitoringActive )
@@ -106,7 +112,7 @@ void SystemMonitor::updateMetrics()
       !m_brightnessPending && brightnessRevision == m_brightnessRevision,
       !m_webcamPending && webcamRevision == m_webcamRevision,
       !m_fnLockPending && fnLockRevision == m_fnLockRevision);
-  }, this);
+  }, this, m_waterCoolerSupported);
 }
 
 void SystemMonitor::resetMetrics()
@@ -255,11 +261,11 @@ void SystemMonitor::applyMonitoringSnapshot( const QVariantMap &snapshot,
 
   const int gpu1 = hasGpuFan1 ? fanMapValue(gpuFan1Map, keySpeed) : -1;
   const int gpu2 = hasGpuFan2 ? fanMapValue(gpuFan2Map, keySpeed) : -1;
-  const int gpuFan = gpu1 < 0 ? gpu2 : gpu2 < 0 ? gpu1 : (gpu1 + gpu2) / 2;
+  const int gpuFan = gpu1 < 0 ? gpu2 : gpu2 < 0 ? gpu1 : std::midpoint(gpu1, gpu2);
   const int cpuRpmVal = hasCpuFan ? fanMapValue(cpuFanMap, keyRealRpm) : -1;
   const int gpu1Rpm = hasGpuFan1 ? fanMapValue(gpuFan1Map, keyRealRpm) : -1;
   const int gpu2Rpm = hasGpuFan2 ? fanMapValue(gpuFan2Map, keyRealRpm) : -1;
-  const int gpuRpmVal = gpu1Rpm < 0 ? gpu2Rpm : gpu2Rpm < 0 ? gpu1Rpm : (gpu1Rpm + gpu2Rpm) / 2;
+  const int gpuRpmVal = gpu1Rpm < 0 ? gpu2Rpm : gpu2Rpm < 0 ? gpu1Rpm : std::midpoint(gpu1Rpm, gpu2Rpm);
   const int cpuTempVal = hasCpuFan ? fanMapValue(cpuFanMap, keyTemp) : -1;
   const int gpu1Temp = hasGpuFan1 ? fanMapValue(gpuFan1Map, keyTemp) : -1;
   const int gpu2Temp = hasGpuFan2 ? fanMapValue(gpuFan2Map, keyTemp) : -1;
@@ -358,7 +364,7 @@ void SystemMonitor::applyMonitoringSnapshot( const QVariantMap &snapshot,
   }
   if (allowBrightnessUpdate) {
     if (const auto it = snapshot.constFind(QStringLiteral("GetDisplayBrightness")); it != snapshot.constEnd())
-      setInt(m_displayBrightness, it.value().toInt(), &SystemMonitor::displayBrightnessChanged);
+      setInt(m_displayBrightness, variantIntOr(it.value(), -1), &SystemMonitor::displayBrightnessChanged);
   }
   if (allowWebcamUpdate) {
     if (const auto it = snapshot.constFind(QStringLiteral("GetWebcamSWStatus")); it != snapshot.constEnd()) {
@@ -389,7 +395,10 @@ void SystemMonitor::setDisplayBrightness( int brightness )
     if (!self || generation != m_controlWriteGen) return;
     m_brightnessPending = false;
     ++m_brightnessRevision;
-    if (success) m_displayBrightness = target;
+    if (success)
+      m_displayBrightness = target;
+    else
+      qWarning() << "Failed to set display brightness to" << target;
     if (m_queuedBrightness >= 0 && m_queuedBrightness != target) {
       setDisplayBrightness(m_queuedBrightness);
       return;
@@ -409,13 +418,15 @@ void SystemMonitor::setWebcamEnabled( bool enabled )
   ++m_webcamRevision;
   const auto generation = m_controlWriteGen;
   QPointer< SystemMonitor > self( this );
-  m_client->setWebcamEnabledAsync( target, this, [this, self, target, generation]( bool ok, const QString & ) {
+  m_client->setWebcamEnabledAsync( target, this, [this, self, target, generation]( bool ok, const QString &errMsg ) {
     if ( !self || generation != m_controlWriteGen )
       return;
     m_webcamPending = false;
     ++m_webcamRevision;
     if ( ok )
       m_webcamEnabled = target;
+    else
+      qWarning() << "Failed to set webcam enabled to" << target << ":" << errMsg;
     if ( m_queuedWebcamEnabled.has_value() && *m_queuedWebcamEnabled != target )
     {
       const bool next = *m_queuedWebcamEnabled;
@@ -438,13 +449,15 @@ void SystemMonitor::setFnLock( bool enabled )
   ++m_fnLockRevision;
   const auto generation = m_controlWriteGen;
   QPointer< SystemMonitor > self( this );
-  m_client->setFnLockAsync( target, this, [this, self, target, generation]( bool ok, const QString & ) {
+  m_client->setFnLockAsync( target, this, [this, self, target, generation]( bool ok, const QString &errMsg ) {
     if ( !self || generation != m_controlWriteGen )
       return;
     m_fnLockPending = false;
     ++m_fnLockRevision;
     if ( ok )
       m_fnLock = target;
+    else
+      qWarning() << "Failed to set Fn lock to" << target << ":" << errMsg;
     if ( m_queuedFnLock.has_value() && *m_queuedFnLock != target )
     {
       const bool next = *m_queuedFnLock;

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod common;
+
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use ucc_config::{create_default_settings, ConfigManager};
@@ -14,7 +15,9 @@ use ucc_hardware::{
     PowerDeviceController, TelemetryConfig,
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
-use uccd::{DbusSignalEvent, LidPolicyConfig, LiveUccdBackend, UccdDependencies, WakeupPolicy};
+#[cfg(unix)]
+use uccd::WakeupPolicy;
+use uccd::{DbusSignalEvent, LidPolicyConfig, LiveUccdBackend, UccdDependencies};
 
 type CustomBackendParts = (
     Arc<LiveUccdBackend>,
@@ -174,6 +177,7 @@ fn t_daemon_04_manual_wc_controls_disable_auto_control_and_persist() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn t_daemon_05_wakeup_policy_no_double_sys_proc_join_and_wired_to_power_devices() {
     let tmp = tempfile::tempdir().unwrap();
@@ -327,14 +331,29 @@ fn t_daemon_11_read_rpcs_avoid_unwrap_lock_poison_panics() {
         files.len() >= 2,
         "expected src/backend.rs and src/backend/*.rs modules to be scanned"
     );
-    let mut unwrap_count = 0usize;
+    const FORBIDDEN_LOCK_UNWRAPS: &[&str] = &[
+        ".lock().unwrap()",
+        ".read().unwrap()",
+        ".write().unwrap()",
+        ".lock().expect(",
+        ".read().expect(",
+        ".write().expect(",
+    ];
+    let mut violations = Vec::new();
     for path in &files {
         let src = std::fs::read_to_string(path).unwrap();
-        unwrap_count += src.matches(".unwrap()").count();
+        let compact: String = src.split_whitespace().collect();
+        for pattern in FORBIDDEN_LOCK_UNWRAPS {
+            let count = compact.matches(pattern).count();
+            if count > 0 {
+                violations.push(format!("{}: {count}x `{pattern}`", path.display()));
+            }
+        }
     }
     assert!(
-        unwrap_count <= 5,
-        "crates/uccd/src/backend{{.rs,/*.rs}} still has {unwrap_count} raw .unwrap() calls on locks/state that cause cascading panics after worker unwind (ISSUE-19)"
+        violations.is_empty(),
+        "crates/uccd/src/backend{{.rs,/*.rs}} must have 0 raw lock/RwLock unwrap/expect calls (ISSUE-19), found: {:?}",
+        violations
     );
 }
 
@@ -678,6 +697,7 @@ fn t_hw_07_no_dgpu_returns_neutral_unknown_vendor() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
     let main_src =
@@ -692,18 +712,28 @@ fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
         "stop_daemon must verify exact comm == \"uccd\" rather than starts_with(\"ucc\")"
     );
 
-    // Spawn compiled uccd with isolated XDG_RUNTIME_DIR and unreachable system bus and verify it
-    // reaches the system D-Bus check and fails closed (does NOT fall back to session bus).
+    // Spawn compiled uccd with isolated /run (via `unshare -r -m` when /run is writable or
+    // running as root) and isolated XDG_RUNTIME_DIR, verifying it reaches the system D-Bus
+    // check and fails closed without ever touching host `/run/uccd.pid`.
+    let Some(mut cmd) = common::isolated_run_command(env!("CARGO_BIN_EXE_uccd"), Some("3s")) else {
+        assert!(
+            !common::require_run_isolation(),
+            "t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid requires /run isolation (unshare -r -m) under CI/GITHUB_ACTIONS or UCC_REQUIRE_NON_ROOT_TESTS/UCC_REQUIRE_USERNS_TESTS"
+        );
+        eprintln!(
+            "SKIPPED: t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid cannot isolate /run under current privileges (unshare -r -m unavailable)"
+        );
+        return;
+    };
     let tmp = tempfile::tempdir().unwrap();
-    let out = Command::new("timeout")
-        .args(["3s", env!("CARGO_BIN_EXE_uccd"), "--start"])
+    cmd.arg("--start")
         .env("XDG_RUNTIME_DIR", tmp.path())
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",
             "unix:path=/nonexistent/uccd_audit_test.sock",
         )
-        .env_remove("UCC_ALLOW_SESSION_BUS")
-        .output()
+        .env_remove("UCC_ALLOW_SESSION_BUS");
+    let out = common::run_output_with_timeout(cmd, std::time::Duration::from_secs(15))
         .expect("spawn uccd");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -888,7 +918,7 @@ fn ta_08_ta_09_temporary_wc_curves_drive_wc_auto_and_revert_restores_fan_profile
 
 #[cfg(unix)]
 #[test]
-fn sleep_state_store_rejects_symlink_and_oversized_file() {
+fn sleep_state_store_rejects_symlink_and_recovers_oversized_regular_file() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use uccd::{SleepState, SleepStateStore};
 
@@ -897,7 +927,7 @@ fn sleep_state_store_rejects_symlink_and_oversized_file() {
     std::fs::create_dir(&state_dir).unwrap();
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let uid = unsafe { nix::libc::geteuid() };
+    let uid = nix::unistd::geteuid().as_raw();
 
     // 1. Symlink at snapshot path must be rejected by both load() and save().
     let target_path = state_dir.join("real-target.json");
@@ -924,7 +954,7 @@ fn sleep_state_store_rejects_symlink_and_oversized_file() {
         "SleepStateStore::save must not follow symlink or modify target file"
     );
 
-    // 2. Oversized regular file (> 4096 bytes) must be rejected by both load() and save().
+    // Never parse oversized data. Only an owner-only regular file may be replaced.
     let oversized_path = state_dir.join("sleep-state-oversized.json");
     std::fs::write(&oversized_path, vec![b' '; 4097]).unwrap();
     std::fs::set_permissions(&oversized_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -934,8 +964,12 @@ fn sleep_state_store_rejects_symlink_and_oversized_file() {
         oversized_store.load().is_err(),
         "SleepStateStore::load must reject oversized (>4096-byte) snapshot"
     );
-    assert!(
-        oversized_store.save(&SleepState::default()).is_err(),
-        "SleepStateStore::save must reject oversized (>4096-byte) snapshot"
-    );
+    std::fs::set_permissions(&oversized_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(oversized_store.save(&SleepState::default()).is_err());
+    assert_eq!(std::fs::metadata(&oversized_path).unwrap().len(), 4097);
+    std::fs::set_permissions(&oversized_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let old_snapshot = std::fs::File::open(&oversized_path).unwrap();
+    oversized_store.save(&SleepState::default()).unwrap();
+    assert_eq!(old_snapshot.metadata().unwrap().len(), 4097);
+    assert_eq!(oversized_store.load().unwrap(), Some(SleepState::default()));
 }

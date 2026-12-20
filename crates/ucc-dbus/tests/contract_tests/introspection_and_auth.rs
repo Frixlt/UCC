@@ -24,15 +24,16 @@ async fn test_dbus_server_and_client_proxies_live() {
     let service_name = format!("com.uniwill.uccd.test{unique_id}");
     let path = DBUS_PATH;
 
-    let server_conn = zbus::connection::Builder::session()
-        .unwrap()
+    let daemon = crate::common::PrivateDbusDaemon::spawn().await;
+    let server_conn = daemon
+        .builder()
         .name(service_name.as_str())
         .unwrap()
         .build()
         .await
         .unwrap();
 
-    let backend = Arc::new(DefaultUccdBackend);
+    let backend = Arc::new(DefaultUccdBackend::new());
     let authorizer = Arc::new(AllowAllAuthorizer);
 
     // Register both com.uniwill.uccd and de.uniwill.uccd
@@ -40,11 +41,7 @@ async fn test_dbus_server_and_client_proxies_live() {
         .await
         .unwrap();
 
-    let client_conn = zbus::connection::Builder::session()
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let client_conn = daemon.connect().await;
 
     // 1. Test Primary Proxy (com.uniwill.uccd)
     let primary_proxy = UccdProxy::builder(&client_conn)
@@ -121,26 +118,23 @@ async fn test_dbus_server_authorization_rejection() {
     let service_name = format!("com.uniwill.uccd.deny{unique_id}");
     let path = DBUS_PATH;
 
-    let server_conn = zbus::connection::Builder::session()
-        .unwrap()
+    let daemon = crate::common::PrivateDbusDaemon::spawn().await;
+    let server_conn = daemon
+        .builder()
         .name(service_name.as_str())
         .unwrap()
         .build()
         .await
         .unwrap();
 
-    let backend = Arc::new(DefaultUccdBackend);
+    let backend = Arc::new(DefaultUccdBackend::new());
     let authorizer = Arc::new(DenyAllAuthorizer);
 
     register_uccd_service(&server_conn, backend, authorizer)
         .await
         .unwrap();
 
-    let client_conn = zbus::connection::Builder::session()
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let client_conn = daemon.connect().await;
 
     let proxy = UccdProxy::builder(&client_conn)
         .destination(service_name.as_str())
@@ -173,26 +167,23 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
     let service_name = format!("com.uniwill.uccd.intro{unique_id}");
     let path = DBUS_PATH;
 
-    let server_conn = zbus::connection::Builder::session()
-        .unwrap()
+    let daemon = crate::common::PrivateDbusDaemon::spawn().await;
+    let server_conn = daemon
+        .builder()
         .name(service_name.as_str())
         .unwrap()
         .build()
         .await
         .unwrap();
 
-    let backend = Arc::new(DefaultUccdBackend);
+    let backend = Arc::new(DefaultUccdBackend::new());
     let authorizer = Arc::new(AllowAllAuthorizer);
 
     register_uccd_service(&server_conn, backend, authorizer)
         .await
         .unwrap();
 
-    let client_conn = zbus::connection::Builder::session()
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let client_conn = daemon.connect().await;
 
     let introspect_proxy = zbus::fdo::IntrospectableProxy::builder(&client_conn)
         .destination(service_name.as_str())
@@ -271,13 +262,20 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
         "SetModeButtonAction",
         "SetMuxBootMode",
         "SetWebcam",
+        "GetCapabilitiesJSON",
+        "ExecuteActionJSON",
+        "GetActiveLeasesJSON",
+        "GetDiagnosticsJSON",
+        "TriggerLightbarNotification",
+        "GetLightbarPowerLimitPercent",
+        "SetLightbarPowerLimitPercent",
     ] {
         expected_methods.insert(extra.to_string());
     }
     assert_eq!(
         expected_methods.len(),
-        130,
-        "expected exactly 130 D-Bus methods"
+        137,
+        "expected exactly 137 D-Bus methods (130 legacy + 4 additive M16 + 1 notification DND + 2 lightbar power limit)"
     );
 
     for iface in ["com.uniwill.uccd", "de.uniwill.uccd"] {
@@ -302,25 +300,22 @@ async fn test_dbus_legacy_path_introspection_and_method_call() {
     let unique_id = std::process::id();
     let service_name = format!("com.uniwill.uccd.legacyalt{unique_id}");
 
-    let server_conn = zbus::connection::Builder::session()
-        .unwrap()
+    let daemon = crate::common::PrivateDbusDaemon::spawn().await;
+    let server_conn = daemon
+        .builder()
         .name(service_name.as_str())
         .unwrap()
         .build()
         .await
         .unwrap();
 
-    let backend = Arc::new(DefaultUccdBackend);
+    let backend = Arc::new(DefaultUccdBackend::new());
     let authorizer = Arc::new(AllowAllAuthorizer);
     register_uccd_service(&server_conn, backend, authorizer)
         .await
         .unwrap();
 
-    let client_conn = zbus::connection::Builder::session()
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let client_conn = daemon.connect().await;
 
     // Introspect the legacy object path /de/uniwill/uccd
     let introspect_proxy = zbus::fdo::IntrospectableProxy::builder(&client_conn)

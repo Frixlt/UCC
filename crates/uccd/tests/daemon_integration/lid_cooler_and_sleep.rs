@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ucc_config::{create_default_settings, default_high_performance_profile, ConfigManager};
 use ucc_dbus::UccdBackend;
-use ucc_hardware::{
-    CoolerPacketEncoder, PumpVoltage, RgbState, RgbTarget, ScopedSysfs, BLE_WRITE_GAP, CMD_RGB,
-};
-use uccd::{LiveUccdBackend, WakeupPolicy};
+use ucc_hardware::ScopedSysfs;
+use ucc_hardware::{CoolerPacketEncoder, PumpVoltage, RgbState, RgbTarget, BLE_WRITE_GAP, CMD_RGB};
+use uccd::LiveUccdBackend;
+use uccd::WakeupPolicy;
 
 #[tokio::test]
 async fn m8_10_lid_close_blanks_and_restores_keyboard_and_wc_led_in_ram_only() {
@@ -326,7 +326,6 @@ async fn m5_9_auto_wc_curve_and_aquaris_led_restore_across_suspend_resume() {
 
 #[tokio::test]
 async fn full_27_01_sleep_state_survives_resume_until_daemon_consumes_it() {
-    use std::os::unix::fs::MetadataExt;
     use uccd::{resume_sleep, SleepOperations, SleepState, SleepStateStore};
 
     struct StartSucceedsImmediateOps;
@@ -364,7 +363,10 @@ async fn full_27_01_sleep_state_survives_resume_until_daemon_consumes_it() {
     let root = tempfile::tempdir().unwrap();
     let run_ucc = root.path().join("run/ucc");
     std::fs::create_dir_all(&run_ucc).unwrap();
-    let uid = std::fs::metadata(root.path()).unwrap().uid();
+    let uid = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(root.path()).unwrap().uid()
+    };
     let state_path = run_ucc.join("sleep-state.json");
     let store = SleepStateStore::new(&state_path, uid);
 
@@ -420,7 +422,6 @@ fn apply_wakeup_policy_skips_symlink_loops_and_non_dirs() {
     std::fs::create_dir_all(pci_dev.join("power")).unwrap();
     std::fs::write(pci_dev.join("power/wakeup"), "enabled\n").unwrap();
     std::fs::write(pci_dev.join("modalias"), "pci:dummy\n").unwrap();
-    #[cfg(unix)]
     std::os::unix::fs::symlink("..", pci_dev.join("device")).unwrap();
 
     let started = Instant::now();

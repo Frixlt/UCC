@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#[cfg(unix)]
 use serde_json::json;
-use std::{fs, os::unix::fs::symlink, sync::Arc};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+#[cfg(unix)]
+use std::sync::Arc;
 use ucc_core::UccProfile;
-use ucc_hardware::{CpuController, CpuWorker, PowerDeviceController};
+#[cfg(unix)]
+use ucc_hardware::PowerDeviceController;
+use ucc_hardware::{CpuController, CpuWorker};
 
+#[cfg(unix)]
 #[test]
 fn whitelisted_device_path_cannot_write_via_external_symlink() {
     let dir = tempfile::tempdir().unwrap();
@@ -72,5 +80,5 @@ fn snapping_max_frequency_cannot_exceed_no_turbo_ceiling() {
     }
     let c = CpuController::new(dir.path());
     let max = c.compute_effective_max_freq(&c.cores[0], Some(2_000_000), false);
-    assert!(max.is_none_or(|f| f <= 2_000_000), "chosen={max:?}");
+    assert!(matches!(max, Some(f) if f <= 2_000_000), "chosen={max:?}");
 }

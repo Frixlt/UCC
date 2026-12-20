@@ -4,6 +4,8 @@ pub mod cooler;
 pub mod cpu;
 pub mod detection;
 pub mod devices;
+pub mod drm_kms;
+pub mod efi_mux;
 pub mod fan_controller;
 pub mod ioctl;
 pub mod nvml;
@@ -34,7 +36,7 @@ pub use devices::{
 pub use bluez_cooler::{
     detect_lct_model, select_cooler, DiscoveredCooler, LctDeviceModel, SavedCoolerIdentity,
 };
-#[cfg(feature = "bluez")]
+#[cfg(all(unix, feature = "bluez"))]
 pub use bluez_cooler::{BluezCoolerClient, BluezGattSession};
 pub use cooler::{
     BleTransport, BleWriteLimiter, CoolerCommand, CoolerCommandQueue, CoolerController,
@@ -54,6 +56,10 @@ pub use detection::{
     DmiTuple, LaptopManufacturer, UniwillDeviceID, CTGP_HIDDEN_DEVICES, SUPPORTED_DEVICE_SKUS,
     WATER_COOLER_DEVICES,
 };
+pub use efi_mux::{
+    oem_mux_mode_matches_boot_mode, read_uniwill_oem_mux_mode, try_write_uniwill_oem_mux_mode,
+    UniwillOemMuxWriteOutcome,
+};
 pub use fan_controller::{
     spawn_fan_worker, FanController, FanTickSnapshot, FanWorkerConfig, FanWorkerHandle,
 };
@@ -69,7 +75,8 @@ pub use nvml::{
 };
 pub use platform::{
     MockPlatformBackend, PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformError,
-    PlatformWrite, TuxedoIoBackend,
+    PlatformWrite, ThermalCycleEvidence, ThermalCycleProof, ThermalPolicyVerdict, TuxedoIoBackend,
+    DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
 };
 pub use sysfs::{
     format_cpu_range, parse_cpu_range, SysfsError, SysfsJournalEntry, SysfsNode, SysfsRoot,
@@ -77,34 +84,37 @@ pub use sysfs::{
 };
 pub use telemetry::*;
 pub use traits::{
-    Clock, GpuBackend, GpuTelemetry, GpuWrite, HardwareIo, HardwareIoWrite, MockClock,
-    MockGpuBackend, MockHardwareIo, MockProcessRunner, MockSysfs, ProcessExecution, ProcessOutput,
-    ProcessRunner, RealClock, RealProcessRunner, RealSysfs, ScopedSysfs, Sysfs, SysfsWrite,
+    retry_eintr_bounded, Clock, GpuBackend, GpuTelemetry, GpuWrite, HardwareIo, HardwareIoWrite,
+    MockClock, MockGpuBackend, MockHardwareIo, MockProcessRunner, MockSysfs, ProcessExecution,
+    ProcessOutput, ProcessRunner, RealClock, RealProcessRunner, RealSysfs, ScopedSysfs, Sysfs,
+    SysfsWrite, DEFAULT_MAX_EINTR_RETRIES,
 };
-#[cfg(unix)]
-pub use uwcc::LinuxUinputEmitter;
 pub use uwcc::{
+    decode_adapter_voltage_mv, decode_bios_project_id, decode_dc_adapter_watts,
     decode_tachometer_rpm, ec_duty_to_percent, hotkey_to_linux_keycode, parse_backend_selection,
     percent_to_ec_duty, translate_wmi_event, uwcc_ec_reg, MockUinputEmitter, MockUwccTransport,
-    MuxActiveGpu, MuxBootMode, MuxState, PlatformBackendSelection, RamFanController, RamFanCurve,
-    RamFanPoint, SmrwPowerLimits, UinputEmitter, UsbWebcamController, UsbWebcamDevice, UwccBackend,
-    UwccDevice, UwccEcReg, UwccGpuPower, UwccHeartbeat, UwccHotkeyEvent, UwccInfo, UwccMuxState,
-    UwccPwup, UwccSmrw, UwccTransport, UwccTransportWrite, UwccWmiEvent, CHASSIS_PROJECT_0X1A,
-    MAX_CHARGE_THRESHOLD_PCT, MAX_SANE_FAN_RPM, MAX_TCC_OFFSET_C, MIN_CHARGE_THRESHOLD_PCT,
-    RAMFAN_BASE, RAMFAN_END, RAMFAN_MAX_TEMP_C, RAMFAN_POINTS, SMRW_POWER_LIMITS_LEN,
-    SMRW_POWER_LIMITS_OFFSET, UINPUT_DEVICE_PATH, USB_CLASS_VIDEO, USB_DEVICES_ROOT,
-    UWCC_API_VERSION, UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS,
-    UWCC_DEVICE_PATH, UWCC_FLAG_GPU_POWER_EIGHTH_WATTS, UWCC_FLAG_HAS_DEADMAN, UWCC_FLAG_HAS_EC,
-    UWCC_FLAG_HAS_HWMON, UWCC_FLAG_HAS_MUX, UWCC_FLAG_HAS_PWBT, UWCC_FLAG_HAS_PWDB,
-    UWCC_FLAG_HAS_PWUP, UWCC_FLAG_HAS_SMRW, UWCC_FLAG_HAS_WMI_EVENTS, UWCC_GPU_POWER_OP_BASE_TGP,
-    UWCC_GPU_POWER_OP_DYNAMIC_BOOST, UWCC_HB_CLAIM, UWCC_IOC_EC_READ, UWCC_IOC_EC_WRITE,
-    UWCC_IOC_GET_INFO, UWCC_IOC_GPU_POWER, UWCC_IOC_HEARTBEAT, UWCC_IOC_MUX_GET, UWCC_IOC_MUX_SET,
-    UWCC_IOC_PWUP, UWCC_IOC_SMRW, UWCC_MAGIC, UWCC_MUX_ACTIVE_DGPU, UWCC_MUX_ACTIVE_IGPU,
-    UWCC_MUX_ACTIVE_UNKNOWN, UWCC_MUX_MODE_DGPU_ONLY, UWCC_MUX_MODE_DYNAMIC,
+    MuxActiveGpu, MuxBootMode, MuxState, PlatformBackendSelection, PowerAdapterInfo,
+    RamFanController, RamFanCurve, RamFanPoint, SmrwPowerLimits, UinputEmitter,
+    UsbWebcamController, UsbWebcamDevice, UwccBackend, UwccDevice, UwccEcReg, UwccGpuPower,
+    UwccHeartbeat, UwccHotkeyEvent, UwccInfo, UwccMuxState, UwccPwup, UwccSmrw, UwccTransport,
+    UwccTransportWrite, UwccWmiEvent, CHASSIS_PROJECT_0X1A, MAX_CHARGE_THRESHOLD_PCT,
+    MAX_SANE_FAN_RPM, MAX_TCC_OFFSET_C, MIN_CHARGE_THRESHOLD_PCT, RAMFAN_BASE, RAMFAN_END,
+    RAMFAN_MAX_TEMP_C, RAMFAN_POINTS, SMRW_POWER_LIMITS_LEN, SMRW_POWER_LIMITS_OFFSET,
+    UINPUT_DEVICE_PATH, USB_CLASS_VIDEO, USB_DEVICES_ROOT, UWCC_API_VERSION,
+    UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_DEVICE_PATH,
+    UWCC_FLAG_GPU_POWER_EIGHTH_WATTS, UWCC_FLAG_HAS_DEADMAN, UWCC_FLAG_HAS_DEADMAN_TOKEN,
+    UWCC_FLAG_HAS_EC, UWCC_FLAG_HAS_HWMON, UWCC_FLAG_HAS_MUX, UWCC_FLAG_HAS_PWBT,
+    UWCC_FLAG_HAS_PWDB, UWCC_FLAG_HAS_PWUP, UWCC_FLAG_HAS_SMRW, UWCC_FLAG_HAS_WMI_EVENTS,
+    UWCC_GPU_POWER_OP_BASE_TGP, UWCC_GPU_POWER_OP_DYNAMIC_BOOST, UWCC_HB_CLAIM, UWCC_IOC_EC_READ,
+    UWCC_IOC_EC_WRITE, UWCC_IOC_GET_INFO, UWCC_IOC_GPU_POWER, UWCC_IOC_HEARTBEAT, UWCC_IOC_MUX_GET,
+    UWCC_IOC_MUX_SET, UWCC_IOC_PWUP, UWCC_IOC_SMRW, UWCC_MAGIC, UWCC_MUX_ACTIVE_DGPU,
+    UWCC_MUX_ACTIVE_IGPU, UWCC_MUX_ACTIVE_UNKNOWN, UWCC_MUX_MODE_DGPU_ONLY, UWCC_MUX_MODE_DYNAMIC,
     UWCC_MUX_MODE_IGPU_ONLY, UWCC_MUX_MODE_MSHYBRID, UWCC_MUX_MODE_UNKNOWN, UWCC_NR_EC_READ,
     UWCC_NR_EC_WRITE, UWCC_NR_GET_INFO, UWCC_NR_GPU_POWER, UWCC_NR_HEARTBEAT, UWCC_NR_MUX_GET,
     UWCC_NR_MUX_SET, UWCC_NR_PWUP, UWCC_NR_SMRW, UWCC_SMRW_MAX_LEN, UWCC_WMI_RING_CAPACITY,
 };
+#[cfg(unix)]
+pub use uwcc::{LinuxUinputEmitter, UWCC_DEVICE_OPEN_FLAGS};
 pub use win_guid::WinGuid;
 pub use windows_display::{
     DisplayModeSpec, MockWindowsDisplayTransport, WindowsDisplayController, WindowsDisplayError,

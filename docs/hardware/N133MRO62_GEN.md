@@ -14,7 +14,7 @@
 | `UWCC_FAN_DUTY_MAX_RAW` | `200` |
 | `UWCC_MUX_MODE_MIN..=UWCC_MUX_MODE_MAX` | `1..=4` |
 | `UWCC_DEADMAN_MIN_MS` / `DEFAULT` / `MAX` | `5000` / `15000` / `30000` ms |
-| `deadman_claim_flag` | `1` |
+| `UWCC_HB_CLAIM` | `1` |
 | `UWCC_DEADMAN_MAX_GEN_JUMP` | `1000000` |
 
 ## 2. Writable EC Register Allowlist
@@ -28,12 +28,13 @@
 | `0x0743..=0x0746` | `false` | `E6` | cTGP and Dynamic Boost control registers (incl. DB_MAX_TGP) |
 | `0x0748..=0x074B` | `false` | `E5` | Lightbar AC control and RGB registers |
 | `0x074E` | `false` | `E5` | Fn Lock register (RMW BIT(4)) |
-| `0x0751` | `true` | `E6` | Manual fan mode and performance control (UFME/BOOST/HIGH/TBME) |
+| `0x0751` | `true` | `E6` | Manual fan boost (BIT(6), dead-man gated per F-14) and performance control (BIT(7,5,4) UFME/HIGH/TBME) |
 | `0x0752` | `false` | `E5` | Performance profile control (excludes dangerous 0x0753 VRM limit) |
 | `0x0767` | `false` | `E5` | USB sleep charging and WinLock trigger |
 | `0x0769..=0x076B` | `false` | `E5` | Lid logo RGB registers |
 | `0x0783..=0x0785` | `false` | `E6` | Upstream Uniwill TDP limits (PL1/PL2/PL4) |
-| `0x0786..=0x0787` | `true` | `E5` | TCC/fan default (0x0786) and FAN_SWITCH_SPEED (0x0787) |
+| `0x0786` | `false` | `E5` | TCC/fan default (0x0786) |
+| `0x0787` | `true` | `E5` | FAN_SWITCH_SPEED (0x0787) |
 | `0x078C` | `false` | `E5` | Lid logo EC commit trigger |
 | `0x07A6` | `false` | `E6` | Battery charging mode (preserves BIT(6) EC inhibit, BIT(3) touchpad LED, BIT(1), and BIT(0) SCI 0xB0) |
 | `0x07AB` | `false` | `E5` | Lid logo brightness and existence latch |
@@ -74,7 +75,9 @@
 
 | Address | `clear_mask` | Evidence | Notes |
 | :--- | :---: | :---: | :--- |
-| `0x0751` | `0xF0` | `E6` | Clearing all writable control bits 0xF0 restores EC auto fan control safely |
+| `0x0751` | `0xF0` | `E6` | Clearing all writable control bits 0xF0 is a full safe auto-fan reset; F-14 dead-man restore clears only BIT(6) (0x40) to preserve non-boost performance-profile bits |
+| `0x0786` | `0xFF` | `E5` | Resetting TCC offset 0x0786 to 0x00 is always safe without an active dead-man lease |
+| `0x0787` | `0xFF` | `E5` | Resetting FAN_SWITCH_SPEED 0x0787 to 0x00 restores EC auto fan switching safely |
 | `0x07C6` | `0x07` | `E6` | Clearing custom RamFan curve latch and whisper bits 0x07 restores EC auto fan control safely |
 
 ## 5. Explicitly Forbidden / Read-Only Registers

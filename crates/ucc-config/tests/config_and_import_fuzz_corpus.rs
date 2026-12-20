@@ -452,9 +452,14 @@ fn fuzz_domain1_settings_and_profiles_json_corpus() {
                 .expect("valid UccSettings must always serialize");
             let reparsed = UccSettings::from_json(&reserialized)
                 .expect("serialized UccSettings must always reparse");
+            let reserialized2 = reparsed
+                .to_json()
+                .expect("canonical UccSettings must always serialize");
+            let reparsed2 = UccSettings::from_json(&reserialized2)
+                .expect("canonical UccSettings must always reparse");
             assert_eq!(
-                settings, reparsed,
-                "UccSettings round-trip invariant failed"
+                reparsed, reparsed2,
+                "UccSettings canonical round-trip invariant failed"
             );
         }
 
@@ -837,51 +842,87 @@ fn fuzz_domain2_mechrevo_tcc_and_aquaris_import() {
     )
     .is_ok());
 
-    // Regression: extreme i64 speed + offsetFanspeed must saturate cleanly without overflow.
+    // Regression (56067f68 contract): out-of-range offsetFanspeed (outside -100..=100) and
+    // out-of-range curve speeds (outside 0..=100) must be rejected fail-closed with Validation,
+    // while valid boundary offsets (-100 / +100) with valid speeds (0..=100) clamp cleanly.
     {
-        let mut reg_profiles = base_profiles.clone();
-        let mut reg_curves = base_curves.clone();
-        if let Some(p) = reg_profiles.get_mut(0).and_then(Value::as_object_mut) {
-            if let Some(fan) = p.get_mut("fan").and_then(Value::as_object_mut) {
-                fan.insert("offsetFanspeed".to_string(), json!(i64::MAX));
+        for bad_offset in [i64::MIN, -101, 101, i64::MAX] {
+            let mut bad_profiles = base_profiles.clone();
+            if let Some(p) = bad_profiles.get_mut(0).and_then(Value::as_object_mut) {
+                if let Some(fan) = p.get_mut("fan").and_then(Value::as_object_mut) {
+                    fan.insert("offsetFanspeed".to_string(), json!(bad_offset));
+                }
             }
+            assert!(
+                matches!(
+                    convert_mechrevo_tcc(
+                        &base_settings,
+                        &bad_profiles,
+                        &base_user,
+                        &base_curves,
+                        &base_hw,
+                    ),
+                    Err(ConfigError::Validation(_))
+                ),
+                "out-of-range offsetFanspeed={bad_offset} must be rejected by validation"
+            );
         }
-        // Non-monotonic extreme speeds (100% -> 0%) must fail domain validation rather than passing silently.
-        reg_curves["tableCPU"] = json!([
-            { "temp": 0, "speed": i64::MAX },
-            { "temp": 100, "speed": i64::MIN }
-        ]);
-        assert!(
-            convert_mechrevo_tcc(
+
+        for bad_pair in [
+            (i64::MAX, i64::MIN),
+            (i64::MIN, i64::MAX),
+            (-1, 50),
+            (50, 101),
+        ] {
+            let mut bad_curves = base_curves.clone();
+            bad_curves["tableCPU"] = json!([
+                { "temp": 0, "speed": bad_pair.0 },
+                { "temp": 100, "speed": bad_pair.1 }
+            ]);
+            assert!(
+                matches!(
+                    convert_mechrevo_tcc(
+                        &base_settings,
+                        &base_profiles,
+                        &base_user,
+                        &bad_curves,
+                        &base_hw,
+                    ),
+                    Err(ConfigError::Validation(_))
+                ),
+                "out-of-range curve speeds {bad_pair:?} must be rejected by validation"
+            );
+        }
+
+        // Valid boundary offsetFanspeed (+100 / -100) with valid [0, 100] speeds clamps cleanly.
+        for valid_offset in [-100_i64, 100_i64] {
+            let mut edge_profiles = base_profiles.clone();
+            let mut edge_curves = base_curves.clone();
+            if let Some(p) = edge_profiles.get_mut(0).and_then(Value::as_object_mut) {
+                if let Some(fan) = p.get_mut("fan").and_then(Value::as_object_mut) {
+                    fan.insert("offsetFanspeed".to_string(), json!(valid_offset));
+                }
+            }
+            edge_curves["tableCPU"] = json!([
+                { "temp": 0, "speed": 0 },
+                { "temp": 100, "speed": 100 }
+            ]);
+            let (out_settings, _) = convert_mechrevo_tcc(
                 &base_settings,
-                &reg_profiles,
+                &edge_profiles,
                 &base_user,
-                &reg_curves,
+                &edge_curves,
                 &base_hw,
             )
-            .is_err(),
-            "non-monotonic saturated curve must be rejected by domain validation"
-        );
-        // Monotonic extreme speeds (i64::MIN -> i64::MAX) must saturate cleanly to [0, 100] without overflow.
-        reg_curves["tableCPU"] = json!([
-            { "temp": 0, "speed": i64::MIN },
-            { "temp": 100, "speed": i64::MAX }
-        ]);
-        let (out_settings, _) = convert_mechrevo_tcc(
-            &base_settings,
-            &reg_profiles,
-            &base_user,
-            &reg_curves,
-            &base_hw,
-        )
-        .expect("monotonic extreme i64 speed/offset must saturate cleanly");
-        if let Some(profs) = out_settings.get("profiles").and_then(Value::as_object) {
-            for prof in profs.values() {
-                for key in ["tableCPU", "tableGPU"] {
-                    if let Some(entries) = prof["fan"][key].as_array() {
-                        for entry in entries {
-                            let spd = entry["speed"].as_i64().expect("numeric speed");
-                            assert!((0..=100).contains(&spd));
+            .expect("valid boundary offsetFanspeed with 0..=100 speeds must clamp cleanly");
+            if let Some(profs) = out_settings.get("profiles").and_then(Value::as_object) {
+                for prof in profs.values() {
+                    for key in ["tableCPU", "tableGPU"] {
+                        if let Some(entries) = prof["fan"][key].as_array() {
+                            for entry in entries {
+                                let spd = entry["speed"].as_i64().expect("numeric speed");
+                                assert!((0..=100).contains(&spd));
+                            }
                         }
                     }
                 }
@@ -1145,26 +1186,65 @@ fn fuzz_domain3_ini_qsettings_rejection_and_legacy_json_corpus() {
         "legacy mutation corpus should exercise valid TccSettings parses"
     );
 
-    // Verify `TccSettings` with malformed inner JSON strings still serializes safely.
-    let mut broken_inner = TccSettings {
-        keyboard_backlight_states: "{broken".to_string(),
-        power_device_settings: "[broken".to_string(),
-        lightbar_settings: "not json".to_string(),
+    // Verify `TccSettings` with malformed inner JSON strings fails closed (589cae0e contract)
+    // instead of silently overwriting corrupted payloads with empty `{}`/`[]`.
+    let malformed_cases: Vec<(&str, TccSettings)> = vec![
+        (
+            "lightbar_settings",
+            TccSettings {
+                lightbar_settings: "not json".to_string(),
+                ..Default::default()
+            },
+        ),
+        (
+            "power_device_settings",
+            TccSettings {
+                power_device_settings: "[broken".to_string(),
+                ..Default::default()
+            },
+        ),
+        (
+            "keyboard_backlight_states",
+            TccSettings {
+                keyboard_backlight_states: "{broken".to_string(),
+                ..Default::default()
+            },
+        ),
+        ("profiles", {
+            let mut s = TccSettings::default();
+            s.profiles.insert("p1".to_string(), "{{bad".to_string());
+            s
+        }),
+        ("custom_keyboard_profiles", {
+            let mut s = TccSettings::default();
+            s.custom_keyboard_profiles
+                .insert("k1".to_string(), "bad".to_string());
+            s
+        }),
+        ("custom_fan_profiles", {
+            let mut s = TccSettings::default();
+            s.custom_fan_profiles
+                .insert("f1".to_string(), "bad".to_string());
+            s
+        }),
+    ];
+    for (field, broken) in malformed_cases {
+        assert!(
+            legacy_mgr.settings_to_json(&broken).is_err(),
+            "legacy serializer must reject malformed inner JSON in {field}"
+        );
+    }
+    // Empty/whitespace top-level raw JSON fields still serialize cleanly as `{}` / `[]`.
+    let empty_raw = TccSettings {
+        lightbar_settings: "  ".to_string(),
+        power_device_settings: String::new(),
+        keyboard_backlight_states: "	".to_string(),
         ..Default::default()
     };
-    broken_inner
-        .profiles
-        .insert("p1".to_string(), "{{bad".to_string());
-    broken_inner
-        .custom_keyboard_profiles
-        .insert("k1".to_string(), "bad".to_string());
-    broken_inner
-        .custom_fan_profiles
-        .insert("f1".to_string(), "bad".to_string());
-    let fallback_json = legacy_mgr
-        .settings_to_json(&broken_inner)
-        .expect("malformed inner JSON must fall back cleanly");
-    assert!(legacy_mgr.parse_settings_json(&fallback_json).is_some());
+    let clean_json = legacy_mgr
+        .settings_to_json(&empty_raw)
+        .expect("empty/whitespace raw JSON fields must serialize cleanly");
+    assert!(legacy_mgr.parse_settings_json(&clean_json).is_some());
 }
 
 // ============================================================================

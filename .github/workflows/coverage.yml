@@ -6,13 +6,27 @@ permissions:
 on:
   push:
     branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'crates/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/coverage.yml'
   pull_request:
     branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'crates/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/coverage.yml'
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   rust-coverage:
@@ -24,10 +38,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install D-Bus runtime
+      - name: Install D-Bus runtime and fontconfig development headers
         run: |
-          if ! command -v dbus-run-session >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+          pkgs=()
+          command -v dbus-run-session >/dev/null 2>&1 || pkgs+=(dbus)
+          command -v pkg-config >/dev/null 2>&1 || pkgs+=(pkg-config)
+          pkg-config --exists fontconfig >/dev/null 2>&1 || pkgs+=(libfontconfig1-dev)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi
 
       - name: Install Rust toolchain with llvm-tools-preview
@@ -39,14 +57,37 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov@0.9.2
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: rust-coverage-1.99.1
+          workspaces: |
+            . -> target/llvm-cov-target
 
       - name: Generate LCOV coverage report
-        run: dbus-run-session -- cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+        run: |
+          set -euo pipefail
+          cargo fetch --manifest-path tools/Cargo.toml --locked
+          dbus-run-session -- cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+          printf '{"check":"coverage","status":"SCENARIO_TESTED","kind":"line_function_lcov","mcdc_status":"BLOCKED","reason":"llvm_mcdc_counters_not_enabled"}\n' > coverage-status.json
+
+      - name: Record failed coverage assurance status
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f coverage-status.json ]; then
+            printf '{"check":"coverage","status":"FAILED","kind":"line_function_lcov","mcdc_status":"BLOCKED","reason":"step_failed"}\n' > coverage-status.json
+          fi
+
+      - name: Upload coverage assurance status
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-assurance-status
+          if-no-files-found: error
+          retention-days: 7
+          path: coverage-status.json
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5.5.5

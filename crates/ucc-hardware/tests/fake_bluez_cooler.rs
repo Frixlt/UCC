@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -20,17 +21,29 @@ impl PrivateDbusSession {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
 
-        let mut child = Command::new("dbus-daemon")
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let child = Command::new("dbus-daemon")
             .args(["--session", "--print-address=1", "--nofork"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .expect("failed to spawn private dbus-daemon --session");
+            .expect("dbus-daemon must be available to run BlueZ tests");
+        let mut guard = ChildGuard(Some(child));
 
-        let stdout = child
-            .stdout
-            .take()
+        let stdout = guard
+            .0
+            .as_mut()
+            .and_then(|c| c.stdout.take())
             .expect("dbus-daemon stdout pipe missing");
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
@@ -42,6 +55,7 @@ impl PrivateDbusSession {
             !address.is_empty(),
             "dbus-daemon --session --print-address returned empty address"
         );
+        let child = guard.0.take().expect("child present");
         Self { child, address }
     }
 
@@ -722,5 +736,202 @@ async fn start_notify_timeout_obeys_gatt_deadline() {
     assert!(
         matches!(result, Ok(Err(_))),
         "GATT timeout did not bound StartNotify: {result:?}"
+    );
+}
+
+struct HangOnceTxCharacteristic {
+    written_packets: Arc<Mutex<Vec<Vec<u8>>>>,
+    hang_first_write: Arc<AtomicBool>,
+    write_started: Arc<tokio::sync::Notify>,
+}
+
+#[interface(name = "org.bluez.GattCharacteristic1")]
+impl HangOnceTxCharacteristic {
+    async fn write_value(
+        &self,
+        value: Vec<u8>,
+        _options: HashMap<String, Value<'_>>,
+    ) -> zbus::fdo::Result<()> {
+        if self.hang_first_write.swap(false, Ordering::SeqCst) {
+            self.write_started.notify_one();
+            std::future::pending::<()>().await;
+        }
+        let mut packets = self.written_packets.lock().await;
+        packets.push(value);
+        Ok(())
+    }
+
+    #[zbus(property)]
+    async fn uuid(&self) -> String {
+        NORDIC_UART_CHAR_TX.to_string()
+    }
+}
+
+#[tokio::test]
+async fn cancelled_flush_controller_still_enforces_ble_write_gap() {
+    let connected = Arc::new(AtomicBool::new(false));
+    let connect_calls = Arc::new(AtomicU32::new(0));
+    let written_packets = Arc::new(Mutex::new(Vec::new()));
+    let notifying = Arc::new(AtomicBool::new(false));
+    let hang_first_write = Arc::new(AtomicBool::new(true));
+    let write_started = Arc::new(tokio::sync::Notify::new());
+
+    let _dbus = PrivateDbusSession::start();
+    let bus_name = "org.test.bluez.flush_cancel.stand";
+    let server_conn = connection::Builder::address(_dbus.address())
+        .unwrap()
+        .name(bus_name)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let client_conn = connection::Builder::address(_dbus.address())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    server_conn
+        .object_server()
+        .at(
+            "/",
+            MockObjectManager {
+                dev_name: "CoolingSystem LCT22002".into(),
+                address: "AA:BB:CC:DD:EE:01".into(),
+                connected: connected.clone(),
+                require_connected_for_gatt: false,
+                hang_when_connected: false,
+            },
+        )
+        .await
+        .unwrap();
+    server_conn
+        .object_server()
+        .at(
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01",
+            MockBluezDevice {
+                connected: connected.clone(),
+                connect_calls: connect_calls.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    server_conn
+        .object_server()
+        .at(
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service001/char002",
+            HangOnceTxCharacteristic {
+                written_packets: written_packets.clone(),
+                hang_first_write: hang_first_write.clone(),
+                write_started: write_started.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    server_conn
+        .object_server()
+        .at(
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service001/char003",
+            MockRxCharacteristic {
+                notifying: notifying.clone(),
+                hang_start_notify: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let bluez = BluezCoolerClient::with_bus_name(client_conn, bus_name);
+    let found = bluez.discover_coolers().await.unwrap();
+    let session = bluez.connect_cooler(&found[0]).await.unwrap();
+
+    let mut controller = CoolerController::new();
+    controller.on_connected();
+    controller.set_fan_speed(70).unwrap();
+
+    let t0 = std::time::Instant::now();
+    // Cancel flush_controller mid-WriteValue once the D-Bus write is in flight.
+    tokio::select! {
+        res = session.flush_controller(&mut controller, t0) => {
+            panic!("first flush_controller unexpectedly completed instead of hanging: {res:?}");
+        }
+        _ = write_started.notified() => {}
+    }
+
+    let cancelled_at = std::time::Instant::now();
+    // Immediate retry within BLE_WRITE_GAP (< 80ms) must be throttled (Ok(0)).
+    let t_too_soon = cancelled_at + std::time::Duration::from_millis(40);
+    assert_eq!(
+        session
+            .flush_controller(&mut controller, t_too_soon)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(written_packets.lock().await.is_empty());
+
+    // Once BLE_WRITE_GAP (80ms) has elapsed after cancellation, the queued command retries and succeeds.
+    let t_ready = cancelled_at + BLE_WRITE_GAP;
+    assert_eq!(
+        session
+            .flush_controller(&mut controller, t_ready)
+            .await
+            .unwrap(),
+        1
+    );
+    {
+        let pkts = written_packets.lock().await;
+        assert_eq!(
+            pkts.as_slice(),
+            &[[0xfe, 0x1b, 0x01, 70, 0x00, 0x00, 0x00, 0xef]]
+        );
+    }
+
+    // W2-14: Cancellation after >= 90ms (exceeding BLE_WRITE_GAP from start) must record the
+    // cancellation timestamp on drop so an immediate retry at cancellation time still returns Ok(0).
+    hang_first_write.store(true, Ordering::SeqCst);
+    let mut delayed_controller = CoolerController::new();
+    delayed_controller.on_connected();
+    delayed_controller.set_fan_speed(85).unwrap();
+
+    let t_start = std::time::Instant::now();
+    tokio::select! {
+        res = session.flush_controller(&mut delayed_controller, t_start) => {
+            panic!("delayed flush_controller unexpectedly completed instead of hanging: {res:?}");
+        }
+        _ = async {
+            write_started.notified().await;
+            tokio::time::sleep(std::time::Duration::from_millis(95)).await;
+        } => {}
+    }
+
+    let t_cancel = std::time::Instant::now();
+    assert!(
+        t_cancel.saturating_duration_since(t_start) >= std::time::Duration::from_millis(90),
+        "expected cancellation delay >= 90ms"
+    );
+    assert_eq!(
+        session
+            .flush_controller(&mut delayed_controller, t_cancel)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(written_packets.lock().await.len(), 1);
+
+    let t_after_gap = t_cancel + BLE_WRITE_GAP;
+    assert_eq!(
+        session
+            .flush_controller(&mut delayed_controller, t_after_gap)
+            .await
+            .unwrap(),
+        1
+    );
+    let pkts = written_packets.lock().await;
+    assert_eq!(
+        pkts.as_slice(),
+        &[
+            [0xfe, 0x1b, 0x01, 70, 0x00, 0x00, 0x00, 0xef],
+            [0xfe, 0x1b, 0x01, 85, 0x00, 0x00, 0x00, 0xef],
+        ]
     );
 }

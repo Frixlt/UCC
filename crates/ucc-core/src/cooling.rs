@@ -178,12 +178,150 @@ impl TemporaryFanCurves {
     }
 }
 
+/// Typed thermal safety override policy decoupled from the smoothed curve regulator (`A1-RC-003`).
+///
+/// The raw emergency thermal predicate evaluates every incoming temperature sample directly,
+/// guaranteeing zero smoothing lag on sudden thermal spikes (e.g., 50 -> 90 °C on a flat-zero curve).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThermalSafetyPolicy {
+    pub critical_temp_c: i32,
+    pub emergency_temp_c: i32,
+    pub critical_min_speed_percent: u8,
+    pub emergency_min_speed_percent: u8,
+    pub hysteresis_deg: i32,
+}
+
+impl ThermalSafetyPolicy {
+    pub const MIN_CRITICAL_SPEED_PERCENT: u8 = 50;
+    pub const MIN_EMERGENCY_SPEED_PERCENT: u8 = 80;
+
+    pub const DEFAULT: Self = Self {
+        critical_temp_c: FanControlLogic::CRITICAL_TEMPERATURE_C,
+        emergency_temp_c: FanControlLogic::OVERHEAT_TEMPERATURE_C,
+        critical_min_speed_percent: 80,
+        emergency_min_speed_percent: 100,
+        hysteresis_deg: FanControlLogic::HYSTERESIS_DEG,
+    };
+
+    /// Constructs a validated thermal safety policy (clamping/enforcing monotonic thresholds).
+    #[must_use]
+    pub const fn new(
+        critical_temp_c: i32,
+        emergency_temp_c: i32,
+        critical_min_speed_percent: u8,
+        emergency_min_speed_percent: u8,
+        hysteresis_deg: i32,
+    ) -> Self {
+        let crit_t = if critical_temp_c < 40 {
+            40
+        } else if critical_temp_c > 95 {
+            95
+        } else {
+            critical_temp_c
+        };
+        let emerg_t = if emergency_temp_c <= crit_t {
+            crit_t + 5
+        } else if emergency_temp_c > 105 {
+            105
+        } else {
+            emergency_temp_c
+        };
+        let crit_spd = if critical_min_speed_percent < Self::MIN_CRITICAL_SPEED_PERCENT {
+            Self::MIN_CRITICAL_SPEED_PERCENT
+        } else if critical_min_speed_percent > 100 {
+            100
+        } else {
+            critical_min_speed_percent
+        };
+        let min_emerg_spd = if crit_spd > Self::MIN_EMERGENCY_SPEED_PERCENT {
+            crit_spd
+        } else {
+            Self::MIN_EMERGENCY_SPEED_PERCENT
+        };
+        let emerg_spd = if emergency_min_speed_percent < min_emerg_spd {
+            min_emerg_spd
+        } else if emergency_min_speed_percent > 100 {
+            100
+        } else {
+            emergency_min_speed_percent
+        };
+        let hyst = if hysteresis_deg < 0 {
+            0
+        } else if hysteresis_deg > 10 {
+            10
+        } else {
+            hysteresis_deg
+        };
+        Self {
+            critical_temp_c: crit_t,
+            emergency_temp_c: emerg_t,
+            critical_min_speed_percent: crit_spd,
+            emergency_min_speed_percent: emerg_spd,
+            hysteresis_deg: hyst,
+        }
+    }
+
+    /// Pure stateless raw thermal emergency predicate (decoupled from EWMA/hysteresis).
+    /// Returns `Some(floor_speed)` when `temp_c` breaches `critical_temp_c` or `emergency_temp_c`.
+    #[must_use]
+    pub const fn evaluate_raw_emergency_floor(&self, temp_c: i32) -> Option<u8> {
+        let p = Self::new(
+            self.critical_temp_c,
+            self.emergency_temp_c,
+            self.critical_min_speed_percent,
+            self.emergency_min_speed_percent,
+            self.hysteresis_deg,
+        );
+        if temp_c >= p.emergency_temp_c {
+            Some(p.emergency_min_speed_percent)
+        } else if temp_c >= p.critical_temp_c {
+            Some(p.critical_min_speed_percent)
+        } else {
+            None
+        }
+    }
+
+    /// Combines the raw-sample emergency predicate and hysteresis-held effective temperature
+    /// with the smoothed regulator output.
+    #[must_use]
+    pub const fn apply_emergency_floor(
+        &self,
+        raw_temp_c: i32,
+        effective_temp_c: i32,
+        regulated_speed: i32,
+    ) -> i32 {
+        let worst = if raw_temp_c >= effective_temp_c {
+            raw_temp_c
+        } else {
+            effective_temp_c
+        };
+        match self.evaluate_raw_emergency_floor(worst) {
+            Some(floor) => {
+                let floor_i32 = floor as i32;
+                if floor_i32 > regulated_speed {
+                    floor_i32
+                } else {
+                    regulated_speed
+                }
+            }
+            None => regulated_speed,
+        }
+    }
+}
+
+impl Default for ThermalSafetyPolicy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Per-fan controller implementing interpolation, hysteresis, EWMA speed smoothing,
-/// hardware limits, and critical thermal override.
+/// hardware limits, and decoupled raw emergency thermal override.
 #[derive(Debug, Clone)]
 pub struct FanControlLogic {
     fan_profile: FanProfile,
     logic_type: FanLogicType,
+    policy: ThermalSafetyPolicy,
     temp_filter: TemperatureFilter,
     latest_speed_percent: u8,
     smoothed_speed: Option<f64>,
@@ -196,13 +334,29 @@ impl FanControlLogic {
     pub const HYSTERESIS_DEG: i32 = 3;
     pub const SPEED_ALPHA_UP: f64 = 0.4;
     pub const SPEED_ALPHA_DOWN: f64 = 0.08;
-    pub const CRITICAL_TEMPERATURE_C: i32 = 85;
+    pub const CRITICAL_TEMPERATURE_C: i32 = 80;
     pub const OVERHEAT_TEMPERATURE_C: i32 = 90;
 
     pub fn new(fan_profile: FanProfile, logic_type: FanLogicType) -> Self {
+        Self::with_policy(fan_profile, logic_type, ThermalSafetyPolicy::DEFAULT)
+    }
+
+    pub fn with_policy(
+        fan_profile: FanProfile,
+        logic_type: FanLogicType,
+        policy: ThermalSafetyPolicy,
+    ) -> Self {
+        let policy = ThermalSafetyPolicy::new(
+            policy.critical_temp_c,
+            policy.emergency_temp_c,
+            policy.critical_min_speed_percent,
+            policy.emergency_min_speed_percent,
+            policy.hysteresis_deg,
+        );
         Self {
             fan_profile,
             logic_type,
+            policy,
             temp_filter: TemperatureFilter::default(),
             latest_speed_percent: 0,
             smoothed_speed: None,
@@ -210,6 +364,11 @@ impl FanControlLogic {
             fans_min_speed_hw_limit: 0,
             fans_off_available: true,
         }
+    }
+
+    #[must_use]
+    pub const fn safety_policy(&self) -> ThermalSafetyPolicy {
+        self.policy
     }
 
     pub fn set_fans_min_speed_hw_limit(&mut self, speed: i32) {
@@ -246,7 +405,14 @@ impl FanControlLogic {
                     .last_effective_temp
                     .unwrap_or_else(|| self.temp_filter.filtered_value());
                 let base = self.apply_hw_fan_limitations(0);
-                let speed = Self::manage_critical_temperature(effective_temp, base);
+                let floor_speed =
+                    self.policy
+                        .apply_emergency_floor(temperature_c, effective_temp, base);
+                let speed = if floor_speed > base {
+                    floor_speed.max(self.fans_min_speed_hw_limit)
+                } else {
+                    base
+                };
                 let speed = speed.clamp(0, 100) as u8;
                 self.smoothed_speed = Some(f64::from(speed));
                 self.latest_speed_percent = speed;
@@ -259,9 +425,10 @@ impl FanControlLogic {
     /// least one point, or `None` when the curve table is empty/absent (distinct from an explicit `0%` point).
     pub fn report_temperature_checked(&mut self, temperature_c: i32) -> Option<u8> {
         self.temp_filter.add_value(temperature_c);
-        self.calculate_speed_percent_checked().inspect(|&spd| {
-            self.latest_speed_percent = spd;
-        })
+        self.calculate_speed_percent_checked(temperature_c)
+            .inspect(|&spd| {
+                self.latest_speed_percent = spd;
+            })
     }
 
     fn apply_hysteresis(&mut self, filtered_temp: i32) -> i32 {
@@ -269,7 +436,7 @@ impl FanControlLogic {
             None => filtered_temp,
             Some(prev) if filtered_temp >= prev => filtered_temp,
             Some(prev) => {
-                let floor = filtered_temp.saturating_add(Self::HYSTERESIS_DEG);
+                let floor = filtered_temp.saturating_add(self.policy.hysteresis_deg);
                 prev.min(floor).max(filtered_temp)
             }
         };
@@ -318,17 +485,7 @@ impl FanControlLogic {
         }
     }
 
-    fn manage_critical_temperature(temp: i32, speed: i32) -> i32 {
-        if temp >= Self::OVERHEAT_TEMPERATURE_C {
-            100
-        } else if temp >= Self::CRITICAL_TEMPERATURE_C {
-            speed.max(80)
-        } else {
-            speed
-        }
-    }
-
-    fn calculate_speed_percent_checked(&mut self) -> Option<u8> {
+    fn calculate_speed_percent_checked(&mut self, raw_temp: i32) -> Option<u8> {
         let filtered_temp = self.temp_filter.filtered_value();
         let effective_temp = self.apply_hysteresis(filtered_temp);
 
@@ -341,7 +498,14 @@ impl FanControlLogic {
         let curve_speed = self.apply_hw_fan_limitations(raw_curve_speed.clamp(0, 100));
         let mut speed = self.smooth_speed(curve_speed);
         speed = self.apply_hw_fan_limitations(speed.clamp(0, 100));
-        let critical_speed = Self::manage_critical_temperature(effective_temp, speed);
+        let floor_speed = self
+            .policy
+            .apply_emergency_floor(raw_temp, effective_temp, speed);
+        let critical_speed = if floor_speed > speed {
+            floor_speed.max(self.fans_min_speed_hw_limit)
+        } else {
+            speed
+        };
         if critical_speed > speed {
             // Keep EWMA state aligned with thermal override so exiting the hysteresis band
             // ramps down smoothly instead of whipsawing back to the un-overridden curve speed.
@@ -380,26 +544,28 @@ mod tests {
         logic.set_fans_off_available(false);
         logic.set_fans_min_speed_hw_limit(25);
 
-        // Hit critical threshold (85°C) -> override to 80% and sync EWMA state.
-        assert_eq!(logic.report_temperature(85), 80);
+        let crit = FanControlLogic::CRITICAL_TEMPERATURE_C;
+        // Hit critical threshold (80°C per SAFE-HW-003) -> override to 80% and sync EWMA state.
+        assert_eq!(logic.report_temperature(crit), 80);
         assert_eq!(logic.smoothed_speed, Some(80.0));
 
-        // Drop filtered temperature to 84°C (85.0 + 0.15 * (80 - 85) = 84.25 -> 84°C):
-        // 3°C hysteresis keeps effective_temp at 85°C, holding 80% instead of dropping.
-        assert_eq!(logic.report_temperature(80), 80);
-        assert_eq!(logic.filtered_temperature(), 84);
+        // Drop filtered temperature by 1°C (crit + 0.15 * ((crit - 5) - crit) = crit - 0.75 -> crit - 1):
+        // 3°C hysteresis keeps effective_temp at `crit`, holding 80% instead of dropping.
+        assert_eq!(logic.report_temperature(crit - 5), 80);
+        assert_eq!(logic.filtered_temperature(), crit - 1);
         assert_eq!(logic.smoothed_speed, Some(80.0));
 
-        // Cool below hysteresis band (filtered <= 81°C -> effective <= 84°C):
+        // Cool below hysteresis band (filtered <= crit - 4 -> effective <= crit - 1):
         // falls back to hardware minimum speed (25%) rather than 0% when fans_off_available == false.
+        let exit_filtered = crit - FanControlLogic::HYSTERESIS_DEG - 1;
         let mut speed = 80;
         for _ in 0..20 {
             speed = logic.report_temperature(60);
-            if logic.filtered_temperature() <= 81 {
+            if logic.filtered_temperature() <= exit_filtered {
                 break;
             }
         }
-        assert!(logic.filtered_temperature() <= 81);
+        assert!(logic.filtered_temperature() <= exit_filtered);
         assert_eq!(speed, 25);
         assert_eq!(logic.smoothed_speed, Some(25.0));
     }
@@ -439,5 +605,70 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err2.contains("[1e-4..=1.0]"), "unexpected error: {err2}");
+    }
+
+    #[test]
+    fn critical_override_respects_hw_min_speed_above_80() {
+        let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), FanLogicType::Cpu);
+        logic.set_fans_min_speed_hw_limit(85);
+        logic.set_fans_off_available(true);
+        assert_eq!(logic.report_temperature(85), 85);
+
+        let mut profile = FanProfile::new("zero", "Zero");
+        profile.table_cpu = vec![
+            crate::fan::FanPoint::new(0, 0),
+            crate::fan::FanPoint::new(100, 0),
+        ];
+        let mut logic2 = FanControlLogic::new(profile, FanLogicType::Cpu);
+        logic2.set_fans_min_speed_hw_limit(85);
+        logic2.set_fans_off_available(true);
+        assert_eq!(logic2.report_temperature_checked(85), Some(85));
+    }
+
+    #[test]
+    fn thermal_safety_policy_new_clamps_minimum_emergency_and_critical_speeds() {
+        let clamped = ThermalSafetyPolicy::new(80, 90, 0, 0, 3);
+        assert_eq!(
+            clamped.critical_min_speed_percent,
+            ThermalSafetyPolicy::MIN_CRITICAL_SPEED_PERCENT
+        );
+        assert_eq!(
+            clamped.emergency_min_speed_percent,
+            ThermalSafetyPolicy::MIN_EMERGENCY_SPEED_PERCENT
+        );
+
+        let monotonic = ThermalSafetyPolicy::new(80, 90, 90, 60, 3);
+        assert_eq!(monotonic.critical_min_speed_percent, 90);
+        assert_eq!(monotonic.emergency_min_speed_percent, 90);
+    }
+
+    #[test]
+    fn fan_control_logic_with_policy_normalizes_struct_literal_zero_speeds() {
+        let mut profile = FanProfile::new("flat-zero", "Flat Zero");
+        profile.table_cpu = vec![FanPoint::new(0, 0), FanPoint::new(100, 0)];
+        let unsafe_literal = ThermalSafetyPolicy {
+            critical_temp_c: 80,
+            emergency_temp_c: 90,
+            critical_min_speed_percent: 0,
+            emergency_min_speed_percent: 0,
+            hysteresis_deg: 3,
+        };
+        let mut logic = FanControlLogic::with_policy(profile, FanLogicType::Cpu, unsafe_literal);
+        assert_eq!(
+            logic.safety_policy().critical_min_speed_percent,
+            ThermalSafetyPolicy::MIN_CRITICAL_SPEED_PERCENT
+        );
+        assert_eq!(
+            logic.safety_policy().emergency_min_speed_percent,
+            ThermalSafetyPolicy::MIN_EMERGENCY_SPEED_PERCENT
+        );
+        assert_eq!(
+            logic.report_temperature_checked(80),
+            Some(ThermalSafetyPolicy::MIN_CRITICAL_SPEED_PERCENT)
+        );
+        assert_eq!(
+            logic.report_temperature_checked(90),
+            Some(ThermalSafetyPolicy::MIN_EMERGENCY_SPEED_PERCENT)
+        );
     }
 }

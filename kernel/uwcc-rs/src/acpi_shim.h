@@ -2,8 +2,8 @@
 /*
  * Minimal C FFI shim header for uwcc-rs (ACPI INOU0000, WMI driver, hwmon, /dev/uwcc).
  *
- * Isolates kernel C APIs that do not yet have stable Rust-for-Linux wrappers
- * in Linux 7.3 (acpi_evaluate_*, wmi_driver_register, hwmon, miscdevice fops).
+ * Isolates Linux kernel C APIs from the freestanding Rust core
+ * (acpi_evaluate_*, wmi_driver_register, hwmon, miscdevice fops).
  */
 
 #ifndef _UWCC_ACPI_SHIM_H
@@ -15,7 +15,6 @@
 
 #include "../include/uapi/uwcc.h"
 
-struct device;
 
 /**
  * struct uwcc_acpi_caps - Capabilities discovered during ACPI/WMI probe.
@@ -33,6 +32,8 @@ struct uwcc_acpi_caps {
  * Entry points implemented in Rust (uwcc_rs.rs) and invoked by acpi_shim.c
  * for WMI event queuing, ioctl validation/dispatch, and /dev/uwcc read/poll.
  */
+extern int uwcc_rs_init(void);
+extern void uwcc_rs_exit(void);
 extern bool uwcc_rs_is_ready(void);
 extern void uwcc_rs_on_wmi_event(u32 code, u32 payload);
 extern u64 uwcc_rs_wmi_open_cursor(void);
@@ -42,7 +43,8 @@ extern int uwcc_rs_wmi_poll_state(u64 read_seq);
 extern bool uwcc_rs_wmi_has_data_or_shutdown_at(u64 read_seq);
 extern int uwcc_rs_ioctl_get_info(struct uwcc_info *out_info);
 extern int uwcc_rs_ioctl_ec_read(struct uwcc_ec_reg *reg);
-extern int uwcc_rs_ioctl_ec_write(const struct uwcc_ec_reg *reg,
+extern int uwcc_rs_ioctl_ec_write(const void *owner_ctx, u64 expected_gen,
+				  const struct uwcc_ec_reg *reg,
 				  bool writable, bool sys_admin);
 extern int uwcc_rs_ioctl_smrw(struct uwcc_smrw *smrw);
 extern int uwcc_rs_ioctl_pwup(const struct uwcc_pwup *pwup,
@@ -61,8 +63,8 @@ void uwcc_misc_deregister(void);
 
 /* Serialized ACPI INOU0000 calls (protected by internal EC mutex) */
 int uwcc_acpi_ec_read(u16 addr, u8 *out_val);
-int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val);
-int uwcc_acpi_restore_fan_auto(void);
+int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
+		     u16 addr, u8 write_mask, u8 force_clear_mask, u8 val);
 int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf);
 int uwcc_acpi_pwup(u32 enable, u32 level);
 int uwcc_acpi_gpu_power(u32 op, u32 value);

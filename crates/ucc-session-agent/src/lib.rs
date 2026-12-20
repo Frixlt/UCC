@@ -5,6 +5,7 @@
 pub mod alerts;
 pub mod lid_handler;
 pub mod notification_monitor;
+pub mod notifications;
 pub mod refresh_advisor;
 
 pub use alerts::{DriverAlertAction, DriverAlertState, PowerSourceAlertState, PowerSourceNotice};

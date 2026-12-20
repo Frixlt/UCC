@@ -85,8 +85,11 @@ impl NotificationMonitorParser {
                 if !SELF_APP_NAMES.contains(&app_name) && self.try_emit(now) {
                     return 1;
                 }
-            } else if Self::is_notify_header(line) && !self.header_from_self(line) {
+            } else if Self::is_notify_header(line) {
                 // Back-to-back Notify header without visible string line
+                if self.header_from_self(line) {
+                    return 0;
+                }
                 let emitted = usize::from(self.try_emit(now));
                 self.awaiting_app_name = true;
                 return emitted;
@@ -151,7 +154,7 @@ impl NotificationMonitorParser {
         count
     }
 
-    /// Flushes a trailing header line if the stream ended right after a `member=Notify` header.
+    /// Clears buffered partial line and parser state (e.g., before respawning dbus-monitor).
     pub fn reset(&mut self) {
         self.pending.clear();
         self.dropping = false;

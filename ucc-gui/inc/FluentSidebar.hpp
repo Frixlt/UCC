@@ -22,8 +22,8 @@ private:
   void scheduleBackdropBlur();
   void requestBackdropBlur();
   QBrush m_grainBrush;
-  bool m_blurPending = false;
 #if defined(UCC_HAS_X11_BLUR) && QT_CONFIG(xcb)
+  bool m_blurPending = false;
   std::array<uint32_t, 4> m_lastBlurRegion{};
   WId m_lastBlurWinId = 0;
   xcb_connection_t *m_lastBlurConnection = nullptr;

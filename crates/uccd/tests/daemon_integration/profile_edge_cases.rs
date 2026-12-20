@@ -71,7 +71,7 @@ async fn deep_01_charging_rpc_blocked_on_read_never_writes_after_shutdown_deadli
         |p| p,
     );
 
-    let conn = zbus::Connection::session().await.unwrap();
+    let conn = session_conn().await;
     let bus_name = format!(
         "com.uniwill.uccd.Deep01.p{}.n{}",
         std::process::id(),
@@ -134,7 +134,7 @@ async fn deep_02_saturated_charging_lane_does_not_block_lighting_or_replay_timed
         |p| p,
     );
 
-    let conn = zbus::Connection::session().await.unwrap();
+    let conn = session_conn().await;
     let bus_name = format!(
         "com.uniwill.uccd.Deep02.p{}.n{}",
         std::process::id(),
@@ -218,7 +218,7 @@ async fn deep_02_saturated_charging_lane_does_not_block_lighting_or_replay_timed
     *signal.0.lock().unwrap() = true;
     signal.1.notify_all();
     for h in stuck {
-        let _ = h.await;
+        let _ = h.await.unwrap();
     }
     assert_ne!(sysfs.get_file(&end_path).as_deref(), Some("91"));
     runtime.shutdown(Duration::from_secs(1)).await;
@@ -242,7 +242,7 @@ async fn deep_03_stalled_cpu_freq_priming_publishes_dbus_in_degraded_mode_withou
     let (backend, _, _, _) =
         build_backend_with_sysfs_gate(root.path(), Arc::clone(&ctrl), |_| {}, |p| p);
 
-    let conn = zbus::Connection::session().await.unwrap();
+    let conn = session_conn().await;
     let bus_name = format!(
         "com.uniwill.uccd.Deep03.p{}.n{}",
         std::process::id(),
@@ -271,11 +271,20 @@ async fn deep_03_stalled_cpu_freq_priming_publishes_dbus_in_degraded_mode_withou
         .unwrap();
 
     assert!(backend.is_prime_degraded());
+    assert!(
+        backend.is_telemetry_poll_in_flight(),
+        "hung scaling_cur_freq reader must still hold the single-flight poll guard"
+    );
     let t0 = Instant::now();
     let _snap = backend.poll_telemetry_once();
     assert!(
-        t0.elapsed() < Duration::from_millis(100),
-        "single-flight poll guard must return cached telemetry immediately instead of queueing behind hung reader"
+        backend.is_telemetry_poll_in_flight(),
+        "poll_telemetry_once must return cached telemetry while hung reader is still in flight"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "single-flight poll guard must return cached telemetry promptly instead of queueing behind hung reader ({:?})",
+        t0.elapsed()
     );
 
     let proxy = UccdProxy::builder(&conn)
@@ -532,14 +541,26 @@ fn deep_09_ctgp_direct_setter_rejects_noop_sysfs_and_nvml_readback() {
     );
     std::fs::write(&c_source, source).unwrap();
     let so_path = nvml_root.path().join("fixture_nvml.so");
-    let cc = std::process::Command::new("cc")
+    let mut cc_child = std::process::Command::new("cc")
         .arg("-shared")
         .arg("-fPIC")
         .arg("-o")
         .arg(&so_path)
         .arg(&c_source)
-        .status()
+        .spawn()
         .unwrap();
+    let cc_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let cc = loop {
+        if let Some(status) = cc_child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= cc_deadline {
+            let _ = cc_child.kill();
+            let _ = cc_child.wait();
+            panic!("cc compile timed out after 30s");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(cc.success());
     let gpu = nvml_root.path().join("sys/bus/pci/devices/0000:01:00.0");
     let nodes = [

@@ -12,13 +12,13 @@ This document covers building the `ucc-rusted` Rust workspace, security and depe
 
 | Component | Minimum Version / Package | Purpose |
 | --- | --- | --- |
-| Rust / Cargo | MSRV `1.89` (`Cargo.toml`), pinned CI/dev toolchain `1.99.1` (`rust-toolchain.toml`, `profile = "minimal"`, components `rustfmt`, `clippy`) | Building all 10 workspace crates (`edition = "2021"`) |
+| Rust / Cargo | MSRV `1.89` (`Cargo.toml`), pinned CI/dev toolchain `1.99.1` (`rust-toolchain.toml`, `profile = "minimal"`, components `rustfmt`, `clippy`); `uwcc-dkms` PKGBUILD requires `rust>=1:1.99.1` and `rust-src>=1:1.99.1` for freestanding `no_std` kernel core builds | Building all 12 workspace crates (`edition = "2021"`) and optional `uwcc-rs` DKMS module |
 | C++ Compiler | C++20 (`g++ >= 9` or compatible Clang) | Building static `libucc-dbus`, `ucc-desktop-support`, and `ucc-gui` |
 | CMake / Ninja | `cmake >= 3.20`, `ninja` | Configuring and building the Qt6 client |
 | Build Tools | `git`, `pkg-config` (`pkgconf`) | Resolving short git commit hash and system libraries |
 | Qt6 | `Qt6::Core`, `Qt6::DBus`, `Qt6::Gui`, `Qt6::Widgets`, `Qt6::Charts` (plus `Qt6::Test` when `-DBUILD_TESTS=ON`) | `ucc-gui` interface, telemetry charts, and CTest |
 | System Libraries | `libxcb`, `systemd-libs`, `dbus`, `polkit`, `hicolor-icon-theme` | Optional X11 backdrop blur (`UCC_XCB`), D-Bus, Polkit, systemd integration |
-| Optional (Runtime) | `uwcc-dkms`, `tuxedo-drivers`, `bluez`, `kscreen`, `qt6-wayland` | Native Rust-for-Linux `/dev/uwcc` driver, legacy `/dev/tuxedo_io` interface, BLE water cooler, KDE refresh-rate offers, native Wayland |
+| Optional (Runtime) | `uwcc-dkms`, `tuxedo-drivers`, `bluez`, `kscreen`, `qt6-wayland` | Freestanding `no_std` Rust `/dev/uwcc` driver, legacy `/dev/tuxedo_io` interface, BLE water cooler, KDE refresh-rate offers, native Wayland |
 
 ### GUI Dependency Boundary (`M12.7` / `ADR-01`)
 
@@ -38,7 +38,7 @@ Legacy C++ components (`uccd`, C++ CLI, C++ desktop tray, C++ session agent, and
 ```bash
 # Runtime and build dependencies for Rust runtime + standalone Qt6 GUI
 sudo pacman -S --needed base-devel rust cmake ninja git pkgconf \
-  qt6-base qt6-charts systemd-libs dbus polkit hicolor-icon-theme libxcb
+  qt6-base qt6-charts qt6-svg systemd-libs dbus polkit hicolor-icon-theme libxcb
 
 # Optional Wayland runtime and CTest (C++ / Python / GNOME tests)
 sudo pacman -S --needed qt6-wayland python gjs nodejs
@@ -57,7 +57,7 @@ sudo apt-get install -y --no-install-recommends \
   qt6-base-dev-tools libgl1-mesa-dev gjs nodejs python3 fonts-dejavu-core
 ```
 
-Note: `debian/control` requires `rustc (>= 1.89)`, `debhelper (>= 13)`, `cmake (>= 3.20)`, `g++ (>= 9)`, and `qt6-base-dev (>= 6.0)`. If your distribution ships an older `rustc`, use `rustup` with `rust-toolchain.toml` (`1.99.1`) or an MSRV `1.89.0` toolchain.
+Note: `debian/control` requires `rustc (>= 1.89)`, `debhelper (>= 13)`, `cmake (>= 3.20)`, `g++ (>= 10)`, and `qt6-base-dev (>= 6.0)`. If your distribution ships an older `rustc`, use `rustup` with `rust-toolchain.toml` (`1.99.1`) or an MSRV `1.89.0` toolchain.
 
 **Fedora / RHEL** (matches `ucc.spec`):
 
@@ -74,9 +74,11 @@ Note: `ucc.spec` requires `cargo >= 1.89`, `rust >= 1.89`, `cmake >= 3.20`, and 
 
 ## 2. Building the Rust Workspace, Auditing, and Offline Tarball
 
-The `Cargo.toml` workspace (current version `1.0.0`, `edition = "2021"`, `rust-version = "1.89"`, `GPL-3.0-or-later`) contains 10 crates:
+The `Cargo.toml` workspace (current version `1.2.0`, `edition = "2021"`, `rust-version = "1.89"`, `GPL-3.0-or-later`) contains 12 crates:
 
 - `crates/ucc-core` — domain models, validation, DTOs;
+- `crates/ucc-contracts` — canonical wire DTOs, `CoreCommand`, and `ActionEnvelope` contracts;
+- `crates/ucc-daemon-core` — M16 transactional profile engine, `StateStore`, `LeaseManager`, `ActionExecutor`, and lifecycle;
 - `crates/ucc-config` — loading, atomic writes, `.bak` recovery, offline TCC/legacy import;
 - `crates/ucc-hardware` — `/dev/uwcc` and `/dev/tuxedo_io` backends, CPU/GPU sysfs, NVML (`libloading`), BlueZ GATT;
 - `crates/ucc-dbus` — `com.uniwill.uccd` / `de.uniwill.uccd` D-Bus contracts, proxies, Polkit;
@@ -144,7 +146,7 @@ make dist
 Direct invocation on an already extracted source tree:
 
 ```bash
-bash contrib/package-rust-vendor.sh /path/to/exported/ucc-1.0.0
+bash contrib/package-rust-vendor.sh /path/to/exported/ucc-1.2.0
 ```
 
 ---
@@ -225,9 +227,9 @@ For quick local execution, `./run-preview.sh` configures `build-preview/` with `
 | --- | --- |
 | `cargo run -p xtask -- dist [dest [bin-dir]]` | Stages the full Rust runtime into `dest` (default `<target-dir>/dist`): 7 binaries, man pages (`ucc-cli.1`, `uccd.8`), shell completions, system systemd units (`uccd.service`, `uccd-sleep.service`, `uccd-pre-sleep.service` symlink), user systemd units (`ucc-desktop-tray.service`, `ucc-session-agent.service`), D-Bus/Polkit files, `share/doc/ucc/RELEASE_MANIFEST.json` (SHA-256 checksums), and CycloneDX 1.5 `share/doc/ucc/SBOM.json` |
 | `cargo run -p xtask -- install-runtime <dest> <bin-dir>` | Installs the 7 Rust binaries into `<dest>/bin` and `<dest>/lib/ucc`, plus `ucc-cli.1`, `uccd.8`, and bash/zsh/fish completions; used by `PKGBUILD`, `debian/rules`, and `ucc.spec` |
-| `cargo run -p xtask -- check-versions` | Verifies exact SemVer parity across all 8 manifests: `Cargo.toml`, `CMakeLists.txt`, `PKGBUILD`, `ucc.spec`, `package.nix`, `debian/changelog`, `kernel/uwcc-rs/dkms.conf`, and `kernel/uwcc-rs/packaging/arch/PKGBUILD` |
-| `cargo run -p xtask -- parser-check` | Verifies 8-manifest version parity, JSON validity and duplicate-key absence across 11 repository metadata files, CycloneDX 1.5 SBOM validity, and in-memory offline-importer invariants |
-| `cargo run -p xtask -- release <X.Y.Z[-pre]> [--dry-run] [--tarball <path> \| --sha256 <hex>]` | Updates the version across all 8 manifests (resetting `pkgrel=1` and `Release: 1%{?dist}`), optionally populates `_release_sha256` in `PKGBUILD` from a tarball or 64-hex SHA-256 digest, and refreshes `CHANGELOG.md` if `git-cliff` is installed; `--dry-run` previews without modifying files |
+| `cargo run -p xtask -- check-versions` | Verifies exact SemVer parity across all 10 manifests: `Cargo.toml`, `tools/Cargo.toml`, `CMakeLists.txt`, `libucc-dbus/CMakeLists.txt`, `PKGBUILD`, `ucc.spec`, `package.nix`, `debian/changelog`, `kernel/uwcc-rs/dkms.conf`, and `kernel/uwcc-rs/packaging/arch/PKGBUILD` |
+| `cargo run -p xtask -- parser-check` | Verifies 10-manifest version parity, JSON validity and duplicate-key absence across 11 repository metadata files, CycloneDX 1.5 SBOM validity, and in-memory offline-importer invariants |
+| `cargo run -p xtask -- release <X.Y.Z[-pre]> [--dry-run] [--tarball <path> \| --sha256 <hex>]` | Updates the version across all 10 manifests (resetting `pkgrel=1` and `Release: 1%{?dist}`), optionally populates `_release_sha256` in `PKGBUILD` and `kernel/uwcc-rs/packaging/arch/PKGBUILD` from a tarball or 64-hex SHA-256 digest, and refreshes `CHANGELOG.md` if `git-cliff` is installed; `--dry-run` previews without modifying files |
 | `cargo run -p xtask -- completions [out-dir]` | Generates `ucc-cli.bash`, `_ucc-cli`, and `ucc-cli.fish` (default `<target-dir>/completions`) |
 | `cargo run -p xtask -- manpages [out-dir]` | Generates `ucc-cli.1` and stages `uccd.8` (default `<target-dir>/man`) |
 | `cargo run -p xtask -- dist-cli` (alias `assets`) | Generates both shell completions (`<target-dir>/completions`) and man pages (`<target-dir>/man`) |
@@ -235,6 +237,12 @@ For quick local execution, `./run-preview.sh` configures `build-preview/` with `
 | `cargo run -p xtask -- import-offline ...` | Offline conversion of user `Data/` and TCC configurations without touching system paths |
 | `cargo run -p xtask -- maintenance <prepare-deployment\|deploy\|desktop-transition>` | Deployment bundle preparation, install/rollback (`--install`/`--rollback`), and user-session transition (`quiesce`/`activate`/`restore`) |
 | `cargo run -p xtask -- capture-gallery --build <dir> [--output <dir>]` | Captures and verifies the GUI screenshot gallery on an isolated D-Bus session (default output `screenshots/current`) |
+| `cargo run -p xtask -- arch-check` | Runs architecture/contract compliance checks across workspace crates |
+| `cargo run -p xtask -- baseline-check` | Verifies baseline parity and invariant checks |
+| `cargo run -p xtask -- phase2-check` | Runs Phase 2 contract and architectural verification checks |
+| `cargo run -p xtask -- phase3-check` | Runs Phase 3 verification checks (including `ucc-daemon-core` LOC limits and traceability checks) |
+| `cargo run -p xtask -- wiring-check [--enforce]` | Audits production wiring of M16/Windows subsystems in `crates/uccd/src/` and `REQUIREMENTS_TRACEABILITY.toml` `1.2.0` closure (`--enforce` fails non-zero when blocked) |
+| `cargo run -p xtask -- semantic-check [--inventory-only]` | Loads Cargo workspace inventories (`Cargo.toml` and `tools/Cargo.toml`) and runs `tools/` Clippy `sim-mode-a` semantic lints (`disallowed_types`, `disallowed_methods`); `--inventory-only` emits the JSON inventories and skips Clippy |
 
 ---
 
@@ -242,7 +250,7 @@ For quick local execution, `./run-preview.sh` configures `build-preview/` with `
 
 ### Arch Linux (`PKGBUILD`)
 
-Package: `ucc-rusted` (`epoch=1`, `pkgver=1.0.0`, `_distver=1.0.0`, `provides=("uniwill-control-center=$epoch:$pkgver" "frixit-control-center=$epoch:$pkgver")`, `conflicts=('uniwill-control-center' 'uniwill-control-center-mechrevo' 'frixit-control-center')`, `replaces=('frixit-control-center')`, `options=('!debug')`, install hook `ucc.install`).
+Package: `ucc-rusted` (`epoch=1`, `pkgver=1.2.0`, `_distver=1.2.0`, `provides=("uniwill-control-center=$epoch:$pkgver" "frixit-control-center=$epoch:$pkgver")`, `conflicts=('uniwill-control-center' 'uniwill-control-center-mechrevo' 'frixit-control-center')`, `replaces=('frixit-control-center')`, `options=('!debug')`, install hook `ucc.install`).
 
 Building from a local checkout (bypasses release tarball download via `UCC_SOURCE_DIR`):
 
@@ -256,7 +264,7 @@ sudo pacman -U ./dist/arch/ucc-rusted-*.pkg.tar.zst
 For tagged release tarball builds (without `UCC_SOURCE_DIR`), `PKGBUILD` downloads `ucc-$_distver.tar.gz` and verifies it against `_release_sha256` (populated by `cargo xtask release <ver> --tarball <path>` or overridden via `UCC_TARBALL_SHA256`).
 
 - `prepare()` runs `cargo fetch --locked --target "$(rustc --print host-tuple)"`.
-- `build()` sets `--remap-path-prefix` in `RUSTFLAGS`, compiles Rust binaries into `$srcdir/rust`, and configures CMake with `-DCMAKE_BUILD_TYPE=Release -DBUILD_GUI=ON -DBUILD_CLI=OFF -DBUILD_DESKTOP_TRAY=OFF -DBUILD_SESSION_AGENT=OFF -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_TESTS=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`.
+- `build()` sets `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS` (with `unset RUSTFLAGS`), compiles Rust binaries into `$srcdir/rust`, and configures CMake with `-DCMAKE_BUILD_TYPE=None -DBUILD_GUI=ON -DBUILD_CLI=OFF -DBUILD_DESKTOP_TRAY=OFF -DBUILD_SESSION_AGENT=OFF -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_TESTS=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`.
 - `check()` runs `dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust"` and `bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"`.
 - `package()` runs `cmake --install`, `xtask install-runtime "$pkgdir/usr" "$srcdir/rust/release"`, creates `/etc/ucc`, and installs `COPYING`.
 
@@ -272,18 +280,18 @@ Package: `ucc` (`epoch 1`, prereleases use tilde `~` such as `1:1.0.0~rc2` so th
 make deb
 ```
 
-`debian/rules` sets `DEB_BUILD_MAINT_OPTIONS=hardening=+all` and `--remap-path-prefix` in `RUSTFLAGS`, runs `dh $@ -Scmake` with `-DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_GUI=ON -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_CLI=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`, builds Rust binaries into `target/deb` (enabling `--offline` automatically when `vendor/` is present and honoring `parallel=N` in `DEB_BUILD_OPTIONS`), installs them via `xtask install-runtime debian/tmp/usr target/deb/release`, and registers `uccd.service`, `uccd-sleep.service` (`--no-start`), and user systemd units (`--no-enable --no-start`).
+`debian/rules` sets `DEB_BUILD_MAINT_OPTIONS=hardening=+all` and `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS` (with `unset RUSTFLAGS`), runs `dh $@ -Scmake+ninja` (keeping `dh_auto_configure`'s default `-DCMAKE_BUILD_TYPE=None`) with `-DBUILD_GUI=ON -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_CLI=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`, builds Rust binaries into `target/deb` (enabling `--offline` automatically when `vendor/` is present and honoring `parallel=N` in `DEB_BUILD_OPTIONS`), installs them via `xtask install-runtime debian/tmp/usr target/deb/release`, and registers `uccd.service`, `uccd-sleep.service` (`--no-start`), and user systemd units (`--no-enable --no-start`).
 
 ### Fedora / RPM (`ucc.spec`)
 
-Package: `ucc` (`Epoch: 1`, `Version: 1.0.0` with `%global dist_version 1.0.0`, `Provides: ucc-rusted = %{epoch}:%{version}-%{release}`). Builds binary RPM and SRPM packages from the vendored archive:
+Package: `ucc` (`Epoch: 1`, `Version: 1.2.0` with `%global dist_version 1.2.0`, `Provides: ucc-rusted = %{epoch}:%{version}-%{release}`). Builds binary RPM and SRPM packages from the vendored archive:
 
 ```bash
 make rpm    # outputs: dist/rpmbuild/RPMS/ and dist/rpmbuild/SRPMS/
 make srpm   # SRPM only
 ```
 
-`ucc.spec` enables `%global _hardened_build 1`, sets `--remap-path-prefix` in `RUSTFLAGS`, automatically passes `--offline` when `vendor/` is present, compiles Rust binaries into `target/rpm`, configures CMake with `-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_INSTALL_RPATH="" -DBUILD_GUI=ON -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_CLI=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`, installs Rust binaries and CLI assets via `xtask install-runtime "%{buildroot}%{_prefix}" target/rpm/release`, and installs user systemd units (`ucc-desktop-tray.service`, `ucc-session-agent.service`) plus the `uccd-pre-sleep.service` symlink.
+`ucc.spec` enables `%global _hardened_build 1`, sets `--remap-path-prefix` via `CARGO_ENCODED_RUSTFLAGS` (with `unset RUSTFLAGS`), automatically passes `--offline` when `vendor/` is present, compiles Rust binaries into `target/rpm`, configures CMake with `-DCMAKE_BUILD_TYPE=None -DCMAKE_INSTALL_RPATH="" -DBUILD_GUI=ON -DBUILD_TRAY=OFF -DBUILD_GNOME=ON -DBUILD_CLI=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON`, installs Rust binaries and CLI assets via `xtask install-runtime "%{buildroot}%{_prefix}" target/rpm/release`, and installs user systemd units (`ucc-desktop-tray.service`, `ucc-session-agent.service`) plus the `uccd-pre-sleep.service` symlink.
 
 ### Nix / NixOS (`flake.nix`, `package.nix`, `nix/nixos-module.nix`)
 
@@ -298,7 +306,7 @@ nix fmt                          # formats Nix files via treefmt-nix
 nix develop                      # devShell with ucc inputs + cmake, pkg-config, deadnix, nixfmt, statix, treefmt
 ```
 
-`package.nix` imports `Cargo.lock` via `rustPlatform.importCargoLock`, patches NixOS store/system executable paths (`systemdMinimal`, `iw`, `/run/current-system/sw/bin/nvidia-smi`) into the Rust daemon/hardware allowlists in `postPatch`, builds the Qt6 GUI with `-DUCC_AUTOSTART_DIR=etc/xdg/autostart`, compiles the workspace binaries with `cargo build --workspace --exclude xtask --bins --release --locked --offline`, installs all 7 Rust binaries directly (generating `ucc-cli.1` and shell completions via `ucc-cli` when host-executable), wraps `ucc-gui` (`wrapQtApp`) and `ucc-session-agent` (`wrapProgram` with `dbus` on `PATH`) while keeping `$out/bin/uccd` unwrapped so `/proc/<pid>/comm` remains `"uccd"`, and patches `/usr/bin/*` and `/usr/lib/ucc/*` paths in system, user, and D-Bus unit files to `$out/...`.
+`package.nix` imports `Cargo.lock` via `rustPlatform.importCargoLock`, patches NixOS store/system paths (`${systemdMinimal}/bin/systemctl`, `${iw}/bin/iw`, `/run/current-system/sw/bin`, `/run/current-system/sw/bin/modinfo`, and `run/current-system/sw/share/ucc/installed_version`) into the Rust daemon/hardware sources in `postPatch`, builds the Qt6 GUI with `-DUCC_AUTOSTART_DIR=etc/xdg/autostart`, compiles the workspace binaries with `cargo build --workspace --exclude xtask --bins --release --locked --offline`, installs all 7 Rust binaries directly (generating `ucc-cli.1` and shell completions via `ucc-cli` when host-executable), wraps `ucc-gui` (`wrapQtApp`) and `ucc-session-agent` (`wrapProgram` with `dbus` on `PATH`) while keeping `$out/bin/uccd` unwrapped so `/proc/<pid>/comm` remains `"uccd"`, and patches `/usr/bin/*` and `/usr/lib/ucc/*` paths in system, user, and D-Bus unit files to `$out/...`.
 
 Using the NixOS module in a system `flake.nix`:
 

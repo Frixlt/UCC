@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "artifact_id": "workspace_verification_1_2_0_rc1",
+  "target_release": "1.2.0",
+  "canary_tag": "v1.2.0-rc.1",
+  "git_revision": "f5a419a02e505ffbe2aa5bac486e89626ef9ddb8",
+  "status": "passed",
+  "root_workspace_tests": {
+    "suites": 230,
+    "passed": 2281,
+    "failed": 0,
+    "ignored": 2
+  },
+  "tools_sim_mode_a_tests": {
+    "suites": 31,
+    "passed": 414,
+    "failed": 0,
+    "ignored": 0
+  },
+  "stand_ui_cli_smoke": "passed",
+  "requirements_covered": [
+    "M16.CORE",
+    "M16.STATE",
+    "M16.PORTS",
+    "M16.TRANS",
+    "M16.LEASES",
+    "M16.IPC",
+    "M16.MIGRATE",
+    "M16.CLI",
+    "STAND.MODE-A",
+    "STAND.MODE-B",
+    "STAND.TIER0",
+    "STAND.TIER1",
+    "STAND.ORACLE",
+    "STAND.FAULTS",
+    "STAND.REPLAY",
+    "STAND.SNAPSHOT",
+    "STAND.TIME-TRAVEL",
+    "STAND.TRACE",
+    "STAND.DIFF",
+    "STAND.COVERAGE",
+    "STAND.GUI",
+    "STAND.TUI",
+    "STAND.INTEGRATION"
+  ]
+}

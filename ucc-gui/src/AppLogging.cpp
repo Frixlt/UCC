@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace ucc::AppLogging {
@@ -30,35 +31,108 @@ struct State {
 };
 State &state() {static State value;return value;}
 QString timestamp() {return QDateTime::currentDateTime().toString(Qt::ISODateWithMs);}
-void pruneFiles() {
-  auto &s=state();const auto files=QDir(directory()).entryInfoList({"ucc-gui-*.log"},QDir::Files,QDir::Time|QDir::Reversed);
-  int remaining=files.size();for(const auto &file:files) {
+int openVerifiedLogsDirFd(const QString &dirPath, QString &error) {
+  if(dirPath.isEmpty() || !dirPath.startsWith(QLatin1Char('/'))) {
+    error="No private user-owned logs directory is available";
+    return -1;
+  }
+  const QStringList parts = QDir::cleanPath(dirPath).split(QLatin1Char('/'), Qt::SkipEmptyParts);
+  if(parts.isEmpty()) {
+    error="Invalid logs directory path: "+dirPath;
+    return -1;
+  }
+  int curFd = ::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if(curFd < 0) {
+    error=QString::fromLocal8Bit(std::strerror(errno));
+    return -1;
+  }
+  const uid_t euid = ::geteuid();
+  for(int i = 0; i < parts.size(); ++i) {
+    const QByteArray comp = QFile::encodeName(parts[i]);
+    const bool isLeaf = (i + 1 == parts.size());
+    int nextFd = ::openat(curFd, comp.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if(nextFd < 0 && errno == ENOENT) {
+      if(::mkdirat(curFd, comp.constData(), 0700) < 0 && errno != EEXIST) {
+        error="Cannot create the logs directory: "+dirPath+" ("+QString::fromLocal8Bit(std::strerror(errno))+")";
+        ::close(curFd);
+        return -1;
+      }
+      nextFd = ::openat(curFd, comp.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    ::close(curFd);
+    if(nextFd < 0) {
+      error="Cannot safely open logs directory component: "+dirPath+" ("+QString::fromLocal8Bit(std::strerror(errno))+")";
+      return -1;
+    }
+    curFd = nextFd;
+    if(isLeaf) {
+      struct stat st{};
+      if(::fstat(curFd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != euid) {
+        error="Logs directory is not a private user-owned directory: "+dirPath;
+        ::close(curFd);
+        return -1;
+      }
+      if((st.st_mode & 0777) != 0700 && ::fchmod(curFd, 0700) != 0) {
+        error="Cannot set permissions on the logs directory: "+dirPath;
+        ::close(curFd);
+        return -1;
+      }
+    }
+  }
+  return curFd;
+}
+void pruneFiles(int dirFd, const QString &dirPath, const QString &activeFileName) {
+  const auto files=QDir(dirPath).entryInfoList({"ucc-gui-*.log"},QDir::Files|QDir::NoSymLinks,QDir::Time|QDir::Reversed);
+  int remaining=files.size();
+  for(const auto &file:files) {
     if(remaining<=maxFiles) break;
-    if(file.absoluteFilePath()!=s.path && QFile::remove(file.absoluteFilePath())) --remaining;
+    const QString name = file.fileName();
+    if(name == activeFileName) continue;
+    const QByteArray encodedName = QFile::encodeName(name);
+    if(::unlinkat(dirFd, encodedName.constData(), 0) == 0) --remaining;
   }
 }
 bool openFile() {
-  auto &s=state();s.file.close();s.writtenBytes=0;
+  auto &s=state();s.file.close();s.writtenBytes=0;s.path.clear();
   const QString dirPath = directory();
-  if(!QDir().mkpath(dirPath)) {s.error="Cannot create the logs directory: "+dirPath;return false;}
-  if(!QFile::setPermissions(dirPath, QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner)) {
-    s.error="Cannot set permissions on the logs directory: "+dirPath;return false;
+  const int dirFd = openVerifiedLogsDirFd(dirPath, s.error);
+  if(dirFd < 0) return false;
+  const QString fileName = "ucc-gui-"+QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")+"-"+QString::number(QCoreApplication::applicationPid())+"-"+QString::number(++s.sequence)+".log";
+  const QString candidatePath = dirPath+"/"+fileName;
+  const QByteArray encodedName = QFile::encodeName(fileName);
+  const int fd = ::openat(dirFd, encodedName.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if(fd < 0) {
+    s.path.clear();
+    s.error=QString::fromLocal8Bit(std::strerror(errno));
+    ::close(dirFd);
+    return false;
   }
-  s.path=dirPath+"/ucc-gui-"+QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")+"-"+QString::number(QCoreApplication::applicationPid())+"-"+QString::number(++s.sequence)+".log";
-  const QByteArray encodedPath = QFile::encodeName(s.path);
-  const int fd = ::open(encodedPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-  if(fd < 0) {s.error=QString::fromLocal8Bit(std::strerror(errno));return false;}
-  s.file.setFileName(s.path);
+  s.file.setFileName(candidatePath);
   if(!s.file.open(fd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle)) {
+    s.path.clear();
     s.error=s.file.errorString();
     ::close(fd);
+    ::unlinkat(dirFd, encodedName.constData(), 0);
+    ::close(dirFd);
     return false;
   }
   const QString now = timestamp();
   const auto header=(now+" INFO UCC "+QString::fromUtf8(UCC_VERSION_FULL)+"; commit="+QString::fromUtf8(UCC_RELEASE)+"; Qt="+QString::fromLatin1(qVersion())+"; PID="+QString::number(QCoreApplication::applicationPid())+"\n"+now+" INFO File logging enabled: DEBUG, INFO, WARNING, CRITICAL, FATAL\n").toUtf8();
-  if(s.file.write(header)!=header.size() || !s.file.flush()) {s.error=s.file.errorString();s.file.close();s.writtenBytes=0;return false;}
+  if(s.file.write(header)!=header.size() || !s.file.flush()) {
+    s.path.clear();
+    s.error=s.file.errorString();
+    s.file.close();
+    s.writtenBytes=0;
+    ::unlinkat(dirFd, encodedName.constData(), 0);
+    ::close(dirFd);
+    return false;
+  }
+  s.path=candidatePath;
   s.writtenBytes=header.size();
-  s.error.clear();pruneFiles();return true;
+  s.error.clear();
+  pruneFiles(dirFd, dirPath, fileName);
+  ::close(dirFd);
+  return true;
 }
 void forward(QtMessageHandler previous,QtMsgType type,const QMessageLogContext &context,const QString &message) {
   if(previous) previous(type,context,message);
@@ -107,14 +181,25 @@ bool configure(bool enabled) {
 }
 QString directory() {
   QString base = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-  if (base.isEmpty()) {
-    const QString home = QDir::homePath();
-    if (!home.isEmpty())
-      return home + QStringLiteral("/.local/share/UniwillControlCenter/ucc-gui/logs");
-    return QDir::tempPath() + QLatin1Char('/') +
-           QStringLiteral("ucc-gui-%1/logs").arg(static_cast<qulonglong>(::getuid()));
+  if (!base.isEmpty())
+    return base + QStringLiteral("/logs");
+  const QString home = QDir::homePath();
+  if (!home.isEmpty())
+    return home + QStringLiteral("/.local/share/UniwillControlCenter/ucc-gui/logs");
+  const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+  if (!runtime.isEmpty())
+    return runtime + QStringLiteral("/ucc-gui/logs");
+  return QString();
+}
+bool ensureDirectoryReady(QString *errorOut) {
+  QString err;
+  const int dirFd = openVerifiedLogsDirFd(directory(), err);
+  if (dirFd < 0) {
+    if (errorOut) *errorOut = err;
+    return false;
   }
-  return base + QStringLiteral("/logs");
+  ::close(dirFd);
+  return true;
 }
 QString currentFile() {auto &s=state();std::lock_guard lock(s.mutex);return s.path;}
 QString lastError() {auto &s=state();std::lock_guard lock(s.mutex);return s.error;}

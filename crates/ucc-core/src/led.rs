@@ -3,7 +3,7 @@ use crate::error::ValidationError;
 use serde::{Deserialize, Serialize};
 
 /// LED lighting settings for lightbar, keyboard zones, or liquid cooler indicators.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LedSettings {
     /// Brightness level (0..=255)
     pub brightness: u8,
@@ -15,6 +15,33 @@ pub struct LedSettings {
     pub blue: u8,
     /// Animation mode or color strategy name
     pub mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawLedSettings {
+    brightness: u8,
+    red: u8,
+    green: u8,
+    blue: u8,
+    mode: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for LedSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawLedSettings::deserialize(deserializer)?;
+        let settings = Self {
+            brightness: raw.brightness,
+            red: raw.red,
+            green: raw.green,
+            blue: raw.blue,
+            mode: raw.mode,
+        };
+        settings.validate().map_err(serde::de::Error::custom)?;
+        Ok(settings)
+    }
 }
 
 impl Default for LedSettings {

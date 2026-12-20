@@ -78,6 +78,7 @@ private:
     QPoint m_rubberBandOrigin;
     QRect m_rubberBandRect;
     QVector<double> m_dragStartTemps;
+    QList<int> m_dragSortedSelected;
     double m_dragStartX = 0.0;
     QSet<int> m_selectionBeforeBand;
 
@@ -86,7 +87,7 @@ private:
     void dragTo(const QPointF& position);
     QPointF toWidget(const Point &pt) const;
     void sortPoints();
-    void enforceOrdering();
+    void enforceOrdering(int modifiedIndex = -1);
     void ensureGridCache(const QRectF &plotRect,
                          const QColor &bgColor, const QColor &gridColor, const QColor &labelColor);
 

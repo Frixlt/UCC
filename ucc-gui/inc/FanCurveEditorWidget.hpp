@@ -73,6 +73,8 @@ private:
     QRect m_rubberBandRect;
     // For multi-drag: store starting duty values for all selected points
     QVector<double> m_dragStartDuties;
+    QVector<double> m_prevDutiesScratch;
+    QList<int> m_dragSortedSelected;
     double m_dragStartY = 0.0;
     QSet<int> m_selectionBeforeBand;
 

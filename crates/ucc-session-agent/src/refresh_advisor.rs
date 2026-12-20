@@ -121,9 +121,28 @@ fn nvidia_panel(name: &str, drm_root: &Path) -> bool {
             continue;
         };
         if let Some(card) = fname_str.strip_suffix(&suffix) {
-            if let Ok(vendor) = std::fs::read_to_string(drm_root.join(card).join("device/vendor")) {
-                if vendor.trim() == "0x10de" {
-                    return true;
+            use std::io::Read as _;
+            let vendor_path = drm_root.join(card).join("device/vendor");
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.custom_flags(
+                    nix::libc::O_NOFOLLOW
+                        | nix::libc::O_NONBLOCK
+                        | nix::libc::O_NOCTTY
+                        | nix::libc::O_CLOEXEC,
+                );
+            }
+            if let Ok(file) = opts.open(&vendor_path) {
+                if file.metadata().is_ok_and(|m| m.is_file()) {
+                    let mut vendor = String::new();
+                    if file.take(64).read_to_string(&mut vendor).is_ok()
+                        && vendor.trim() == "0x10de"
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -512,11 +531,7 @@ impl RefreshAdvisor {
             else {
                 continue;
             };
-            if plan.target_hz.is_finite()
-                && w == plan.width
-                && h == plan.height
-                && (hz - plan.target_hz).abs() < 2.0
-            {
+            if w == plan.width && h == plan.height && (hz - plan.target_hz).abs() < 2.0 {
                 return true;
             }
         }

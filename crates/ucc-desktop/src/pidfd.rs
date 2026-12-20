@@ -3,9 +3,18 @@
 //! Race-free GPU process terminator using Linux `pidfd_open` + `startTime` verification.
 
 use crate::telemetry::{SessionPaths, SessionReader};
+#[cfg(target_os = "linux")]
 use std::collections::HashSet;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminationTarget {
@@ -20,6 +29,7 @@ pub struct TerminationReport {
     pub errors: Vec<String>,
 }
 
+#[cfg(target_os = "linux")]
 struct OpenTarget {
     pid: i64,
     fd: OwnedFd,
@@ -27,9 +37,40 @@ struct OpenTarget {
     done: bool,
 }
 
+#[cfg(target_os = "linux")]
+struct WorkerState {
+    open_targets: Vec<OpenTarget>,
+    drained: bool,
+    terminated: usize,
+    errors: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl WorkerState {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            open_targets: Vec::with_capacity(cap),
+            drained: false,
+            terminated: 0,
+            errors: Vec::new(),
+        }
+    }
+}
+
+const MAX_TERMINATION_TIMEOUT: Duration = Duration::from_secs(3600);
+
+#[cfg(target_os = "linux")]
+fn safe_deadline(now: Instant, timeout: Duration) -> Instant {
+    now.checked_add(timeout.min(MAX_TERMINATION_TIMEOUT))
+        .unwrap_or(now)
+}
+
 pub struct ProcessTerminator {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     reader: SessionReader,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     escalation: Duration,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     deadline: Duration,
 }
 
@@ -43,15 +84,17 @@ impl ProcessTerminator {
     }
 
     pub fn with_timeouts(mut self, escalation: Duration, deadline: Duration) -> Self {
-        self.escalation = escalation;
-        self.deadline = deadline;
+        self.escalation = escalation.min(MAX_TERMINATION_TIMEOUT);
+        self.deadline = deadline.min(MAX_TERMINATION_TIMEOUT);
         self
     }
 
+    #[cfg(target_os = "linux")]
     fn pidfd_open(pid: i64) -> Result<OwnedFd, String> {
         let Ok(raw_pid) = nix::libc::pid_t::try_from(pid) else {
             return Err(format!("PID {pid}: invalid PID"));
         };
+        // SAFETY: `SYS_pidfd_open` takes a validated `pid_t` and flags `0`; negative return is checked below.
         let raw = unsafe {
             nix::libc::syscall(nix::libc::SYS_pidfd_open, raw_pid, 0 as nix::libc::c_uint)
         };
@@ -63,40 +106,69 @@ impl ProcessTerminator {
         Ok(unsafe { OwnedFd::from_raw_fd(raw as i32) })
     }
 
+    #[cfg(target_os = "linux")]
     fn pidfd_send_signal(fd: &OwnedFd, sig: i32) -> std::io::Result<()> {
-        let rc = unsafe {
-            nix::libc::syscall(
-                nix::libc::SYS_pidfd_send_signal,
-                fd.as_raw_fd(),
-                sig,
-                std::ptr::null::<nix::libc::siginfo_t>(),
-                0 as nix::libc::c_uint,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
+        loop {
+            // SAFETY: `fd` is a valid open pidfd, `info` is NULL (permitted by `pidfd_send_signal`), and `flags` is 0.
+            let rc = unsafe {
+                nix::libc::syscall(
+                    nix::libc::SYS_pidfd_send_signal,
+                    fd.as_raw_fd(),
+                    sig,
+                    std::ptr::null::<nix::libc::siginfo_t>(),
+                    0 as nix::libc::c_uint,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn pidfd_exited(fd: &OwnedFd) -> bool {
         let mut pfd = nix::libc::pollfd {
             fd: fd.as_raw_fd(),
             events: nix::libc::POLLIN,
             revents: 0,
         };
-        let rc = unsafe { nix::libc::poll(&mut pfd, 1, 0) };
+        let rc = loop {
+            // SAFETY: `pfd` is a valid writable `pollfd` element and `nfds` is 1.
+            let r = unsafe { nix::libc::poll(&mut pfd, 1, 0) };
+            if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break r;
+        };
         rc > 0 && (pfd.revents & nix::libc::POLLIN) != 0
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub async fn terminate(&self, targets: &[TerminationTarget]) -> TerminationReport {
+        let mut report = TerminationReport::default();
+        if !targets.is_empty() {
+            report
+                .errors
+                .push("Process termination is only supported on Linux".to_string());
+        }
+        report
+    }
+
+    #[cfg(target_os = "linux")]
     pub async fn terminate(&self, targets: &[TerminationTarget]) -> TerminationReport {
         let mut report = TerminationReport::default();
         if targets.is_empty() {
             return report;
         }
+        // SAFETY: `getuid`/`geteuid` take no pointers and are always safe to call.
+        let uid = unsafe { nix::libc::getuid() };
         let euid = unsafe { nix::libc::geteuid() };
-        if euid == 0 {
+        if uid == 0 || euid == 0 {
             report
                 .errors
                 .push("Run process management as your desktop user".to_string());
@@ -109,79 +181,151 @@ impl ProcessTerminator {
             return report;
         }
 
-        let self_pid = i64::from(std::process::id());
-        let mut seen = HashSet::with_capacity(targets.len());
-        let mut open_targets = Vec::with_capacity(targets.len());
+        let reader = self.reader.clone();
+        let targets_owned = targets.to_vec();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let shared_state = Arc::new(Mutex::new(WorkerState::with_capacity(targets.len())));
+        let worker_state = Arc::clone(&shared_state);
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let self_pid = i64::from(std::process::id());
+                let mut seen = HashSet::with_capacity(targets_owned.len());
 
-        for target in targets {
-            if !seen.insert(target.pid) {
-                continue;
-            }
-            let Some(before_start_time) =
-                self.reader.process_start_time(target.pid, euid, self_pid)
-            else {
-                report.errors.push(format!(
-                    "PID {} ended or no longer matches the selected GPU process",
-                    target.pid
-                ));
-                continue;
-            };
-            if before_start_time != target.start_time
-                || !self.reader.holds_nvidia_device(target.pid)
-            {
-                report.errors.push(format!(
-                    "PID {} ended or no longer matches the selected GPU process",
-                    target.pid
-                ));
-                continue;
-            }
+                for target in targets_owned {
+                    if cancel_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !seen.insert(target.pid) {
+                        continue;
+                    }
+                    let Some(before_start_time) =
+                        reader.verify_pid_nvidia_start_time(target.pid, euid, self_pid)
+                    else {
+                        worker_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .errors
+                            .push(format!(
+                                "PID {} ended or no longer matches the selected GPU process",
+                                target.pid
+                            ));
+                        continue;
+                    };
+                    if before_start_time != target.start_time {
+                        worker_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .errors
+                            .push(format!(
+                                "PID {} ended or no longer matches the selected GPU process",
+                                target.pid
+                            ));
+                        continue;
+                    }
 
-            let fd = match Self::pidfd_open(target.pid) {
-                Ok(fd) => fd,
-                Err(msg) => {
-                    report.errors.push(msg);
-                    continue;
+                    let fd = match Self::pidfd_open(target.pid) {
+                        Ok(fd) => fd,
+                        Err(msg) => {
+                            worker_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .errors
+                                .push(msg);
+                            continue;
+                        }
+                    };
+
+                    // Re-verify identity AFTER opening pidfd so reused PIDs cannot be signaled.
+                    let Some(after_start_time) =
+                        reader.verify_pid_nvidia_start_time(target.pid, euid, self_pid)
+                    else {
+                        worker_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .errors
+                            .push(format!("PID {} changed before termination", target.pid));
+                        continue;
+                    };
+                    if after_start_time != before_start_time {
+                        worker_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .errors
+                            .push(format!("PID {} changed before termination", target.pid));
+                        continue;
+                    }
+
+                    if cancel_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(err) = Self::pidfd_send_signal(&fd, nix::libc::SIGTERM) {
+                        let mut state = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if err.raw_os_error() == Some(nix::libc::ESRCH) {
+                            state.terminated += 1;
+                        } else {
+                            state.errors.push(format!("PID {}: {err}", target.pid));
+                        }
+                        continue;
+                    }
+
+                    let late_fd = {
+                        let mut state = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.drained {
+                            Some(fd)
+                        } else {
+                            state.open_targets.push(OpenTarget {
+                                pid: target.pid,
+                                fd,
+                                killed: false,
+                                done: false,
+                            });
+                            None
+                        }
+                    };
+                    if late_fd.is_some() {
+                        tracing::warn!(
+                            "PID {}: SIGTERM sent before timeout; escalation skipped",
+                            target.pid
+                        );
+                        break;
+                    }
                 }
-            };
-
-            // Re-verify identity AFTER opening pidfd so reused PIDs cannot be signaled.
-            let Some(after_start_time) = self.reader.process_start_time(target.pid, euid, self_pid)
-            else {
+            }),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
                 report
                     .errors
-                    .push(format!("PID {} changed before termination", target.pid));
-                continue;
-            };
-            if after_start_time != before_start_time || !self.reader.holds_nvidia_device(target.pid)
-            {
+                    .push(format!("Process termination worker failed: {err}"));
+            }
+            Err(_) => {
+                cancel.store(true, Ordering::Release);
                 report
                     .errors
-                    .push(format!("PID {} changed before termination", target.pid));
-                continue;
+                    .push("Process termination worker timed out".to_string());
             }
-
-            if let Err(err) = Self::pidfd_send_signal(&fd, nix::libc::SIGTERM) {
-                if err.raw_os_error() == Some(nix::libc::ESRCH) {
-                    report.terminated += 1;
-                } else {
-                    report.errors.push(format!("PID {}: {err}", target.pid));
-                }
-                continue;
-            }
-
-            open_targets.push(OpenTarget {
-                pid: target.pid,
-                fd,
-                killed: false,
-                done: false,
-            });
         }
 
+        let (mut open_targets, worker_terminated, worker_errors) = {
+            let mut state = shared_state.lock().unwrap_or_else(|e| e.into_inner());
+            state.drained = true;
+            (
+                std::mem::take(&mut state.open_targets),
+                std::mem::take(&mut state.terminated),
+                std::mem::take(&mut state.errors),
+            )
+        };
+        report.terminated += worker_terminated;
+        report.errors.extend(worker_errors);
         if open_targets.is_empty() {
             return report;
         }
 
-        let term_deadline = Instant::now() + self.escalation;
+        let term_deadline = safe_deadline(Instant::now(), self.escalation);
         while Instant::now() < term_deadline {
             for t in &mut open_targets {
                 if !t.done && Self::pidfd_exited(&t.fd) {
@@ -217,7 +361,7 @@ impl ProcessTerminator {
             }
         }
 
-        let kill_deadline = Instant::now() + self.deadline;
+        let kill_deadline = safe_deadline(Instant::now(), self.deadline);
         while Instant::now() < kill_deadline {
             for t in &mut open_targets {
                 if !t.done && Self::pidfd_exited(&t.fd) {
@@ -256,12 +400,38 @@ impl ProcessTerminator {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
+    use crate::ENV_LOCK;
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn refuses_stale_or_nonexistent_pid_without_signaling() {
+        let _env_lock = ENV_LOCK.lock().await;
+        let _preview_guard = EnvVarGuard::remove("UCC_READ_ONLY_PREVIEW");
         let terminator = ProcessTerminator::new(SessionPaths::default())
             .with_timeouts(Duration::from_millis(50), Duration::from_millis(50));
         let report = terminator
@@ -279,5 +449,92 @@ mod tests {
         assert_eq!(report.terminated, 0);
         assert_eq!(report.killed, 0);
         assert_eq!(report.errors.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn desk01_with_timeouts_duration_max_never_panics() {
+        let _env_lock = ENV_LOCK.lock().await;
+        let _preview_guard = EnvVarGuard::remove("UCC_READ_ONLY_PREVIEW");
+
+        let now = Instant::now();
+        let deadline = safe_deadline(now, Duration::MAX);
+        assert!(deadline >= now);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "ucc_pidfd_max_timeout_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _tmp_guard = TempDirGuard(tmp_root.clone());
+        let proc_dir = tmp_root.join("proc");
+        std::fs::create_dir_all(&proc_dir).expect("create mock proc");
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = ChildGuard(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep"),
+        );
+        let child_pid = i64::from(child.0.id());
+
+        let child_proc = proc_dir.join(child_pid.to_string());
+        std::fs::create_dir_all(child_proc.join("fd")).expect("create mock fd dir");
+        let stat_line = format!(
+            "{child_pid} (sleep) S {}",
+            (0..22)
+                .map(|i| if i == 18 { "777777" } else { "0" })
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        std::fs::write(child_proc.join("stat"), stat_line).expect("write stat");
+        std::os::unix::fs::symlink("/dev/nvidiactl", child_proc.join("fd/3"))
+            .expect("symlink nvidia");
+
+        let paths = SessionPaths {
+            supplies: tmp_root.join("supplies"),
+            pci: tmp_root.join("pci"),
+            proc: proc_dir,
+            nvidia_prefix: "/dev/nvidia".to_string(),
+        };
+        let terminator = ProcessTerminator::new(paths).with_timeouts(Duration::MAX, Duration::MAX);
+        assert!(terminator.escalation <= MAX_TERMINATION_TIMEOUT);
+        assert!(terminator.deadline <= MAX_TERMINATION_TIMEOUT);
+
+        let report = terminator
+            .terminate(&[TerminationTarget {
+                pid: child_pid,
+                start_time: 777777,
+            }])
+            .await;
+
+        assert_eq!(report.terminated, 1);
+        assert_eq!(report.killed, 0);
+        assert!(
+            report.errors.is_empty(),
+            "unexpected errors: {:?}",
+            report.errors
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while matches!(child.0.try_wait(), Ok(None)) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

@@ -9,7 +9,7 @@
 
 ## Контекст
 
-1. В `hardening/v1.0-ga` (`kernel/uwcc-rs/src/acpi_shim.c` и `include/uapi/uwcc.h`) уже реализованы ioctl `0x01..0x08` (`UWCC_FLAG_HAS_EC`..`UWCC_FLAG_GPU_POWER_EIGHTH_WATTS`, `BIT(0)..BIT(8)`), учёт `ctx->fan_touched` / `uwcc_fan_writers`, а также возврат вентиляторов в `auto` (`0x07C6 BIT(2)` + `0x0751 BIT(7|6)`) при `uwcc_dev_release()`, `PM_SUSPEND_PREPARE`, `uwcc_reboot_notify()` и `UwccModule::drop()`.
+1. В `hardening/v1.0-ga` (`kernel/uwcc-rs/src/acpi_shim.c` и `kernel/uwcc-rs/include/uapi/uwcc.h`) уже реализованы ioctl `0x01..0x08` (`UWCC_FLAG_HAS_EC`..`UWCC_FLAG_GPU_POWER_EIGHTH_WATTS`, `BIT(0)..BIT(8)`), учёт `ctx->fan_touched` / `uwcc_fan_writers`, а также возврат вентиляторов в `auto` (`0x07C6 BIT(2)` + `0x0751 BIT(7|6)`) при `uwcc_dev_release()`, `PM_SUSPEND_PREPARE`, `uwcc_reboot_notify()` и `UwccModule::drop()`.
 2. Однако закрытие файлового дескриптора не защищает ноутбук, если `uccd` завис в бесконечном цикле, ушёл в deadlock/D-state или потерял актуальность датчиков температуры, **удерживая `/dev/uwcc` открытым**, либо передал унаследованный `fd` дочернему процессу без `O_CLOEXEC`.
 3. На Windows текущий бэкенд (`windows_wmi.rs` поверх `wmiacpi.sys` / `AcpiTest_MULong`) не имеет независимого watchdog-контура, способного гарантированно вернуть вентиляторы в `auto` при зависании/убийстве процесса или уходе в `S0ix`.
 4. Для доказательной проверки драйвера, UAPI, PM-цикла, плагинов и недоверенных прошивок требуется чёткая 5-уровневая модель OS-изоляции без утечек на хост.
@@ -18,25 +18,25 @@
 
 ### 1. Дельта Kernel Dead-Man Switch в `kernel/uwcc-rs` (`C03`)
 
-#### 1.1. Расширение UAPI (`include/uapi/uwcc.h`) и разделение `CLAIM` / `HEARTBEAT`
+#### 1.1. Расширение UAPI (`kernel/uwcc-rs/include/uapi/uwcc.h`) и разделение `CLAIM` / `HEARTBEAT`
 
 Добавляются новый capability-флаг и защищённый ioctl-контур:
-- **`UWCC_FLAG_HAS_DEADMAN`** = `(1U << 9)` (`BIT(9)`) в `struct uwcc_info.flags`.
-- **`UWCC_IOC_HEARTBEAT`** = `_IOW(UWCC_IOCTL_MAGIC, 0x09, struct uwcc_heartbeat)` (Phase 0a-Kernel preview UAPI, размер `24` байта, выравнивание `8`) с полями:
+- **`UWCC_FLAG_HAS_DEADMAN`** = `(1U << 9)` (`BIT(9)`) и **`UWCC_FLAG_HAS_DEADMAN_TOKEN`** = `(1U << 10)` (`BIT(10)`) в `struct uwcc_info.flags`.
+- **`UWCC_IOC_HEARTBEAT`** = `_IOWR(UWCC_IOCTL_MAGIC, 0x09, struct uwcc_heartbeat)` (Phase 0a-Kernel preview UAPI, размер `24` байта, выравнивание `8`) с полями:
   - `seq: __u64` — строго монотонный номер подтверждённого цикла контроля (`tick_fans_once`, включая свежесть датчиков температуры в пределах age budget и отсутствие unresolved опасной записи);
-  - `owner_generation: __u64` — строго монотонный идентификатор владения (в Phase 0a-Kernel preview передаётся клиентом с проверкой ядром `> current`, `!= 0`, `!= U64_MAX` и анти-DoS лимитом скачка `<= 1_000_000`; привязан ядром к конкретному open file description `ctx`; в Target `C03` GA / Phase 3A может быть расширен до `_IOWR` kernel-issued opaque cookie);
+  - `owner_generation: __u64` — строго монотонный идентификатор владения, выдаваемый ядром через `_IOWR` (`>= 1`, привязан к конкретному open file description `ctx`): при `CLAIM` (`flags == BIT(0)`) клиент обязан передать `owner_generation == 0`, а ядро возвращает выданный монотонный токен в этом же поле;
   - `timeout_ms: __u32` — запрашиваемый бюджет lease (`0` → `15_000` мс по умолчанию, допустимый диапазон `5_000..=30_000` мс);
   - `flags: __u32` — управляющие флаги (`0` для регулярного `HEARTBEAT`; `BIT(0)` для явного `CLAIM` handshake в Phase 0a-Kernel preview; остальные биты отклоняются с `-EINVAL`).
 - **Нормативное разграничение `CLAIM` и `HEARTBEAT` (`C03`, `CA-02`):** операции захвата владения (`CLAIM`) и продления lease (`HEARTBEAT`) строго разделены семантически на уровне автомата ядра (и в Phase 3A GA могут быть дополнительно разнесены по отдельным ioctl-кодам рядом с `UWCC_IOC_EC_CAS` без изменения контракта `C03`):
-  1. **`CLAIM`** (явный `CLAIM` handshake с `flags == BIT(0)`) допустим **только** на open file description с правами `FMODE_WRITE + CAP_SYS_ADMIN` при отсутствии `restore_pending`/`suspending`/`shutting_down`, не занятом активном владельце и строго растущем `owner_generation` (в пределах анти-DoS лимита `+1_000_000`). Повторный `CLAIM` на уже занятом домене или при `restore_pending` отклоняется (`-EBUSY` / `-EAGAIN`).
+  1. **`CLAIM`** (явный `CLAIM` handshake с `flags == BIT(0)` и входным `owner_generation == 0`) допустим **только** на open file description с правами `FMODE_WRITE + CAP_SYS_ADMIN` при отсутствии `restore_pending`/`suspending`/`shutting_down` и не занятом активном владельце; ядро выделяет строго монотонный `owner_generation >= 1` и возвращает его вызывающему через `_IOWR`. Повторный `CLAIM` на уже занятом домене или при `restore_pending` отклоняется (`-EBUSY` / `-EAGAIN`).
   2. **`HEARTBEAT`** (`flags == 0`) валиден **исключительно** на активном open file description при точном совпадении `owner_generation`, неистёкшем дедлайне, сброшенном `tripped` и строго возрастающем `seq > last_seq`; `HEARTBEAT` никогда не выполняет неявный захват владения и никогда не сбрасывает `tripped`.
   3. Каждая опасная запись в регистры ручного управления вентиляторами авторизуется в последней проверяемой точке по активному `owner_generation` и неистёкшему lease.
-- **Отложенный `UWCC_IOC_EC_CAS`:** ioctl **`UWCC_IOC_EC_CAS` (`0x0A`)** и флаг **`UWCC_FLAG_HAS_CAS` (`BIT(10)`)** **отложены в Phase 3A** (`v1.1.6`) и не входят в дельту Phase 0a-Kernel. В соответствии с `C04` compare-write против firmware допустим только при подтверждённой семантике примитива, без универсального fallback на сериализованный read-before-compensate для firmware-shared ресурсов.
+- **Отложенный `UWCC_IOC_EC_CAS`:** ioctl **`UWCC_IOC_EC_CAS` (`0x0A`)** и флаг **`UWCC_FLAG_HAS_CAS` (`BIT(11)`)** (`BIT(10)` занят `UWCC_FLAG_HAS_DEADMAN_TOKEN`) **отложены в Phase 3A** (`v1.1.6`) и не входят в дельту Phase 0a-Kernel. В соответствии с `C04` compare-write против firmware допустим только при подтверждённой семантике примитива, без универсального fallback на сериализованный read-before-compensate для firmware-shared ресурсов.
 
 #### 1.2. Границы legacy UAPI и fail-closed при старом DKMS (`C03`)
 
 - **Legacy UAPI совместим исключительно для чтения и подтверждённого безопасного `auto`.** Старый клиент (`uccd` v1.0) не может обходить защищённый контур ручного управления вентиляторами.
-- **Fail-closed при старом DKMS:** если `UWCC_IOC_GET_INFO` не выставляет `UWCC_FLAG_HAS_DEADMAN` (`BIT(9)`) или `UWCC_IOC_HEARTBEAT` возвращает `-ENOTTY`, `uccd` переходит в fail-closed: **запрещает ручной режим вентиляторов** (оставляя EC в `auto`) и публикует явную причину в `ucc-cli status`, `GetDriverHealthJSON` и `ucc-gui`.
+- **Fail-closed при старом DKMS:** если `UWCC_IOC_GET_INFO` не выставляет `UWCC_FLAG_HAS_DEADMAN_TOKEN` (`BIT(10)`) (модуль намеренно не выставляет устаревший `BIT(9)` `UWCC_FLAG_HAS_DEADMAN`) или `UWCC_IOC_HEARTBEAT` возвращает `-ENOTTY`, `uccd` переходит в fail-closed: **запрещает ручной режим вентиляторов** (оставляя EC в `auto`) и публикует явную причину в `ucc-cli status`, `GetDriverHealthJSON` и `ucc-gui`.
 - **Бюджет таймаута `T_deadman`:** вместо эвристики `t_thermal / 3` применяется строгое неравенство безопасности, проверяемое на HIL для конкретного hardware/firmware tuple:
   $$T_{\text{deadman}} + \text{latency\_to\_safe} + \text{uncertainty} < \text{thermal\_margin}$$
 
@@ -88,7 +88,7 @@
 
 ## Критерии приёмки и верификация
 
-1. `no_std` тесты `validation.rs`, ABI-тесты `UWCC_IOC_HEARTBEAT` (`0x09`) / `UWCC_FLAG_HAS_DEADMAN` (`BIT(9)`) и тест `F_GETFD` (`O_CLOEXEC`) зелёные.
-2. Негативные тесты подтверждают: fail-closed при `ENOTTY` / отсутствии `BIT(9)`, отказ legacy manual-записей без `CLAIM`, неблокирующий `Tripped` latch и backoff `100ms → 250ms → 500ms → 1s` при удержанном `uwcc_ec_lock`, отсутствие deadlock в `PM_SUSPEND_PREPARE`.
+1. `no_std` тесты `validation.rs`, ABI-тесты `UWCC_IOC_HEARTBEAT` (`0x09`, `_IOWR`) / `UWCC_FLAG_HAS_DEADMAN_TOKEN` (`BIT(10)`) и тест `F_GETFD` (`O_CLOEXEC`) зелёные.
+2. Негативные тесты подтверждают: fail-closed при `ENOTTY` / отсутствии `BIT(10)` (`UWCC_FLAG_HAS_DEADMAN_TOKEN`), отказ legacy manual-записей без `CLAIM`, неблокирующий `Tripped` latch и backoff `100ms → 250ms → 500ms → 1s` при удержанном `uwcc_ec_lock`, отсутствие deadlock в `PM_SUSPEND_PREPARE`.
 3. Контрактные тесты `windows_wmi.rs` подтверждают `Err(PlatformError::Unsupported)` и `fan_control == false` в preview (`M16.WIN-PREVIEW-SAFETY`).
 4. Физический бюджет `T_deadman + latency_to_safe + uncertainty < thermal_margin` и автономный возврат EC подтверждаются на HIL (`G-LINUX-FAN`, `G-HIL`).

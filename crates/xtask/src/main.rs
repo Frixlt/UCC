@@ -1,1742 +1,365 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-
-//! Workspace automation tasks for building assets, completions, manpages, dist bundles, and test fixtures.
-
+//! Workspace automation CLI dispatcher (`cargo xtask`).
 #![forbid(unsafe_code)]
-
 use clap_complete::Shell;
-use std::ffi::OsString;
-use std::fs;
-use std::io;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use xtask::arch_check;
-use xtask::maintenance::{
-    self, CaptureGalleryArgs, DeploymentManager, DesktopTransition, PrepareDeploymentArgs,
-    SystemCommandRunner,
-};
-use xtask::release;
-use xtask::sha256_reader;
-
-fn repo_root() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .map(Path::to_path_buf)
-        .unwrap_or(manifest_dir)
+use std::{env, fs, io, process};
+use xtask::{arch_check, maintenance as m, parse_kv, phase3_check, release};
+type BoxErr = Box<dyn std::error::Error>;
+const BINS: &str = "bin:uccd bin:ucc-cli bin:ucc-desktop-tray bin:ucc-session-agent lib/ucc:ucc-hardware lib/ucc:ucc-sleep lib/ucc:ucc-import-check";
+const USAGE: &str = "Usage: cargo xtask <dist|install-runtime|dist-cli|completions|manpages|build-fixtures|check-versions|release|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check|phase3-check|wiring-check|semantic-check|help>";
+fn wb(p: &Path, b: &[u8]) -> io::Result<()> {
+    xtask::atomic_write_bytes(p, b, Some(0o644))
 }
-
-fn cargo_target_dir() -> PathBuf {
-    std::env::var_os("CARGO_TARGET_DIR")
+fn cp(src: &Path, dst: &Path, mode: u32) -> io::Result<()> {
+    xtask::atomic_write_bytes(
+        dst,
+        &xtask::read_regular_bytes_nofollow(src, None)?,
+        Some(mode),
+    )
+}
+fn pjson<T: serde::Serialize>(v: &T, ok: bool, err: &str) -> Result<(), BoxErr> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    ok.then_some(()).ok_or_else(|| err.into())
+}
+fn pos<'a>(c: &str, a: &'a [String], lo: usize, hi: usize) -> Result<Vec<&'a str>, String> {
+    let (_, _, p) = parse_kv(a, "", "")?;
+    if (lo..=hi).contains(&p.len()) {
+        Ok(p)
+    } else {
+        Err(format!("{c}: bad args"))
+    }
+}
+fn gen_comp(dest: &Path, specs: &str) -> Result<(), BoxErr> {
+    for (sh, rel) in [Shell::Bash, Shell::Zsh, Shell::Fish]
+        .into_iter()
+        .zip(specs.split_whitespace())
+    {
+        let mut buf = Vec::new();
+        ucc_cli::cli::generate_completions(sh, &mut buf);
+        wb(&dest.join(rel), &buf)?;
+    }
+    Ok(())
+}
+fn write_man(p: &Path) -> io::Result<()> {
+    let mut buf = Vec::new();
+    ucc_cli::cli::generate_manpage(&mut buf)?;
+    wb(p, &buf)
+}
+fn install_runtime(dest: &Path, bins: &Path, root: &Path) -> Result<(), BoxErr> {
+    for spec in BINS.split_whitespace() {
+        let (sub, name) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("malformed binary spec: {spec}"))?;
+        let f = format!("{name}{}", env::consts::EXE_SUFFIX);
+        let src = bins.join(&f);
+        if !src.is_file() {
+            return Err(format!("missing binary: {}", src.display()).into());
+        }
+        cp(&src, &dest.join(sub).join(&f), 0o755)?;
+    }
+    write_man(&dest.join("share/man/man1/ucc-cli.1"))?;
+    gen_comp(dest, "share/bash-completion/completions/ucc-cli share/zsh/site-functions/_ucc-cli share/fish/vendor_completions.d/ucc-cli.fish")?;
+    let ver = format!("{}\n", release::read_versions_in_root(root)?[0].1);
+    Ok(wb(
+        &dest.join("share/ucc/installed_version"),
+        ver.as_bytes(),
+    )?)
+}
+fn stage_dist(dest: &Path, root: &Path) -> Result<(), BoxErr> {
+    let files = "uccd.8:share/man/man8 uccd.service:lib/systemd/system uccd-sleep.service:lib/systemd/system com.uniwill.uccd.conf:share/dbus-1/system.d com.uniwill.uccd.service:share/dbus-1/system-services com.uniwill.uccd.policy:share/polkit-1/actions";
+    for pair in files.split_whitespace() {
+        let (f, d) = pair
+            .split_once(':')
+            .ok_or_else(|| format!("malformed staged file spec: {pair}"))?;
+        cp(&root.join("uccd").join(f), &dest.join(d).join(f), 0o644)?;
+    }
+    let sl = dest.join("lib/systemd/system/uccd-pre-sleep.service");
+    xtask::atomic_symlink(Path::new("uccd-sleep.service"), &sl)?;
+    m::install_user_systemd_units(root, dest)?;
+    let ver = &release::read_versions_in_root(root)?[0].1;
+    let mut bins = Vec::new();
+    for spec in BINS.split_whitespace() {
+        let (sub, n) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("malformed binary spec: {spec}"))?;
+        let rel = format!("{sub}/{n}{}", env::consts::EXE_SUFFIX);
+        let p = dest.join(&rel);
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        }
+        let mut file = opts.open(&p)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(format!("staged binary '{}' is not a regular file", p.display()).into());
+        }
+        let sha = xtask::sha256_reader(&mut file)?;
+        bins.push(json!({ "path": rel, "bytes": meta.len(), "sha256": sha }));
+    }
+    let sbom = generate_sbom_json(root, ver)?;
+    m::verify_cyclonedx_sbom_json(&sbom)?;
+    let mv = json!({ "package": "ucc-rusted", "version": ver, "binaries": bins });
+    let man = format!("{}\n", serde_json::to_string_pretty(&mv)?);
+    wb(
+        &dest.join("share/doc/ucc/RELEASE_MANIFEST.json"),
+        man.as_bytes(),
+    )?;
+    Ok(wb(&dest.join("share/doc/ucc/SBOM.json"), sbom.as_bytes())?)
+}
+fn build_fixtures(root: &Path) -> Result<PathBuf, BoxErr> {
+    let def = xtask::resolve_cargo_target_dir(root)?.join("fixtures");
+    let base = env::var_os("UCC_FIXTURES_DIR")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("target"))
+        .map_or(def, PathBuf::from);
+    for s in ["stand", "extra/index", "extra/bdf"] {
+        fs::create_dir_all(base.join(s))?;
+    }
+    let specs = "stand-fixtures/nvml.c|stand/libnvidia-ml.so.1| stand-fixtures/open-swap.c|stand/open-swap.so|-ldl extra-fixtures/nvml.c|extra/index/libnvidia-ml.so.1| extra-fixtures/nvml.c|extra/bdf/libnvidia-ml.so.1|-DAUDIT_WITH_BDF extra-fixtures/open-ancestor.c|extra/open-ancestor.so|-ldl";
+    for spec in specs.split_whitespace() {
+        let p: Vec<_> = spec.split('|').collect();
+        let mut c = process::Command::new("cc");
+        c.args(["-shared", "-fPIC"]).arg(root.join(p[0]));
+        if !p[2].is_empty() {
+            c.arg(p[2]);
+        }
+        if !c.arg("-o").arg(base.join(p[1])).status()?.success() {
+            return Err(format!("cc failed: {}", p[1]).into());
+        }
+    }
+    Ok(base)
 }
-
-fn bin_filename(name: &str) -> String {
-    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+pub fn generate_sbom_json(root: &Path, version: &str) -> Result<String, String> {
+    let doc = xtask::load_toml(&root.join("Cargo.lock"))?;
+    let (mut comps, mut seen) = (Vec::new(), BTreeSet::new());
+    let pkgs = doc.get("package").and_then(|i| i.as_array_of_tables());
+    for t in pkgs.into_iter().flatten() {
+        let n = t.get("name").and_then(|x| x.as_str());
+        let v = t.get("version").and_then(|x| x.as_str());
+        let (Some(n), Some(v)) = (n, v) else { continue };
+        let mut purl = format!("pkg:cargo/{n}@{v}");
+        if !seen.insert(purl.clone()) {
+            purl.push_str(&format!("?i={}", seen.len()));
+            seen.insert(purl.clone());
+        }
+        let mut o = json!({ "type": "library", "name": n, "version": v, "purl": purl });
+        if let Some(c) = t.get("checksum").and_then(|x| x.as_str()) {
+            o["hashes"] = json!([{ "alg": "SHA-256", "content": c }]);
+        }
+        comps.push(o);
+    }
+    let sbom = json!({
+        "bomFormat": "CycloneDX", "specVersion": "1.5",
+        "metadata": { "component": { "type": "application", "name": "ucc-rusted", "version": version } },
+        "components": comps
+    });
+    let s = serde_json::to_string_pretty(&sbom).map_err(|e| e.to_string())?;
+    Ok(format!("{s}\n"))
 }
-
-const RUNTIME_BINARIES: [(&str, &str); 7] = [
-    ("uccd", "bin"),
-    ("ucc-cli", "bin"),
-    ("ucc-desktop-tray", "bin"),
-    ("ucc-session-agent", "bin"),
-    ("ucc-hardware", "lib/ucc"),
-    ("ucc-sleep", "lib/ucc"),
-    ("ucc-import-check", "lib/ucc"),
-];
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args_os().skip(1);
-    let task = args
-        .next()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "help".to_string());
-
-    match task.as_str() {
-        "dist" => {
-            let target = cargo_target_dir();
-            let dest = args
-                .next()
+fn run_maintenance_cli(sub: &str, rest: &[String], root: &Path) -> Result<(), BoxErr> {
+    let runner = m::SystemCommandRunner;
+    match sub {
+        "prepare-deployment" => {
+            let v = m::prepare_deployment_cli(rest, root, &runner, false)?;
+            println!("{}", serde_json::to_string(&v)?);
+        }
+        "deploy" => {
+            let (kv, _, p) = parse_kv(rest, "--install --rollback --root", "")?;
+            if !p.is_empty() || kv.contains_key("--install") == kv.contains_key("--rollback") {
+                return Err("Use --install or --rollback".into());
+            }
+            let r = fs::canonicalize(kv.get("--root").copied().unwrap_or("/"))?;
+            if r != Path::new("/") || !m::current_euid_is_root() {
+                return Err("Requires root on /".into());
+            }
+            let out = if let Some(&b) = kv.get("--install") {
+                let bk = m::DeploymentManager::new(Path::new(b), &r, &runner).install()?;
+                json!({ "installed": true, "backup": bk.display().to_string() })
+            } else {
+                let bk = fs::canonicalize(kv["--rollback"])?;
+                m::DeploymentManager::from_backup(&bk, &r, &runner)?.rollback()?;
+                json!({ "rolledBack": true, "backup": bk.display().to_string() })
+            };
+            println!("{out}");
+        }
+        "desktop-transition" => {
+            let (kv, _, p) = parse_kv(rest, "--source --preferences --home", "")?;
+            if p.len() != 2 {
+                return Err("Usage: desktop-transition <action> <dir>".into());
+            }
+            let eh = env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let home = kv
+                .get("--home")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| target.join("dist"));
-            let bins = args.next().map(PathBuf::from).unwrap_or_else(|| {
-                let release = target.join("release");
-                if release.join(bin_filename("uccd")).is_file() {
-                    release
-                } else {
-                    target.join("debug")
-                }
-            });
-            install_runtime(&dest, &bins)?;
-            stage_dist_assets(&dest)?;
+                .or(eh)
+                .ok_or("HOME not set")?;
+            let tr = m::DesktopTransition::new(Path::new(p[1]), &home, &runner);
+            let req = |k| kv.get(k).map(Path::new).ok_or(format!("{k} required"));
+            let st = match p[0] {
+                "quiesce" => tr.quiesce(req("--source")?)?,
+                "activate" => tr.activate(req("--preferences")?)?,
+                "restore" => tr.restore()?,
+                o => return Err(format!("Unknown action: {o}").into()),
+            };
+            pjson(&st, true, "")?;
+        }
+        o => return Err(format!("Unknown maintenance subcommand: {o}").into()),
+    }
+    Ok(())
+}
+fn main() -> Result<(), BoxErr> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let task = args.first().map_or("help", String::as_str);
+    let rest = args.get(1..).unwrap_or(&[]);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .ok_or("cannot resolve workspace root from CARGO_MANIFEST_DIR")?
+        .to_path_buf();
+    macro_rules! gate_cmd {
+        ($f:expr, $msg:expr) => {{
+            pos(task, rest, 0, 0)?;
+            let r = $f(&root);
+            pjson(&r, r["passed"] == true, $msg)?;
+        }};
+    }
+    match task {
+        "help" | "--help" | "-h" => println!("{USAGE}"),
+        "dist" => {
+            let p = pos(task, rest, 0, 2)?;
+            let t = xtask::resolve_cargo_target_dir(&root)?;
+            let dest = p.first().map_or_else(|| t.join("dist"), PathBuf::from);
+            let rel = t.join("release");
+            let uccd = rel.join(format!("uccd{}", env::consts::EXE_SUFFIX));
+            let def_b = if uccd.is_file() { rel } else { t.join("debug") };
+            install_runtime(&dest, &p.get(1).map_or(def_b, PathBuf::from), &root)?;
+            stage_dist(&dest, &root)?;
             println!("Distribution assets staged in {}", dest.display());
         }
         "install-runtime" => {
-            let dest = args
-                .next()
-                .ok_or("install-runtime requires a destination")?;
-            let bins = args
-                .next()
-                .ok_or("install-runtime requires a binary directory")?;
-            install_runtime(Path::new(&dest), Path::new(&bins))?;
-            stage_cli_assets(Path::new(&dest))?;
+            let p = pos(task, rest, 2, 2)?;
+            install_runtime(Path::new(p[0]), Path::new(p[1]), &root)?;
+            let dst = Path::new(p[0]).join("share/man/man8/uccd.8");
+            cp(&root.join("uccd/uccd.8"), &dst, 0o644)?;
         }
-        "dist-cli" | "assets" => {
-            let target = cargo_target_dir();
-            let completions_dir = target.join("completions");
-            let man_dir = target.join("man");
-            generate_all_completions(&completions_dir)?;
-            generate_all_manpages(&man_dir)?;
-            println!(
-                "CLI assets successfully generated in {} and {}",
-                completions_dir.display(),
-                man_dir.display()
-            );
-        }
-        "completions" => {
-            let out_dir = args
-                .next()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| cargo_target_dir().join("completions"));
-            generate_all_completions(&out_dir)?;
-            println!("Shell completions generated in {}", out_dir.display());
-        }
-        "manpages" => {
-            let out_dir = args
-                .next()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| cargo_target_dir().join("man"));
-            generate_all_manpages(&out_dir)?;
-            println!("Man pages generated in {}", out_dir.display());
+        "dist-cli" | "assets" | "completions" | "manpages" => {
+            let t = xtask::resolve_cargo_target_dir(&root)?;
+            let hi = usize::from(matches!(task, "completions" | "manpages"));
+            let p = pos(task, rest, 0, hi)?;
+            if task != "manpages" {
+                let d = p
+                    .first()
+                    .map_or_else(|| t.join("completions"), PathBuf::from);
+                gen_comp(&d, "ucc-cli.bash _ucc-cli ucc-cli.fish")?;
+            }
+            if task != "completions" {
+                let d = p.first().map_or_else(|| t.join("man"), PathBuf::from);
+                write_man(&d.join("ucc-cli.1"))?;
+                cp(&root.join("uccd/uccd.8"), &d.join("uccd.8"), 0o644)?;
+            }
         }
         "build-fixtures" | "fixtures" => {
-            let base = build_fixtures()?;
-            println!("Test fixtures compiled to {}", base.display());
-        }
-        "check-versions" => {
-            let root = repo_root();
-            let versions = check_versions_in_root(&root)?;
-            for (file, ver) in &versions {
-                println!("{file}: {ver}");
-            }
+            pos(task, rest, 0, 0)?;
             println!(
-                "All {} versioned manifests match {}",
-                versions.len(),
-                versions[0].1
+                "Test fixtures compiled to {}",
+                build_fixtures(&root)?.display()
             );
         }
-        "release" => {
-            let rest: Vec<String> = args.map(|s| s.to_string_lossy().into_owned()).collect();
-            let parsed = release::parse_release_args(&rest)?;
-            validate_semver(&parsed.version)?;
-            let root = repo_root();
-            let pkgbuild_path = root.join("PKGBUILD");
-            // Pre-flight: resolve tarball/hash and verify PKGBUILD syntax BEFORE mutating any manifest.
-            let resolved_sha = match &parsed.checksum {
-                Some(src) => {
-                    let digest = release::resolve_release_sha256(src)?;
-                    let current_pkgbuild = fs::read_to_string(&pkgbuild_path)
-                        .map_err(|e| format!("Failed reading {}: {e}", pkgbuild_path.display()))?;
-                    let _ = release::rewrite_pkgbuild_sha256(&current_pkgbuild, &digest)?;
-                    Some(digest)
-                }
-                None => None,
-            };
-            let changed = bump_versions_in_root(&root, &parsed.version, parsed.dry_run)?;
-            let sha_updated = match &resolved_sha {
-                Some(digest) => {
-                    release::update_pkgbuild_sha256(&pkgbuild_path, digest, parsed.dry_run)?
-                }
-                None => false,
-            };
-            if parsed.dry_run {
-                println!(
-                    "Dry-run complete for version {} ({} files checked):",
-                    parsed.version,
-                    changed.len()
-                );
-                for p in &changed {
-                    println!("  would update {}", p.display());
-                }
-                if let Some(digest) = &resolved_sha {
-                    if sha_updated {
-                        println!("  would update PKGBUILD sha256sums to {digest}");
-                    } else {
-                        println!("  PKGBUILD sha256sums already matches {digest}");
-                    }
-                }
-            } else {
-                println!(
-                    "Updated {} manifests to version {}:",
-                    changed.len(),
-                    parsed.version
-                );
-                for p in &changed {
-                    println!("  {}", p.display());
-                }
-                if let Some(digest) = &resolved_sha {
-                    if sha_updated {
-                        println!("Updated PKGBUILD sha256sums to {digest}");
-                    } else {
-                        println!("PKGBUILD sha256sums already matches {digest}");
-                    }
-                }
-                maybe_run_git_cliff(&root, &parsed.version);
-                println!("Next steps:");
-                println!("  1. cargo update --workspace --offline");
-                println!(
-                    "  2. cargo clippy --workspace --all-targets --locked --offline -- -D warnings"
-                );
-                println!("  3. dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast");
-                if resolved_sha.is_none() {
-                    println!(
-                        "  4. Update PKGBUILD sha256sums once the release tarball is ready: cargo xtask release {} --tarball <tar.gz>",
-                        parsed.version
-                    );
-                    println!(
-                        "  5. git commit -am \"chore(release): v{}\" && git tag -a v{} -m \"v{}\"",
-                        parsed.version, parsed.version, parsed.version
-                    );
-                } else {
-                    println!(
-                        "  4. git commit -am \"chore(release): v{}\" && git tag -a v{} -m \"v{}\"",
-                        parsed.version, parsed.version, parsed.version
-                    );
-                }
-            }
+        "check-versions" => {
+            pos(task, rest, 0, 0)?;
+            let vs = release::check_versions_in_root(&root)?;
+            vs.iter().for_each(|(f, v)| println!("{f}: {v}"));
+            println!("All {} versioned manifests match {}", vs.len(), vs[0].1);
         }
-        "import-offline" => {
-            let rest: Vec<String> = args.map(|s| s.to_string_lossy().into_owned()).collect();
-            let parsed = maintenance::parse_import_offline_args(&rest)?;
-            let report = maintenance::run_import_offline(&parsed)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        }
+        "release" => println!("{}", release::run_release_cli(&root, rest)?),
+        "import-offline" => pjson(&m::run_import_offline_cli(rest)?, true, "")?,
         "maintenance" => {
-            let sub = args
-                .next()
-                .map(|s| s.to_string_lossy().into_owned())
-                .ok_or(
-                "Usage: cargo xtask maintenance <prepare-deployment|deploy|desktop-transition> ...",
-            )?;
-            let rest: Vec<String> = args.map(|s| s.to_string_lossy().into_owned()).collect();
-            let runner = SystemCommandRunner;
-            let root = repo_root();
-            match sub.as_str() {
-                "prepare-deployment" => {
-                    let parsed = parse_prepare_deployment_args(&rest)?;
-                    let out = maintenance::prepare_deployment(&parsed, &root, &runner, false)?;
-                    println!("{}", serde_json::to_string(&out)?);
-                }
-                "deploy" => {
-                    run_deploy_cli(&rest, &runner)?;
-                }
-                "desktop-transition" => {
-                    run_desktop_transition_cli(&rest, &runner)?;
-                }
-                other => {
-                    return Err(format!("Unknown maintenance subcommand: {other}").into());
-                }
-            }
+            let sub = rest.first().ok_or("subcommand required")?;
+            run_maintenance_cli(sub, rest.get(1..).unwrap_or(&[]), &root)?;
         }
         "capture-gallery" => {
-            let rest: Vec<String> = args.map(|s| s.to_string_lossy().into_owned()).collect();
-            let root = repo_root();
-            let parsed = parse_capture_gallery_args(&rest, &root)?;
-            let runner = SystemCommandRunner;
-            let manifest = maintenance::capture_gallery(&parsed, &root, &runner)?;
-            let count = manifest["files"].as_object().map_or(0, |m| m.len());
+            let (kv, _, p) = parse_kv(rest, "--build --output", "")?;
+            if !p.is_empty() {
+                return Err(format!("Unexpected arg: {}", p[0]).into());
+            }
+            let out = kv
+                .get("--output")
+                .map_or_else(|| root.join("screenshots/current"), PathBuf::from);
+            let b = Path::new(kv.get("--build").ok_or("--build required")?);
+            let r = m::capture_gallery(&root, b, &out, &m::SystemCommandRunner)?;
             println!(
-                "Captured and verified {count} images at {}",
-                parsed.output_dir.display()
+                "Captured {} images at {}",
+                r["files"].as_object().map_or(0, |x| x.len()),
+                out.display()
             );
         }
         "parser-check" => {
-            let root = repo_root();
-            let versions = check_versions_in_root(&root)?;
-            let sbom = generate_sbom_json(&root, &versions[0].1)?;
-            let report = maintenance::run_parser_check(&root, versions.len(), &sbom)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            pos(task, rest, 0, 0)?;
+            let vs = release::check_versions_in_root(&root)?;
+            let sbom = generate_sbom_json(&root, &vs[0].1)?;
+            pjson(&m::run_parser_check(&root, vs.len(), &sbom)?, true, "")?;
         }
-        "arch-check" => {
-            let root = repo_root();
-            let report = arch_check::run_arch_check(&root);
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            if !report.passed {
-                return Err(format!(
-                    "arch-check failed: CLOCK_HYGIENE violations={} error={:?}, NO_SIM_DEPS_IN_PROD_LOCK violations={} error={:?}",
-                    report.clock_hygiene.violations.len(),
-                    report.clock_hygiene.error,
-                    report.no_sim_deps_in_prod_lock.violations.len(),
-                    report.no_sim_deps_in_prod_lock.error,
-                )
-                .into());
+        "arch-check" => gate_cmd!(arch_check::run_arch_check, "arch-check failed"),
+        "baseline-check" => gate_cmd!(arch_check::run_baseline_check, "baseline-check failed"),
+        "phase2-check" => gate_cmd!(arch_check::run_phase2_check, "phase2-check failed"),
+        "phase3-check" => gate_cmd!(phase3_check::run_phase3_check, "phase3-check failed"),
+        "wiring-check" => {
+            let (_, bs, p) = parse_kv(rest, "", "--enforce")?;
+            if !p.is_empty() {
+                return Err(format!("Unexpected arg: {}", p[0]).into());
             }
+            let r = phase3_check::run_wiring_check(&root);
+            let ok = !bs.contains("--enforce") || r["passed"] == true;
+            let st = r["status"].as_str().unwrap_or("");
+            pjson(&r, ok, &format!("wiring-check failed ({st})"))?;
         }
-        "baseline-check" => {
-            let root = repo_root();
-            let report = arch_check::run_baseline_check(&root);
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            if !report.passed {
-                return Err(
-                    format!("baseline-check failed ({} error(s))", report.errors.len()).into(),
-                );
+        "semantic-check" => {
+            let (_, bs, p) = parse_kv(rest, "", "--inventory-only")?;
+            if !p.is_empty() {
+                return Err(format!("Unexpected arg: {}", p[0]).into());
             }
-        }
-        "phase2-check" => {
-            let root = repo_root();
-            let report = arch_check::run_phase2_check(&root);
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            if !report.passed {
-                return Err(
-                    "phase2-check failed (one or more Phase 2 CI gates did not pass)".into(),
-                );
-            }
+            let inv = bs.contains("--inventory-only");
+            let ri = arch_check::load_workspace_inventory(&root.join("Cargo.toml"))?;
+            let ti = phase3_check::load_tools_workspace_inventory(&root)?;
+            let td = xtask::resolve_cargo_target_dir(&root)?;
+            let cl = if inv {
+                Ok(())
+            } else {
+                phase3_check::run_tools_semantic_clippy_check(&root, &ti, &td)
+            };
+            let out = json!({ "passed": cl.is_ok(), "inventory_only": inv, "clippy_checked": !inv, "root_workspace": ri, "tools_workspace": ti });
+            pjson(&out, cl.is_ok(), &cl.err().unwrap_or_default())?;
         }
         _ => {
-            eprintln!("Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions|manpages|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check>");
-            std::process::exit(1);
-        }
-    }
-
-    Ok(())
-}
-
-fn stage_cli_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let man_dir = dest.join("share/man/man1");
-    fs::create_dir_all(&man_dir)?;
-    let mut man_file = fs::File::create(man_dir.join("ucc-cli.1"))?;
-    ucc_cli::cli::generate_manpage(&mut man_file)?;
-
-    let man8_dir = dest.join("share/man/man8");
-    fs::create_dir_all(&man8_dir)?;
-    fs::copy(repo_root().join("uccd/uccd.8"), man8_dir.join("uccd.8"))?;
-
-    for (shell, rel) in [
-        (Shell::Bash, "share/bash-completion/completions/ucc-cli"),
-        (Shell::Zsh, "share/zsh/site-functions/_ucc-cli"),
-        (Shell::Fish, "share/fish/vendor_completions.d/ucc-cli.fish"),
-    ] {
-        let out_path = dest.join(rel);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut f = fs::File::create(&out_path)?;
-        ucc_cli::cli::generate_completions(shell, &mut f);
-    }
-
-    Ok(())
-}
-
-fn stage_dist_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    stage_cli_assets(dest)?;
-    let root = repo_root();
-    for (src_rel, dst_rel) in [
-        ("uccd/uccd.service", "lib/systemd/system/uccd.service"),
-        (
-            "uccd/uccd-sleep.service",
-            "lib/systemd/system/uccd-sleep.service",
-        ),
-        (
-            "uccd/com.uniwill.uccd.conf",
-            "share/dbus-1/system.d/com.uniwill.uccd.conf",
-        ),
-        (
-            "uccd/com.uniwill.uccd.service",
-            "share/dbus-1/system-services/com.uniwill.uccd.service",
-        ),
-        (
-            "uccd/com.uniwill.uccd.policy",
-            "share/polkit-1/actions/com.uniwill.uccd.policy",
-        ),
-    ] {
-        let dst = dest.join(dst_rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(root.join(src_rel), dst)?;
-    }
-    let sleep_alias = dest.join("lib/systemd/system/uccd-pre-sleep.service");
-    match fs::remove_file(&sleep_alias) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("uccd-sleep.service", &sleep_alias)?;
-    #[cfg(not(unix))]
-    fs::copy(
-        dest.join("lib/systemd/system/uccd-sleep.service"),
-        &sleep_alias,
-    )?;
-    maintenance::install_user_systemd_units(&root, dest).map_err(io::Error::other)?;
-    stage_release_metadata(&root, dest)?;
-    Ok(())
-}
-
-fn json_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn parse_prepare_deployment_args(args: &[String]) -> Result<PrepareDeploymentArgs, String> {
-    let mut build_dir = None;
-    let mut data_dir = None;
-    let mut tcc_dir = PathBuf::from("/etc/tcc");
-    let mut tcc_archive = PathBuf::from("/opt/tuxedo-control-center/resources/app.asar");
-    let mut normal_tests = None;
-    let mut preview_tests = None;
-    let mut sysfs_leds = PathBuf::from("/sys/class/leds");
-    let mut allow_gui_audit_failure = false;
-    let mut output_dir = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--build" => {
-                i += 1;
-                build_dir = Some(PathBuf::from(args.get(i).ok_or("--build requires a path")?));
-            }
-            "--data" => {
-                i += 1;
-                data_dir = Some(PathBuf::from(args.get(i).ok_or("--data requires a path")?));
-            }
-            "--tcc-dir" => {
-                i += 1;
-                tcc_dir = PathBuf::from(args.get(i).ok_or("--tcc-dir requires a path")?);
-            }
-            "--tcc-archive" => {
-                i += 1;
-                tcc_archive = PathBuf::from(args.get(i).ok_or("--tcc-archive requires a path")?);
-            }
-            "--normal-tests" => {
-                i += 1;
-                normal_tests = Some(PathBuf::from(
-                    args.get(i).ok_or("--normal-tests requires a path")?,
-                ));
-            }
-            "--preview-tests" => {
-                i += 1;
-                preview_tests = Some(PathBuf::from(
-                    args.get(i).ok_or("--preview-tests requires a path")?,
-                ));
-            }
-            "--sysfs-leds" => {
-                i += 1;
-                sysfs_leds = PathBuf::from(args.get(i).ok_or("--sysfs-leds requires a path")?);
-            }
-            "--allow-gui-audit-failure" => allow_gui_audit_failure = true,
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown prepare-deployment flag: {other}"));
-            }
-            other => {
-                if output_dir.is_some() {
-                    return Err(format!("Unexpected extra argument: {other}"));
-                }
-                output_dir = Some(PathBuf::from(other));
-            }
-        }
-        i += 1;
-    }
-
-    Ok(PrepareDeploymentArgs {
-        build_dir: build_dir.ok_or("--build is required")?,
-        data_dir: data_dir.ok_or("--data is required")?,
-        tcc_dir,
-        tcc_archive,
-        normal_tests: normal_tests.ok_or("--normal-tests is required")?,
-        preview_tests: preview_tests.ok_or("--preview-tests is required")?,
-        sysfs_leds,
-        allow_gui_audit_failure,
-        output_dir: output_dir.ok_or("output directory is required")?,
-    })
-}
-
-fn run_deploy_cli(args: &[String], runner: &SystemCommandRunner) -> Result<(), String> {
-    let mut install: Option<PathBuf> = None;
-    let mut rollback: Option<PathBuf> = None;
-    let mut root = PathBuf::from("/");
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--install" => {
-                i += 1;
-                install = Some(PathBuf::from(
-                    args.get(i).ok_or("--install requires a path")?,
-                ));
-            }
-            "--rollback" => {
-                i += 1;
-                rollback = Some(PathBuf::from(
-                    args.get(i).ok_or("--rollback requires a path")?,
-                ));
-            }
-            "--root" => {
-                i += 1;
-                root = PathBuf::from(args.get(i).ok_or("--root requires a path")?);
-            }
-            other => return Err(format!("Unknown deploy argument: {other}")),
-        }
-        i += 1;
-    }
-
-    if install.is_some() == rollback.is_some() {
-        return Err("Specify exactly one of --install <bundle> or --rollback <backup>".to_string());
-    }
-
-    if root == Path::new("/") {
-        let euid_root = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("Uid:"))
-                .and_then(|l| l.split_whitespace().nth(2))
-                .and_then(|u| u.parse::<u32>().ok())
-        }) == Some(0);
-        if !euid_root {
-            return Err("System installation requires root (use pkexec)".to_string());
-        }
-    }
-
-    if let Some(bundle) = install {
-        let mut mgr = DeploymentManager::new(&bundle, &root, runner);
-        let backup = mgr.install()?;
-        println!(
-            "{}",
-            serde_json::json!({ "installed": true, "backup": backup.display().to_string() })
-        );
-    } else if let Some(backup) = rollback {
-        let resolved = fs::canonicalize(&backup)
-            .map_err(|e| format!("Failed resolving backup {}: {e}", backup.display()))?;
-        let mut mgr = DeploymentManager::from_backup(&resolved, &root, runner)?;
-        mgr.rollback()?;
-        println!(
-            "{}",
-            serde_json::json!({ "rolledBack": true, "backup": resolved.display().to_string() })
-        );
-    }
-    Ok(())
-}
-
-fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> Result<(), String> {
-    let mut positional = Vec::new();
-    let mut source: Option<PathBuf> = None;
-    let mut preferences: Option<PathBuf> = None;
-    let mut user_unit_dir: Option<PathBuf> = None;
-    let mut home: Option<PathBuf> = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--source" => {
-                i += 1;
-                source = Some(PathBuf::from(
-                    args.get(i).ok_or("--source requires a path")?,
-                ));
-            }
-            "--preferences" => {
-                i += 1;
-                preferences = Some(PathBuf::from(
-                    args.get(i).ok_or("--preferences requires a path")?,
-                ));
-            }
-            "--home" => {
-                i += 1;
-                home = Some(PathBuf::from(args.get(i).ok_or("--home requires a path")?));
-            }
-            "--user-unit-dir" => {
-                i += 1;
-                user_unit_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--user-unit-dir requires a path")?,
-                ));
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown desktop-transition flag: {other}"));
-            }
-            other => positional.push(other.to_string()),
-        }
-        i += 1;
-    }
-
-    if positional.len() != 2 {
-        return Err(
-            "Usage: cargo xtask maintenance desktop-transition <quiesce|activate|restore> <state-dir> [--source <dir>] [--preferences <file>] [--home <dir>] [--user-unit-dir <dir>]"
-                .to_string(),
-        );
-    }
-    let action = positional[0].as_str();
-    let state_dir = PathBuf::from(&positional[1]);
-    let home = home.ok_or_else(|| {
-        "HOME environment variable is not set; pass --home <dir> explicitly".to_string()
-    })?;
-    let mut transition = DesktopTransition::new(&state_dir, &home, runner);
-    if let Some(dir) = user_unit_dir {
-        transition = transition.with_user_unit_dir(dir);
-    }
-    match action {
-        "quiesce" => {
-            let src = source.ok_or("--source is required for quiesce")?;
-            let state = transition.quiesce(&src)?;
-            let json = serde_json::to_string_pretty(&state)
-                .map_err(|e| format!("Failed serializing desktop transition state: {e}"))?;
-            println!("{json}");
-        }
-        "activate" => {
-            let prefs = preferences.ok_or("--preferences is required for activate")?;
-            let state = transition.activate(&prefs)?;
-            let json = serde_json::to_string_pretty(&state)
-                .map_err(|e| format!("Failed serializing desktop transition state: {e}"))?;
-            println!("{json}");
-        }
-        "restore" => {
-            let state = transition.restore()?;
-            let json = serde_json::to_string_pretty(&state)
-                .map_err(|e| format!("Failed serializing desktop transition state: {e}"))?;
-            println!("{json}");
-        }
-        other => return Err(format!("Unknown desktop-transition action: {other}")),
-    }
-    Ok(())
-}
-
-fn parse_capture_gallery_args(
-    args: &[String],
-    repo_root: &Path,
-) -> Result<CaptureGalleryArgs, String> {
-    let mut build_dir = None;
-    let mut output_dir = repo_root.join("screenshots/current");
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--build" => {
-                i += 1;
-                build_dir = Some(PathBuf::from(args.get(i).ok_or("--build requires a path")?));
-            }
-            "--output" => {
-                i += 1;
-                output_dir = PathBuf::from(args.get(i).ok_or("--output requires a path")?);
-            }
-            other => return Err(format!("Unknown capture-gallery argument: {other}")),
-        }
-        i += 1;
-    }
-
-    Ok(CaptureGalleryArgs {
-        build_dir: build_dir.ok_or("--build is required")?,
-        output_dir,
-    })
-}
-
-struct LockPkg {
-    name: String,
-    version: String,
-    source: Option<String>,
-    checksum: Option<String>,
-}
-
-fn parse_cargo_lock_packages(lock_content: &str) -> Vec<LockPkg> {
-    let mut pkgs = Vec::new();
-    let mut current: Option<LockPkg> = None;
-    let extract_quoted = |line: &str, key: &str| -> Option<String> {
-        line.strip_prefix(key)
-            .and_then(|rest| rest.trim().strip_prefix('"'))
-            .and_then(|rest| rest.strip_suffix('"'))
-            .map(ToString::to_string)
-    };
-    for raw in lock_content.lines() {
-        let line = raw.trim();
-        if line == "[[package]]" {
-            if let Some(pkg) = current.take() {
-                if !pkg.name.is_empty() && !pkg.version.is_empty() {
-                    pkgs.push(pkg);
-                }
-            }
-            current = Some(LockPkg {
-                name: String::new(),
-                version: String::new(),
-                source: None,
-                checksum: None,
-            });
-            continue;
-        }
-        if let Some(ref mut pkg) = current {
-            if let Some(v) = extract_quoted(line, "name = ") {
-                pkg.name = v;
-            } else if let Some(v) = extract_quoted(line, "version = ") {
-                pkg.version = v;
-            } else if let Some(v) = extract_quoted(line, "source = ") {
-                pkg.source = Some(v);
-            } else if let Some(v) = extract_quoted(line, "checksum = ") {
-                pkg.checksum = Some(v);
-            }
-        }
-    }
-    if let Some(pkg) = current {
-        if !pkg.name.is_empty() && !pkg.version.is_empty() {
-            pkgs.push(pkg);
-        }
-    }
-    pkgs
-}
-
-pub fn generate_sbom_json(
-    root: &Path,
-    app_version: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let lock_raw = fs::read_to_string(root.join("Cargo.lock"))?;
-    let pkgs = parse_cargo_lock_packages(&lock_raw);
-    let mut out = String::from("{\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.5\",\n  \"metadata\": {\n    \"component\": {\n      \"type\": \"application\",\n      \"name\": \"ucc-rusted\",\n      \"version\": \"");
-    out.push_str(&json_escape(app_version));
-    out.push_str("\"\n    }\n  },\n  \"components\": [\n");
-    for (idx, pkg) in pkgs.iter().enumerate() {
-        let comma = if idx + 1 < pkgs.len() { "," } else { "" };
-        let purl = format!("pkg:cargo/{}@{}", pkg.name, pkg.version);
-        let source_line = pkg
-            .source
-            .as_ref()
-            .map(|s| format!(", \"description\": \"{}\"", json_escape(s)))
-            .unwrap_or_default();
-        let hash_line = pkg
-            .checksum
-            .as_ref()
-            .map(|h| {
-                format!(
-                    ", \"hashes\": [{{\"alg\": \"SHA-256\", \"content\": \"{}\"}}]",
-                    json_escape(h)
-                )
-            })
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "    {{\"type\": \"library\", \"name\": \"{}\", \"version\": \"{}\", \"purl\": \"{}\"{source_line}{hash_line}}}{comma}\n",
-            json_escape(&pkg.name),
-            json_escape(&pkg.version),
-            json_escape(&purl),
-        ));
-    }
-    out.push_str("  ]\n}\n");
-    Ok(out)
-}
-
-fn current_git_short_sha(root: &Path) -> String {
-    if let Ok(env_commit) = std::env::var("UCC_BUILD_COMMIT") {
-        let trimmed = env_commit.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Some(git_sha) = std::process::Command::new("git")
-        .current_dir(root)
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return git_sha;
-    }
-    if let Ok(file_sha) = fs::read_to_string(root.join(".release-commit")) {
-        let trimmed = file_sha.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    "unknown".to_string()
-}
-
-fn stage_release_metadata(root: &Path, dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let cargo_raw = fs::read_to_string(root.join("Cargo.toml"))?;
-    let version = parse_manifest_version(ManifestKind::CargoToml, &cargo_raw)?;
-    let commit = current_git_short_sha(root);
-    let doc_dir = dest.join("share/doc/ucc");
-    fs::create_dir_all(&doc_dir)?;
-
-    let mut manifest = format!(
-        "{{\n  \"package\": \"ucc-rusted\",\n  \"version\": \"{}\",\n  \"commit\": \"{}\",\n  \"binaries\": [\n",
-        json_escape(&version),
-        json_escape(&commit)
-    );
-    let hashed: Vec<io::Result<(String, u64, String)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = RUNTIME_BINARIES
-            .iter()
-            .map(|(name, subdir)| {
-                s.spawn(move || -> io::Result<(String, u64, String)> {
-                    let filename = bin_filename(name);
-                    let rel = format!("{subdir}/{filename}");
-                    let file = fs::File::open(dest.join(&rel))?;
-                    let (byte_len, digest) = sha256_reader(file)?;
-                    Ok((rel, byte_len, digest))
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err(io::Error::other("sha256 worker panicked")))
-            })
-            .collect()
-    });
-    for (idx, entry) in hashed.into_iter().enumerate() {
-        let (rel, byte_len, digest) = entry?;
-        let comma = if idx + 1 < RUNTIME_BINARIES.len() {
-            ","
-        } else {
-            ""
-        };
-        manifest.push_str(&format!(
-            "    {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}}{comma}\n",
-            json_escape(&rel),
-            byte_len,
-            digest
-        ));
-    }
-    manifest.push_str("  ]\n}\n");
-    fs::write(doc_dir.join("RELEASE_MANIFEST.json"), manifest)?;
-
-    let sbom = generate_sbom_json(root, &version)?;
-    fs::write(doc_dir.join("SBOM.json"), sbom)?;
-    Ok(())
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    path.metadata().is_ok_and(|m| {
-        if !m.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            m.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    })
-}
-
-fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
-    for (name, _) in RUNTIME_BINARIES {
-        let src = bins.join(bin_filename(name));
-        if !is_executable_file(&src) {
-            return Err(io::Error::other(format!(
-                "required executable missing or not executable: {}",
-                src.display()
-            )));
-        }
-    }
-    for (name, subdir) in RUNTIME_BINARIES {
-        let filename = bin_filename(name);
-        let out = dest.join(subdir);
-        fs::create_dir_all(&out)?;
-        fs::copy(bins.join(&filename), out.join(&filename))?;
-    }
-    Ok(())
-}
-
-fn generate_all_completions(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    fs::create_dir_all(out_dir)?;
-
-    let shells = [
-        (Shell::Bash, "ucc-cli.bash"),
-        (Shell::Zsh, "_ucc-cli"),
-        (Shell::Fish, "ucc-cli.fish"),
-    ];
-
-    for (shell, filename) in shells {
-        let path = out_dir.join(filename);
-        let mut file = fs::File::create(&path)?;
-        ucc_cli::cli::generate_completions(shell, &mut file);
-        println!("Generated completion: {}", path.display());
-    }
-
-    Ok(())
-}
-
-fn generate_all_manpages(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    fs::create_dir_all(out_dir)?;
-
-    let path = out_dir.join("ucc-cli.1");
-    let mut file = fs::File::create(&path)?;
-    ucc_cli::cli::generate_manpage(&mut file)?;
-    println!("Generated man page: {}", path.display());
-
-    let daemon_man = out_dir.join("uccd.8");
-    fs::copy(repo_root().join("uccd/uccd.8"), &daemon_man)?;
-    println!("Staged man page: {}", daemon_man.display());
-
-    Ok(())
-}
-
-fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let root = repo_root();
-    let base_dir = std::env::var_os("UCC_FIXTURES_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| cargo_target_dir().join("fixtures"));
-
-    let stand_dir = base_dir.join("stand");
-    let extra_dir = base_dir.join("extra");
-    fs::create_dir_all(&stand_dir)?;
-    fs::create_dir_all(extra_dir.join("index"))?;
-    fs::create_dir_all(extra_dir.join("bdf"))?;
-
-    let stand_src = root.join("stand-fixtures");
-    let extra_src = root.join("extra-fixtures");
-    let jobs: [Vec<OsString>; 5] = [
-        vec![
-            OsString::from("-shared"),
-            OsString::from("-fPIC"),
-            stand_src.join("nvml.c").into_os_string(),
-            OsString::from("-o"),
-            stand_dir.join("libnvidia-ml.so.1").into_os_string(),
-        ],
-        vec![
-            OsString::from("-shared"),
-            OsString::from("-fPIC"),
-            stand_src.join("open-swap.c").into_os_string(),
-            OsString::from("-ldl"),
-            OsString::from("-o"),
-            stand_dir.join("open-swap.so").into_os_string(),
-        ],
-        vec![
-            OsString::from("-shared"),
-            OsString::from("-fPIC"),
-            extra_src.join("nvml.c").into_os_string(),
-            OsString::from("-o"),
-            extra_dir.join("index/libnvidia-ml.so.1").into_os_string(),
-        ],
-        vec![
-            OsString::from("-DAUDIT_WITH_BDF"),
-            OsString::from("-shared"),
-            OsString::from("-fPIC"),
-            extra_src.join("nvml.c").into_os_string(),
-            OsString::from("-o"),
-            extra_dir.join("bdf/libnvidia-ml.so.1").into_os_string(),
-        ],
-        vec![
-            OsString::from("-shared"),
-            OsString::from("-fPIC"),
-            extra_src.join("open-ancestor.c").into_os_string(),
-            OsString::from("-ldl"),
-            OsString::from("-o"),
-            extra_dir.join("open-ancestor.so").into_os_string(),
-        ],
-    ];
-    run_cmds_parallel("cc", jobs)?;
-
-    Ok(base_dir)
-}
-
-fn run_cmds_parallel<const N: usize>(
-    prog: &str,
-    jobs: [Vec<OsString>; N],
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut children = Vec::with_capacity(N);
-    let mut first_err: Option<Box<dyn std::error::Error>> = None;
-    for args in jobs {
-        match std::process::Command::new(prog).args(&args).spawn() {
-            Ok(child) => children.push(child),
-            Err(err) => {
-                first_err = Some(err.into());
-                break;
-            }
-        }
-    }
-    for mut child in children {
-        match child.wait() {
-            Ok(status) if !status.success() && first_err.is_none() => {
-                first_err = Some(format!("Command '{prog}' failed with status {status}").into());
-            }
-            Ok(_) => {}
-            Err(err) if first_err.is_none() => first_err = Some(err.into()),
-            Err(_) => {}
-        }
-    }
-    if let Some(err) = first_err {
-        return Err(err);
-    }
-    Ok(())
-}
-
-/// Validates strict SemVer `MAJOR.MINOR.PATCH` with optional `-prerelease` identifier.
-pub fn validate_semver(version: &str) -> Result<(), String> {
-    if version.is_empty() || version.starts_with('v') {
-        return Err(format!(
-            "Invalid SemVer '{version}': must not be empty or start with 'v'"
-        ));
-    }
-    let (core, pre) = match version.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (version, None),
-    };
-    let parts: Vec<&str> = core.split('.').collect();
-    if parts.len() != 3 {
-        return Err(format!(
-            "Invalid SemVer '{version}': expected MAJOR.MINOR.PATCH"
-        ));
-    }
-    for part in parts {
-        if part.is_empty()
-            || !part.bytes().all(|b| b.is_ascii_digit())
-            || (part.len() > 1 && part.starts_with('0'))
-        {
-            return Err(format!(
-                "Invalid SemVer '{version}': invalid numeric component '{part}'"
-            ));
-        }
-    }
-    if let Some(pre_tag) = pre {
-        if pre_tag.is_empty()
-            || !pre_tag
-                .split('.')
-                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric()))
-        {
-            return Err(format!(
-                "Invalid SemVer '{version}': invalid prerelease suffix '{pre_tag}'"
-            ));
+            eprintln!("{USAGE}");
+            process::exit(1);
         }
     }
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum ManifestKind {
-    CargoToml,
-    CMakeLists,
-    Pkgbuild,
-    RpmSpec,
-    PackageNix,
-    DebianChangelog,
-    DkmsConf,
-    KernelPkgbuild,
-}
-
-const VERSIONED_MANIFESTS: [(&str, ManifestKind); 8] = [
-    ("Cargo.toml", ManifestKind::CargoToml),
-    ("CMakeLists.txt", ManifestKind::CMakeLists),
-    ("PKGBUILD", ManifestKind::Pkgbuild),
-    ("ucc.spec", ManifestKind::RpmSpec),
-    ("package.nix", ManifestKind::PackageNix),
-    ("debian/changelog", ManifestKind::DebianChangelog),
-    ("kernel/uwcc-rs/dkms.conf", ManifestKind::DkmsConf),
-    (
-        "kernel/uwcc-rs/packaging/arch/PKGBUILD",
-        ManifestKind::KernelPkgbuild,
-    ),
-];
-
-fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, String> {
-    match kind {
-        ManifestKind::CargoToml => {
-            let mut in_workspace_pkg = false;
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with('[') {
-                    in_workspace_pkg = trimmed == "[workspace.package]";
-                    continue;
-                }
-                if in_workspace_pkg && trimmed.starts_with("version = \"") {
-                    if let Some(val) = trimmed
-                        .strip_prefix("version = \"")
-                        .and_then(|s| s.strip_suffix('"'))
-                    {
-                        return Ok(val.to_string());
-                    }
-                }
-            }
-            Err("Missing [workspace.package] version in Cargo.toml".to_string())
-        }
-        ManifestKind::CMakeLists => {
-            let mut in_project = false;
-            let mut numeric = None;
-            let mut prerelease = None;
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("project(") {
-                    in_project = true;
-                    continue;
-                }
-                if in_project {
-                    if let Some(rest) = trimmed.strip_prefix("VERSION ") {
-                        numeric = Some(rest.trim().to_string());
-                    }
-                    if trimmed.contains(')') {
-                        in_project = false;
-                    }
-                    continue;
-                }
-                if let Some(rest) = trimmed.strip_prefix("set(") {
-                    let rest = rest.trim();
-                    if let Some(after_key) = rest.strip_prefix("UCC_PRERELEASE") {
-                        let after_key = after_key.trim();
-                        if let Some(q1) = after_key.find('"') {
-                            if let Some(q2) = after_key[q1 + 1..].find('"') {
-                                let val = after_key[q1 + 1..q1 + 1 + q2].trim();
-                                if !val.is_empty() {
-                                    prerelease = Some(val.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let base = numeric
-                .ok_or_else(|| "Missing project(ucc VERSION ...) in CMakeLists.txt".to_string())?;
-            Ok(match prerelease {
-                Some(pre) => format!("{base}-{pre}"),
-                None => base,
-            })
-        }
-        ManifestKind::Pkgbuild => {
-            let mut pkgver = None;
-            let mut distver = None;
-            for line in content.lines() {
-                if let Some(rest) = line.strip_prefix("pkgver=") {
-                    pkgver = Some(rest.trim().to_string());
-                } else if let Some(rest) = line.strip_prefix("_distver=") {
-                    distver = Some(rest.trim().to_string());
-                }
-            }
-            let pkgver = pkgver.ok_or_else(|| "Missing pkgver= in PKGBUILD".to_string())?;
-            if let Some(dv) = distver {
-                let expected_pkgver = format_arch_pkgver(&dv);
-                if pkgver != expected_pkgver {
-                    return Err(format!(
-                        "PKGBUILD pkgver={pkgver} does not match _distver={dv} (expected {expected_pkgver})"
-                    ));
-                }
-                return Ok(dv);
-            }
-            Ok(pkgver)
-        }
-        ManifestKind::RpmSpec => {
-            let mut ver = None;
-            let mut dist_ver = None;
-            for line in content.lines() {
-                if let Some(rest) = line.strip_prefix("Version:") {
-                    ver = Some(rest.trim().to_string());
-                } else if let Some(rest) = line.strip_prefix("%global dist_version ") {
-                    dist_ver = Some(rest.trim().to_string());
-                }
-            }
-            let ver = ver.ok_or_else(|| "Missing Version: in ucc.spec".to_string())?;
-            let normalized = ver.replacen('~', "-", 1);
-            if let Some(dv) = dist_ver {
-                if dv != normalized {
-                    return Err(format!(
-                        "ucc.spec %global dist_version ({dv}) does not match Version ({ver})"
-                    ));
-                }
-            }
-            Ok(normalized)
-        }
-        ManifestKind::PackageNix => {
-            for line in content.lines() {
-                if let Some(pos) = line.find("version ? \"") {
-                    let rest = &line[pos + "version ? \"".len()..];
-                    if let Some(ver) = rest.split('"').next() {
-                        return Ok(ver.to_string());
-                    }
-                }
-            }
-            Err("Missing version parameter in package.nix".to_string())
-        }
-        ManifestKind::DebianChangelog => {
-            let first = content.lines().next().unwrap_or("");
-            if let Some(open) = first.find('(') {
-                if let Some(close) = first[open + 1..].find(')') {
-                    let raw = first[open + 1..open + 1 + close].trim();
-                    let stripped = match raw.split_once(':') {
-                        Some((epoch, ver))
-                            if !epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()) =>
-                        {
-                            ver
-                        }
-                        _ => raw,
-                    };
-                    return Ok(stripped.replacen('~', "-", 1));
-                }
-            }
-            Err("Missing top version entry in debian/changelog".to_string())
-        }
-        ManifestKind::DkmsConf => {
-            for line in content.lines() {
-                if let Some(rest) = line.trim().strip_prefix("PACKAGE_VERSION=\"") {
-                    if let Some(ver) = rest.strip_suffix('"') {
-                        return Ok(ver.to_string());
-                    }
-                }
-            }
-            Err("Missing PACKAGE_VERSION= in kernel/uwcc-rs/dkms.conf".to_string())
-        }
-        ManifestKind::KernelPkgbuild => {
-            let mut pkgver = None;
-            let mut dkms_ver = None;
-            for line in content.lines() {
-                if let Some(rest) = line.strip_prefix("pkgver=") {
-                    pkgver = Some(rest.trim().to_string());
-                } else if let Some(rest) = line.strip_prefix("_dkms_ver=") {
-                    dkms_ver = Some(rest.trim().to_string());
-                }
-            }
-            let pkgver = pkgver.ok_or_else(|| {
-                "Missing pkgver= in kernel/uwcc-rs/packaging/arch/PKGBUILD".to_string()
-            })?;
-            if let Some(dv) = dkms_ver {
-                let expected_pkgver = format_arch_pkgver(&dv);
-                if pkgver != expected_pkgver {
-                    return Err(format!(
-                        "kernel PKGBUILD pkgver={pkgver} does not match _dkms_ver={dv} (expected {expected_pkgver})"
-                    ));
-                }
-                return Ok(dv);
-            }
-            Ok(pkgver)
-        }
-    }
-}
-
-fn split_semver_prerelease(version: &str) -> (&str, Option<&str>) {
-    match version.split_once('-') {
-        Some((base, pre)) => (base, Some(pre)),
-        None => (version, None),
-    }
-}
-
-fn format_arch_pkgver(semver: &str) -> String {
-    let (base, pre) = split_semver_prerelease(semver);
-    match pre {
-        Some(p) => format!("{base}{}", p.replace(['-', '.'], "")),
-        None => base.to_string(),
-    }
-}
-
-fn format_tilde_version(semver: &str) -> String {
-    let (base, pre) = split_semver_prerelease(semver);
-    match pre {
-        Some(p) => format!("{base}~{p}"),
-        None => base.to_string(),
-    }
-}
-
-fn rewrite_manifest_version(
-    kind: ManifestKind,
-    content: &str,
-    new_version: &str,
-) -> Result<String, String> {
-    let trailing_nl = content.ends_with('\n');
-    let mut lines: Vec<String> = content.lines().map(ToString::to_string).collect();
-    match kind {
-        ManifestKind::CargoToml => {
-            let mut in_workspace_pkg = false;
-            let mut replaced = false;
-            for line in &mut lines {
-                let trimmed = line.trim();
-                if trimmed.starts_with('[') {
-                    in_workspace_pkg = trimmed == "[workspace.package]";
-                    continue;
-                }
-                if in_workspace_pkg && trimmed.starts_with("version = \"") {
-                    *line = format!("version = \"{new_version}\"");
-                    replaced = true;
-                    break;
-                }
-            }
-            if !replaced {
-                return Err("Could not update version in Cargo.toml".to_string());
-            }
-        }
-        ManifestKind::CMakeLists => {
-            let (base, pre) = split_semver_prerelease(new_version);
-            let pre_str = pre.unwrap_or("");
-            let mut in_project = false;
-            let mut replaced = false;
-            let mut updated_pre = false;
-            for line in &mut lines {
-                let trimmed = line.trim();
-                if trimmed.starts_with("project(") {
-                    in_project = true;
-                    continue;
-                }
-                if in_project {
-                    let closes_project = trimmed.contains(')');
-                    if trimmed.starts_with("VERSION ") {
-                        let indent: String =
-                            line.chars().take_while(|c| c.is_whitespace()).collect();
-                        *line = format!("{indent}VERSION {base}");
-                        replaced = true;
-                    }
-                    if closes_project {
-                        in_project = false;
-                    }
-                    continue;
-                }
-                if !updated_pre {
-                    if let Some(rest) = trimmed.strip_prefix("set(") {
-                        let rest = rest.trim_start();
-                        if let Some(after_key) = rest.strip_prefix("UCC_PRERELEASE") {
-                            if after_key.is_empty()
-                                || after_key.starts_with(char::is_whitespace)
-                                || after_key.starts_with(')')
-                            {
-                                *line = format!("set( UCC_PRERELEASE \"{pre_str}\" )");
-                                updated_pre = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if !replaced {
-                return Err("Could not update VERSION in CMakeLists.txt".to_string());
-            }
-            if !updated_pre && !pre_str.is_empty() {
-                lines.push(format!("set( UCC_PRERELEASE \"{pre_str}\" )"));
-            }
-        }
-        ManifestKind::Pkgbuild => {
-            let arch_ver = format_arch_pkgver(new_version);
-            let mut found_ver_idx = None;
-            let mut found_distver = false;
-            for (idx, line) in lines.iter_mut().enumerate() {
-                if line.starts_with("pkgver=") {
-                    *line = format!("pkgver={arch_ver}");
-                    found_ver_idx = Some(idx);
-                } else if line.starts_with("_distver=") {
-                    *line = format!("_distver={new_version}");
-                    found_distver = true;
-                } else if line.starts_with("pkgrel=") {
-                    *line = "pkgrel=1".to_string();
-                }
-            }
-            let Some(ver_idx) = found_ver_idx else {
-                return Err("Could not update pkgver= in PKGBUILD".to_string());
-            };
-            if !found_distver && new_version.contains('-') {
-                lines.insert(ver_idx + 1, format!("_distver={new_version}"));
-            }
-        }
-        ManifestKind::RpmSpec => {
-            let rpm_ver = format_tilde_version(new_version);
-            let mut found_ver = false;
-            for line in &mut lines {
-                if line.starts_with("Version:") {
-                    *line = format!("Version:        {rpm_ver}");
-                    found_ver = true;
-                } else if line.starts_with("%global dist_version ") {
-                    *line = format!("%global dist_version {new_version}");
-                } else if line.starts_with("Release:") {
-                    *line = "Release:        1%{?dist}".to_string();
-                }
-            }
-            if !found_ver {
-                return Err("Could not update Version: in ucc.spec".to_string());
-            }
-        }
-        ManifestKind::PackageNix => {
-            let mut found = false;
-            for line in &mut lines {
-                if let Some(pos) = line.find("version ? \"") {
-                    let prefix = &line[..pos + "version ? \"".len()];
-                    let rest = &line[pos + "version ? \"".len()..];
-                    if let Some(end_q) = rest.find('"') {
-                        let suffix = &rest[end_q..];
-                        *line = format!("{prefix}{new_version}{suffix}");
-                        found = true;
-                        break;
-                    }
-                }
-            }
-            if !found {
-                return Err("Could not update version in package.nix".to_string());
-            }
-        }
-        ManifestKind::DebianChangelog => {
-            let current = parse_manifest_version(ManifestKind::DebianChangelog, content)?;
-            if current == new_version {
-                return Ok(content.to_string());
-            }
-            let raw_top = content
-                .lines()
-                .next()
-                .and_then(|l| l.split_once('(').map(|x| x.1))
-                .and_then(|r| r.split_once(')').map(|x| x.0))
-                .unwrap_or("")
-                .trim();
-            let tilde_ver = format_tilde_version(new_version);
-            let deb_version = match raw_top.split_once(':') {
-                Some((epoch, _))
-                    if !epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()) =>
-                {
-                    format!("{epoch}:{tilde_ver}")
-                }
-                _ => tilde_ver,
-            };
-            let rfc_date = current_rfc2822_date();
-            let entry = vec![
-                format!("ucc ({deb_version}) unstable; urgency=medium"),
-                String::new(),
-                format!("  * Release v{new_version}."),
-                String::new(),
-                format!(" -- frixit <05mba0622@gmail.com>  {rfc_date}"),
-                String::new(),
-            ];
-            let mut combined = entry;
-            combined.extend(lines);
-            lines = combined;
-        }
-        ManifestKind::DkmsConf => {
-            let mut found = false;
-            for line in &mut lines {
-                if line.trim().starts_with("PACKAGE_VERSION=\"") {
-                    *line = format!("PACKAGE_VERSION=\"{new_version}\"");
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                return Err("Could not update PACKAGE_VERSION in dkms.conf".to_string());
-            }
-        }
-        ManifestKind::KernelPkgbuild => {
-            let arch_ver = format_arch_pkgver(new_version);
-            let mut found_ver = false;
-            for line in &mut lines {
-                if line.starts_with("pkgver=") {
-                    *line = format!("pkgver={arch_ver}");
-                    found_ver = true;
-                } else if line.starts_with("_dkms_ver=") {
-                    *line = format!("_dkms_ver={new_version}");
-                } else if line.starts_with("pkgrel=") {
-                    *line = "pkgrel=1".to_string();
-                }
-            }
-            if !found_ver {
-                return Err("Could not update pkgver= in kernel PKGBUILD".to_string());
-            }
-        }
-    }
-    let mut out = lines.join("\n");
-    if trailing_nl {
-        out.push('\n');
-    }
-    Ok(out)
-}
-
-fn format_unix_secs_rfc2822_utc(secs: u64) -> String {
-    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let days_since_epoch = (secs / 86_400) as i64;
-    let sod = secs % 86_400;
-    let hour = sod / 3_600;
-    let min = (sod % 3_600) / 60;
-    let sec = sod % 60;
-    let dow = DAYS[(days_since_epoch.rem_euclid(7)) as usize];
-    // Howard Hinnant's civil_from_days algorithm
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    if m <= 2 {
-        y += 1;
-    }
-    let mon = MONTHS[(m - 1) as usize];
-    format!("{dow}, {d:02} {mon} {y:04} {hour:02}:{min:02}:{sec:02} +0000")
-}
-
-fn current_rfc2822_date() -> String {
-    if let Ok(output) = std::process::Command::new("date").arg("-R").output() {
-        if output.status.success() {
-            let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !s.is_empty() {
-                return s;
-            }
-        }
-    }
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format_unix_secs_rfc2822_utc(secs)
-}
-
-pub fn read_versions_in_root(
-    root: &Path,
-) -> Result<Vec<(&'static str, String)>, Box<dyn std::error::Error>> {
-    let mut result = Vec::with_capacity(VERSIONED_MANIFESTS.len());
-    for (rel, kind) in VERSIONED_MANIFESTS {
-        let content = fs::read_to_string(root.join(rel))?;
-        let ver = parse_manifest_version(kind, &content)?;
-        validate_semver(&ver)?;
-        result.push((rel, ver));
-    }
-    Ok(result)
-}
-
-pub fn check_versions_in_root(
-    root: &Path,
-) -> Result<Vec<(&'static str, String)>, Box<dyn std::error::Error>> {
-    let versions = read_versions_in_root(root)?;
-    let expected = &versions[0].1;
-    let mismatches: Vec<String> = versions
-        .iter()
-        .filter(|(_, v)| v != expected)
-        .map(|(file, v)| format!("{file}={v}"))
-        .collect();
-    if !mismatches.is_empty() {
-        return Err(format!(
-            "Version mismatch across manifests (expected {expected}): {}",
-            mismatches.join(", ")
-        )
-        .into());
-    }
-    Ok(versions)
-}
-
-pub fn bump_versions_in_root(
-    root: &Path,
-    new_version: &str,
-    dry_run: bool,
-) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
-    validate_semver(new_version)?;
-    let mut planned = Vec::with_capacity(VERSIONED_MANIFESTS.len());
-    for (rel, kind) in VERSIONED_MANIFESTS {
-        let path = root.join(rel);
-        let original = fs::read_to_string(&path)?;
-        let rewritten = rewrite_manifest_version(kind, &original, new_version)?;
-        let changed = rewritten != original;
-        planned.push((path, rewritten, changed));
-    }
-    if !dry_run {
-        for (path, rewritten, changed) in &planned {
-            if *changed {
-                fs::write(path, rewritten)?;
-            }
-        }
-    }
-    Ok(planned.into_iter().map(|(path, _, _)| path).collect())
-}
-
-fn maybe_run_git_cliff(root: &Path, version: &str) {
-    let tag = format!("v{version}");
-    match std::process::Command::new("git-cliff")
-        .current_dir(root)
-        .args(["--tag", &tag, "-o", "CHANGELOG.md"])
-        .status()
-    {
-        Ok(status) if status.success() => {
-            println!("Updated CHANGELOG.md with git-cliff ({tag})");
-        }
-        Ok(status) => {
-            eprintln!(
-                "git-cliff exited with status {status}; update CHANGELOG.md manually if needed"
-            );
-        }
-        Err(_) => {
-            println!("git-cliff not installed on PATH; skipping automatic CHANGELOG.md update");
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xtask::sha256_hex;
 
     #[test]
-    fn validate_semver_accepts_and_rejects_correctly() {
-        assert!(validate_semver("0.3.0").is_ok());
-        assert!(validate_semver("1.0.0").is_ok());
-        assert!(validate_semver("0.4.0-rc.1").is_ok());
-        assert!(validate_semver("1.0.0-rc-1").is_err());
-        assert!(validate_semver("v0.3.0").is_err());
-        assert!(validate_semver("0.3").is_err());
-        assert!(validate_semver("01.2.3").is_err());
-        assert!(validate_semver("0.3.0-").is_err());
-        assert!(validate_semver("").is_err());
-    }
-
-    #[test]
-    fn live_repo_manifests_have_matching_versions() {
-        let versions = check_versions_in_root(&repo_root())
-            .expect("all 8 repo manifests must match on valid SemVer");
-        assert_eq!(versions.len(), 8);
-    }
-
-    #[test]
-    fn bump_versions_dry_run_and_write_are_idempotent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        fs::create_dir_all(root.join("debian")).unwrap();
-        fs::create_dir_all(root.join("kernel/uwcc-rs/packaging/arch")).unwrap();
-
+    fn pos_and_sbom_work() {
+        assert_eq!(pos("dist", &["a".into()], 0, 2).unwrap().len(), 1);
+        assert!(pos("dist", &["--bad".into()], 0, 2).is_err());
+        let dir = tempfile::tempdir().unwrap();
         fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"0.3.0\"\nedition = \"2021\"\n",
+            dir.path().join("Cargo.lock"),
+            "[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\n",
         )
         .unwrap();
-        fs::write(
-            root.join("CMakeLists.txt"),
-            concat!(
-                "project( ucc\n  VERSION 0.3.0\n  LANGUAGES CXX\n)\n",
-                "set( UCC_PRERELEASE \"\" )\n",
-                "if( UCC_PRERELEASE )\n",
-                "  set( _ucc_ver_base \"${PROJECT_VERSION}-${UCC_PRERELEASE}\" )\n",
-                "endif()\n",
-            ),
-        )
-        .unwrap();
-        fs::write(
-            root.join("PKGBUILD"),
-            "pkgname=ucc-rusted\npkgver=0.3.0\npkgrel=4\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("ucc.spec"),
-            "Name:           ucc\nVersion:        0.3.0\nRelease:        3%{?dist}\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("package.nix"),
-            "{ stdenv, version ? \"0.3.0\", }:\nstdenv.mkDerivation { pname = \"ucc\"; }\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("debian/changelog"),
-            "ucc (0.3.0) unstable; urgency=medium\n\n  * Initial.\n\n -- Frixit <Frixlt@users.noreply.github.com>  Thu, 22 Oct 2026 22:00:00 +0300\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("kernel/uwcc-rs/dkms.conf"),
-            "PACKAGE_NAME=\"uwcc-rs\"\nPACKAGE_VERSION=\"0.3.0\"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"),
-            "pkgname=uwcc-dkms\npkgver=0.3.0\n_dkms_ver=0.3.0\npkgrel=2\n",
-        )
-        .unwrap();
-
-        // Dry run leaves 0.3.0 intact
-        bump_versions_in_root(root, "0.4.0", true).unwrap();
-        assert_eq!(check_versions_in_root(root).unwrap()[0].1, "0.3.0");
-
-        // Actual bump updates all 6 manifests and resets pkgrel/Release
-        bump_versions_in_root(root, "0.4.0", false).unwrap();
-        let bumped = check_versions_in_root(root).unwrap();
-        assert!(bumped.iter().all(|(_, v)| v == "0.4.0"));
-        assert!(fs::read_to_string(root.join("PKGBUILD"))
-            .unwrap()
-            .contains("pkgrel=1"));
-        assert!(fs::read_to_string(root.join("ucc.spec"))
-            .unwrap()
-            .contains("Release:        1%{?dist}"));
-
-        // Idempotent re-run does not duplicate debian/changelog entry
-        let changelog_once = fs::read_to_string(root.join("debian/changelog")).unwrap();
-        bump_versions_in_root(root, "0.4.0", false).unwrap();
-        let changelog_twice = fs::read_to_string(root.join("debian/changelog")).unwrap();
-        assert_eq!(changelog_once, changelog_twice);
-
-        // Prerelease bump formats per-ecosystem versions cleanly and still passes check_versions
-        bump_versions_in_root(root, "1.0.0-rc1", false).unwrap();
-        let rc_versions = check_versions_in_root(root).unwrap();
-        assert_eq!(rc_versions.len(), 8);
-        assert!(rc_versions.iter().all(|(_, v)| v == "1.0.0-rc1"));
-        assert!(fs::read_to_string(root.join("PKGBUILD"))
-            .unwrap()
-            .contains("pkgver=1.0.0rc1"));
-        assert!(fs::read_to_string(root.join("ucc.spec"))
-            .unwrap()
-            .contains("Version:        1.0.0~rc1"));
-        assert!(fs::read_to_string(root.join("debian/changelog"))
-            .unwrap()
-            .starts_with("ucc (1.0.0~rc1)"));
-        assert!(fs::read_to_string(root.join("kernel/uwcc-rs/dkms.conf"))
-            .unwrap()
-            .contains("PACKAGE_VERSION=\"1.0.0-rc1\""));
-        let cmake_after = fs::read_to_string(root.join("CMakeLists.txt")).unwrap();
-        assert!(cmake_after.contains("set( UCC_PRERELEASE \"rc1\" )"));
-        assert!(
-            cmake_after.contains("set( _ucc_ver_base \"${PROJECT_VERSION}-${UCC_PRERELEASE}\" )"),
-            "rewrite_manifest_version must not clobber _ucc_ver_base line: {cmake_after}"
-        );
-    }
-
-    #[test]
-    fn dist_emits_release_manifest_and_cyclonedx_sbom() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        let sbom = generate_sbom_json(&repo_root(), "0.3.0").unwrap();
-        assert!(sbom.contains("\"bomFormat\": \"CycloneDX\""));
-        assert!(sbom.contains("\"name\": \"ucc-rusted\""));
-        assert!(sbom.contains("\"purl\": \"pkg:cargo/zbus@"));
-
-        let tmp = tempfile::tempdir().unwrap();
-        let bins = tmp.path().join("bins");
-        let dest = tmp.path().join("dist");
-        fs::create_dir_all(&bins).unwrap();
-        for (name, _) in RUNTIME_BINARIES {
-            let f = bins.join(bin_filename(name));
-            fs::write(&f, format!("bin:{name}")).unwrap();
-            #[cfg(unix)]
-            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        install_runtime(&dest, &bins).unwrap();
-        stage_dist_assets(&dest).unwrap();
-
-        let manifest =
-            fs::read_to_string(dest.join("share/doc/ucc/RELEASE_MANIFEST.json")).unwrap();
-        assert!(manifest.contains("\"package\": \"ucc-rusted\""));
-        assert!(manifest.contains("lib/ucc/ucc-sleep"));
-        assert!(dest.join("share/doc/ucc/SBOM.json").is_file());
-    }
-
-    #[test]
-    fn rfc2822_utc_formatter_matches_known_timestamps() {
-        assert_eq!(
-            format_unix_secs_rfc2822_utc(0),
-            "Thu, 01 Jan 1970 00:00:00 +0000"
-        );
-        assert_eq!(
-            format_unix_secs_rfc2822_utc(1_795_910_400),
-            "Sun, 29 Nov 2026 00:00:00 +0000"
-        );
-    }
-
-    #[test]
-    fn commit_sha_falls_back_to_release_commit_file_when_git_absent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let outside_git = tmp.path();
-        fs::write(outside_git.join(".release-commit"), "abc1234\n").unwrap();
-        assert_eq!(current_git_short_sha(outside_git), "abc1234");
+        let sbom = generate_sbom_json(dir.path(), "1.0.0").unwrap();
+        assert_eq!(m::verify_cyclonedx_sbom_json(&sbom).unwrap(), 1);
     }
 }
