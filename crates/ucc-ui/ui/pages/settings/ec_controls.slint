@@ -5,6 +5,7 @@ import { ActionButton, Badge, Card } from "../../widgets.slint";
 export component EcControlsCard inherits Card {
     in property <string> title: "EC v2";
     in property <bool> online: true;
+    in property <bool> compact: false;
     in property <[DiagPair]> rows;
     in property <[Choice]> quick-actions;
     callback action(string);
@@ -35,14 +36,62 @@ export component EcControlsCard inherits Card {
                 compact: true;
             }
         }
-        if root.quick-actions.length > 0: HorizontalLayout {
+        if root.quick-actions.length > 0: VerticalLayout {
             spacing: 8px;
-            for act in root.quick-actions: ActionButton {
-                text: act.title;
-                primary: act.active;
-                compact: true;
-                disabled: !root.online;
-                clicked => { root.action(act.id); }
+            padding-top: 2px;
+            HorizontalLayout {
+                spacing: 8px;
+                if root.quick-actions.length > 0: ActionButton {
+                    text: root.quick-actions[0].title;
+                    primary: root.quick-actions[0].active;
+                    compact: true;
+                    disabled: !root.online;
+                    horizontal-stretch: 1;
+                    clicked => { root.action(root.quick-actions[0].id); }
+                }
+                if root.quick-actions.length > 1: ActionButton {
+                    text: root.quick-actions[1].title;
+                    primary: root.quick-actions[1].active;
+                    compact: true;
+                    disabled: !root.online;
+                    horizontal-stretch: 1;
+                    clicked => { root.action(root.quick-actions[1].id); }
+                }
+                if !root.compact && root.quick-actions.length > 2: ActionButton {
+                    text: root.quick-actions[2].title;
+                    primary: root.quick-actions[2].active;
+                    compact: true;
+                    disabled: !root.online;
+                    horizontal-stretch: 1;
+                    clicked => { root.action(root.quick-actions[2].id); }
+                }
+            }
+            if root.quick-actions.length > (root.compact ? 2 : 3): HorizontalLayout {
+                spacing: 8px;
+                if root.compact && root.quick-actions.length > 2: ActionButton {
+                    text: root.quick-actions[2].title;
+                    primary: root.quick-actions[2].active;
+                    compact: true;
+                    disabled: !root.online;
+                    horizontal-stretch: 1;
+                    clicked => { root.action(root.quick-actions[2].id); }
+                }
+                if root.quick-actions.length > 3: ActionButton {
+                    text: root.quick-actions[3].title;
+                    primary: root.quick-actions[3].active;
+                    compact: true;
+                    disabled: !root.online;
+                    horizontal-stretch: 1;
+                    clicked => { root.action(root.quick-actions[3].id); }
+                }
+                if root.quick-actions.length > 4: ActionButton {
+                    text: root.quick-actions[4].title;
+                    primary: root.quick-actions[4].active;
+                    compact: true;
+                    disabled: !root.online;
+                    horizontal-stretch: 1;
+                    clicked => { root.action(root.quick-actions[4].id); }
+                }
             }
         }
     }

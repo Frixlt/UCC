@@ -164,6 +164,8 @@ pub fn export(dir: &Path) -> Result<()> {
         ("language", 6, 0),
         ("appearance", 6, 1),
         ("experimental", 6, 2),
+        ("experimental-compact", 6, 2),
+        ("experimental-en", 6, 2),
         ("diagnostics", 7, 0),
         ("about", 7, 1),
         ("notifications", 8, 0),
@@ -272,7 +274,7 @@ pub fn export(dir: &Path) -> Result<()> {
         }
         s.vm.pref.rail = matches!(name, "light");
         s.vm.pro = true;
-        s.vm.pref.english = matches!(name, "light" | "hcLight");
+        s.vm.pref.english = matches!(name, "light" | "hcLight" | "experimental-en");
         s.vm.pref.theme = match name {
             "light" => 1,
             "hcDark" => 2,
@@ -326,6 +328,7 @@ pub fn export(dir: &Path) -> Result<()> {
                 | "gpu-compact"
                 | "fx-compact"
                 | "lab-compact"
+                | "experimental-compact"
         ) {
             s.pixels.resize(860 * 600, Pixel::default());
             s.window.set_size(PhysicalSize::new(860, 600));

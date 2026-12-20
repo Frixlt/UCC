@@ -98,10 +98,15 @@ pub(crate) fn build_ec_quick_actions(v: &Vm) -> Vec<ucc_ui::Choice> {
         "performance"
     };
     let next_drain_cmd = if ec.storage_drain_active {
-        "ec-drain-stop:".to_owned()
+        "ec-drain-stop".to_owned()
     } else {
         "ec-drain-start:60:50".to_owned()
     };
+    let next_drain_label = t(if ec.storage_drain_active {
+        EcStorageDrainStop
+    } else {
+        EcStorageDrainStart
+    });
     let item = |label: &str, cmd: String, active: bool| ucc_ui::Choice {
         id: cmd.into(),
         title: label.into(),
@@ -129,10 +134,6 @@ pub(crate) fn build_ec_quick_actions(v: &Vm) -> Vec<ucc_ui::Choice> {
             format!("ec-ac-auto-boot:{}", u8::from(!ec.ac_auto_boot)),
             ec.ac_auto_boot,
         ),
-        item(
-            t(EcStorageDrain),
-            next_drain_cmd,
-            ec.storage_drain_active,
-        ),
+        item(next_drain_label, next_drain_cmd, ec.storage_drain_active),
     ]
 }

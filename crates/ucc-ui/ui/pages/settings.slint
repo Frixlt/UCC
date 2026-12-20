@@ -161,8 +161,9 @@ export component SettingsPage inherits VerticalLayout {
         }
 
         if root.ec-rows.length > 0: EcControlsCard {
-            title: "Extended EC controls";
+            title: root.t.ec-controls-card;
             online: root.online;
+            compact: root.compact;
             rows: root.ec-rows;
             quick-actions: root.ec-actions;
             action(a) => { root.action(a); }

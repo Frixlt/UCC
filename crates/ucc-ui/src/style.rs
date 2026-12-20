@@ -205,6 +205,7 @@ pub fn labels(lang: Language) -> Labels {
         opaque: t(Opaque),
         compositor: t(Compositor),
         hotkeys_card: t(HotkeysCard),
+        ec_controls_card: t(EcControlsTitle),
         hardware_details: t(HardwareDetails),
         daemon_driver: t(DaemonDriver),
         leases: t(Leases),

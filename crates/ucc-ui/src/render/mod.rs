@@ -6,6 +6,8 @@ mod checks;
 mod mock;
 mod studio;
 
-pub use mock::{sample, Mock};
+pub use mock::Mock;
+#[cfg(test)]
+pub use mock::sample;
 #[cfg(feature = "render-png")]
 pub use studio::{bench, export};

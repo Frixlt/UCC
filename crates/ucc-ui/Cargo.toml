@@ -45,3 +45,7 @@ windows = { version = "0.62", features = ["Foundation", "System_Power"] }
 
 [patch.crates-io]
 softbuffer = { path = "../../third_party/softbuffer" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
