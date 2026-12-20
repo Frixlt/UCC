@@ -26,14 +26,13 @@ use crate::controllers::CapabilityRegistry;
 pub use crate::event_bus::{EdgeEmitError, EventBus, SafetyLatchSnapshot};
 use crate::executor_helpers::{
     effective_domain_health, effective_ownership, hardware_unavailable_error, is_profile_mutation,
-    is_state_blocked, journal_recovery_blocked_error, lease_temp_profile_id,
-    DEGRADED_TEMP_FAN_CURVES, DEGRADED_TEMP_PROFILE,
+    is_state_blocked, journal_recovery_blocked_error, lease_temp_profile_id, DEGRADED_TEMP_PROFILE,
 };
 use crate::idempotency::{canonical_request_digest, IdempotencyCache, IdempotencyEntry};
 pub use crate::idempotency::{MAX_IDEMPOTENCY_GLOBAL, MAX_IDEMPOTENCY_PER_PRINCIPAL};
 use crate::lease::LeaseManager;
 pub use crate::ports::{ActionHardwarePort, UnboundHardwarePort};
-use crate::state::{HardwareHealth, StateSnapshot, StateStore, TransitionStatus};
+use crate::state::{HardwareHealth, StateSnapshot, StateStore};
 
 /// In-flight dispatch barrier coordinating optimistic CAS (`expected_revision: Some(r)`)
 /// and concurrent non-CAS (`None`) mutations without holding `dispatch_lock` across blocking I/O
@@ -41,6 +40,7 @@ use crate::state::{HardwareHealth, StateSnapshot, StateStore, TransitionStatus};
 #[derive(Default)]
 pub(crate) struct DispatchInFlight {
     pub(crate) active_cas_rev: Option<u64>,
+    pub(crate) pending_cas: usize,
     pub(crate) active_non_cas: usize,
     pub(crate) waiters: usize,
 }
@@ -71,8 +71,8 @@ pub struct ActionExecutor {
     pub(crate) applied_temp_fan_lease: Mutex<(Option<(u64, u64)>, u64)>,
     pub(crate) display_io_lock: Mutex<()>,
     pub(crate) misc_io_lock: Mutex<()>,
-    idempotency: Mutex<IdempotencyCache>,
-    idempotency_cv: Condvar,
+    pub(crate) idempotency: Mutex<IdempotencyCache>,
+    pub(crate) idempotency_cv: Condvar,
 }
 
 impl ActionExecutor {
@@ -165,6 +165,31 @@ impl ActionExecutor {
             .unresolved_count()
     }
 
+    /// Returns the number of callers currently blocked on `dispatch_cv` waiting for an
+    /// in-flight CAS or non-CAS mutation to finish.
+    pub fn dispatch_waiter_count(&self) -> usize {
+        self.dispatch_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiters
+    }
+
+    /// Returns the number of non-CAS mutations currently admitted past `dispatch_lock`.
+    pub fn active_non_cas_count(&self) -> usize {
+        self.dispatch_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_non_cas
+    }
+
+    /// Returns the number of callers currently waiting on an in-flight idempotency key.
+    pub fn idempotency_waiter_count(&self) -> usize {
+        self.idempotency
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiter_count()
+    }
+
     /// Explicitly reconciles and unpins a previously unresolved idempotency entry (`F-08`, `R5-6`).
     pub fn reconcile_unresolved_idempotency(&self, principal: &str, key: &str) -> bool {
         let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
@@ -230,6 +255,11 @@ impl ActionExecutor {
                 st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                 st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
                 active_changed = true;
+            } else if hw_applied && !has_temp_lease {
+                st.desired.revisions.profile_gen =
+                    st.desired.revisions.profile_gen.saturating_add(1);
+                st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
             }
             if hw_applied && !has_temp_lease {
                 self.degraded_resources
@@ -369,8 +399,20 @@ impl ActionExecutor {
             (needs_temp, needs_fan)
         };
         let (temp_res, fan_res) = self.reconcile_temp_profile_and_fan_io(needs_temp, needs_fan);
-        fan_res?;
-        temp_res
+        match (temp_res, fan_res) {
+            (Ok(restored), Ok(())) => Ok(restored),
+            (Err(temp_err), Ok(())) => Err(temp_err),
+            (Ok(_), Err(fan_err)) => Err(fan_err),
+            (Err(temp_err), Err(fan_err)) => {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "ucc-daemon-core: reconcile_expired_leases fan reconcile also failed: {fan_err:?}\n"
+                    ),
+                );
+                Err(temp_err)
+            }
+        }
     }
 
     /// Revokes all `SessionBound` leases owned by `session` and reconciles `TempProfile` and
@@ -440,7 +482,7 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner());
         let (cmd_now_ns, cur_active, needs_active_reset, revoked_temp_profiles) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true, false) {
                 return rej;
             }
             let snap = self.state_store.load();
@@ -491,29 +533,26 @@ impl ActionExecutor {
                     .lease_manager
                     .effective_lease_dual(&LeaseResource::TempProfile, post_ns, post_boot)
                     .is_none();
-                if needs_active_reset && no_temp_lease {
-                    let mut new_active = String::new();
-                    let (rev, _) = self.state_store.commit_transition(|st| {
-                        if st.desired.active_profile_id == cur_active {
-                            st.desired.active_profile_id = st.desired.base_profile_id.clone();
-                        }
-                        if st.desired.active_profile_id == st.desired.base_profile_id {
-                            self.degraded_resources
-                                .fetch_and(!DEGRADED_TEMP_PROFILE, Ordering::AcqRel);
-                        }
-                        new_active = st.desired.active_profile_id.clone();
-                        st.desired.revisions.profile_gen =
-                            st.desired.revisions.profile_gen.saturating_add(1);
-                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
-                    });
-                    self.publish_profile_applied(new_active, rev);
-                } else if !needs_active_reset && no_temp_lease {
-                    let snap = self.state_store.load();
-                    if snap.desired.active_profile_id == snap.desired.base_profile_id {
+                let mut new_active = String::new();
+                let (rev, _) = self.state_store.commit_transition(|st| {
+                    if needs_active_reset
+                        && no_temp_lease
+                        && st.desired.active_profile_id == cur_active
+                    {
+                        st.desired.active_profile_id = st.desired.base_profile_id.clone();
+                    }
+                    if no_temp_lease && st.desired.active_profile_id == st.desired.base_profile_id {
                         self.degraded_resources
                             .fetch_and(!DEGRADED_TEMP_PROFILE, Ordering::AcqRel);
                     }
+                    new_active = st.desired.active_profile_id.clone();
+                    st.desired.revisions.profile_gen =
+                        st.desired.revisions.profile_gen.saturating_add(1);
+                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
+                });
+                if needs_active_reset && no_temp_lease {
+                    self.publish_profile_applied(new_active, rev);
                 }
                 drop(_profile_io);
                 let fan_degraded = self
@@ -543,59 +582,6 @@ impl ActionExecutor {
         }
     }
 
-    /// Clears the cached applied `TempFanCurves` lease key when external hardware paths
-    /// (suspend, profile switch, or legacy `RevertFanProfiles`) clear temporary fan curves directly.
-    pub fn clear_applied_temp_fan_lease(&self) {
-        let mut guard = self
-            .applied_temp_fan_lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.0 = None;
-        guard.1 = guard.1.wrapping_add(1);
-    }
-
-    pub(crate) fn applied_temp_fan_snapshot(&self) -> (Option<(u64, u64)>, u64) {
-        *self
-            .applied_temp_fan_lease
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Returns `true` when `TempFanCurves` hardware state differs from the currently effective
-    /// `TempFanCurves` lease (after pruning expired leases at the current dual clock).
-    #[must_use]
-    pub fn needs_temp_fan_curves_reconcile(&self) -> bool {
-        let now_ns = self.clock.awake_now().as_nanos();
-        let now_boot = self.clock.boot_now();
-        self.needs_temp_fan_reconcile(false, now_ns, now_boot)
-    }
-
-    /// Reconciles `TempFanCurves` hardware state against the currently effective lease without
-    /// touching `TempProfile` state (for callers like `uccd` that reconcile `TempProfile` through
-    /// a dedicated two-phase transaction path).
-    pub fn reconcile_temp_fan_curves_only(&self) -> Result<(), ActionError> {
-        let _in_flight = self.enter_non_cas_in_flight();
-        let start_degrade_epoch = self.state_store.partial_degraded_epoch();
-        let was_partial_degraded =
-            self.state_store.load().transition_status == TransitionStatus::PartialDegraded;
-        let (needs_fan, fan_was_degraded) = {
-            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let now_ns = self.clock.awake_now().as_nanos();
-            let now_boot = self.clock.boot_now();
-            let fan_was_degraded =
-                (self.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_FAN_CURVES) != 0;
-            let needs_fan = self.needs_temp_fan_reconcile(false, now_ns, now_boot);
-            (needs_fan, fan_was_degraded)
-        };
-        if !needs_fan && !fan_was_degraded {
-            self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
-            return Ok(());
-        }
-        let _did_io = self.reconcile_temp_fan_curves_io_with_flag(true, fan_was_degraded)?;
-        self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
-        Ok(())
-    }
-
     /// Checks whether the daemon is currently fenced, suspending/stopped, or EC-poisoned.
     pub(crate) fn is_exec_blocked(&self, snap: &StateSnapshot) -> bool {
         self.is_observed_blocked(&snap.observed)
@@ -612,15 +598,6 @@ impl ActionExecutor {
         let arbiter_ec = self.arbiter.domain_health(HardwareDomain::Ec);
         is_state_blocked(obs.lifecycle, eff_own)
             || effective_domain_health(observed_ec, arbiter_ec) == HardwareHealth::Poisoned
-    }
-
-    /// Reconciles `TempProfile` hardware + `StateStore` state under per-domain `profile_io_lock`
-    /// WITHOUT holding `dispatch_lock` across blocking hardware I/O (`F-11`, `R5-3`).
-    pub(crate) fn mark_reconcile_partial_degraded(&self) {
-        let (rev, _) = self.state_store.commit_transition(|st| {
-            st.mark_reconcile_partial_degraded();
-        });
-        self.event_bus.notify_stream(rev);
     }
 
     pub(crate) fn publish_profile_applied(&self, profile_id: String, generation: u64) {
@@ -718,40 +695,7 @@ impl ActionExecutor {
             ));
         }
 
-        struct IdemGuard<'a> {
-            exec: &'a ActionExecutor,
-            principal: Arc<str>,
-            key: Arc<str>,
-            armed: bool,
-        }
-        impl Drop for IdemGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    let (persist_err, notify) = {
-                        let mut cache = self
-                            .exec
-                            .idempotency
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let res = cache.abort_in_flight(&self.principal, &self.key);
-                        (res.is_err(), cache.has_waiters())
-                    };
-                    if notify {
-                        self.exec.idempotency_cv.notify_all();
-                    }
-                    if persist_err {
-                        let _dispatch_scope = crate::executor_helpers::ActionDispatchScope::enter();
-                        let (rev, _) = self.exec.state_store.commit_transition(|st| {
-                            st.applied.durability_unknown = true;
-                            st.mark_unknown_outcome();
-                        });
-                        self.exec.event_bus.notify_stream(rev);
-                    }
-                }
-            }
-        }
-
-        let idem_guard: Option<IdemGuard<'_>> = if let Some(idem_key) =
+        let idem_guard: Option<crate::executor_reconcile::IdemGuard<'_>> = if let Some(idem_key) =
             env.request.idempotency_key.take()
         {
             let digest = match canonical_request_digest(&env.request.payload, &env.request.lease) {
@@ -827,10 +771,11 @@ impl ActionExecutor {
                             Ok(pair) => pair,
                             Err(err) => return ActionOutcome::Rejected(err),
                         };
-                        break Some(IdemGuard {
+                        break Some(crate::executor_reconcile::IdemGuard {
                             exec: self,
                             principal: principal_arc,
                             key: key_arc,
+                            correlation_id: env.correlation_id,
                             armed: true,
                         });
                     }
@@ -853,6 +798,7 @@ impl ActionExecutor {
         }
         drop(cur_snap);
 
+        let correlation_id = env.correlation_id;
         let outcome = self.dispatch_command(env, deadline_awake_ns);
         let mut persist_err_rev: Option<u64> = None;
 
@@ -863,19 +809,35 @@ impl ActionExecutor {
                     | ActionOutcome::PartiallyApplied { .. }
                     | ActionOutcome::OutcomeUnknown { .. }
             ) {
-                let (persist_err, notify) = {
+                let (persist_err, err_msg, notify) = {
                     let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
                     let res = cache.commit_completed(
                         Arc::clone(&guard.principal),
                         Arc::clone(&guard.key),
                         outcome.clone(),
                     );
+                    let err_msg = match &res {
+                        Ok(()) => None,
+                        Err(err) => Some(format!(
+                            "ucc-daemon-core: idempotency commit_completed failed (kind={:?}, correlation_id={}): {err}; promoting to pinned OutcomeUnknown",
+                            err.kind(),
+                            correlation_id,
+                        )),
+                    };
+                    let is_err = err_msg.is_some();
+                    if is_err {
+                        // Promote still-InFlight entry to pinned OutcomeUnknown so waiters fail
+                        // fast, the InFlight slot is released, and live retries cannot replay a
+                        // possibly-applied mutation. No-op if already compacted to a tombstone.
+                        cache.promote_in_flight_to_pinned_unknown(
+                            &guard.principal,
+                            &guard.key,
+                            correlation_id,
+                        );
+                    }
                     guard.armed = false;
-                    (res.is_err(), cache.has_waiters())
+                    (is_err, err_msg, cache.has_waiters())
                 };
-                if notify {
-                    self.idempotency_cv.notify_all();
-                }
                 if persist_err {
                     // W20-02: Enter ActionDispatchScope so advancing unknown_outcome_epoch
                     // for ProfileTxEngine isolation does not bump external_unknown_outcome_epoch
@@ -887,8 +849,22 @@ impl ActionExecutor {
                     });
                     persist_err_rev = Some(rev);
                 }
+                if notify {
+                    self.idempotency_cv.notify_all();
+                }
+                if let Some(msg) = err_msg {
+                    let _ =
+                        std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{msg}\n"));
+                }
             }
         }
+
+        let outcome =
+            if persist_err_rev.is_some() && matches!(outcome, ActionOutcome::Applied { .. }) {
+                ActionOutcome::OutcomeUnknown { correlation_id }
+            } else {
+                outcome
+            };
 
         match &outcome {
             ActionOutcome::Applied { generation, .. } => {
@@ -896,8 +872,9 @@ impl ActionExecutor {
                     .notify_stream(persist_err_rev.unwrap_or(*generation));
             }
             ActionOutcome::PartiallyApplied { .. } | ActionOutcome::OutcomeUnknown { .. } => {
-                self.event_bus
-                    .notify_stream(self.state_store.load().published_revision);
+                self.event_bus.notify_stream(
+                    persist_err_rev.unwrap_or_else(|| self.state_store.load().published_revision),
+                );
             }
             _ => {}
         }
@@ -910,7 +887,7 @@ impl ActionExecutor {
 mod rev9_p1_tests {
     use super::*;
     use crate::arbiter::ArbiterLimits;
-    use crate::state::StateSnapshot;
+    use crate::state::{StateSnapshot, TransitionStatus};
     use serde_json::{json, Value};
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;

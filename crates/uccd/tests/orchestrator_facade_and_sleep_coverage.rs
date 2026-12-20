@@ -1345,29 +1345,41 @@ fn lighting_power_settings_rollback_passive_mode_and_guards() {
 // SECTION 7: orchestrator.rs coverage (private session bus)
 // ===========================================================================
 
-#[cfg(unix)]
 struct PrivateDbusDaemon {
     child: std::process::Child,
     address: String,
 }
 
-#[cfg(unix)]
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
-        let mut child = std::process::Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("dbus-daemon must be installed to run private D-Bus daemon tests");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut reader = std::io::BufReader::new(stdout);
-        let mut line = String::new();
-        std::io::BufRead::read_line(&mut reader, &mut line)
-            .expect("failed reading dbus-daemon address");
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().expect("piped stdout");
+        let line = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = std::io::BufReader::new(stdout);
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut reader, &mut line)?;
+                Ok::<String, std::io::Error>(line)
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader task panicked")
+        .expect("failed reading dbus-daemon address");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 
     async fn connect(&self) -> zbus::Connection {
@@ -1379,7 +1391,6 @@ impl PrivateDbusDaemon {
     }
 }
 
-#[cfg(unix)]
 impl Drop for PrivateDbusDaemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -1387,7 +1398,6 @@ impl Drop for PrivateDbusDaemon {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_primary_alt_bus_names_and_wmi_power_workers() {
     let _guard = dbus_name_lock().lock().await;
@@ -1398,7 +1408,7 @@ async fn orchestrator_primary_alt_bus_names_and_wmi_power_workers() {
         None,
         Some(PlatformBackendKind::Uwcc),
     );
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let conn = daemon.connect().await;
 
     // Pre-queue WMI events before starting workers:
@@ -1568,14 +1578,13 @@ impl MockUPower {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn orchestrator_alias_already_owned_and_login1_upower_signals() {
     let _guard = dbus_name_lock().lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let h = build_harness(tmp.path(), DeviceVendor::Uniwill, None, None);
 
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     // Hold DBUS_SERVICE_ALT on a separate connection so DaemonRuntime logs the alias warning.
     let holder_conn = daemon.connect().await;
     holder_conn
@@ -1772,10 +1781,9 @@ fn ucc_sleep_cli_preview_and_usage_error_paths() {
     let bin = env!("CARGO_BIN_EXE_ucc-sleep");
 
     // 1. Read-only preview mode exits non-zero with preview message.
-    let out_ro = std::process::Command::new(bin)
-        .env("UCC_READ_ONLY_PREVIEW", "1")
-        .arg("prepare")
-        .output()
+    let mut cmd_ro = std::process::Command::new(bin);
+    cmd_ro.env("UCC_READ_ONLY_PREVIEW", "1").arg("prepare");
+    let out_ro = run_output_with_timeout(&mut cmd_ro, std::time::Duration::from_secs(15))
         .expect("run ucc-sleep in read-only preview");
     assert!(!out_ro.status.success());
     let stderr_ro = String::from_utf8_lossy(&out_ro.stderr);
@@ -1784,19 +1792,23 @@ fn ucc_sleep_cli_preview_and_usage_error_paths() {
         "unexpected stderr: {stderr_ro}"
     );
 
-    // 2. Non-root / invalid arguments exit non-zero with usage error (no systemctl or EC I/O).
-    for args in [
+    // 2. Invalid arguments always exit non-zero with usage error (no systemctl or EC I/O).
+    let mut usage_cases: Vec<&[&str]> = vec![
         &[][..],
         &["--help"][..],
         &["invalid"][..],
         &["prepare", "extra"][..],
-        &["prepare"][..],
-        &["resume"][..],
-    ] {
-        let out = std::process::Command::new(bin)
-            .env_remove("UCC_READ_ONLY_PREVIEW")
-            .args(args)
-            .output()
+    ];
+    // Only test valid subcommands without isolation when running as non-root; as root,
+    // ucc-sleep passes the euid == 0 gate and would touch real /sys, systemctl, and /run/ucc.
+    if !nix::unistd::geteuid().is_root() {
+        usage_cases.push(&["prepare"][..]);
+        usage_cases.push(&["resume"][..]);
+    }
+    for args in usage_cases {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.env_remove("UCC_READ_ONLY_PREVIEW").args(args);
+        let out = run_output_with_timeout(&mut cmd, std::time::Duration::from_secs(15))
             .expect("run ucc-sleep");
         assert!(!out.status.success(), "expected failure for args {args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1843,7 +1855,6 @@ fn ucc_sleep_temp_dir_state_store_and_handoff_paths() {
     let uid = nix::unistd::geteuid().as_raw();
     let state_dir = tmp.path().join("sleep-state");
     fs::create_dir_all(&state_dir).unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1853,7 +1864,6 @@ fn ucc_sleep_temp_dir_state_store_and_handoff_paths() {
 
     // 1. Oversized snapshot (>4096 bytes) rejected cleanly.
     fs::write(&state_path, vec![b' '; 5000]).unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -2384,4 +2394,54 @@ fn ucc13_lightbar_pending_recovery_hidden_when_runtime_mutation_disallowed() {
         !h.lighting.ops().is_empty(),
         "UCC-13: recovery tick after reclaiming ownership must restore lightbar hardware"
     );
+}
+
+fn run_output_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "subprocess timed out",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }

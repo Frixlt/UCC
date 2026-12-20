@@ -104,7 +104,7 @@ namespace ucc
 
     // Dashboard page slots
     void onTabChanged( int index );
-    void updateKeyboardAppearanceLabels( bool updateColor = true, const QJsonArray *states = nullptr );
+    void updateKeyboardAppearanceLabels( bool updateColor = true );
     void onKeyboardBrightnessChanged( int value );
     void onKeyboardColorClicked();
     void onKeyboardVisualizerColorsChanged();
@@ -120,14 +120,12 @@ namespace ucc
   private:
     void setupUI();
     void setupProfilesPage();
-    void setupLightingPage( const QString &boardName = QString(), const QString &laptopModel = QString() );
-    void setupKeyboardBacklightPage( QTabWidget *targetTabs = nullptr,
-                                     const QString &boardName = QString(),
-                                     const QString &laptopModel = QString() );
+    void setupLightingPage();
+    void setupKeyboardBacklightPage();
     void refreshKeyboardBacklightCapabilitiesAsync();
     void applyKeyboardBacklightInfo( const QString &infoJson );
     void connectKeyboardHardwareSignals();
-    void refreshKeyboardLightingState();
+    void refreshKeyboardLightingState( bool force = false );
     void connectKeyboardBacklightPageWidgets();
     void syncKeyboardVisualizerLayout();
     void saveFanPoints();
@@ -142,7 +140,7 @@ namespace ucc
     void onUccdConnectionChanged( bool connected );
     void resetAllAsyncOps( bool includePowerMode = true );
     void loadProfileDetails( const QString &profileId );
-    void updateKeyboardEditorFromProfile( const QString &keyboardProfileId, bool force = false );
+    void updateKeyboardEditorFromProfile( const QString &keyboardProfileId );
     void updateFanEditorFromProfile( const QString &fanProfileId );
     QString buildProfileJSON() const;
     void markChanged();
@@ -165,6 +163,8 @@ namespace ucc
     void applyMuxStateJson( const QJsonObject &obj );
     void applyMuxBootMode();
     void refreshModeButtonAction();
+    void refreshLightbarPowerLimit();
+    void applyLightbarPowerLimit( int percent );
     void applyHotkeyAction( const QString &key );
     Q_INVOKABLE void updateSidebarConnectionStatus( bool connected );
 
@@ -192,6 +192,12 @@ namespace ucc
     QLabel *m_modeButtonStatusLabel = nullptr;
     AsyncOpSlot m_modeButtonOp;
     QSet< QString > m_syncedHotkeyKeys;
+    QWidget *m_lightbarPowerLimitCard = nullptr;
+    QSlider *m_lightbarPowerLimitSlider = nullptr;
+    QLabel *m_lightbarPowerLimitValueLabel = nullptr;
+    QLabel *m_lightbarPowerLimitStatusLabel = nullptr;
+    AsyncOpSlot m_lightbarPowerLimitOp;
+    int m_lastLightbarPowerLimit = 39;
     bool m_experimentalRisksAccepted = false;
     QPointer< QDialog > m_experimentalRiskDialog;
     bool m_experimentalPromptOpen = false;

@@ -15,6 +15,8 @@
 //! - Model 4: Production `ActionExecutor` idempotency at-most-once, conflict & FIFO eviction traces
 //! - Model 5: Production `compute_tx_outcome` over all reachable 2-step `WriteState` pairs (C05)
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -216,8 +218,8 @@ fn ha_plus_01_model1_arbiter_fencing_p0_preemption_deadlock_lost_wakeup_bfs() {
     //    (`PhysicalConflictSet` mutual exclusion is covered in `a1_rc001_arbiter_regressions.rs`.)
     let arb = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arb.claim_ownership().expect("claim");
-    let b_in = Arc::new(std::sync::Barrier::new(2));
-    let b_out = Arc::new(std::sync::Barrier::new(2));
+    let b_in = Arc::new(Barrier::new(2));
+    let b_out = Arc::new(Barrier::new(2));
     let b_in_c = Arc::clone(&b_in);
     let b_out_c = Arc::clone(&b_out);
     let arb_c = Arc::clone(&arb);
@@ -842,21 +844,18 @@ fn ha_plus_01_model5_two_step_tx_write_state_bfs() {
         let outcome = compute_tx_outcome(&entries);
 
         // INVARIANT (C05): `TxOutcome::RolledBack` is returned ONLY when every entry allows
-        // RolledBack (never on Dispatched, ConfirmedApplied, OutcomeUnknown, CompensationPending,
-        // CompensationUnknown, CompensationFailed, or CompensationConflict).
+        // RolledBack (never on Dispatched, ConfirmedApplied, OutcomeUnknown, Superseded,
+        // CompensationPending, CompensationUnknown, CompensationFailed, or CompensationConflict).
         let both_allow_rb = s0.allows_rolled_back_outcome() && s1.allows_rolled_back_outcome();
         let all_committed =
             s0 == WriteState::ConfirmedApplied && s1 == WriteState::ConfirmedApplied;
         let has_compensated = s0 == WriteState::Compensated || s1 == WriteState::Compensated;
         let has_confirmed_not_applied =
             s0 == WriteState::ConfirmedNotApplied || s1 == WriteState::ConfirmedNotApplied;
-        let has_superseded = s0 == WriteState::Superseded || s1 == WriteState::Superseded;
         if all_committed {
             assert_eq!(outcome, TxOutcome::Committed);
         } else if both_allow_rb {
-            let expected = if has_superseded && !has_compensated {
-                TxOutcome::PartiallyApplied
-            } else if !has_compensated && !has_confirmed_not_applied {
+            let expected = if !has_compensated && !has_confirmed_not_applied {
                 TxOutcome::Unknown
             } else {
                 TxOutcome::RolledBack

@@ -14,9 +14,11 @@
 //! (`tla2tools.jar`) exhaustive state-space verification or `loom`/`stateright` weak-memory
 //! interleaving exploration.
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ucc_contracts::{
     AuthContext, CallerPrincipal, JournalEntry, LeasePriority, LeaseRequest, LeaseResource,
@@ -254,24 +256,14 @@ fn ha01_p5_write_state_dag_exhaustive_and_journal_transition_soundness() {
     for st in ALL {
         let expected_rb = matches!(
             st,
-            WriteState::NotStarted
-                | WriteState::ConfirmedNotApplied
-                | WriteState::Compensated
-                | WriteState::Superseded
+            WriteState::NotStarted | WriteState::ConfirmedNotApplied | WriteState::Compensated
         );
         assert_eq!(st.allows_rolled_back_outcome(), expected_rb);
     }
 
     // Verify TxJournal exhaustively rejects EVERY illegal backwards/cross-branch transition (i != j && !reach[i][j]).
-    let dir = std::env::temp_dir().join(format!(
-        "ucc_ha01_dag_journal_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let dir = tmp_dir.path();
     let mk = |state: WriteState| JournalEntry {
         op_id: OpId(1),
         resource: ResourceKey::new("ec:tdp"),
@@ -300,7 +292,7 @@ fn ha01_p5_write_state_dag_exhaustive_and_journal_transition_soundness() {
         }
     }
     assert!(checked_illegal > 0);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(tmp_dir);
 }
 
 /// Property P6: Exhaustive `StateStore` stale-P4 / RYW monotonicity check across all

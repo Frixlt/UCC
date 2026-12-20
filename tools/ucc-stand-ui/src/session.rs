@@ -1240,6 +1240,29 @@ impl StandSession {
         &self.active_branch.frames
     }
 
+    pub(crate) fn active_branch_name(&self) -> &str {
+        &self.active_branch_name
+    }
+
+    pub(crate) fn current_frame(&self) -> &TimelineFrame {
+        &self.active_branch.frames[self.active_branch.cursor]
+    }
+
+    pub(crate) fn sorted_branch_names(&self) -> impl Iterator<Item = &str> {
+        let active = self.active_branch_name.as_str();
+        let before = self
+            .inactive_branches
+            .keys()
+            .map(String::as_str)
+            .take_while(move |&k| k < active);
+        let after = self
+            .inactive_branches
+            .keys()
+            .map(String::as_str)
+            .skip_while(move |&k| k < active);
+        before.chain(std::iter::once(active)).chain(after)
+    }
+
     /// Returns the structured read-only [`InspectorView`] for TUI/GUI rendering,
     /// reading all state fields from the active recorded frame.
     pub fn inspector_view(&self) -> InspectorView {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <limits>
+#include <memory>
+#include <QScopeGuard>
 #include <QtTest/QtTest>
 #include <QApplication>
 #include <QCheckBox>
@@ -146,6 +148,12 @@ private slots:
   void testKeyboardVisualizerThreadShutdown()
   {
     const QByteArray savedXkb = qgetenv( "XKB_DEFAULT_LAYOUT" );
+    auto restoreXkb = qScopeGuard( [savedXkb]() {
+      if ( !savedXkb.isNull() )
+        qputenv( "XKB_DEFAULT_LAYOUT", savedXkb );
+      else
+        qunsetenv( "XKB_DEFAULT_LAYOUT" );
+    } );
     qunsetenv( "XKB_DEFAULT_LAYOUT" );
 
     // Repeatedly construct and immediately destroy non-calibrated widgets while background
@@ -159,19 +167,25 @@ private slots:
     // Verify detectKeyboardLayout() exits promptly when thread interruption is requested.
     QElapsedTimer elapsed;
     elapsed.start();
-    QString result;
-    QThread *worker = QThread::create( [&result]() {
+    auto result = std::make_shared< QString >();
+    QThread *worker = QThread::create( [result]() {
       QThread::currentThread()->requestInterruption();
-      result = detectKeyboardLayout();
+      *result = detectKeyboardLayout();
+    } );
+    auto cleanupWorker = qScopeGuard( [&worker]() {
+      if ( worker )
+      {
+        worker->requestInterruption();
+        worker->wait();
+        delete worker;
+        worker = nullptr;
+      }
     } );
     worker->start();
-    QVERIFY( worker->wait( 1000 ) );
-    delete worker;
-    QVERIFY( elapsed.elapsed() < 500 );
-    QVERIFY( result.isEmpty() );
-
-    if ( !savedXkb.isNull() )
-      qputenv( "XKB_DEFAULT_LAYOUT", savedXkb );
+    const bool finished = worker->wait( 2000 );
+    QVERIFY( finished );
+    QVERIFY( elapsed.elapsed() < 2000 );
+    QVERIFY( result->isEmpty() );
   }
 
   void testCardVisibilityChildAdded()

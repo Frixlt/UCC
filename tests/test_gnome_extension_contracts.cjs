@@ -17,10 +17,6 @@ function resolveRepoRoot() {
     if (fs.existsSync(path.join(dropInRoot, 'ucc-gnome/extension.js'))) {
         return dropInRoot;
     }
-    const siblingReview = path.resolve(__dirname, '../../ucc_review/UCC-rust-migration');
-    if (fs.existsSync(path.join(siblingReview, 'ucc-gnome/extension.js'))) {
-        return siblingReview;
-    }
     throw new Error('Could not locate ucc-gnome/extension.js (set UCC_REPO_DIR or drop into tests/)');
 }
 

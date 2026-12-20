@@ -41,7 +41,25 @@ int main( int argc, char *argv[] )
   int displayCount = 0;
   for ( int i = 1; i < argc; ++i )
   {
-
+    if ( std::strcmp( argv[i], "--version" ) == 0 || std::strcmp( argv[i], "-v" ) == 0 )
+    {
+      QTextStream( stdout ) << "ucc-gui " << UCC_VERSION_FULL << Qt::endl;
+      return 0;
+    }
+    if ( std::strcmp( argv[i], "--help" ) == 0 || std::strcmp( argv[i], "-h" ) == 0 )
+    {
+      QTextStream( stdout )
+          << "Usage: ucc-gui [options]\n"
+          << "Options:\n"
+          << "  -h, --help                   Show this help message and exit\n"
+          << "  -v, --version                Show version information and exit\n"
+          << "  --display N                  Print N telemetry samples and exit\n"
+          << "  --show                       Show the main window on startup\n"
+          << "  --minimized                  Start minimized to tray\n"
+          << "  --import-preferences FILE    Import desktop preferences from FILE\n"
+          << "  --preferences-only           Exit after importing preferences\n";
+      return 0;
+    }
     if ( std::strcmp( argv[i], "--display" ) == 0 && i + 1 < argc )
     {
       errno = 0;
@@ -101,8 +119,9 @@ int main( int argc, char *argv[] )
   const auto arguments=app.arguments();
   const int importAt=arguments.indexOf("--import-preferences");
   if(importAt>=0) {
+    if(importAt+1>=arguments.size()) {QTextStream(stderr)<<"--import-preferences requires FILE"<<Qt::endl;return 1;}
     QString error;
-    if(importAt+1>=arguments.size() || !ucc::importDesktopPreferences(arguments.value(importAt+1),error)) {QTextStream(stderr)<<"Preference import failed: "<<error<<Qt::endl;return 1;}
+    if(!ucc::importDesktopPreferences(arguments.value(importAt+1),error)) {QTextStream(stderr)<<"Preference import failed: "<<error<<Qt::endl;return 1;}
     if(arguments.contains("--preferences-only")) return 0;
   } else if(arguments.contains("--preferences-only")) {QTextStream(stderr)<<"--preferences-only requires --import-preferences FILE"<<Qt::endl;return 1;}
 
@@ -141,12 +160,23 @@ int main( int argc, char *argv[] )
         break;
       if ( status == ucc::DeviceSupportStatus::Unsupported )
       {
-        QMessageBox::critical(
-          nullptr, "Unsupported Device",
-          "This laptop model is not supported by UCC.\n\n"
-          "Running UCC on untested hardware may cause\n"
-          "unexpected behavior, even damage." );
-        return 1;
+        QMessageBox box(
+          QMessageBox::Critical,
+          QStringLiteral( "Unsupported Device" ),
+          QStringLiteral(
+            "This laptop model is not supported by UCC.\n\n"
+            "Running UCC on untested hardware may cause\n"
+            "unexpected behavior, even damage." ) );
+        box.setTextFormat( Qt::PlainText );
+        if ( !detail.isEmpty() )
+          box.setInformativeText( detail );
+        auto *retryBtn = box.addButton( QMessageBox::Retry );
+        box.addButton( QMessageBox::Close );
+        box.setDefaultButton( retryBtn );
+        box.exec();
+        if ( box.clickedButton() != retryBtn )
+          return 1;
+        continue;
       }
       const QString title = ( status == ucc::DeviceSupportStatus::Timeout )
         ? QStringLiteral( "UCC Daemon Timed Out" )
@@ -155,6 +185,7 @@ int main( int argc, char *argv[] )
         ? QStringLiteral( "Timed out waiting for uccd while checking device support." )
         : QStringLiteral( "Could not connect to the uccd background service (com.uniwill.uccd)." );
       QMessageBox box( QMessageBox::Warning, title, text );
+      box.setTextFormat( Qt::PlainText );
       box.setInformativeText( detail.isEmpty()
         ? QStringLiteral( "Start or inspect uccd.service and choose Retry." )
         : detail );
@@ -170,7 +201,10 @@ int main( int argc, char *argv[] )
   ucc::MainWindow window;
   if (startMinimized) {
     auto *bus = QDBusConnection::sessionBus().interface();
-    if (bus && bus->isServiceRegistered("com.uniwill.UccDesktopTray").value()) {
+    const QString trayService = ucc::readOnlyPreview
+        ? QStringLiteral("com.uniwill.UccDesktopTrayPreview")
+        : QStringLiteral("com.uniwill.UccDesktopTray");
+    if (bus && bus->isServiceRegistered(trayService).value()) {
       window.show();
       app.processEvents();
       window.hide();

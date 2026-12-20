@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![cfg(unix)]
+
 //! Regression tests for Phase A Round 1 hardening fixes in `ucc-cli`:
 //! 1. RPC timeouts (`DEFAULT_RPC_TIMEOUT = 12s`, `WRITE_RPC_TIMEOUT = 45s`)
 //! 2. Env parsing (`UCCD_DBUS_SESSION` / `UCCD_DBUS_SERVICE`), `BusName` validation, dynamic connect error
@@ -12,8 +14,8 @@
 mod common;
 
 use common::{
-    cli_command_on_bus, connect_on_bus, run_cli_on_bus_timeout, unique_service_name,
-    PrivateDbusDaemon,
+    cli_async_command_on_bus, connect_and_serve_on_bus, connect_on_bus, run_cli_on_bus_timeout,
+    unique_service_name, PrivateDbusDaemon,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -118,7 +120,7 @@ impl UccdBackend for ChargingOrderMockBackend {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn charging_threshold_ordering_fallback_and_rollback_status() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
 
     // 1. prev_start = 60, prev_end = -1 (None), target = (40, 50) -> writes start before end
     assert_eq!(
@@ -143,7 +145,8 @@ async fn charging_threshold_ordering_fallback_and_rollback_status() {
         &svc1,
         "10s",
         &["charging", "set-thresholds", "40", "50"],
-    );
+    )
+    .await;
     assert!(out1.status.success(), "{out1:?}");
     assert_eq!(b1.ops.lock().unwrap().as_slice(), ["start:40", "end:50"]);
 
@@ -166,7 +169,8 @@ async fn charging_threshold_ordering_fallback_and_rollback_status() {
         &svc2,
         "10s",
         &["charging", "set-thresholds", "40", "80"],
-    );
+    )
+    .await;
     assert!(out2.status.success(), "{out2:?}");
     assert_eq!(
         b2.ops.lock().unwrap().as_slice(),
@@ -192,7 +196,8 @@ async fn charging_threshold_ordering_fallback_and_rollback_status() {
         &svc3,
         "10s",
         &["charging", "set-thresholds", "40", "80", "--json"],
-    );
+    )
+    .await;
     assert!(!out3.status.success());
     let json3: Value = serde_json::from_slice(&out3.stdout).expect("JSON error payload");
     let err3 = json3["error"].as_str().unwrap_or("");
@@ -233,7 +238,7 @@ async fn keyboard_color_enforces_max_brightness_bounds() {
     );
     assert!(resolve_keyboard_brightness(&json!({"maxBrightness": 100}), Some(101)).is_err());
 
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
 
     // maxBrightness = 100: omitted brightness defaults to 100; explicit 150 is rejected.
     let kb100 = Arc::new(KeyboardMaxBrightnessBackend {
@@ -251,7 +256,8 @@ async fn keyboard_color_enforces_max_brightness_bounds() {
         &svc100,
         "10s",
         &["keyboard", "color", "10", "20", "30"],
-    );
+    )
+    .await;
     assert!(ok_default.status.success(), "{ok_default:?}");
     let payload: Value =
         serde_json::from_str(&kb100.written.lock().unwrap()[0]).expect("valid payload JSON");
@@ -262,7 +268,8 @@ async fn keyboard_color_enforces_max_brightness_bounds() {
         &svc100,
         "10s",
         &["keyboard", "color", "10", "20", "30", "150"],
-    );
+    )
+    .await;
     assert_eq!(too_high.status.code(), Some(1));
 
     // maxBrightness = 0: rejected as unsupported.
@@ -280,7 +287,8 @@ async fn keyboard_color_enforces_max_brightness_bounds() {
         &svc0,
         "10s",
         &["keyboard", "color", "10", "20", "30"],
-    );
+    )
+    .await;
     assert_eq!(unsupported.status.code(), Some(1));
     assert!(kb0.written.lock().unwrap().is_empty());
 }
@@ -307,7 +315,7 @@ impl UccdBackend for EmptyPowerAndBadCpuBackend {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_cpu_json() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
 
     // 1. AccessDenied (DenyAllAuthorizer) -> exit code 1 with permission/Polkit message
     let denied_svc = unique_service_name("denied");
@@ -324,7 +332,8 @@ async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_c
         &denied_svc,
         "10s",
         &["fnlock", "set", "on"],
-    );
+    )
+    .await;
     assert_eq!(
         denied_out.status.code(),
         Some(1),
@@ -338,7 +347,8 @@ async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_c
 
     // 2. Unreachable service -> exit code 2 with dynamic service name and session bus
     let missing_svc = unique_service_name("offline");
-    let offline_out = run_cli_on_bus_timeout(&daemon.address, &missing_svc, "10s", &["status"]);
+    let offline_out =
+        run_cli_on_bus_timeout(&daemon.address, &missing_svc, "10s", &["status"]).await;
     assert_eq!(offline_out.status.code(), Some(2));
     let offline_stderr = String::from_utf8_lossy(&offline_out.stderr);
     assert!(
@@ -347,10 +357,15 @@ async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_c
     );
 
     // 3. Invalid BusName -> rejected with exit code 2 before NameHasOwner
-    let invalid_name_out = cli_command_on_bus(&daemon.address, "not valid bus name!")
-        .arg("status")
-        .output()
-        .expect("run with invalid bus name");
+    let invalid_name_out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, "not valid bus name!")
+            .arg("status")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run with invalid bus name");
     assert_eq!(invalid_name_out.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&invalid_name_out.stderr).contains("Invalid D-Bus service name")
@@ -367,7 +382,8 @@ async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_c
     .await
     .unwrap();
 
-    let status_out = run_cli_on_bus_timeout(&daemon.address, &ok_svc, "10s", &["status", "--json"]);
+    let status_out =
+        run_cli_on_bus_timeout(&daemon.address, &ok_svc, "10s", &["status", "--json"]).await;
     assert!(status_out.status.success(), "{status_out:?}");
     let status_json: Value = serde_json::from_slice(&status_out.stdout).expect("valid status JSON");
     assert!(
@@ -387,7 +403,7 @@ async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_c
         &["cpu", "epp"][..],
         &["cpu", "status"][..],
     ] {
-        let out = run_cli_on_bus_timeout(&daemon.address, &ok_svc, "10s", args);
+        let out = run_cli_on_bus_timeout(&daemon.address, &ok_svc, "10s", args).await;
         assert_eq!(
             out.status.code(),
             Some(1),
@@ -583,7 +599,7 @@ impl MockFaultyUccd {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
 
     for (tag, mode, expected_code) in [
         ("denied", FaultMode::AccessDenied, 1),
@@ -591,19 +607,17 @@ async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
     ] {
         // 1. Standard faulty backend for hardware, cooler, fan, profile, and charging (end-then-start)
         let svc = unique_service_name(&format!("r2_{tag}"));
-        let _conn = connect_on_bus(&daemon.address, &svc).await;
-        _conn
-            .object_server()
-            .at(
-                DBUS_PATH,
-                MockFaultyUccd {
-                    mode,
-                    wc_ok_false: false,
-                    charging_fail_end: false,
-                },
-            )
-            .await
-            .unwrap();
+        let _conn = connect_and_serve_on_bus(
+            &daemon.address,
+            &svc,
+            DBUS_PATH,
+            MockFaultyUccd {
+                mode,
+                wc_ok_false: false,
+                charging_fail_end: false,
+            },
+        )
+        .await;
 
         let cases: &[&[&str]] = &[
             &["brightness", "get"],
@@ -619,7 +633,7 @@ async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
         ];
 
         for args in cases {
-            let out = run_cli_on_bus_timeout(&daemon.address, &svc, "10s", args);
+            let out = run_cli_on_bus_timeout(&daemon.address, &svc, "10s", args).await;
             assert_eq!(
                 out.status.code(),
                 Some(expected_code),
@@ -636,25 +650,24 @@ async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
 
         // 2. Charging start-then-end (lowering end threshold from 80 to 70 -> second write fails)
         let ch_svc = unique_service_name(&format!("r2_ch_end_{tag}"));
-        let _ch_conn = connect_on_bus(&daemon.address, &ch_svc).await;
-        _ch_conn
-            .object_server()
-            .at(
-                DBUS_PATH,
-                MockFaultyUccd {
-                    mode,
-                    wc_ok_false: false,
-                    charging_fail_end: true,
-                },
-            )
-            .await
-            .unwrap();
+        let _ch_conn = connect_and_serve_on_bus(
+            &daemon.address,
+            &ch_svc,
+            DBUS_PATH,
+            MockFaultyUccd {
+                mode,
+                wc_ok_false: false,
+                charging_fail_end: true,
+            },
+        )
+        .await;
         let ch_out = run_cli_on_bus_timeout(
             &daemon.address,
             &ch_svc,
             "10s",
             &["charging", "set-thresholds", "30", "70"],
-        );
+        )
+        .await;
         assert_eq!(
             ch_out.status.code(),
             Some(expected_code),
@@ -670,20 +683,18 @@ async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
 
         // 3. Status with GetWaterCoolerSupported=Ok(false) while all other status RPCs fail
         let st_svc = unique_service_name(&format!("r2_status_{tag}"));
-        let _st_conn = connect_on_bus(&daemon.address, &st_svc).await;
-        _st_conn
-            .object_server()
-            .at(
-                DBUS_PATH,
-                MockFaultyUccd {
-                    mode,
-                    wc_ok_false: true,
-                    charging_fail_end: false,
-                },
-            )
-            .await
-            .unwrap();
-        let st_out = run_cli_on_bus_timeout(&daemon.address, &st_svc, "10s", &["status"]);
+        let _st_conn = connect_and_serve_on_bus(
+            &daemon.address,
+            &st_svc,
+            DBUS_PATH,
+            MockFaultyUccd {
+                mode,
+                wc_ok_false: true,
+                charging_fail_end: false,
+            },
+        )
+        .await;
+        let st_out = run_cli_on_bus_timeout(&daemon.address, &st_svc, "10s", &["status"]).await;
         assert_eq!(
             st_out.status.code(),
             Some(expected_code),
@@ -708,8 +719,8 @@ fn offline_toggle_and_charging_threshold_args_exit_1_before_dbus() {
         &["charging", "set-thresholds", "80", "40"][..],
         &["charging", "set-thresholds", "50", "50"][..],
     ] {
-        let out = std::process::Command::new(exe)
-            .args(args)
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(args)
             .env(
                 "DBUS_SYSTEM_BUS_ADDRESS",
                 "unix:path=/nonexistent/ucc-test-bus",
@@ -717,8 +728,8 @@ fn offline_toggle_and_charging_threshold_args_exit_1_before_dbus() {
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",
                 "unix:path=/nonexistent/ucc-test-bus",
-            )
-            .output()
+            );
+        let out = run_output_with_timeout(&mut cmd, std::time::Duration::from_secs(15))
             .expect("spawn ucc-cli");
         assert_eq!(
             out.status.code(),
@@ -794,7 +805,7 @@ async fn end_only_charging_set_thresholds_skips_start_threshold_and_status_repor
         }
     }
 
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let addr = daemon.address.clone();
     let end_thr = Arc::new(AtomicI32::new(100));
     let start_writes = Arc::new(AtomicUsize::new(0));
@@ -818,14 +829,19 @@ async fn end_only_charging_set_thresholds_skips_start_threshold_and_status_repor
     // Lowering end (100 -> 80) and raising end (80 -> 90) must both succeed without calling SetChargeStartThreshold.
     let exe = env!("CARGO_BIN_EXE_ucc-cli");
     for (s, e, expected) in [("40", "80", 80), ("60", "90", 90)] {
-        let out = tokio::process::Command::new(exe)
-            .args(["charging", "set-thresholds", s, e])
-            .env("DBUS_SESSION_BUS_ADDRESS", &addr)
-            .env("UCCD_DBUS_SESSION", "1")
-            .env("UCCD_DBUS_SERVICE", &svc)
-            .output()
-            .await
-            .unwrap();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(exe)
+                .args(["charging", "set-thresholds", s, e])
+                .env("DBUS_SESSION_BUS_ADDRESS", &addr)
+                .env("UCCD_DBUS_SESSION", "1")
+                .env("UCCD_DBUS_SERVICE", &svc)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("ucc-cli command timed out")
+        .unwrap();
         assert_eq!(
             out.status.code(),
             Some(0),
@@ -837,16 +853,71 @@ async fn end_only_charging_set_thresholds_skips_start_threshold_and_status_repor
     assert_eq!(start_writes.load(Ordering::SeqCst), 0);
 
     // charging status --json must report available=true and endThreshold=90 even with empty charging profiles.
-    let status_out = tokio::process::Command::new(exe)
-        .args(["--json", "charging", "status"])
-        .env("DBUS_SESSION_BUS_ADDRESS", &addr)
-        .env("UCCD_DBUS_SESSION", "1")
-        .env("UCCD_DBUS_SERVICE", &svc)
-        .output()
-        .await
-        .unwrap();
+    let status_out = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(exe)
+            .args(["--json", "charging", "status"])
+            .env("DBUS_SESSION_BUS_ADDRESS", &addr)
+            .env("UCCD_DBUS_SESSION", "1")
+            .env("UCCD_DBUS_SERVICE", &svc)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .unwrap();
     assert_eq!(status_out.status.code(), Some(0));
     let parsed: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(parsed["available"], serde_json::json!(true));
     assert_eq!(parsed["endThreshold"], serde_json::json!(90));
+}
+
+fn run_output_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "subprocess timed out",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }

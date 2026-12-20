@@ -2,6 +2,8 @@
 //! Integration tests for the 6 domain controllers, `CapabilityRegistry`, 4-class `EventBus`,
 //! and `ActionExecutor` (7-step ingress, FIFO idempotency eviction, ReadOnlyPreview, CAS, 4 M16 DTOs).
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -457,7 +459,7 @@ fn action_executor_ingress_fifo_idempotency_read_only_cas_and_event_bus() {
 /// across blocking hardware I/O and without lost updates.
 #[test]
 fn w1_08_cas_vs_concurrent_non_cas_linearizes_without_lost_update() {
-    use std::sync::{Barrier, Mutex};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     struct BarrierBrightnessPort {
@@ -584,7 +586,14 @@ fn w1_08_cas_vs_concurrent_non_cas_linearizes_without_lost_update() {
     let env_b = make_brightness_env(3, 80, None);
     let thr_b = std::thread::spawn(move || exec_b.execute(env_b));
 
-    std::thread::sleep(Duration::from_millis(30));
+    let wait_b = std::time::Instant::now();
+    while executor.dispatch_waiter_count() < 1 {
+        assert!(
+            wait_b.elapsed() < Duration::from_secs(5),
+            "timed out waiting for non-CAS Thread B to block on dispatch_cv"
+        );
+        std::thread::yield_now();
+    }
     assert_eq!(
         *calls.lock().unwrap(),
         vec![40],
@@ -630,7 +639,14 @@ fn w1_08_cas_vs_concurrent_non_cas_linearizes_without_lost_update() {
     let env_e = make_brightness_env(5, 90, Some(gen_b));
     let thr_e = std::thread::spawn(move || exec_e.execute(env_e));
 
-    std::thread::sleep(Duration::from_millis(30));
+    let wait_e = std::time::Instant::now();
+    while executor.dispatch_waiter_count() < 1 {
+        assert!(
+            wait_e.elapsed() < Duration::from_secs(5),
+            "timed out waiting for CAS Thread E to block on dispatch_cv"
+        );
+        std::thread::yield_now();
+    }
     non_cas_release.wait();
 
     let resp_d = thr_d.join().expect("join thread D");

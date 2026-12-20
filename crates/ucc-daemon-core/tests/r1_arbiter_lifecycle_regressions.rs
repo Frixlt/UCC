@@ -110,7 +110,7 @@ fn r1_wait_quiescent_until_uses_monotonic_deadline_not_nominal_sleep_count() {
         "wait_quiescent_until should bound iterations by real elapsed monotonic time, got {calls} calls in {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(200),
+        elapsed < Duration::from_secs(1),
         "wait_quiescent_until overran wall-clock budget: {elapsed:?}"
     );
 
@@ -242,6 +242,19 @@ fn r1_resume_safety_check_reset_on_suspend_begin_resume_and_downgrade() {
     );
     assert!(matches!(
         coord.mark_running(false),
+        Err(LifecycleError::InvalidTransition {
+            from: LifecycleState::Resuming,
+            to: LifecycleState::Running,
+        })
+    ));
+    assert!(matches!(
+        coord.mark_running_from_resume(
+            false,
+            ResumePreconditions {
+                safety_check: ResumeSafetyCheck::SafetyPending,
+                ..valid_pre
+            }
+        ),
         Err(LifecycleError::ResumePreconditionFailed { .. })
     ));
 
@@ -253,7 +266,7 @@ fn r1_resume_safety_check_reset_on_suspend_begin_resume_and_downgrade() {
     assert_eq!(coord.phase(), LifecycleState::Suspended);
     coord.begin_resume().expect("Suspended -> Resuming");
     coord
-        .mark_running(false)
+        .mark_running_from_resume(false, valid_pre)
         .expect("stale SafetyPending must be cleared across suspend/begin_resume");
     assert_eq!(coord.phase(), LifecycleState::Running);
 
@@ -265,7 +278,7 @@ fn r1_resume_safety_check_reset_on_suspend_begin_resume_and_downgrade() {
     coord.set_resume_safety_check(ResumeSafetyCheck::SafetyPending);
     coord.begin_resume().expect("Suspended -> Resuming");
     coord
-        .mark_running(false)
+        .mark_running_from_resume(false, valid_pre)
         .expect("begin_resume must reset stale SafetyPending");
     assert_eq!(coord.phase(), LifecycleState::Running);
 

@@ -820,12 +820,13 @@ impl InteractiveGuiServer {
     }
 }
 
-fn read_bounded_line_with_deadline(
+fn read_bounded_line_into_with_deadline<'a>(
     reader: &mut BufReader<&TcpStream>,
     max_bytes: usize,
     deadline: Instant,
-) -> io::Result<Option<String>> {
-    let mut buf = Vec::new();
+    buf: &'a mut Vec<u8>,
+) -> io::Result<Option<&'a str>> {
+    buf.clear();
     loop {
         if reader.buffer().is_empty() && !update_read_deadline(reader.get_ref(), deadline) {
             return Err(io::Error::new(
@@ -866,9 +867,32 @@ fn read_bounded_line_with_deadline(
         buf.extend_from_slice(available);
         reader.consume(take);
     }
+    std::str::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 HTTP header"))
+}
+
+fn read_bounded_line_with_deadline(
+    reader: &mut BufReader<&TcpStream>,
+    max_bytes: usize,
+    deadline: Instant,
+) -> io::Result<Option<String>> {
+    let mut buf = Vec::with_capacity(128);
+    read_bounded_line_into_with_deadline(reader, max_bytes, deadline, &mut buf)?;
+    if buf.is_empty() {
+        return Ok(None);
+    }
     String::from_utf8(buf)
         .map(Some)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 HTTP header"))
+}
+
+fn serialize_gui_state_json(state: &InteractiveGuiState) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(
+        1024_usize.saturating_add(state.model.cpu_temp_series.len().saturating_mul(64)),
+    );
+    serde_json::to_writer(&mut out, state).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(out)
 }
 
 fn read_exact_with_deadline(
@@ -1107,6 +1131,7 @@ fn handle_http_connection_with_timeout(
     let mut content_type: Option<String> = None;
     let mut has_expect = false;
     let mut header_count = 0usize;
+    let mut header_buf = Vec::with_capacity(256);
 
     loop {
         let remaining = MAX_HTTP_HEAD_BYTES.saturating_sub(total_head_bytes);
@@ -1117,7 +1142,12 @@ fn handle_http_connection_with_timeout(
                 br#"{"error":"request headers exceed limit"}"#,
             );
         }
-        let header = match read_bounded_line_with_deadline(&mut reader, remaining, deadline) {
+        let header = match read_bounded_line_into_with_deadline(
+            &mut reader,
+            remaining,
+            deadline,
+            &mut header_buf,
+        ) {
             Ok(Some(h)) => {
                 total_head_bytes += h.len();
                 h
@@ -1166,7 +1196,7 @@ fn handle_http_connection_with_timeout(
         let line = header
             .strip_suffix("\r\n")
             .or_else(|| header.strip_suffix('\n'))
-            .unwrap_or(&header);
+            .unwrap_or(header);
         if line.is_empty() {
             break;
         }
@@ -1326,7 +1356,7 @@ fn handle_http_connection_with_timeout(
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.snapshot()
             };
-            let body = serde_json::to_vec(&state).map_err(|e| io::Error::other(e.to_string()))?;
+            let body = serialize_gui_state_json(&state)?;
             write_resp("200 OK", "application/json", &body)
         }
         ("POST", "/api/action") => {
@@ -1385,8 +1415,7 @@ fn handle_http_connection_with_timeout(
                     };
                     match apply_res {
                         Ok(state) => {
-                            let out = serde_json::to_vec(&state)
-                                .map_err(|e| io::Error::other(e.to_string()))?;
+                            let out = serialize_gui_state_json(&state)?;
                             write_resp("200 OK", "application/json", &out)
                         }
                         Err((err, err_status, state_rev)) => {

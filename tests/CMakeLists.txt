@@ -153,11 +153,22 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
       endif()
     else()
       # Auto-discover a freshly built ucc-session-agent strictly within the
-      # repository build tree (preferring the newer of target/release and
-      # target/debug, with target/release winning ties). Never search $PATH.
+      # configured Cargo target tree (honoring CARGO_TARGET_DIR and
+      # CARGO_BUILD_TARGET; preferring the newer of release and debug, with
+      # release winning ties). Never search $PATH.
+      if(NOT "$ENV{CARGO_TARGET_DIR}" STREQUAL "")
+        set(_ucc_cargo_target_dir_raw "$ENV{CARGO_TARGET_DIR}")
+        cmake_path(ABSOLUTE_PATH _ucc_cargo_target_dir_raw BASE_DIRECTORY "${CMAKE_SOURCE_DIR}" NORMALIZE OUTPUT_VARIABLE _ucc_cargo_target_dir)
+      else()
+        set(_ucc_cargo_target_dir "${CMAKE_SOURCE_DIR}/target")
+      endif()
+      set(_ucc_cargo_triple_sub "")
+      if(NOT "$ENV{CARGO_BUILD_TARGET}" STREQUAL "")
+        set(_ucc_cargo_triple_sub "/$ENV{CARGO_BUILD_TARGET}")
+      endif()
       foreach(_ucc_agent_candidate IN ITEMS
-        "${CMAKE_SOURCE_DIR}/target/debug/ucc-session-agent"
-        "${CMAKE_SOURCE_DIR}/target/release/ucc-session-agent"
+        "${_ucc_cargo_target_dir}${_ucc_cargo_triple_sub}/debug/ucc-session-agent"
+        "${_ucc_cargo_target_dir}${_ucc_cargo_triple_sub}/release/ucc-session-agent"
       )
         if(EXISTS "${_ucc_agent_candidate}" AND NOT IS_DIRECTORY "${_ucc_agent_candidate}")
           if(UNIX)
@@ -178,7 +189,10 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
     if(NOT "${_ucc_session_agent_bin}" STREQUAL "")
       set(_ucc_staged_session_agent "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/ucc-session-agent")
       file(REAL_PATH "${_ucc_session_agent_bin}" _ucc_session_agent_bin_real)
-      file(REAL_PATH "${_ucc_staged_session_agent}" _ucc_staged_session_agent_real BASE_DIRECTORY "${CMAKE_BINARY_DIR}")
+      set(_ucc_staged_session_agent_real "")
+      if(EXISTS "${_ucc_staged_session_agent}")
+        file(REAL_PATH "${_ucc_staged_session_agent}" _ucc_staged_session_agent_real BASE_DIRECTORY "${CMAKE_BINARY_DIR}")
+      endif()
       if("${_ucc_session_agent_bin_real}" STREQUAL "${_ucc_staged_session_agent_real}")
         message(STATUS "ucc-session-agent is already at staged path: ${_ucc_staged_session_agent_real}")
       else()

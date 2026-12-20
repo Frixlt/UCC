@@ -8,8 +8,10 @@
 //!   while allowing `SysfsCpu`/`Nvml`/`BleCooler` parallelism; `ports.rs` alignment with
 //!   `ucc_core::execution::CommandPort` (`ArbiterCommandPort`, bounded `completed_ops` ring `R3-3`).
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -596,15 +598,24 @@ fn l2_p2_arbiter_command_port_fails_closed_on_panic_and_timeout() {
             .expect("warmup");
 
         let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release_guard = common::CondvarReleaseGuard(Arc::clone(&release));
         let rel_bg = Arc::clone(&release);
         let port = ArbiterCommandPort::new(
             Arc::clone(&arbiter),
-            Duration::from_millis(100),
+            Duration::from_millis(250),
             move |_| {
                 let (lock, cv) = &*rel_bg;
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !*done {
-                    done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(done, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    done = next;
                 }
                 Ok(())
             },
@@ -617,11 +628,7 @@ fn l2_p2_arbiter_command_port_fails_closed_on_panic_and_timeout() {
             deadline: OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(1_000))),
         };
         let res = port.dispatch(cmd, auth);
-        {
-            let (lock, cv) = &*release;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            cv.notify_all();
-        }
+        release_guard.release();
         assert!(
             matches!(res, Err(DispatchReject::RuntimeShuttingDown)),
             "post-start TimedOut poisoning domain must fail closed, got {res:?}"
@@ -638,8 +645,9 @@ fn l2_p2_arbiter_command_port_fails_closed_on_panic_and_timeout() {
     {
         let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
         let epoch = arbiter.claim_ownership().expect("claim");
-        let started = Arc::new(std::sync::Barrier::new(2));
+        let started = Arc::new(Barrier::new(2));
         let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release_guard = common::CondvarReleaseGuard(Arc::clone(&release));
         let s_bg = Arc::clone(&started);
         let r_bg = Arc::clone(&release);
         let arb_bg = Arc::clone(&arbiter);
@@ -652,9 +660,17 @@ fn l2_p2_arbiter_command_port_fails_closed_on_panic_and_timeout() {
                 move |_| {
                     s_bg.wait();
                     let (lock, cv) = &*r_bg;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
                     let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !*done {
-                        done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (next, _) = cv
+                            .wait_timeout(done, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        done = next;
                     }
                 },
             );
@@ -675,11 +691,7 @@ fn l2_p2_arbiter_command_port_fails_closed_on_panic_and_timeout() {
             deadline: OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(1_000))),
         };
         let res = port.dispatch(cmd, auth);
-        {
-            let (lock, cv) = &*release;
-            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-            cv.notify_all();
-        }
+        release_guard.release();
         blocker.join().expect("blocker");
         assert!(
             matches!(

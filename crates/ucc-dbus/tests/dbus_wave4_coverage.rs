@@ -54,39 +54,74 @@ struct PrivateDbusDaemon {
 
 #[cfg(unix)]
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
-        let mut child = Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("dbus-daemon must be installed to run D-Bus integration tests");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("read dbus-daemon address");
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().expect("piped stdout");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("read dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 
     fn pid(&self) -> u32 {
         self.child.id()
     }
 
-    fn signal(&self, sig: &str) {
-        let _ = Command::new("/bin/kill")
+    fn signal_sync(&self, sig: &str) {
+        let _ = Command::new("kill")
             .args(["-s", sig, &self.pid().to_string()])
             .stderr(Stdio::null())
             .status();
     }
 
+    async fn signal(&self, sig: &str) {
+        let _ = tokio::process::Command::new("kill")
+            .args(["-s", sig, &self.pid().to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+
     fn kill_and_wait(&mut self) {
-        self.signal("CONT");
+        self.signal_sync("CONT");
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    async fn kill_and_wait_async(&mut self) {
+        self.signal("CONT").await;
+        let _ = self.child.kill();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if tokio::time::Instant::now() >= deadline => break,
+                Ok(None) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
     }
 }
 
@@ -133,6 +168,8 @@ struct ScriptedClock {
     base: Instant,
     offsets: Mutex<Vec<Duration>>,
     index: AtomicUsize,
+    total_calls: AtomicUsize,
+    notify: tokio::sync::Notify,
 }
 
 #[cfg(unix)]
@@ -143,7 +180,25 @@ impl ScriptedClock {
             base: Instant::now(),
             offsets: Mutex::new(offsets),
             index: AtomicUsize::new(0),
+            total_calls: AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
         }
+    }
+
+    async fn wait_calls(&self, target: usize) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.total_calls.load(Ordering::SeqCst) >= target {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for ScriptedClock::now calls");
     }
 }
 
@@ -156,6 +211,8 @@ impl MonotonicClock for ScriptedClock {
             .get(idx)
             .copied()
             .unwrap_or_else(|| *guard.last().unwrap());
+        self.total_calls.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
         self.base + offset
     }
 }
@@ -304,9 +361,10 @@ impl Authorizer for StopDaemonOnAuthAuthorizer {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             if self.arm.swap(false, Ordering::SeqCst) {
-                let _ = Command::new("/bin/kill")
+                let _ = tokio::process::Command::new("kill")
                     .args(["-s", "STOP", &self.daemon_pid.to_string()])
-                    .status();
+                    .status()
+                    .await;
             }
             true
         })
@@ -346,17 +404,25 @@ fn ipc_execute_action_with_identity_validation_truncation_and_privilege_paths() 
         },
         &priv_caller,
     );
-    assert!(!resp.ok);
     assert!(
-        resp.error
-            .as_deref()
-            .unwrap_or("")
-            .contains("missing string param 'requestJson'"),
-        "unexpected error: {:?}",
-        resp.error
+        resp.ok,
+        "ExecuteActionJSON returns structured DTO on rejection"
     );
+    let dto: ExecuteActionResponseDto =
+        serde_json::from_str(resp.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+    match dto.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::ValidationError);
+            assert!(
+                err.message.contains("missing string param 'requestJson'"),
+                "unexpected error: {}",
+                err.message
+            );
+        }
+        other => panic!("expected Rejected outcome, got {other:?}"),
+    }
 
-    // 2. Oversized `requestJson` -> lines 1340-1342
+    // 2. Oversized `requestJson` -> structured DTO rejection
     let huge = "x".repeat(MAX_JSON_PAYLOAD_BYTES + 64);
     let resp = dispatch_json_rpc_with_identity(
         &backend,
@@ -367,15 +433,23 @@ fn ipc_execute_action_with_identity_validation_truncation_and_privilege_paths() 
         },
         &priv_caller,
     );
-    assert!(!resp.ok);
     assert!(
-        resp.error
-            .as_deref()
-            .unwrap_or("")
-            .contains("exceeds max size"),
-        "unexpected error: {:?}",
-        resp.error
+        resp.ok,
+        "ExecuteActionJSON returns structured DTO on rejection"
     );
+    let dto: ExecuteActionResponseDto =
+        serde_json::from_str(resp.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+    match dto.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::ValidationError);
+            assert!(
+                err.message.contains("exceeds payload limit"),
+                "unexpected error: {}",
+                err.message
+            );
+        }
+        other => panic!("expected Rejected outcome, got {other:?}"),
+    }
 
     // 3. Malformed `requestJson` with >256-byte error message crossing a multi-byte UTF-8 char
     //    boundary -> lines 1343-1366 (including UTF-8 boundary truncation loop)
@@ -490,7 +564,7 @@ fn ipc_execute_action_with_identity_validation_truncation_and_privilege_paths() 
 #[cfg(unix)]
 #[tokio::test]
 async fn dbus_direct_methods_and_execute_action_profile_escalation_matrix() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(Wave4Backend::new());
     let auth = Arc::new(TrackingAuthorizer::new(true));
     let iface = UccdInterface::new_with_backend_authorizer(backend.clone(), auth.clone());
@@ -536,19 +610,21 @@ async fn dbus_direct_methods_and_execute_action_profile_escalation_matrix() {
         .await
         .unwrap());
 
-    // SaveCustomFanProfile: (a) invalid/forbidden pump curve (`tablePump` voltage 1 = 12V) rejected before auth
+    // SaveCustomFanProfile: (a) invalid fan profile triggers Control pre-check before JSON parse rejection
     let before = auth.recorded_actions().len();
     assert!(!proxy
         .save_custom_fan_profile("f_bad", "Bad Fan", "{not-json",)
         .await
         .unwrap());
-    assert_eq!(
-        auth.recorded_actions().len(),
-        before,
-        "invalid fan profile should be rejected before auth"
-    );
+    let new_actions: Vec<AuthAction> = auth
+        .recorded_actions()
+        .into_iter()
+        .skip(before)
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(new_actions, vec![AuthAction::Control]);
 
-    // SaveCustomFanProfile: (b) ManageHardware-requiring pump table
+    // SaveCustomFanProfile: (b) ManageHardware-requiring pump table checks Control then escalates
     let before = auth.recorded_actions().len();
     let hw_fan_json = r#"{"tableCPU":[{"temp":40,"speed":30}],"tableGPU":[{"temp":40,"speed":30}],"tablePump":[{"temp":40,"speed":0}]}"#;
     assert!(proxy
@@ -561,7 +637,10 @@ async fn dbus_direct_methods_and_execute_action_profile_escalation_matrix() {
         .skip(before)
         .map(|(_, a)| a)
         .collect();
-    assert_eq!(new_actions, vec![AuthAction::ManageHardware]);
+    assert_eq!(
+        new_actions,
+        vec![AuthAction::Control, AuthAction::ManageHardware]
+    );
 
     // SaveCustomFanProfile: (c) Control-only standard fan profile
     let before = auth.recorded_actions().len();
@@ -681,7 +760,7 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
     // up, runs `sender_is_alive_with_timeout(..., 4s)` which times out, invalidates the D-Bus proxy,
     // and returns `busy (liveness check timed out)`.
     {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let entered = BlockingGate::new();
         let release = BlockingGate::new();
         let backend = Arc::new(Wave4Backend::with_misc_blocker(
@@ -689,12 +768,39 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
             entered.clone(),
             release.clone(),
         ));
-        let auth = Arc::new(TrackingAuthorizer::new(true));
+        struct SignalingAuthorizer {
+            inner: TrackingAuthorizer,
+            calls: AtomicUsize,
+            threshold: usize,
+            reached: BlockingGate,
+        }
+        impl Authorizer for SignalingAuthorizer {
+            fn check_auth<'a>(
+                &'a self,
+                conn: &'a zbus::Connection,
+                sender: Option<&'a str>,
+                action: AuthAction,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
+            {
+                if self.calls.fetch_add(1, Ordering::SeqCst) + 1 >= self.threshold {
+                    self.reached.open();
+                }
+                self.inner.check_auth(conn, sender, action)
+            }
+        }
+        let ninth_arrived = BlockingGate::new();
+        let auth = Arc::new(SignalingAuthorizer {
+            inner: TrackingAuthorizer::new(true),
+            calls: AtomicUsize::new(0),
+            threshold: 9,
+            reached: ninth_arrived.clone(),
+        });
         let clock = Arc::new(ScriptedClock::new(vec![
             Duration::from_millis(0),
             Duration::from_millis(50),
         ]));
-        let iface = UccdInterface::new_with_backend_authorizer(backend, auth).with_clock(clock);
+        let iface = UccdInterface::new_with_backend_authorizer(backend, auth)
+            .with_clock(Arc::clone(&clock) as Arc<dyn ucc_dbus::clock::MonotonicClock>);
 
         let svc_name = "com.uniwill.uccd.Wave4LivenessTimeout";
         let _server = zbus::connection::Builder::address(daemon.address.as_str())
@@ -750,22 +856,33 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
             "holders should occupy all 8 Misc lane permits"
         );
 
-        // Second call queues on the Misc lane semaphore.
+        // Second call queues on the Misc lane semaphore; wait deterministically until it
+        // reaches the interface's auth gate and yield so it parks on the semaphore acquire.
         let queued =
             tokio::spawn(async move { proxy2.set_sensor_data_collection_status(true).await });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            tokio::task::spawn_blocking(move || ninth_arrived.wait(Duration::from_secs(3)))
+                .await
+                .unwrap(),
+            "9th call should reach UccdInterface before freezing dbus-daemon"
+        );
+        // Wait for the 9th call to fail try_acquire_owned() and sample wait_start via clock.now().
+        clock.wait_calls(1).await;
 
         // SIGSTOP the daemon, then release the first call so the second call wakes up and
         // attempts the 4s `sender_is_alive_with_timeout` check against the frozen daemon.
-        daemon.signal("STOP");
+        // `dbus-daemon` must be resumed after the 4s timeout expires so it can forward the
+        // D-Bus error reply back to `proxy2`; use a 6s delay (2s margin over 4s).
+        daemon.signal("STOP").await;
         release.open();
 
         let pid = daemon.pid();
         let resume_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(4500)).await;
-            let _ = Command::new("/bin/kill")
+            tokio::time::sleep(Duration::from_millis(6000)).await;
+            let _ = tokio::process::Command::new("kill")
                 .args(["-s", "CONT", &pid.to_string()])
-                .status();
+                .status()
+                .await;
         });
 
         let err = queued
@@ -789,7 +906,7 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
     // while SIGSTOP'd -> cached proxy hits `get_connection_unix_user` timeout (2s),
     // hitting `auth.rs` line 309 (`invalidate_dbus_proxy`).
     {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let arm = Arc::new(AtomicBool::new(true));
         let auth = Arc::new(StopDaemonOnAuthAuthorizer {
             daemon_pid: daemon.pid(),
@@ -825,9 +942,10 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
         let pid = daemon.pid();
         let resume1 = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(4500)).await;
-            let _ = Command::new("/bin/kill")
+            let _ = tokio::process::Command::new("kill")
                 .args(["-s", "CONT", &pid.to_string()])
-                .status();
+                .status()
+                .await;
         });
 
         let err1 = proxy1
@@ -863,9 +981,10 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
         arm.store(true, Ordering::SeqCst);
         let resume2 = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(4500)).await;
-            let _ = Command::new("/bin/kill")
+            let _ = tokio::process::Command::new("kill")
                 .args(["-s", "CONT", &pid.to_string()])
-                .status();
+                .status()
+                .await;
         });
 
         let err2 = proxy2
@@ -883,7 +1002,7 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
     // Subtest C: Closed-transport `PolkitAuthorizer::check_auth` -> hits non-MethodError
     // error path in `resolve_caller_unix_uid` (`auth.rs:301-302` / `266-268`).
     {
-        let mut daemon = PrivateDbusDaemon::spawn();
+        let mut daemon = PrivateDbusDaemon::spawn().await;
         let conn = zbus::connection::Builder::address(daemon.address.as_str())
             .unwrap()
             .build()
@@ -891,7 +1010,7 @@ async fn dbus_liveness_timeout_active_leases_uid_timeout_and_closed_transport_au
             .unwrap();
         let sender = conn.unique_name().unwrap().as_str().to_string();
 
-        daemon.kill_and_wait();
+        daemon.kill_and_wait_async().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let allowed = PolkitAuthorizer

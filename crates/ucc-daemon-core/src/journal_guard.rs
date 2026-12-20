@@ -23,7 +23,17 @@ use crate::journal::TxJournal;
 pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => {
-            std::fs::create_dir_all(p)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut b = std::fs::DirBuilder::new();
+                b.recursive(true).mode(0o700);
+                b.create(p)?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(p)?;
+            }
             p
         }
         _ => Path::new("."),
@@ -33,7 +43,7 @@ pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         let dir = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
             .open(parent)?;
         if !dir.metadata()?.is_dir() {
             return Err(io::Error::new(
@@ -43,17 +53,64 @@ pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
         }
         dir.sync_all()?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        let flags = WIN_FILE_FLAG_BACKUP_SEMANTICS | WIN_FILE_FLAG_OPEN_REPARSE_POINT;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(flags)
+            .open(parent)
+            .or_else(|err| {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED)
+                ) {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(flags)
+                        .open(parent)
+                } else {
+                    Err(err)
+                }
+            })?;
+        let meta = dir.metadata()?;
+        if (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "journal parent '{}' is not a regular directory",
+                    parent.display()
+                ),
+            ));
+        }
+        match dir.sync_all() {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED | ERROR_NOT_SUPPORTED)
+                ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = parent;
     }
     Ok(())
 }
 
-/// Opens an existing file at `path` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (Unix), verifies
-/// via `fstat` that it is a regular file (`meta.is_file()`), enforces `meta.len() <= max_bytes`,
-/// and performs a bounded read (`take(max_bytes + 1)`) rejecting files exceeding `max_bytes`
-/// (`W1-07`, `RC-P04`).
+/// Opens an existing file at `path` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (Unix) or
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (Windows), verifies regular file (`meta.is_file()`),
+/// enforces `meta.len() <= max_bytes`, and performs a bounded read (`W1-07`, `RC-P04`, `W2-P1-13`).
 pub(crate) fn read_regular_file_bounded(
     path: &Path,
     max_bytes: u64,
@@ -68,8 +125,28 @@ pub(crate) fn read_regular_file_bounded(
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{label} path '{}' must not be a reparse point",
+                    path.display()
+                ),
+            ));
+        }
+    }
     if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

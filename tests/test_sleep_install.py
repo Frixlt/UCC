@@ -869,5 +869,101 @@ class PkgbuildParallelismTest(unittest.TestCase):
             )
 
 
+class UwccDkmsMultiKernelRustcMismatchTest(unittest.TestCase):
+    """Regression suite for yay/DKMS builds when LTS and live kernels diverge in rustc version."""
+
+    def test_dkms_conf_kbuild_and_pkgbuild_decouple_from_kernel_rustc(self):
+        dkms_conf = (SOURCE / 'kernel/uwcc-rs/dkms.conf').read_text(encoding='utf-8')
+        self.assertIn('AUTOINSTALL="yes"', dkms_conf)
+        self.assertNotIn(
+            'BUILD_EXCLUSIVE_CONFIG',
+            dkms_conf,
+            'dkms.conf must not exclude LTS or non-CONFIG_RUST kernels during yay/DKMS upgrades',
+        )
+
+        kbuild = (SOURCE / 'kernel/uwcc-rs/Kbuild').read_text(encoding='utf-8')
+        self.assertIn('compile-core.sh', kbuild)
+        self.assertNotIn('libcore.rmeta', kbuild.split('quiet_cmd_uwcc')[1])
+
+        pkgbuild = (SOURCE / 'kernel/uwcc-rs/packaging/arch/PKGBUILD').read_text(encoding='utf-8')
+        for dep in ('dkms', 'rust', 'rust-src', 'binutils'):
+            self.assertRegex(
+                pkgbuild,
+                rf"depends=\([^)]*'{dep}(?:>=[^']*)?'",
+                f'uwcc-dkms PKGBUILD must depend on {dep} so yay always installs matching rust-src',
+            )
+        for staged in ('Kbuild', 'Makefile', 'dkms.conf', 'src/compile-core.sh', 'src/uwcc_rs.rs'):
+            self.assertIn(staged, pkgbuild)
+
+    def test_compile_core_sh_builds_cleanly_for_mismatched_lts_and_live_kernels(self):
+        _require_tools(self, 'sh', 'rustc', 'nm', reason='sh, rustc, and nm required')
+        sysroot = subprocess.check_output(['rustc', '--print', 'sysroot'], text=True).strip()
+        core_src = Path(sysroot) / 'lib/rustlib/src/rust/library/core/src/lib.rs'
+        if not core_src.is_file():
+            self.skipTest(f'rust-src not installed at {core_src}')
+
+        compile_script = SOURCE / 'kernel/uwcc-rs/src/compile-core.sh'
+        uwcc_src = SOURCE / 'kernel/uwcc-rs/src/uwcc_rs.rs'
+        common_flags = [
+            '-Cno-redzone=y',
+            '-Ccode-model=kernel',
+            '-Crelocation-model=static',
+            '-Cpanic=abort',
+            '-Cforce-unwind-tables=n',
+            '-Coverflow-checks=y',
+            '-Copt-level=2',
+            '-Ccodegen-units=1',
+            '-Cjump-tables=n',
+            '-Zfunction-sections=n',
+            '-Zmerge-functions=disabled',
+        ]
+        # Simulate both an older LTS kernel (different CONFIG_RUSTC_VERSION / CONFIG_RUST=n)
+        # and a newer live kernel (CONFIG_RUST=y + retpoline/SLS mitigations).
+        kernel_matrix = [
+            (
+                'lts-mismatched-rustc',
+                {
+                    'CONFIG_X86_64': 'y',
+                    'CONFIG_RUST': 'n',
+                    'CONFIG_RUSTC_VERSION': '108200',
+                    'CONFIG_MITIGATION_RETPOLINE': 'n',
+                    'CONFIG_MITIGATION_SLS': 'n',
+                },
+            ),
+            (
+                'live-current-kernel',
+                {
+                    'CONFIG_X86_64': 'y',
+                    'CONFIG_RUST': 'y',
+                    'CONFIG_RUSTC_VERSION': '109500',
+                    'CONFIG_MITIGATION_RETPOLINE': 'y',
+                    'CONFIG_MITIGATION_SLS': 'y',
+                },
+            ),
+        ]
+        with tempfile.TemporaryDirectory(prefix='ucc-dkms-rustc-mismatch-') as tmp:
+            for label, kenv in kernel_matrix:
+                with self.subTest(kernel=label):
+                    out_obj = Path(tmp) / f'{label}.o'
+                    env = os.environ.copy()
+                    env.update(kenv)
+                    env['RUSTC'] = 'rustc'
+                    env['RUST_LIB_SRC'] = f'{sysroot}/lib/rustlib/src/rust/library'
+                    res = subprocess.run(
+                        ['sh', str(compile_script), str(uwcc_src), str(out_obj), *common_flags],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    self.assertEqual(
+                        res.returncode,
+                        0,
+                        f'compile-core.sh failed for {label}:\nstdout={res.stdout}\nstderr={res.stderr}',
+                    )
+                    self.assertNotIn('E0514', res.stderr)
+                    self.assertTrue(out_obj.is_file() and out_obj.stat().st_size > 0)
+
+
 if __name__ == '__main__':
     unittest.main()

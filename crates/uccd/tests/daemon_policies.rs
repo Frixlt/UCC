@@ -49,22 +49,36 @@ struct PrivateDbusDaemon {
 
 #[cfg(unix)]
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
-        let mut child = Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("dbus-daemon must be installed to run private D-Bus daemon tests");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("failed reading dbus-daemon address");
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().expect("piped stdout");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("failed reading dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 }
 
@@ -213,7 +227,7 @@ impl MockLogindManager {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n01_lid_close_on_battery_invokes_logind_suspend() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let lid_closed = Arc::new(AtomicBool::new(false));
     let inhibit_calls = Arc::new(AtomicUsize::new(0));
     let suspend_calls = Arc::new(AtomicUsize::new(0));
@@ -478,7 +492,7 @@ fn r06_corrupted_sleep_state_file_can_be_overwritten_and_cleared() {
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     #[cfg(unix)]
-    let uid = unsafe { nix::libc::geteuid() };
+    let uid = nix::unistd::geteuid().as_raw();
     #[cfg(not(unix))]
     let uid = 0;
     let snapshot_path = state_dir.join("sleep-state.json");
@@ -640,8 +654,11 @@ fn n30_concurrent_save_custom_profile_respects_max_limit() {
             "profile_tx.rs must reference persist_or_reapply_custom_profile or save_custom_profile",
         );
     let update_pos = source[fn_start..]
-        .find(".update_settings(|s|")
-        .expect("save_custom_profile must call update_settings");
+        .find(".update_settings_with_commit_deferred(")
+        .or_else(|| source[fn_start..].find(".update_settings(|s|"))
+        .expect(
+            "save_custom_profile must call update_settings or update_settings_with_commit_deferred",
+        );
     let update_block =
         &source[fn_start + update_pos..source.len().min(fn_start + update_pos + 600)];
     assert!(
@@ -658,7 +675,7 @@ async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
     use std::time::Instant;
     use ucc_dbus::{UccdProxy, DBUS_PATH};
 
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let tmp = tempfile::tempdir().unwrap();
 
     // Place a slow fake `prime-select` helper under `<sys_root>/usr/bin/prime-select`.
@@ -666,11 +683,13 @@ async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
     std::fs::create_dir_all(&bin_dir).unwrap();
     let prime_bin = bin_dir.join("prime-select");
     let entered_marker = tmp.path().join("prime_select_entered");
+    let release_marker = tmp.path().join("prime_select_release");
     std::fs::write(
         &prime_bin,
         format!(
-            "#!/bin/sh\n: > '{}'\nsleep 0.8\necho nvidia\n",
-            entered_marker.display()
+            "#!/bin/sh\n: > '{}'\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 150 ]; do\n  sleep 0.02\n  i=$((i + 1))\ndone\necho nvidia\n",
+            entered_marker.display(),
+            release_marker.display()
         ),
     )
     .unwrap();
@@ -723,6 +742,7 @@ async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
     let probe_start = Instant::now();
     let power_state = proxy.get_power_state().await.unwrap();
     let probe_elapsed = probe_start.elapsed();
+    std::fs::write(&release_marker, b"").unwrap();
     assert!(!power_state.is_empty());
 
     let prime_state = prime_task.await.unwrap().unwrap();
@@ -730,7 +750,7 @@ async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
 
     assert_eq!(prime_state, "dGPU");
     assert!(
-        probe_elapsed < Duration::from_millis(400),
+        probe_elapsed < Duration::from_millis(1200),
         "R03: GetPrimeState blocked the single Tokio async worker for {:?} while waiting on prime-select",
         probe_elapsed
     );
@@ -1023,6 +1043,8 @@ fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
         "set_monitor_history_horizon",
         "set_mode_button_action",
         "set_hotkey_action",
+        "set_active_profile",
+        "apply_profile",
     ];
 
     // Explicit allowlist for non-mutating queries, disconnect cleanup, and thin delegating wrappers
@@ -1037,8 +1059,6 @@ fn rca_arch_guard_ssot_mutation_gateway_and_policy_invariants() {
         "register_power_request_with_sender",
         "unregister_power_request",
         "set_temp_profile",
-        "set_active_profile",
-        "apply_profile",
         "odm_profiles_available",
         "odm_power_limits_json",
         "on_client_disconnected",

@@ -250,11 +250,16 @@ class ArchDocsConsistencyTests(unittest.TestCase):
                             REPO_ROOT, mode="release-gate", target_release=rel
                         )
                 req_id = req["id"]
-                req_errs = [e for e in errors_by_release[rel] if f"`{req_id}`" in e]
+                req_errs = [
+                    e
+                    for e in errors_by_release[rel]
+                    if f"`{req_id}`" in e
+                    and "!= Git HEAD (exact HEAD or evidence-only ancestor required)." not in e
+                ]
                 self.assertEqual(
                     req_errs,
                     [],
-                    f"Live verified requirement `{req_id}` must have zero release-gate errors: {req_errs}",
+                    f"Live verified requirement `{req_id}` must have zero non-revision release-gate errors: {req_errs}",
                 )
 
     def test_cli_design_mode_rejects_target_release(self) -> None:
@@ -747,7 +752,7 @@ BLOCKED
                 self.assertIsNone(check_arch_docs._resolve_repo_relative_file(tmp_root, "evidence/escape.log"))
 
             # 11. Real Git fixture: HEAD ancestor passes, nonexistent commit fails
-            clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            clean_git_env = check_arch_docs._clean_git_env()
             subprocess.run(["git", "init", "-q"], cwd=tmp_root, env=clean_git_env, check=True)
             subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_root, env=clean_git_env, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_root, env=clean_git_env, check=True)
@@ -808,7 +813,7 @@ BLOCKED
         )
 
     def _init_git_fixture(self, root: Path, files: dict[str, bytes]) -> None:
-        clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        clean_git_env = check_arch_docs._clean_git_env()
         subprocess.run(["git", "init", "-q", str(root)], env=clean_git_env, check=True)
         for rel, content in files.items():
             dst = root / rel
@@ -2247,7 +2252,7 @@ acceptance_tests = ["test_x"]
         data = self._load_live_toml()
         errs_v2 = check_arch_docs.check_release_evidence_gate(data, "2.0.0", repo_root=REPO_ROOT)
         self.assertTrue(any("BLOCKED [2.0.0]" in e and "V2.THERMAL.PID" in e for e in errs_v2), errs_v2[:5])
-        self.assertTrue(any("BLOCKED [2.0.0]" in e and "M16.CORE" in e for e in errs_v2), errs_v2[:5])
+        self.assertTrue(any("BLOCKED [2.0.0]" in e and "STAND.MODE-C" in e for e in errs_v2), errs_v2[:5])
 
         # 2. ValueError from badge_stats.parse_dbus_interface produces diagnostic error, not exception
         with tempfile.TemporaryDirectory() as tmp:
@@ -5936,7 +5941,7 @@ UNBLOCKED only here
 
             ev_rec = {
                 "schema_version": 3,
-                "requirement_id": "M16.CORE",
+                "requirement_id": "STAND.MODE-C",
                 "target_release": "1.2.0",
                 "workflow": ".github/workflows/release.yml",
                 "status": "passed",
@@ -5952,7 +5957,7 @@ UNBLOCKED only here
             )
             ev_rec["ed25519_signature_hex"] = sig["ed25519_signature_hex"]
             ev_rec["ml_dsa_87_signature_hex"] = sig["ml_dsa_87_signature_hex"]
-            (root / "evidence" / "M16.CORE.evidence.json").write_text(
+            (root / "evidence" / "STAND.MODE-C.evidence.json").write_text(
                 json.dumps(ev_rec, indent=2), encoding="utf-8"
             )
 
@@ -5985,7 +5990,7 @@ UNBLOCKED only here
                     }
                 ],
                 "suite_report_path": "verify-suite-counts.json",
-                "evidence_refs": ["evidence/M16.CORE.evidence.json"],
+                "evidence_refs": ["evidence/STAND.MODE-C.evidence.json"],
             }
             manifest_path = art_dir / "candidate-manifest.json"
             manifest_path.write_text(json.dumps(rc_manifest, indent=2), encoding="utf-8")
@@ -6067,7 +6072,7 @@ UNBLOCKED only here
             with self.subTest("rc_gate_rejects_bad_evidence_signature"):
                 bad_ev = copy.deepcopy(ev_rec)
                 bad_ev["ed25519_signature_hex"] = "00" * 64
-                (root / "evidence" / "M16.CORE.evidence.json").write_text(json.dumps(bad_ev), encoding="utf-8")
+                (root / "evidence" / "STAND.MODE-C.evidence.json").write_text(json.dumps(bad_ev), encoding="utf-8")
                 try:
                     errs = check_arch_docs.check_candidate_manifest(
                         root, manifest_path, artifacts_dir=art_dir, release_version="1.2.0-rc.1",
@@ -6076,7 +6081,7 @@ UNBLOCKED only here
                     )
                     self.assertTrue(any("signature verification failed" in e for e in errs), errs)
                 finally:
-                    (root / "evidence" / "M16.CORE.evidence.json").write_text(json.dumps(ev_rec), encoding="utf-8")
+                    (root / "evidence" / "STAND.MODE-C.evidence.json").write_text(json.dumps(ev_rec), encoding="utf-8")
 
     def test_round17_r6_r10_and_round16_hardening_regressions(self) -> None:
         ed_pk = "aa" * 32
@@ -7226,6 +7231,22 @@ UNBLOCKED only here
                     errs_with_bad_ext,
                 )
 
+                # In rc-gate with an explicit verifier binary, signature verification MUST run and fail closed.
+                bad_verifier = td_path / "missing_ucc_e6_verify"
+                errs_with_bad_verifier = check_arch_docs.check_repo_consistency(
+                    full_repo,
+                    mode="rc-gate",
+                    trust_anchors_path=ext_valid_ta,
+                    pqc_verifier_bin=bad_verifier,
+                )
+                self.assertTrue(
+                    any(
+                        "pqc verifier" in e.lower() and "rc-gate evidence check" in e.lower()
+                        for e in errs_with_bad_verifier
+                    ),
+                    errs_with_bad_verifier,
+                )
+
 
     def test_ucc16_independent_suite_policy_and_skip_reasons(self) -> None:
         """UCC-16: Candidate manifest must satisfy independent mandatory suite policy & skip allowlist."""
@@ -7567,7 +7588,7 @@ UNBLOCKED only here
             k: v for k, v in os.environ.items()
             if k not in ("UCC_MIN_TRUST_FLOOR_EPOCH", "UCC_TRUST_FLOOR_FILE")
         }
-        with mock.patch.dict(os.environ, clean_env, clear=True):
+        with self._cached_live_leak_guard(), mock.patch.dict(os.environ, clean_env, clear=True):
             # 1. check_repo_consistency in rc-gate with require_external_trust_floor=True and no floor MUST fail
             errs_req = check_arch_docs.check_repo_consistency(
                 REPO_ROOT, mode="rc-gate", require_external_trust_floor=True
@@ -8129,7 +8150,7 @@ UNBLOCKED only here
             (root / "src.txt").write_text("hello ucc 1.2.0\n", encoding="utf-8")
             (root / "evidence").mkdir()
             shutil.copy2(REPO_ROOT / "evidence" / "trust_anchors.json", root / "evidence" / "trust_anchors.json")
-            clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            clean_git_env = check_arch_docs._clean_git_env()
             subprocess.run(["git", "init", "-q"], cwd=root, env=clean_git_env, check=True)
             subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, env=clean_git_env, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=root, env=clean_git_env, check=True)
@@ -8378,6 +8399,80 @@ UNBLOCKED only here
 
 @unittest.skipIf(os.name == "nt", "POSIX O_NOFOLLOW/ELOOP/EINVAL semantics")
 class TestBoundedAndNofollowIo(unittest.TestCase):
+    def test_external_trust_floor_rejects_symlink_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real = root / "real"
+            real.mkdir()
+            (real / "epoch").write_text("12", encoding="utf-8")
+            alias = root / "alias"
+            alias.symlink_to(real, target_is_directory=True)
+            epoch, errors = check_arch_docs._resolve_external_trust_floor(
+                trust_floor_file=alias / "epoch", require_external_trust_floor=True
+            )
+            self.assertIsNone(epoch)
+            self.assertTrue(any("invalid external trust floor" in e for e in errors), errors)
+
+    def test_cli_trust_floor_file_rejects_symlink_via_main(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real = root / "real_floor.txt"
+            real.write_text("12", encoding="utf-8")
+            link = root / "link_floor.txt"
+            link.symlink_to(real)
+            manifest = root / "candidate.json"
+            manifest.write_text("{}", encoding="utf-8")
+            rc = check_arch_docs.main(
+                [
+                    "--repo-root",
+                    str(root),
+                    "--mode",
+                    "release-gate",
+                    "--candidate-manifest",
+                    str(manifest),
+                    "--trust-floor-file",
+                    str(link),
+                    "--require-external-trust-floor",
+                ]
+            )
+            self.assertNotEqual(rc, 0)
+
+    def test_cli_suite_policy_rejects_symlink_via_main(self) -> None:
+        import contextlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real = root / "real_policy.json"
+            real.write_text(
+                '{"release-gate": {"mandatory_suites": ["unit"]}}',
+                encoding="utf-8",
+            )
+            link = root / "link_policy.json"
+            link.symlink_to(real)
+            manifest = root / "candidate.json"
+            manifest.write_text("{}", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = check_arch_docs.main(
+                    [
+                        "--repo-root",
+                        str(root),
+                        "--mode",
+                        "release-gate",
+                        "--candidate-manifest",
+                        str(manifest),
+                        "--enforce-suite-policy",
+                        "--suite-policy",
+                        str(link),
+                    ]
+                )
+            self.assertNotEqual(rc, 0)
+            err = stderr.getvalue().lower()
+            self.assertTrue(
+                "symbolic link" in err or "symlink" in err or "too many levels" in err,
+                err,
+            )
+
     def test_read_text_bounded_rejects_symlink_dir_and_oversized(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -77,6 +77,7 @@
 | :--- | :---: | :---: | :--- |
 | `0x0751` | `0xF0` | `E6` | Clearing all writable control bits 0xF0 is a full safe auto-fan reset; F-14 dead-man restore clears only BIT(6) (0x40) to preserve non-boost performance-profile bits |
 | `0x0786` | `0xFF` | `E5` | Resetting TCC offset 0x0786 to 0x00 is always safe without an active dead-man lease |
+| `0x0787` | `0xFF` | `E5` | Resetting FAN_SWITCH_SPEED 0x0787 to 0x00 restores EC auto fan switching safely |
 | `0x07C6` | `0x07` | `E6` | Clearing custom RamFan curve latch and whisper bits 0x07 restores EC auto fan control safely |
 
 ## 5. Explicitly Forbidden / Read-Only Registers

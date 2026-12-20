@@ -25,6 +25,7 @@
 #include <QDBusMessage>
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
+#include <QDBusReply>
 #include <QDebug>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -74,9 +75,9 @@ ResolvedDbusTarget resolveDbusTarget()
 int methodTimeoutMs( const QString &method )
 {
   // Polkit-gated Control and ManageHardware setters can wait up to 30 s for an
-  // interactive authentication dialog; give them a 35 s D-Bus timeout so they
+  // interactive authentication dialog; give them a 45 s D-Bus timeout so they
   // do not time out prematurely. Kept sorted for O(log N) binary_search.
-  static constexpr std::array< QLatin1String, 53 > kPolkitMethods = {
+  static constexpr std::array< QLatin1String, 54 > kPolkitMethods = {
     QLatin1String( "AddCustomProfile" ),
     QLatin1String( "ApplyFanProfiles" ),
     QLatin1String( "ApplyProfile" ),
@@ -108,6 +109,7 @@ int methodTimeoutMs( const QString &method )
     QLatin1String( "SetFnLockStatus" ),
     QLatin1String( "SetHotkeyAction" ),
     QLatin1String( "SetKeyboardBacklightStatesJSON" ),
+    QLatin1String( "SetLightbarPowerLimitPercent" ),
     QLatin1String( "SetLightbarSettingsJSON" ),
     QLatin1String( "SetManualPowerMode" ),
     QLatin1String( "SetModeButtonAction" ),
@@ -132,7 +134,7 @@ int methodTimeoutMs( const QString &method )
     QLatin1String( "UpdateCustomProfile" )
   };
   if ( std::binary_search( kPolkitMethods.begin(), kPolkitMethods.end(), method ) )
-    return 35000;
+    return 45000;
 
   // Read-only getters/queries and other non-Polkit methods must accommodate
   // uccd's UID lookup (4 s) + Polkit (5 s) budget (aligned with ucc-cli's
@@ -223,25 +225,6 @@ QString serializeStateMapJson( const std::map< std::string, std::string > &entri
   return QString::fromUtf8( QJsonDocument( obj ).toJson( QJsonDocument::Compact ) );
 }
 
-std::optional< std::vector< std::string > > parseJsonStringArray( const std::optional< QString > &jsonStr )
-{
-  if ( !jsonStr )
-    return std::nullopt;
-
-  const QJsonDocument doc = QJsonDocument::fromJson( jsonStr->toUtf8() );
-  if ( !doc.isArray() )
-    return std::nullopt;
-
-  const QJsonArray array = doc.array();
-  std::vector< std::string > items;
-  items.reserve( static_cast< std::size_t >( array.size() ) );
-  for ( const QJsonValue &value : array )
-  {
-    if ( value.isString() )
-      items.push_back( value.toString().toStdString() );
-  }
-  return items;
-}
 } // namespace
 
 void UccdClient::setDisplayBrightnessAsync(int brightness, std::function<void(bool)> ready, QObject *context)
@@ -250,7 +233,9 @@ void UccdClient::setDisplayBrightnessAsync(int brightness, std::function<void(bo
     QStringLiteral("SetDisplayBrightness"),
     { brightness },
     context,
-    [ready = std::move(ready)](bool ok, const QString &) {
+    [ready = std::move(ready)](bool ok, const QString &errMsg) {
+      if (!ok && !errMsg.isEmpty())
+        qWarning() << "SetDisplayBrightness failed:" << errMsg;
       if (ready) ready(ok);
     });
 }
@@ -385,7 +370,7 @@ void UccdClient::connectToDaemon()
 void UccdClient::onServiceRegistered( const QString &service )
 {
   Q_UNUSED( service )
-  qInfo() << "[UccdClient] uccd appeared on the system bus — reconnecting";
+  qInfo().noquote() << QStringLiteral("[UccdClient] uccd appeared on the %1 bus — reconnecting").arg(m_useSessionBus ? QStringLiteral("session") : QStringLiteral("system"));
   const bool wasConnected = isConnected();
   connectToDaemon();
   if ( !( !wasConnected && m_connected ) )
@@ -395,7 +380,7 @@ void UccdClient::onServiceRegistered( const QString &service )
 void UccdClient::onServiceUnregistered( const QString &service )
 {
   Q_UNUSED( service )
-  qWarning() << "[UccdClient] uccd disappeared from the system bus";
+  qWarning().noquote() << QStringLiteral("[UccdClient] uccd disappeared from the %1 bus").arg(m_useSessionBus ? QStringLiteral("session") : QStringLiteral("system"));
   m_connected = false;
   m_destination.clear();
   m_interface.reset();
@@ -561,7 +546,9 @@ DeviceSupportStatus UccdClient::checkDeviceSupport( QString *errorDetail )
   if ( !isConnected() )
   {
     if ( errorDetail )
-      *errorDetail = QStringLiteral( "The uccd service is not registered on the D-Bus system bus." );
+      *errorDetail = m_useSessionBus
+        ? QStringLiteral( "The uccd service is not registered on the D-Bus session bus." )
+        : QStringLiteral( "The uccd service is not registered on the D-Bus system bus." );
     return DeviceSupportStatus::DaemonUnavailable;
   }
 
@@ -572,7 +559,9 @@ DeviceSupportStatus UccdClient::checkDeviceSupport( QString *errorDetail )
   if ( !iface )
   {
     if ( errorDetail )
-      *errorDetail = QStringLiteral( "The uccd service is not registered on the D-Bus system bus." );
+      *errorDetail = m_useSessionBus
+        ? QStringLiteral( "The uccd service is not registered on the D-Bus session bus." )
+        : QStringLiteral( "The uccd service is not registered on the D-Bus system bus." );
     return DeviceSupportStatus::DaemonUnavailable;
   }
 
@@ -786,6 +775,7 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsyncImpl(
       if ( finished->isError() || reply.type() != QDBusMessage::ReplyMessage )
       {
         const QString errMsg = finished->error().isValid() ? finished->error().message() : reply.errorMessage();
+        qWarning() << "D-Bus bool call" << method << "failed:" << errMsg;
         cb( false, errMsg );
         return;
       }
@@ -795,12 +785,16 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsyncImpl(
         if ( allowEmptyReply )
           cb( true, QString() );
         else
+        {
+          qWarning() << "D-Bus bool call" << method << "returned an empty reply";
           cb( false, QStringLiteral( "Empty reply for %1" ).arg( method ) );
+        }
         return;
       }
       const QVariant &front = replyArgs.front();
       if ( front.metaType().id() != QMetaType::Bool )
       {
+        qWarning() << "D-Bus bool call" << method << "returned unexpected non-boolean reply";
         cb( false, QStringLiteral( "Unexpected non-boolean reply for %1" ).arg( method ) );
         return;
       }
@@ -857,18 +851,21 @@ QDBusPendingCallWatcher *UccdClient::callStringAsync(
       if ( finished->isError() || reply.type() != QDBusMessage::ReplyMessage )
       {
         const QString errMsg = finished->error().isValid() ? finished->error().message() : reply.errorMessage();
+        qWarning() << "D-Bus string call" << method << "failed:" << errMsg;
         cb( std::nullopt, errMsg );
         return;
       }
       const QVariantList replyArgs = reply.arguments();
       if ( replyArgs.isEmpty() )
       {
+        qWarning() << "D-Bus string call" << method << "returned an empty reply";
         cb( std::nullopt, QStringLiteral( "Empty reply for %1" ).arg( method ) );
         return;
       }
       const QVariant &front = replyArgs.front();
       if ( front.metaType().id() != QMetaType::QString )
       {
+        qWarning() << "D-Bus string call" << method << "returned unexpected non-string reply";
         cb( std::nullopt, QStringLiteral( "Unexpected non-string reply for %1" ).arg( method ) );
         return;
       }
@@ -1031,6 +1028,85 @@ QDBusPendingCallWatcher *UccdClient::setHotkeyActionAsync(
     std::move( callback ) );
 }
 
+QDBusPendingCallWatcher *UccdClient::getLightbarPowerLimitPercentAsync(
+  QObject *context,
+  std::function< void( const std::optional< int > &, const QString & ) > callback )
+{
+  const QString method = QStringLiteral( "GetLightbarPowerLimitPercent" );
+  if ( !mayDispatchUccdMethod( method ) )
+  {
+    if ( callback )
+      callback( std::nullopt, QStringLiteral( "Blocked in read-only preview mode" ) );
+    return nullptr;
+  }
+  if ( !isConnected() )
+    connectToDaemon();
+  if ( !isConnected() )
+  {
+    if ( callback )
+      callback( std::nullopt, QStringLiteral( "UCC daemon is unavailable" ) );
+    return nullptr;
+  }
+  auto message = QDBusMessage::createMethodCall(
+    m_destination, dbusPath(), dbusInterface(), method );
+  message.setAutoStartService( false );
+  QDBusPendingCall pending = currentBus().asyncCall( message, methodTimeoutMs( method ) );
+  QObject *owner = context ? context : this;
+  auto *watcher = new QDBusPendingCallWatcher( pending, owner );
+  QPointer< QObject > guard( owner );
+  connectWatcherOnce(
+    watcher,
+    owner,
+    [guard, cb = std::move( callback ), method]( QDBusPendingCallWatcher *finished ) {
+      const QDBusMessage reply = finished->reply();
+      finished->deleteLater();
+      if ( !guard || !cb )
+        return;
+      if ( finished->isError() || reply.type() != QDBusMessage::ReplyMessage )
+      {
+        const QString errMsg = finished->error().isValid() ? finished->error().message() : reply.errorMessage();
+        cb( std::nullopt, errMsg );
+        return;
+      }
+      const QVariantList replyArgs = reply.arguments();
+      if ( replyArgs.isEmpty() )
+      {
+        cb( std::nullopt, QStringLiteral( "Empty reply for %1" ).arg( method ) );
+        return;
+      }
+      const QVariant &front = replyArgs.front();
+      if ( front.metaType().id() != QMetaType::Int )
+      {
+        cb( std::nullopt, QStringLiteral( "Unexpected non-integer reply for %1" ).arg( method ) );
+        return;
+      }
+      const int val = front.toInt();
+      if ( val < 10 || val > 100 )
+      {
+        cb(
+          std::nullopt,
+          QStringLiteral( "Lightbar power limit unavailable or out of range (%1) for %2" )
+            .arg( val )
+            .arg( method ) );
+        return;
+      }
+      cb( val, QString() );
+    } );
+  return watcher;
+}
+
+QDBusPendingCallWatcher *UccdClient::setLightbarPowerLimitPercentAsync(
+  int percent,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetLightbarPowerLimitPercent" ),
+    { QVariant::fromValue< qint32 >( percent ) },
+    context,
+    std::move( callback ) );
+}
+
 QDBusPendingCallWatcher *UccdClient::setWebcamEnabledAsync(
   bool enabled,
   QObject *context,
@@ -1145,6 +1221,14 @@ QDBusPendingCallWatcher *UccdClient::setWaterCoolerPumpVoltageAsync(
   QObject *context,
   std::function< void( bool, const QString & ) > callback )
 {
+  if ( voltageCode != 0 && voltageCode != 2 && voltageCode != 3 && voltageCode != 4 )
+  {
+    if ( callback )
+    {
+      callback( false, QStringLiteral( "Unsupported pump voltage code (allowed: 0, 2, 3, 4; 12V is not supported)" ) );
+    }
+    return nullptr;
+  }
   return callBoolAsync(
     QStringLiteral( "SetWaterCoolerPumpVoltage" ),
     { voltageCode },
@@ -1183,11 +1267,6 @@ std::optional< std::string > UccdClient::getFanProfilesJSON()
 bool UccdClient::setDisplayBrightness( int brightness )
 { return callMethod<bool>("SetDisplayBrightness", brightness).value_or(false); }
 
-std::optional< int > UccdClient::getDisplayBrightness()
-{
-  return callMethod< int >( "GetDisplayBrightness" );
-}
-
 bool UccdClient::setWebcamEnabled( bool enabled )
 {
   return callMethod< bool >( "SetWebcam", enabled ).value_or( false );
@@ -1213,16 +1292,6 @@ std::optional< bool > UccdClient::getHwpDynamicBoostSupported()
 bool UccdClient::setFnLock( bool enabled )
 {
   return callVoidMethod( "SetFnLockStatus", enabled );
-}
-
-std::optional< std::vector< std::string > > UccdClient::getAvailableCpuGovernors()
-{
-  return parseJsonStringArray( callMethod< QString >( QStringLiteral( "GetAvailableGovernors" ) ) );
-}
-
-std::optional< std::vector< std::string > > UccdClient::getAvailableEPPs()
-{
-  return parseJsonStringArray( callMethod< QString >( QStringLiteral( "GetAvailableEPPs" ) ) );
 }
 
 std::optional< int > UccdClient::getCpuCoreCount()
@@ -1314,15 +1383,6 @@ std::optional< int > UccdClient::getNVIDIAPowerOffset()
 bool UccdClient::setKeyboardBacklight( const std::string &config )
 {
   return callMethod< bool, QString >( "SetKeyboardBacklightStatesJSON", QString::fromStdString( config ) ).value_or( false );
-}
-
-std::optional< std::string > UccdClient::getKeyboardBacklightInfo()
-{
-  if ( auto caps = callMethod< QString >( "GetKeyboardBacklightCapabilitiesJSON" ); caps )
-  {
-    return caps->toStdString();
-  }
-  return std::nullopt;
 }
 
 std::optional< std::string > UccdClient::getCustomKeyboardProfiles()
@@ -1451,7 +1511,7 @@ std::optional< QJsonObject > readJsonObject( QDBusInterface *iface, const QStrin
 }
 
 std::optional< int > readJsonInt( QDBusInterface *iface, const QString &method, const QString &key,
-                                  bool allowNegative = false, bool roundFractional = false )
+                                  bool allowNegative = false )
 {
   const auto obj = readJsonObject( iface, method );
   if ( !obj )
@@ -1462,15 +1522,14 @@ std::optional< int > readJsonInt( QDBusInterface *iface, const QString &method, 
     return std::nullopt;
 
   const double d = v.toDouble();
-  if ( !std::isfinite( d ) || ( !roundFractional && std::trunc( d ) != d ) )
+  if ( !std::isfinite( d ) || std::trunc( d ) != d )
     return std::nullopt;
 
-  const double rounded = roundFractional ? std::round( d ) : d;
-  if ( rounded < static_cast< double >( std::numeric_limits< int >::min() )
-       || rounded > static_cast< double >( std::numeric_limits< int >::max() ) )
+  if ( d < static_cast< double >( std::numeric_limits< int >::min() )
+       || d > static_cast< double >( std::numeric_limits< int >::max() ) )
     return std::nullopt;
 
-  const int val = static_cast< int >( rounded );
+  const int val = static_cast< int >( d );
   return ( allowNegative || val >= 0 ) ? std::optional< int >( val ) : std::nullopt;
 }
 
@@ -1496,56 +1555,9 @@ std::optional< int > UccdClient::getCpuTemperature()
   return readFanDataValue( ensureInterface(), "GetFanDataCPU", "temp" );
 }
 
-std::optional< int > UccdClient::getGpuTemperature()
-{
-  if ( auto temp = readJsonInt( ensureInterface(), "GetDGpuInfoValuesJSON", "temp", false, true ) )
-    return temp;
-
-  return readJsonInt( ensureInterface(), "GetIGpuInfoValuesJSON", "temp", false, true );
-}
-
-std::optional< int > UccdClient::getGpuFrequency()
-{
-  const auto readNonNegative = []( const QJsonObject &obj, QLatin1String key ) -> std::optional< int > {
-    const QJsonValue v = obj.value( key );
-    if ( !v.isDouble() )
-      return std::nullopt;
-    const double d = v.toDouble();
-    if ( !std::isfinite( d ) )
-      return std::nullopt;
-    const double rounded = std::round( d );
-    if ( rounded < 0.0 || rounded > static_cast< double >( std::numeric_limits< int >::max() ) )
-      return std::nullopt;
-    return static_cast< int >( rounded );
-  };
-
-  for ( const QString &method : { QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "GetIGpuInfoValuesJSON" ) } )
-  {
-    const auto obj = readJsonObject( ensureInterface(), method );
-    if ( !obj )
-      continue;
-
-    if ( auto freq = readNonNegative( *obj, QLatin1String( "coreFrequency" ) ) )
-      return freq;
-    if ( auto freq = readNonNegative( *obj, QLatin1String( "coreFreq" ) ) )
-      return freq;
-  }
-
-  return std::nullopt;
-}
-
 std::optional< double > UccdClient::getCpuPower()
 {
   return readJsonDouble( ensureInterface(), "GetCpuPowerValuesJSON", "powerDraw" );
-}
-
-std::optional< double > UccdClient::getGpuPower()
-{
-  if ( auto power = readJsonDouble( ensureInterface(), "GetDGpuInfoValuesJSON", "powerDraw" ) )
-  {
-    return power;
-  }
-  return readJsonDouble( ensureInterface(), "GetIGpuInfoValuesJSON", "powerDraw" );
 }
 
 // Extended discrete GPU metrics
@@ -1626,6 +1638,10 @@ bool UccdClient::setWaterCoolerFanSpeed( int dutyCyclePercent )
 
 bool UccdClient::setWaterCoolerPumpVoltage( int voltageCode )
 {
+  if ( voltageCode != 0 && voltageCode != 2 && voltageCode != 3 && voltageCode != 4 )
+  {
+    return false;
+  }
   return callMethod< bool, int >( "SetWaterCoolerPumpVoltage", voltageCode ).value_or( false );
 }
 

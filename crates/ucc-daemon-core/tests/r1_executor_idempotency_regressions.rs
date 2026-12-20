@@ -25,7 +25,7 @@ use ucc_daemon_core::{
     ThermalSafetyState, TransitionStatus,
 };
 
-const VALID_FAN_CURVE: &str = r#"[{"name":"c1","tableCPU":[{"temp":40,"speed":30},{"temp":80,"speed":90}],"tableGPU":[{"temp":40,"speed":30},{"temp":80,"speed":90}]}]"#;
+const VALID_FAN_CURVE: &str = r#"{"name":"c1","tableCPU":[{"temp":40,"speed":30},{"temp":80,"speed":90}],"tableGPU":[{"temp":40,"speed":30},{"temp":80,"speed":90}]}"#;
 
 fn running_store() -> Arc<StateStore> {
     let store = Arc::new(StateStore::new(StateSnapshot::default()));

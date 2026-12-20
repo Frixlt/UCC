@@ -98,6 +98,21 @@ fn clock_hygiene_and_safety_contract_catch_real_violations() {
     assert!(!arch_check::check_safety_contract_manifest_content(bad_manifest).is_empty());
 }
 
+#[test]
+fn octal_and_hex_o_nofollow_gate_rejects_hex_literal() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("crates/demo/src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("lib.rs"),
+        "const H: i32 = 0x0002_0000;\n#[cfg(test)]\nmod t { const OK: i32 = 0x0002_0000; }\n",
+    )
+    .unwrap();
+    let rep = arch_check::check_no_hardcoded_o_nofollow_octal(dir.path());
+    assert_eq!(rep["passed"], false);
+    assert_eq!(rep["violations"].as_array().unwrap().len(), 1);
+}
+
 struct MockRunner {
     fail_on: Option<String>,
     calls: RefCell<Vec<String>>,
@@ -120,7 +135,9 @@ impl CommandRunner for MockRunner {
                 });
             }
         }
-        let stdout = if a.first().is_some_and(|x| x == "is-active") {
+        let stdout = if cmd == "pacman -Qq" {
+            "linux\nucc-rusted\n".into()
+        } else if a.first().is_some_and(|x| x == "is-active") {
             "active\n".into()
         } else if a.first().is_some_and(|x| x == "is-enabled") {
             "enabled\n".into()
@@ -146,7 +163,7 @@ fn deployment_install_rollback_and_desktop_transition_work() {
     fs::write(&pkg, b"pkg-bytes").unwrap();
     let manifest = json!({
         "package_file": "ucc-rusted.pkg.tar.zst",
-        "package_sha256": xtask::sha256_hex(b"pkg-bytes"),
+        "package_sha256": xtask::sha256_hex(b"pkg-bytes").unwrap(),
     });
     fs::write(bundle.join("manifest.json"), manifest.to_string()).unwrap();
 
@@ -159,6 +176,34 @@ fn deployment_install_rollback_and_desktop_transition_work() {
     assert!(backup.join("state.json").is_file());
     dm.rollback().unwrap();
     assert_eq!(dm.state["phase"], "rolled_back");
+    assert_eq!(dm.state["package_preexisting"], true);
+    assert!(!runner
+        .calls
+        .borrow()
+        .iter()
+        .any(|c| c.starts_with("pacman -R")));
+    dm.state["package_preexisting"] = json!(null);
+    dm.rollback().unwrap();
+    assert!(!runner
+        .calls
+        .borrow()
+        .iter()
+        .any(|c| c.starts_with("pacman -R")));
+    dm.state["package_preexisting"] = json!(false);
+    dm.rollback().unwrap();
+    assert!(runner
+        .calls
+        .borrow()
+        .iter()
+        .any(|c| c == "pacman -Rns --noconfirm ucc-rusted"));
+    let failed = MockRunner {
+        fail_on: Some("pacman -Qq".into()),
+        calls: RefCell::default(),
+    };
+    assert!(DeploymentManager::new(&bundle, &root, &failed)
+        .install()
+        .is_err());
+    assert_eq!(failed.calls.into_inner(), ["pacman -Qq"]);
 
     let home = dir.path().join("home");
     let desk = home.join(".config/autostart/tuxedo-control-center.desktop");
@@ -206,6 +251,14 @@ fn gallery_junit_and_sbom_helpers_validate_inputs() {
     )
     .unwrap();
     assert_eq!(verify_junit_report(&junit, "ci", false).unwrap(), 1);
+    fs::write(
+        &junit,
+        r#"<testsuite name="a > b" tests="2"><!-- <failure/> --><![CDATA[<error/>]]></testsuite>"#,
+    )
+    .unwrap();
+    assert_eq!(verify_junit_report(&junit, "ci", false).unwrap(), 2);
+    fs::write(&junit, r#"<testsuite tests="1"><!-- missing terminator"#).unwrap();
+    assert!(verify_junit_report(&junit, "ci", false).is_err());
     fs::write(&junit, r#"<testsuite tests="1"><testcase name="bad"><failure message="x"/></testcase></testsuite>"#).unwrap();
     assert!(verify_junit_report(&junit, "ci", false).is_err());
     assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"SPDX"}"#).is_err());

@@ -648,6 +648,7 @@ pub struct LightbarController {
     lid_logo_consecutive_anim_errors: u8,
     power_mode: LightbarPowerMode,
     active_animation: LightbarAnimation,
+    held_pulse: Option<RgbColor>,
     base_color: RgbColor,
     animating: bool,
     anim_started: Option<Instant>,
@@ -657,11 +658,24 @@ pub struct LightbarController {
     last_written_brightness: Option<u32>,
     consecutive_anim_errors: u8,
     detect_error: Option<String>,
+    detect_error_obj: Option<LightingError>,
     lid_logo_probe_error: Option<String>,
+    lid_logo_probe_error_obj: Option<LightingError>,
     front_error: Option<String>,
     lid_logo_error: Option<String>,
     last_ok: bool,
     last_error: String,
+}
+
+fn clone_lighting_error(err: &LightingError) -> LightingError {
+    match err {
+        LightingError::Io(io_err) => {
+            LightingError::Io(std::io::Error::new(io_err.kind(), io_err.to_string()))
+        }
+        LightingError::Unavailable => LightingError::Unavailable,
+        LightingError::InvalidConfig(msg) => LightingError::InvalidConfig(msg.clone()),
+        LightingError::WriteFailed(msg) => LightingError::WriteFailed(msg.clone()),
+    }
 }
 
 const MAX_CONSECUTIVE_ANIM_ERRORS: u8 = 5;
@@ -694,6 +708,7 @@ impl LightbarController {
             lid_logo_consecutive_anim_errors: 0,
             power_mode: LightbarPowerMode::Ac,
             active_animation: LightbarAnimation::Pulse,
+            held_pulse: None,
             base_color: RgbColor::WHITE,
             animating: false,
             anim_started: None,
@@ -703,7 +718,9 @@ impl LightbarController {
             last_written_brightness: None,
             consecutive_anim_errors: 0,
             detect_error: None,
+            detect_error_obj: None,
             lid_logo_probe_error: None,
+            lid_logo_probe_error_obj: None,
             front_error: None,
             lid_logo_error: None,
             last_ok: true,
@@ -767,12 +784,14 @@ impl LightbarController {
             Ok(caps) => {
                 self.detect_failed = false;
                 self.detect_error = None;
+                self.detect_error_obj = None;
                 if caps.is_some() {
                     match self.transport.has_lid_logo() {
                         Ok(has) => {
                             self.has_lid_logo = has;
                             self.lid_logo_probe_failed = false;
                             self.lid_logo_probe_error = None;
+                            self.lid_logo_probe_error_obj = None;
                             if !has && !self.pending_lid_logo_off {
                                 self.lid_logo_error = None;
                             }
@@ -782,6 +801,7 @@ impl LightbarController {
                             self.has_lid_logo = false;
                             self.lid_logo_probe_failed = true;
                             self.lid_logo_probe_error = Some(e.to_string());
+                            self.lid_logo_probe_error_obj = Some(clone_lighting_error(&e));
                             self.sync_error_status();
                         }
                     }
@@ -789,6 +809,7 @@ impl LightbarController {
                     self.has_lid_logo = false;
                     self.lid_logo_probe_failed = false;
                     self.lid_logo_probe_error = None;
+                    self.lid_logo_probe_error_obj = None;
                     if !self.config.managed && !self.pending_front_off {
                         self.front_error = None;
                     }
@@ -803,9 +824,11 @@ impl LightbarController {
                 self.caps = None;
                 self.detect_failed = true;
                 self.detect_error = Some(e.to_string());
+                self.detect_error_obj = Some(clone_lighting_error(&e));
                 self.has_lid_logo = false;
                 self.lid_logo_probe_failed = false;
                 self.lid_logo_probe_error = None;
+                self.lid_logo_probe_error_obj = None;
                 self.sync_error_status();
             }
         }
@@ -872,6 +895,13 @@ impl LightbarController {
             self.discover();
         }
         if self.detect_failed || self.lid_logo_probe_failed {
+            if let Some(err) = self
+                .detect_error_obj
+                .as_ref()
+                .or(self.lid_logo_probe_error_obj.as_ref())
+            {
+                return Err(clone_lighting_error(err));
+            }
             return Err(LightingError::Io(std::io::Error::other(
                 self.last_error.clone(),
             )));
@@ -898,6 +928,9 @@ impl LightbarController {
             self.discover();
         }
         if self.detect_failed {
+            if let Some(ref err) = self.detect_error_obj {
+                return Err(clone_lighting_error(err));
+            }
             return Err(LightingError::Io(std::io::Error::other(
                 self.last_error.clone(),
             )));
@@ -1027,8 +1060,8 @@ impl LightbarController {
             if self.config.managed && self.animating {
                 let front_br = self.current_profile().brightness_val;
                 if front_br > 0 {
-                    self.write_brightness_result(front_br)?;
-                    if let Some(front_rgb) = prev_front_color {
+                    if let Some(front_rgb) = prev_front_color.filter(|&c| c != RgbColor::BLACK) {
+                        self.write_brightness_result(front_br)?;
                         self.write_color_result(front_rgb)?;
                     }
                 }
@@ -1061,6 +1094,17 @@ impl LightbarController {
             self.flush_pending_lid_logo_off()?;
             self.flush_pending_front_off()?;
             self.apply_unmanaged_lid_logo_result()
+        }
+    }
+
+    /// Updates the RGB power limit percentage (`10..=100`, `100` = uncapped) on the underlying
+    /// transport and re-applies the active idle state when managed.
+    pub fn set_power_limit_percent(&mut self, percent: u8) -> Result<(), LightingError> {
+        self.transport.set_lightbar_power_limit_percent(percent);
+        if self.config.managed && self.caps.is_some() {
+            self.apply_current()
+        } else {
+            Ok(())
         }
     }
 
@@ -1495,6 +1539,23 @@ impl LightbarController {
 
         self.active_animation = prof.mode;
         self.base_color = self.resolve_color();
+        // ITE 7001 applies each RGB frame as a fresh static effect. A stream
+        // of palette/apply pairs causes visible strobing and USB failures.
+        // Hold one contrasting color, then restore idle once at completion.
+        self.held_pulse = if self.transport.needs_held_lightbar_pulse() {
+            let c = self.base_color;
+            match prof.mode {
+                LightbarAnimation::Pulse => Some(RgbColor::new(
+                    c.r.div_ceil(4),
+                    c.g.div_ceil(4),
+                    c.b.div_ceil(4),
+                )),
+                LightbarAnimation::PulseOff | LightbarAnimation::Flash => Some(c),
+                _ => None,
+            }
+        } else {
+            None
+        };
 
         self.last_written_color = None;
         self.consecutive_anim_errors = 0;
@@ -1712,7 +1773,9 @@ impl LightbarController {
             let restore_br = (logo_turn_off_handled || self.last_written_brightness.is_none())
                 && !shared_zone_logo
                 && self.config.managed;
-            let frame_rgb = self.active_animation.frame(elapsed_ms, self.base_color);
+            let frame_rgb = self
+                .held_pulse
+                .unwrap_or_else(|| self.active_animation.frame(elapsed_ms, self.base_color));
             let write_frame_color = |this: &mut Self,
                                      first_err: &mut Option<LightingError>,
                                      failed: &mut bool,

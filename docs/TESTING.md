@@ -45,7 +45,18 @@ dbus-run-session -- cargo test --locked \
 
 In CI (`.github/workflows/build.yml`), workspace tests run on both the pinned toolchain (`1.99.1`) and MSRV (`1.89.0`) with `--locked --no-fail-fast`.
 
-### Rust Workspace Inventory (12 Crates, 204 Integration Targets)
+### Verified Test Suites (`v1.2.0-rc.2`)
+
+| Suite | Command / Surface | Passed | Failed | Skipped |
+| --- | --- | ---: | ---: | ---: |
+| `workspace-release-tests` | `dbus-run-session -- cargo test --workspace --release --locked --no-fail-fast` (`CARGO_PROFILE_RELEASE_LTO=off`) | `2 281` | `0` | `2` |
+| `sim-mode-a-tests` | `cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast` | `414` | `0` | `0` |
+| `uwcc-kernel-no-std-tests` | `rustc --edition 2021 -D warnings --test kernel/uwcc-rs/src/{ring_buffer,validation}.rs` | `24` | `0` | `0` |
+| `offline-tarball-smoke` | `cargo check --workspace --offline --locked` (12 workspace members) | `12` | `0` | `0` |
+
+Additional verification suites executed for `v1.2.0-rc.2`: Qt6 `ucc-gui` RelWithDebInfo + Preview (`UCC_READ_ONLY_PREVIEW=ON`) `ldd`/CTest, `tools/driver-in-vm`, `STAND.TIER2` (`IT5571`), and TLA+ TLC model checking.
+
+### Rust Workspace Inventory (12 Crates, 198 Integration Targets)
 
 All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-session -- cargo test --workspace --locked`:
 
@@ -53,7 +64,7 @@ All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-ses
 | --- | ---: | --- |
 | `ucc-core` | 14 | `a1_rc007_core_regressions`, `core_charging_and_fans`, `core_display_and_thresholds`, `core_edge_cases`, `core_profile_invariants`, `core_remaining_coverage`, `core_serialization`, `core_validation_rules`, `cpu_and_cooling_properties`, `domain_validation`, `dto_mapping`, `power_policy_properties`, `property_invariants`, `release_v1_regressions` |
 | `ucc-contracts` | 2 | `a1_rc007_action_regressions`, `contracts_action_coverage` |
-| `ucc-daemon-core` | 26 | `a1_rc001_arbiter_regressions`, `a1_rc002_tx_journal_regressions`, `a1_rc006_lifecycle_regressions`, `agent1_audit_regressions`, `daemon_core_dispatch_controllers_coverage`, `daemon_core_full_coverage`, `daemon_core_wave3_coverage`, `daemon_core_wave4_coverage`, `executor_eventbus_and_controllers`, `ha_formal_model_check`, `ha_mcdc_and_faults`, `ha_perf_bench`, `ha_plus_crash_and_soak`, `ha_plus_model_checker`, `hardware_port_dispatch`, `loom_arbiter_fencing`, `p0_barrier_and_lifecycle`, `rca_systemic_gates`, `tx_fault_matrix_and_journal`, `w3_f1_regressions`, `w4_f1_regressions`, `w5_f2_regressions`, `w6_f2_regressions`, `wave2_telemetry_regressions`, `wave_c_round1_regressions`, `wave_d_issues` |
+| `ucc-daemon-core` | 29 | `a1_rc001_arbiter_regressions`, `a1_rc002_tx_journal_regressions`, `a1_rc006_lifecycle_regressions`, `agent1_audit_regressions`, `daemon_core_dispatch_controllers_coverage`, `daemon_core_full_coverage`, `daemon_core_wave3_coverage`, `daemon_core_wave4_coverage`, `executor_eventbus_and_controllers`, `ha_formal_model_check`, `ha_mcdc_and_faults`, `ha_perf_bench`, `ha_plus_crash_and_soak`, `ha_plus_model_checker`, `hardware_port_dispatch`, `loom_arbiter_fencing`, `p0_barrier_and_lifecycle`, `r1_arbiter_lifecycle_regressions`, `r1_executor_idempotency_regressions`, `r1_tx_journal_regressions`, `rca_systemic_gates`, `tx_fault_matrix_and_journal`, `w3_f1_regressions`, `w4_f1_regressions`, `w5_f2_regressions`, `w6_f2_regressions`, `wave2_telemetry_regressions`, `wave_c_round1_regressions`, `wave_d_issues` |
 | `ucc-config` | 22 | `config_and_import_fuzz_corpus`, `config_atomic_writes`, `config_backup_and_defaults`, `config_coverage`, `config_edge_cases`, `config_file_permissions`, `config_hardening_regression`, `config_migration_v1_2`, `config_persistence`, `config_policy_parsing`, `config_remaining_coverage`, `config_schema_migration`, `config_security`, `config_thresholds_and_restore`, `config_validation`, `config_wave3_coverage`, `config_wave4_coverage`, `corruption_recovery`, `offline_import`, `platform_backend_settings`, `settings_manager_tests`, `windows_platform_paths` |
 | `ucc-hardware` | 43 | `a1_rc008_hardware_regressions`, `agent1_hardware_regressions`, `cooler_protocol`, `cooler_stress_tests`, `cooling_engine`, `cpu_topology_and_control`, `deadman_and_cloexec`, `fake_bluez_cooler`, `fan_ewma_and_cpu_properties`, `hardware_backends`, `hardware_device_discovery`, `hardware_driver_contracts`, `hardware_fan_and_cooler`, `hardware_full_coverage`, `hardware_ioctl_bounds`, `hardware_platform_profile`, `hardware_probe_matrix`, `hardware_safety`, `hardware_sysfs_guards`, `hardware_traits`, `hardware_wave3_coverage`, `hardware_wave4_coverage`, `ioctl_abi`, `ioctl_preconditions`, `metrics_and_ble_fuzz_corpus`, `metrics_codec_and_ble_properties`, `nvml_device_lifecycle`, `nvml_edge_cases`, `nvml_error_handling`, `nvml_guard`, `nvml_memory_and_bdf`, `nvml_telemetry_abi`, `platform_backend`, `power_devices_and_tunables`, `rca_thermal_and_eintr_gates`, `sysfs_failure_matrix`, `sysfs_path_containment`, `telemetry_suite`, `uwcc_backend`, `vendor_detection`, `windows_power_display_lid`, `windows_wmi_backend`, `winrt_ble_cooler` |
 | `ucc-dbus` | 15 | `a2_rc_004_regressions`, `auth_tests`, `contract_tests`, `dbus_auth_and_payloads`, `dbus_introspection_parity`, `dbus_ipc_pipe_auth_coverage`, `dbus_method_dispatch`, `dbus_security_limits`, `dbus_skeleton`, `dbus_wave3_coverage`, `dbus_wave4_coverage`, `ipc_framing`, `m16_superset_contract`, `named_pipe_ipc`, `v1_security_regressions` |
@@ -62,8 +73,8 @@ All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-ses
 | `ucc-desktop` | 11 | `desktop_full_coverage`, `desktop_wave3_coverage`, `desktop_wave4_coverage`, `pidfd_terminator`, `tray_actions`, `tray_lifecycle_and_timeouts`, `tray_menu`, `tray_reconnect`, `tray_security`, `tray_state_sync`, `window_activation` |
 | `ucc-session-agent` | 7 | `session_agent_full_coverage`, `session_agent_integration`, `session_agent_wave3_coverage`, `session_agent_wave4_coverage`, `session_alerts_state`, `session_lid_and_display`, `session_refresh_and_timeouts` |
 | `ucc-lighting` | 13 | `a1_rc008_lighting_regressions`, `hid_transport`, `hidraw_linux_transport`, `lighting_device_controls`, `lighting_full_coverage`, `lighting_hidraw_interface`, `lighting_protocol`, `lighting_safety`, `lighting_tests`, `lighting_wave3_coverage`, `lighting_wave4_coverage`, `phase1_lighting_fixes`, `windows_hid_transport` |
-| `xtask` | 11 | `arch_check_coverage`, `arch_check_wave3_coverage`, `arch_check_wave4_coverage`, `build_verification`, `deployment_security`, `maintenance_workflows`, `packaging_contracts`, `phase3_and_maintenance_coverage`, `phase3_maint_main_wave3_coverage`, `phase3_maint_wave4_coverage`, `semantic_validator_fixtures` |
-| **Total** | **204** | **12 workspace crates (unit + integration suites)** |
+| `xtask` | 2 | `build_verification`, `xtask_gates` |
+| **Total** | **198** | **12 workspace crates (unit + integration suites)** |
 
 ---
 
@@ -71,9 +82,9 @@ All 12 workspace members declared in `Cargo.toml` are exercised by `dbus-run-ses
 
 The out-of-tree `uwcc-rs` Rust kernel driver (`kernel/uwcc-rs/`) is verified outside Cargo via standalone `rustc` test harnesses, `rustfmt`, C11/C++20 UAPI ABI checks, and packaging checks (matching the `uwcc-kernel-uapi` CI job).
 
-### Host `no_std` Unit Tests (22 Tests)
+### Host `no_std` Unit Tests (24 Tests)
 
-Compile and run the `ring_buffer` (7 tests) and `validation` (15 tests) modules directly with `rustc` (place outputs in an executable `$TMPDIR` on `noexec` `/tmp` systems):
+Compile and run the `ring_buffer` and `validation` modules directly with `rustc` (place outputs in an executable `$TMPDIR` on `noexec` `/tmp` systems):
 
 ```bash
 OUT_DIR="${TMPDIR:-/tmp}"
@@ -342,7 +353,7 @@ CI (`docs-hygiene`) additionally validates all JSON files under `docs/rust/`, `s
 
 ## 5. CI Workflow Structure
 
-The repository ships **8** GitHub Actions workflows (pinning all **17** unique actions across **103** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, `phase2/**`, `phase3/**`, and `polish/**`, on `pull_request`, and via `workflow_dispatch`), plus `codeql.yml` (CodeQL static analysis), `coverage.yml` (Codecov via `cargo-llvm-cov`), `formal-and-assurance.yml` (nightly TLA+ TLC model checks, `cargo-mutants`, sanitizers, and QEMU/KVM `driver-in-vm` checks), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`), and `scorecard.yml` (OpenSSF Scorecard).
+The repository ships **8** GitHub Actions workflows (pinning all **17** unique actions across **106** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, `phase2/**`, `phase3/**`, and `polish/**`, on `pull_request`, and via `workflow_dispatch`), plus `codeql.yml` (CodeQL static analysis), `coverage.yml` (Codecov via `cargo-llvm-cov`), `formal-and-assurance.yml` (nightly TLA+ TLC model checks, `cargo-mutants`, sanitizers, and QEMU/KVM `tools/driver-in-vm` checks), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`, running `--release` workspace tests with `CARGO_PROFILE_RELEASE_LTO=off` while release binaries keep `lto = "thin"`, `sim-mode-a`, `uwcc-rs` `no_std`, offline tarball smoke, Qt6 `ucc-gui` RelWithDebInfo + Preview `ldd`/CTest, `rust-msrv`, `windows-msvc-check` across 11 crates, `ucc-e6-verify` hybrid PQC gate, and canary `v*-rc.*` pre-release assets vs stable Arch Pages deployment), and `scorecard.yml` (OpenSSF Scorecard).
 
 ### `.github/workflows/build.yml` (`Build & Test`)
 
@@ -466,3 +477,30 @@ Run before any writes to hardware registers:
    - Verify `cpu.enabledCores` (individual P/E core toggles, kernel-locked `cpu0` preservation, restoration of all cores on daemon stop).
    - Verify emergency firmware fan fallback: `sudo /usr/lib/ucc/ucc-hardware --fan-auto` (exit code `0`).
    - Verify per-key keyboard backlight (physical LED IDs) and Lightbar (color changes and clean animation termination).
+
+---
+
+## 8. `v1.3 → v2.0.0 GA` Zero-Defect Engineering Standard (`C14` / `0 P0–P3`)
+
+Starting in `v1.3` (after `v1.2.1` closes the 14 Wave 12 P0 blockers and re-attests `STAND.DRIVER`/`STAND.TIER2`), verification ratchets to **0 P0 / 0 P1 / 0 P2 / 0 P3** (`ARCHITECTURE_CONTRACTS.md#c14`, `FINAL_ROADMAP.md` `G-CODE-STD` / `G-FORMAL` / `G-COVERAGE` / `G-LAYER-FREEZE`):
+
+### Ratchet Lock-In (Blocking on PR)
+- **Root `clippy.toml` & `[workspace.lints.clippy]`:** `disallowed-methods` for raw `std::fs::{read,read_to_string,write}`, `File::{open,create}`, `Path::{is_file,is_dir,exists}`, `Instant::now`, and `SystemTime::now` outside verified `O_NOFOLLOW`/`RealClock` adapters; `unwrap_used`, `expect_used`, `panic`, `cast_possible_truncation`, `cast_sign_loss`, `undocumented_unsafe_blocks`, and `cognitive_complexity` (`threshold = 10`) set to `deny` in production (`allow-unwrap-in-tests = true`).
+- **`xtask arch-check` / `phase3-check` / `test-hygiene`:** restrict `CLOCK_HYGIENE` bypass marker strictly to `CLOCK_BOUNDARY_ADAPTER_REL`; scan `O_NOFOLLOW` literals (`0o400000`, `0x20000`, `131072`, `1 << 17`) across `crates/`, `kernel/`, and `tools/`; forbid `UseTree::Glob` in `ucc-safety-contract`; enforce `file ≤ 500 LOC`, `fn ≤ 60 LOC`, `CC ≤ 10` (ratchet allowlist for legacy files); forbid synchronization `sleep()` in tests (remove the 13 `sleep()` calls in `crates/ucc-cli/tests/`, keeping an explicit allowlist only for the 8 real-timeout `ucc-hardware` tests).
+- **Fail-closed `rc-gate`:** `scripts/check_arch_docs.py --mode rc-gate` must enforce `verify_revision=True` with a real `expected_revision` and mandatory `ucc-e6-verify` PQC signature verification; tighten `tests/test_arch_docs.py:7237` to assert the missing-verifier error directly without a broad `or "rc-gate evidence check"` fallback.
+- **Frozen Qt6 safety fence (`ucc-gui/`, `libucc-dbus/`):** run `clang-tidy` via `compile_commands.json` (banning `QMessageBox::exec/warning/information` and unchecked `.toInt()`/`.toDouble()`), full CTest ASan/UBSan, and a dedicated TSan job for async/interop tests until Qt6 removal in `v2.0.0 GA`.
+- **Kernel C / UAPI (`kernel/uwcc-rs/`):** add Sparse (`C=1`), Smatch, and Coccinelle checks to `uwcc-kernel-uapi`, and build the QEMU/KVM `driver-in-vm-qemu` guest with **KASAN**, **KCSAN**, **Lockdep** (`CONFIG_PROVE_LOCKING`), and `CONFIG_DEBUG_ATOMIC_SLEEP`.
+
+### Formal Verification, Fuzzing, Coverage & Mutation Gates (`verification/` workspace)
+| Track | Tooling | Mandatory Scope | Gate Threshold |
+| --- | --- | --- | --- |
+| **Bounded Proofs** | `cargo-kani` (nightly) | `WriteState` DAG, `write_state_reachable`, `deserialize_rounded_temp`, `is_valid_temperature_c`, `LeaseManager` anti-resurrection, `charging` bounds, `V12` ban | **0** counterexamples |
+| **Concurrency** | `loom` | `FenceState` + `p0_latch`, `OneShotReply`, `idempotency_cv` waiter loop, `StateStore` `ArcSwap` | **0** races / deadlocks |
+| **TLA+ / TLC** | `tla2tools.jar` | `ucc_core_arbiter_lifecycle.tla` + `TxJournal` replay/recovery | **0** invariant violations |
+| **Fuzzing** | `cargo-fuzz` + LibFuzzer | `TxJournal::replay_and_recover`, `ActionRequest` JSON/DTO, BLE LCT21001/LCT22002 codec, `ucc-config` import, `ucc-dbus` IPC framing, `uwcc-rs` `validation.rs` | ≥10 min/target nightly, **0** crashes/OOM |
+| **Sanitizers** | `Miri` + `TSan` + `ASan` | `Miri` on `ucc-hardware`/`ucc-lighting` helpers; `TSan`/`ASan` on `ucc-daemon-core`, `ucc-hardware`, `uccd` | **0** UB / data races |
+| **Branch / MC-DC** | `cargo-llvm-cov --branch` | Critical safety core (`arbiter`, `state`, `lease`, `tx`, `journal`, `telemetry`, `cooler`, `cooling`, `sysfs`, `nvml`) | `v1.3`: ≥90% line / ≥80% branch (blocking); `v2.0.0 GA`: ≥95% / ≥90% / **100% MC-DC** on D1–D22 |
+| **Mutation** | `cargo-mutants` + `dm-flakey`/`strace` | `ucc-contracts`, `ucc-core`, `ucc-daemon-core`, `ucc-hardware`, `ucc-safety-contract`, `ucc-sim-verify` + `M16` `fsync` | `v1.3`: ≥85% kill-rate (blocking); `v2.0.0 GA`: ≥92% on core/contracts/daemon-core, `M16` verified |
+
+*`release.yml` gate:* make `formal-and-assurance.yml` a mandatory `needs:` dependency before publishing `v2.0.0` tags.
+

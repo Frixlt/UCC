@@ -67,6 +67,7 @@ pub const MAX_FIRED_FAULT_LOG: usize = 16_384;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FaultState {
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub rules: BTreeMap<u64, FaultRule>,
     pub next_rule_id: u64,
     pub fired_log: Vec<FiredFault>,

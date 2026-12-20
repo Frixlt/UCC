@@ -21,10 +21,30 @@ const fn o_nonblock_flag() -> i32 {
     libc::O_NONBLOCK
 }
 
+#[cfg(windows)]
+const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+#[cfg(windows)]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
 /// Verifies via `fstat` (`File::metadata`) that an opened handle refers to a regular file
-/// (rejecting FIFOs, symlinks, directories, sockets, and device nodes — `F-36`).
+/// (rejecting FIFOs, symlinks, reparse points, directories, sockets, and device nodes — `F-36`).
 pub(super) fn verify_regular_file(file: &File, path: &Path) -> io::Result<Metadata> {
     let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "TxJournal path '{}' is a Windows reparse point",
+                    path.display()
+                ),
+            ));
+        }
+    }
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -34,22 +54,28 @@ pub(super) fn verify_regular_file(file: &File, path: &Path) -> io::Result<Metada
     Ok(meta)
 }
 
-/// Opens an existing journal file for reading with `O_NOFOLLOW | O_NONBLOCK` + `fstat` check (`F-36`).
+/// Opens an existing journal file for reading with `O_NOFOLLOW | O_NONBLOCK` (Unix) or
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (Windows) + regular-file verification (`F-36`, `W2-P1-13`).
 pub(super) fn open_journal_read(path: &Path) -> io::Result<(File, Metadata)> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
+        opts.custom_flags(o_nofollow_flag() | o_nonblock_flag() | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts.open(path)?;
     let meta = verify_regular_file(&file, path)?;
     Ok((file, meta))
 }
 
-/// Opens or creates a journal file for appending with mode `0600`, `O_NOFOLLOW | O_NONBLOCK`,
-/// and `fstat` regular-file verification (`F-36`).
+/// Opens or creates a journal file for appending with mode `0600`, `O_NOFOLLOW | O_NONBLOCK` (Unix)
+/// or `FILE_FLAG_OPEN_REPARSE_POINT` (Windows), and regular-file verification (`F-36`, `W2-P1-13`).
 pub(super) fn open_journal_append(path: &Path) -> io::Result<(File, Metadata)> {
     let mut opts = OpenOptions::new();
     opts.create(true).write(true).append(true);
@@ -59,12 +85,27 @@ pub(super) fn open_journal_append(path: &Path) -> io::Result<(File, Metadata)> {
         opts.mode(0o600)
             .custom_flags(o_nofollow_flag() | o_nonblock_flag());
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        let mut b = fs::DirBuilder::new();
+                        b.recursive(true).mode(0o700);
+                        b.create(parent)?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        fs::create_dir_all(parent)?;
+                    }
                 }
             }
             opts.open(path)?
@@ -76,7 +117,7 @@ pub(super) fn open_journal_append(path: &Path) -> io::Result<(File, Metadata)> {
 }
 
 /// Opens an existing journal file for in-place `set_len` torn-tail truncation with
-/// `O_NOFOLLOW | O_NONBLOCK` + `fstat` regular-file verification (`F-36`).
+/// `O_NOFOLLOW | O_NONBLOCK` (Unix) or `FILE_FLAG_OPEN_REPARSE_POINT` (Windows) (`F-36`).
 pub(super) fn open_journal_write_existing(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true);
@@ -85,13 +126,18 @@ pub(super) fn open_journal_write_existing(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(path)?;
     verify_regular_file(&file, path)?;
     Ok(file)
 }
 
 /// Creates a unique sibling temporary file for atomic compaction using `create_new(true)`,
-/// mode `0600`, `O_NOFOLLOW | O_NONBLOCK`, and `fstat` regular-file verification (`F-36`).
+/// mode `0600`, `O_NOFOLLOW | O_NONBLOCK` (Unix) or `FILE_FLAG_OPEN_REPARSE_POINT` (Windows).
 pub(super) fn create_compact_temp(path: &Path) -> io::Result<(PathBuf, File)> {
     static COMPACT_SEQ: AtomicU64 = AtomicU64::new(0);
     let mut opts = OpenOptions::new();
@@ -101,6 +147,11 @@ pub(super) fn create_compact_temp(path: &Path) -> io::Result<(PathBuf, File)> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600)
             .custom_flags(o_nofollow_flag() | o_nonblock_flag());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
     }
     for _ in 0..64 {
         let seq = COMPACT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -122,18 +173,20 @@ pub(super) fn create_compact_temp(path: &Path) -> io::Result<(PathBuf, File)> {
     ))
 }
 
-/// Syncs `path`'s parent directory on Unix, propagating `open` / `fstat` / `sync_all` errors (`F-36`).
+/// Syncs `path`'s parent directory on Unix and Windows, propagating errors (`F-36`, `W2-P2-8`).
 pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let parent = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
         let dir = OpenOptions::new()
             .read(true)
-            .custom_flags(o_nonblock_flag())
+            .custom_flags(
+                o_nofollow_flag() | libc::O_DIRECTORY | libc::O_CLOEXEC | o_nonblock_flag(),
+            )
             .open(parent)?;
         if !dir.metadata()?.is_dir() {
             return Err(io::Error::new(
@@ -143,11 +196,129 @@ pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
         }
         dir.sync_all()?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = path;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        let flags = WIN_FILE_FLAG_BACKUP_SEMANTICS | WIN_FILE_FLAG_OPEN_REPARSE_POINT;
+        let dir = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(flags)
+            .open(parent)
+            .or_else(|err| {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED)
+                ) {
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(flags)
+                        .open(parent)
+                } else {
+                    Err(err)
+                }
+            })?;
+        let meta = dir.metadata()?;
+        if (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "TxJournal parent '{}' is not a regular directory",
+                    parent.display()
+                ),
+            ));
+        }
+        match dir.sync_all() {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED | ERROR_NOT_SUPPORTED)
+                ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = parent;
     }
     Ok(())
+}
+
+/// Atomically renames `from` to `to` within their shared parent directory using `dirfd` + `renameat`
+/// on Unix (`O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`) to avoid path-based TOCTOU.
+pub(crate) fn rename_in_parent_dir(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let parent = match to.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let from_parent = match from.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if from_parent != parent {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rename_in_parent_dir requires source and destination in the same directory",
+            ));
+        }
+        let from_name = from.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "source path missing file name")
+        })?;
+        let to_name = to.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination path missing file name",
+            )
+        })?;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                o_nofollow_flag() | libc::O_DIRECTORY | libc::O_CLOEXEC | o_nonblock_flag(),
+            )
+            .open(parent)?;
+        nix::fcntl::renameat(&dir, from_name, &dir, to_name).map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+/// Removes `path` from its parent directory using `dirfd` + `unlinkat` on Unix
+/// (`O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`) to avoid path-based TOCTOU.
+pub(crate) fn unlink_in_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path missing file name"))?;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                o_nofollow_flag() | libc::O_DIRECTORY | libc::O_CLOEXEC | o_nonblock_flag(),
+            )
+            .open(parent)?;
+        nix::unistd::unlinkat(&dir, name, nix::unistd::UnlinkatFlags::NoRemoveDir)
+            .map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::remove_file(path)
+    }
 }
 
 /// Encodes a 16-byte `boot_id` as 32 lowercase ASCII hex bytes.
@@ -313,11 +484,90 @@ pub(super) fn check_incompatible_schema_value(line_str: &str) -> io::Result<()> 
     Ok(())
 }
 
+fn find_top_level_json_key_ends(s: &str, target_key: &str) -> Vec<usize> {
+    let mut matches = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return matches;
+    }
+    i += 1;
+    let mut stack: Vec<u8> = vec![b'}'];
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut expecting_key = true;
+    let mut key_start: Option<usize> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+                if let Some(start) = key_start.take() {
+                    let raw = &s[start..i];
+                    let key_matches = if raw.as_bytes().contains(&b'\\') {
+                        serde_json::from_str::<String>(&s[start - 1..=i])
+                            .ok()
+                            .as_deref()
+                            == Some(target_key)
+                    } else {
+                        raw == target_key
+                    };
+                    if key_matches {
+                        matches.push(i + 1);
+                    }
+                }
+            }
+        } else {
+            match b {
+                b'{' => {
+                    stack.push(b'}');
+                    expecting_key = false;
+                }
+                b'[' => {
+                    stack.push(b']');
+                    expecting_key = false;
+                }
+                b'}' | b']' => {
+                    if stack.pop() != Some(b) || stack.is_empty() {
+                        return matches;
+                    }
+                }
+                b',' => {
+                    if stack.len() == 1 {
+                        expecting_key = true;
+                    }
+                }
+                b':' => {
+                    if stack.len() == 1 {
+                        expecting_key = false;
+                    }
+                }
+                b'"' => {
+                    in_string = true;
+                    if stack.len() == 1 && expecting_key {
+                        key_start = Some(i + 1);
+                        expecting_key = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    matches
+}
+
 pub(super) fn check_incompatible_schema_prefix(line_str: &str) -> io::Result<()> {
     check_incompatible_schema_value(line_str)?;
-    const KEY: &str = "\"schema_version\"";
-    if let Some(pos) = line_str.find(KEY) {
-        let rest = line_str[pos + KEY.len()..].trim_start();
+    for after_key in find_top_level_json_key_ends(line_str, "schema_version") {
+        let rest = line_str[after_key..].trim_start();
         if let Some(after_colon) = rest.strip_prefix(':') {
             let val_part = after_colon.trim_start();
             if !val_part.is_empty() {
@@ -329,7 +579,9 @@ pub(super) fn check_incompatible_schema_prefix(line_str: &str) -> io::Result<()>
                     ));
                 }
                 let digits: String = val_part.chars().take_while(char::is_ascii_digit).collect();
-                if digits.parse::<u16>().ok() != Some(TX_JOURNAL_SCHEMA_VERSION) {
+                if (digits.len() > 1 && digits.starts_with('0'))
+                    || digits.parse::<u16>().ok() != Some(TX_JOURNAL_SCHEMA_VERSION)
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("unsupported TxJournal schema_version {digits}"),
@@ -388,4 +640,39 @@ pub(super) fn write_state_reachable(from: WriteState, target: WriteState) -> boo
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_top_level_json_key_ends_decodes_escaped_keys() {
+        let escaped = r#"{"\u0073chema_version": 999}"#;
+        let ends = find_top_level_json_key_ends(escaped, "schema_version");
+        assert_eq!(ends.len(), 1);
+        assert!(escaped[ends[0]..].starts_with(':'));
+        assert!(check_incompatible_schema_prefix(escaped).is_err());
+    }
+
+    #[test]
+    fn check_incompatible_schema_prefix_rejects_leading_zeros() {
+        let leading_zero = format!(r#"{{"schema_version": 0{TX_JOURNAL_SCHEMA_VERSION}}}"#);
+        assert!(check_incompatible_schema_prefix(&leading_zero).is_err());
+        let valid = format!(r#"{{"schema_version": {TX_JOURNAL_SCHEMA_VERSION}}}"#);
+        assert!(check_incompatible_schema_prefix(&valid).is_ok());
+    }
+
+    #[test]
+    fn dirfd_rename_and_unlink_work_in_same_parent_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("tmp.jsonl");
+        let dst = dir.path().join("final.jsonl");
+        fs::write(&src, b"payload").expect("write");
+        rename_in_parent_dir(&src, &dst).expect("renameat");
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).expect("read"), b"payload");
+        unlink_in_parent_dir(&dst).expect("unlinkat");
+        assert!(!dst.exists());
+    }
 }

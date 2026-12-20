@@ -123,7 +123,7 @@ impl SysfsWriteJournal {
             list.pop_front();
         }
         list.push_back(SysfsJournalEntry {
-            timestamp: SystemTime::now(),
+            timestamp: crate::traits::RealClock::system_time_now(),
             path: path.into(),
             payload: payload.into(),
             success,
@@ -494,7 +494,7 @@ impl SysfsRoot {
             if !self.is_production {
                 // Regular files in custom test sandboxes need truncation when overwriting
                 // with a shorter payload; real /sys and /proc virtual files must not be truncated.
-                let _ = file.set_len(0);
+                file.set_len(0)?;
             }
             crate::traits::write_all_bounded_eintr(
                 &mut file,

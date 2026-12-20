@@ -3,8 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let code = ucc_cli::run_cli(std::env::args_os()).await;
+fn main() {
+    let code = ucc_cli::run_cli_sync(std::env::args_os());
     std::process::exit(code);
 }

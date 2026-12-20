@@ -6,7 +6,6 @@
 #include <QMouseEvent>
 #include <QResizeEvent>
 #include <QEvent>
-#include <QMenu>
 #include <algorithm>
 #include <cmath>
 #include <ranges>

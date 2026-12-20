@@ -96,8 +96,10 @@ void DesktopTray::loadPolicy() {
   m_policyLoading=true;const auto generation=m_policyGeneration;
   readUccdBatch(this,{"GetPowerPolicyJSON","GetActiveProfileJSON"},[this,generation](QVariantMap replies){
     m_policyLoading=false;if(!m_client->isConnected()) return;
-    if(replies.contains("GetPowerPolicyJSON") && generation==m_policyGeneration) setPolicy(replies["GetPowerPolicyJSON"].toString());
-    if(replies.contains("GetActiveProfileJSON")) m_profile=QJsonDocument::fromJson(replies["GetActiveProfileJSON"].toString().toUtf8()).object()["name"].toString();
+    if(generation==m_policyGeneration) {
+      if(replies.contains("GetPowerPolicyJSON")) setPolicy(replies["GetPowerPolicyJSON"].toString());
+      if(replies.contains("GetActiveProfileJSON")) m_profile=QJsonDocument::fromJson(replies["GetActiveProfileJSON"].toString().toUtf8()).object()["name"].toString();
+    }
     updateIcon();
     if(m_policyAgain) {m_policyAgain=false;loadPolicy();}
   });
@@ -149,7 +151,12 @@ void DesktopTray::openControlCenter() {
     QString guiProgram;
 #ifdef UCC_READ_ONLY_PREVIEW
     const QString explicitBin=qEnvironmentVariable("UCC_GUI_PREVIEW_BIN");
-    if(isExecutableFile(explicitBin)) guiProgram=explicitBin;
+    if(!explicitBin.isEmpty()) {
+      if(!QFileInfo(explicitBin).isAbsolute() || !isExecutableFile(explicitBin)) {
+        showMessage("UCC","Could not launch Control Center");return;
+      }
+      guiProgram=explicitBin;
+    }
     if(guiProgram.isEmpty()) {
       const QString sibling=QCoreApplication::applicationDirPath()+QStringLiteral("/ucc-gui-preview");
       if(isExecutableFile(sibling)) guiProgram=sibling;
@@ -158,13 +165,18 @@ void DesktopTray::openControlCenter() {
     if(guiProgram.isEmpty()) {showMessage("UCC","Could not launch Control Center");return;}
 #else
     const QString explicitBin=qEnvironmentVariable("UCC_GUI_BIN");
-    if(isExecutableFile(explicitBin)) guiProgram=explicitBin;
+    if(!explicitBin.isEmpty()) {
+      if(!QFileInfo(explicitBin).isAbsolute() || !isExecutableFile(explicitBin)) {
+        showMessage("UCC","Could not launch Control Center");return;
+      }
+      guiProgram=explicitBin;
+    }
     if(guiProgram.isEmpty()) {
       const QString sibling=QCoreApplication::applicationDirPath()+QStringLiteral("/ucc-gui");
       if(isExecutableFile(sibling)) guiProgram=sibling;
     }
     if(guiProgram.isEmpty()) guiProgram=QStandardPaths::findExecutable(QStringLiteral("ucc-gui"));
-    if(guiProgram.isEmpty()) guiProgram=QStringLiteral("ucc-gui");
+    if(guiProgram.isEmpty()) {showMessage("UCC","Could not launch Control Center");return;}
 #endif
     QProcess process;process.setProgram(guiProgram);process.setArguments({QStringLiteral("--show")});
     auto environment=QProcessEnvironment::systemEnvironment();
@@ -229,16 +241,17 @@ void DesktopTray::updateIcon() {
   const auto batteries=m_snapshot["batteries"].toArray();
   const auto batState=batteries.isEmpty() ? QString() : batteries[0].toObject()["status"].toString();
   const auto iconKey=m_policy["manual_mode"].toString("auto")+'\n'+m_policy["current_mode"].toString()+'\n'+m_profile+'\n'+batState;
-  const auto tooltip=QString("UCC · %1\n%2\n%3\ndGPU: %4").arg(m_policy["current_mode"].toString("unknown"),m_profile,batterySummary(m_snapshot),m_snapshot["gpuState"].toString("unknown"));
+  const auto plainTooltip=QString("UCC · %1\n%2\n%3\ndGPU: %4").arg(m_policy["current_mode"].toString("unknown"),m_profile,batterySummary(m_snapshot),m_snapshot["gpuState"].toString("unknown"));
+  const auto htmlTooltip=QString("UCC · %1\n%2\n%3\ndGPU: %4").arg(m_policy["current_mode"].toString("unknown").toHtmlEscaped(),m_profile.toHtmlEscaped(),batterySummary(m_snapshot).toHtmlEscaped(),m_snapshot["gpuState"].toString("unknown").toHtmlEscaped());
   const bool iconChanged=(iconKey!=m_lastIconKey);
-  const bool tipChanged=(tooltip!=m_lastTooltip);
+  const bool tipChanged=(plainTooltip!=m_lastTooltip);
   if(!iconChanged && !tipChanged) return;
-  m_lastIconKey=iconKey;m_lastTooltip=tooltip;
+  m_lastIconKey=iconKey;m_lastTooltip=plainTooltip;
   const QIcon icon=iconChanged ? statusIcon(m_policy,m_snapshot,m_profile) : QIcon();
 #ifdef UCC_HAVE_KSTATUSNOTIFIERITEM
-  if(m_nativeIcon) {if(iconChanged) m_nativeIcon->setIconByPixmap(icon);if(tipChanged) m_nativeIcon->setToolTip("ucc-gui","ucc-rusted",tooltip);return;}
+  if(m_nativeIcon) {if(iconChanged) m_nativeIcon->setIconByPixmap(icon);if(tipChanged) m_nativeIcon->setToolTip("ucc-gui","ucc-rusted",htmlTooltip);return;}
 #endif
   if(iconChanged) m_icon.setIcon(icon);
-  if(tipChanged) m_icon.setToolTip(tooltip);
+  if(tipChanged) m_icon.setToolTip(plainTooltip);
 }
 }

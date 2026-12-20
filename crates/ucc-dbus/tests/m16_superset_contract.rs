@@ -8,6 +8,9 @@
 //! - Verifies JSON-RPC / Named Pipe access classification for `ExecuteActionJSON`
 //!   (`Read`/`Control`/`ManageHardware` fail-closed) and EOF disconnect propagation.
 
+#[cfg(unix)]
+mod common;
+
 use serde_json::json;
 #[cfg(unix)]
 use std::collections::BTreeSet;
@@ -47,8 +50,9 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
     use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdLegacyProxy, UccdProxy};
     use zbus::{connection::Builder, fdo::IntrospectableProxy};
 
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let name = format!("com.uniwill.uccd.m16_superset_{}", std::process::id());
-    let conn = Builder::session()
+    let conn = Builder::address(daemon.address.as_str())
         .unwrap()
         .name(name.as_str())
         .unwrap()
@@ -63,7 +67,7 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
     .await
     .unwrap();
 
-    let client = Builder::session().unwrap().build().await.unwrap();
+    let client = daemon.connect().await;
 
     for path in ["/com/uniwill/uccd", "/de/uniwill/uccd"] {
         let intro = IntrospectableProxy::builder(&client)
@@ -103,8 +107,8 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
 
             assert_eq!(
                 methods.len(),
-                135,
-                "{path} {iface} must expose 130+4+1 methods"
+                137,
+                "{path} {iface} must expose 130+4+1+2 methods"
             );
             for m in GOLDEN_ADDITIVE_M16_METHODS {
                 assert!(methods.contains(*m), "{path} {iface} missing {m}");
@@ -216,7 +220,7 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
 
     // Negative control: DenyAllAuthorizer rejects all 4 M16 methods on BOTH primary & legacy paths.
     let deny_name = format!("com.uniwill.uccd.m16_deny_{}", std::process::id());
-    let deny_conn = Builder::session()
+    let deny_conn = Builder::address(daemon.address.as_str())
         .unwrap()
         .name(deny_name.as_str())
         .unwrap()
@@ -351,7 +355,18 @@ fn ipc_execute_action_json_enforces_privilege_tiers_and_named_pipe_eof_revokes_s
         Some(IpcAccessLevel::ManageHardware)
     );
     let denied = dispatch_json_rpc_authorized(&backend, &priv_req, false);
-    assert!(!denied.ok, "unprivileged ExecuteActionJSON must be denied");
+    assert!(
+        denied.ok,
+        "ExecuteActionJSON returns structured DTO on denial"
+    );
+    let denied_dto: ucc_contracts::ExecuteActionResponseDto =
+        serde_json::from_str(denied.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+    match denied_dto.outcome {
+        ucc_contracts::ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ucc_contracts::ActionErrorCode::AuthDenied);
+        }
+        other => panic!("unprivileged ExecuteActionJSON must be denied, got {other:?}"),
+    }
     let allowed = dispatch_json_rpc_authorized(&backend, &priv_req, true);
     assert!(allowed.ok, "privileged ExecuteActionJSON must be allowed");
 

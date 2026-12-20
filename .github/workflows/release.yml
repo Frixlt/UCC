@@ -22,9 +22,9 @@ jobs:
   verify:
     name: Verify versions, security audit, workspace tests & kernel UAPI
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -40,7 +40,7 @@ jobs:
           fi
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.99.1"
           components: clippy, rustfmt
@@ -48,17 +48,19 @@ jobs:
       - name: Verify Rust formatting
         run: cargo fmt --all -- --check
 
-      - name: Install D-Bus runtime and shellcheck
+      - name: Install D-Bus runtime, shellcheck, and fontconfig development headers
         run: |
           pkgs=()
           command -v dbus-run-session >/dev/null 2>&1 || pkgs+=(dbus)
           command -v shellcheck >/dev/null 2>&1 || pkgs+=(shellcheck)
+          command -v pkg-config >/dev/null 2>&1 || pkgs+=(pkg-config)
+          pkg-config --exists fontconfig >/dev/null 2>&1 || pkgs+=(libfontconfig1-dev)
           if [ "${#pkgs[@]}" -gt 0 ]; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi
 
       - name: Install cargo-audit and cargo-deny
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.1
 
@@ -73,7 +75,9 @@ jobs:
       - name: Verify version parity, architecture gates & Leak-Guard
         env:
           GH_TOKEN: ${{ github.token }}
+          UCC_MIN_TRUST_FLOOR_EPOCH: ${{ vars.UCC_TRUST_FLOOR_EPOCH }}
         run: |
+          set -euo pipefail
           cargo build -p xtask --locked
           target/debug/xtask check-versions
           target/debug/xtask arch-check
@@ -88,10 +92,16 @@ jobs:
           OOB_EVIDENCE_DIR="$RUNNER_TEMP/verify-oob-evidence"
           rm -rf "$OOB_EVIDENCE_DIR"
           mkdir -p "$OOB_EVIDENCE_DIR"
-          gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json' 2>/dev/null || true
+          if ! gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json'; then
+            echo "::warning::Failed to download out-of-band evidence release evidence-v${VERSION}; downstream gate will enforce required evidence."
+          fi
           # Prerelease tags (e.g. 1.2.0-rc.1) run rc-gate/design verification for RC staging;
           # final GA tags (>= 1.2.0) enforce the hybrid ML-DSA-87 + Ed25519 release-gate check.
-          UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --evidence-dir "$OOB_EVIDENCE_DIR"
+          EXTRA_GATE_FLAGS=(--evidence-dir "$OOB_EVIDENCE_DIR")
+          if [[ "$VERSION" != *-* ]]; then
+            EXTRA_GATE_FLAGS+=(--require-external-trust-floor)
+          fi
+          UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" "${EXTRA_GATE_FLAGS[@]}"
       - name: Run Phase 2/3 simulation workspace (sim-mode-a clippy & tests)
         run: |
           set -euo pipefail
@@ -110,6 +120,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run workspace tests
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
         run: |
           set -euo pipefail
           dbus-run-session -- cargo test --workspace --release --locked --no-fail-fast | tee /tmp/workspace-release-tests.log
@@ -257,13 +269,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.99.1"
 
@@ -317,6 +329,7 @@ jobs:
       - name: Generate and verify immutable candidate manifest
         env:
           GH_TOKEN: ${{ github.token }}
+          UCC_MIN_TRUST_FLOOR_EPOCH: ${{ vars.UCC_TRUST_FLOOR_EPOCH }}
         run: |
           set -euo pipefail
           chmod +x "$RUNNER_TEMP/verify-artifact/ucc-e6-verify"
@@ -328,7 +341,9 @@ jobs:
           OOB_EVIDENCE_DIR="$RUNNER_TEMP/oob-evidence"
           rm -rf "$OOB_EVIDENCE_DIR"
           mkdir -p "$OOB_EVIDENCE_DIR"
-          gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json' 2>/dev/null || true
+          if ! gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json'; then
+            echo "::warning::Failed to download out-of-band evidence release evidence-v${VERSION}; downstream gate will enforce required evidence."
+          fi
           VERSION="$VERSION" TARGET_TRIPLE="$TARGET_TRIPLE" RUST_VERSION="$RUST_VERSION" GITHUB_SHA="$GITHUB_SHA" RUNNER_TEMP="$RUNNER_TEMP" OOB_EVIDENCE_DIR="$OOB_EVIDENCE_DIR" python3 - <<'PY'
           import hashlib
           import json
@@ -496,7 +511,7 @@ jobs:
               "features": ["default"],
               "toolchain": {
                   "rust": rust_version,
-                  "cmake_build_type": "Release",
+                  "cmake_build_type": "RelWithDebInfo",
               },
               "suite_report_path": suite_report_name,
               "artifacts": [
@@ -556,7 +571,11 @@ jobs:
           out_path = dist_dir / "candidate-manifest.json"
           out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
-          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist --evidence-dir "$OOB_EVIDENCE_DIR" --enforce-suite-policy
+          EXTRA_GATE_FLAGS=(--enforce-suite-policy)
+          if [[ "$VERSION" != *-* ]]; then
+            EXTRA_GATE_FLAGS+=(--require-external-trust-floor)
+          fi
+          UCC_E6_VERIFY_BIN="$RUNNER_TEMP/verify-artifact/ucc-e6-verify" python3 scripts/check_arch_docs.py --repo-root . --mode auto --release-version "$VERSION" --expected-revision "$GITHUB_SHA" --candidate-manifest dist/candidate-manifest.json --artifacts-dir dist --evidence-dir "$OOB_EVIDENCE_DIR" "${EXTRA_GATE_FLAGS[@]}"
 
       - name: Upload release source tarball, binaries, suite counts, manifest, and SBOM artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -584,12 +603,12 @@ jobs:
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: "true"
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Rust toolchain for interop fixtures
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.99.1"
 
@@ -630,7 +649,7 @@ jobs:
             dbus gjs nodejs python3 fonts-dejavu-core
 
       - name: Restore ccache
-        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2
         with:
           key: cmake-RelWithDebInfo
 
@@ -686,12 +705,12 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: "1.89.0"
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Rust MSRV toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.89.0"
           components: clippy
@@ -725,12 +744,12 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.99.1"
           components: clippy
@@ -768,7 +787,7 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -800,7 +819,9 @@ jobs:
           OOB_EVIDENCE_DIR="$RUNNER_TEMP/oob-evidence"
           rm -rf "$OOB_EVIDENCE_DIR"
           mkdir -p "$OOB_EVIDENCE_DIR"
-          gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json' 2>/dev/null || true
+          if ! gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json'; then
+            echo "::warning::Failed to download out-of-band evidence release evidence-v${VERSION}; downstream gate will enforce required evidence."
+          fi
           EXTRA_GATE_FLAGS=(--enforce-suite-policy --require-payload-coverage --evidence-dir "$OOB_EVIDENCE_DIR")
           if [[ "$VERSION" != *-* ]]; then
             EXTRA_GATE_FLAGS+=(--require-external-trust-floor)
@@ -903,7 +924,7 @@ jobs:
 
       - name: Checkout main branch for PKGBUILD sync
         if: "!contains(github.ref_name, '-')"
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           path: main-sync
@@ -988,11 +1009,11 @@ jobs:
     name: Build Arch Linux binary packages (unsigned staging)
     needs: [dist]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     outputs:
       packages_sha256: ${{ steps.build.outputs.packages_sha256 }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -1069,7 +1090,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -1144,7 +1165,9 @@ jobs:
           OOB_EVIDENCE_DIR="$RUNNER_TEMP/arch-oob-evidence"
           rm -rf "$OOB_EVIDENCE_DIR"
           mkdir -p "$OOB_EVIDENCE_DIR"
-          gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json' 2>/dev/null || true
+          if ! gh release download "evidence-v${VERSION}" --repo "$GITHUB_REPOSITORY" --dir "$OOB_EVIDENCE_DIR" --pattern '*.evidence.json' --pattern '*.json'; then
+            echo "::warning::Failed to download out-of-band evidence release evidence-v${VERSION}; downstream gate will enforce required evidence."
+          fi
           EXTRA_GATE_FLAGS=(--enforce-suite-policy --require-payload-coverage --evidence-dir "$OOB_EVIDENCE_DIR")
           if [[ "$VERSION" != *-* ]]; then
             EXTRA_GATE_FLAGS+=(--require-external-trust-floor)
@@ -1288,7 +1311,7 @@ jobs:
 
       - name: Upload GitHub Pages artifact
         if: steps.freshness.outputs.deploy_pages == 'true'
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: arch-pages-site
 

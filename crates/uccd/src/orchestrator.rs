@@ -9,7 +9,7 @@ use crate::backend::{
     DbusWatcherState, LiveUccdBackend,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
@@ -33,6 +33,12 @@ type ShutdownWaiter = (u64, watch::Receiver<ShutdownOutcome>);
 type ShutdownRegistryMap = HashMap<String, Vec<ShutdownWaiter>>;
 
 static NEXT_SHUTDOWN_ID: AtomicU64 = AtomicU64::new(1);
+static SUSPEND_TEARDOWN_TIMEOUT_MS: AtomicU64 = AtomicU64::new(4_000);
+
+#[doc(hidden)]
+pub fn set_suspend_teardown_timeout_ms_for_test(timeout_ms: u64) -> u64 {
+    SUSPEND_TEARDOWN_TIMEOUT_MS.swap(timeout_ms.max(1), Ordering::SeqCst)
+}
 static IN_FLIGHT_SHUTDOWNS: OnceLock<Mutex<ShutdownRegistryMap>> = OnceLock::new();
 
 fn shutdown_registry() -> &'static Mutex<ShutdownRegistryMap> {
@@ -194,13 +200,18 @@ async fn wait_for_predecessor_shutdown(
                 let current = rx.borrow().clone();
                 match current {
                     ShutdownOutcome::Pending => {
-                        match rx
-                            .wait_for(|state| !matches!(state, ShutdownOutcome::Pending))
-                            .await
+                        match tokio::time::timeout(
+                            Duration::from_secs(10),
+                            rx.wait_for(|state| !matches!(state, ShutdownOutcome::Pending)),
+                        )
+                        .await
                         {
-                            Ok(final_state) => final_state.clone(),
-                            Err(_) => ShutdownOutcome::Failed(
+                            Ok(Ok(final_state)) => final_state.clone(),
+                            Ok(Err(_)) => ShutdownOutcome::Failed(
                                 "predecessor shutdown channel closed unexpectedly".to_string(),
+                            ),
+                            Err(_) => ShutdownOutcome::Failed(
+                                "timed out waiting for predecessor shutdown".to_string(),
                             ),
                         }
                     }
@@ -237,32 +248,122 @@ async fn wait_for_predecessor_shutdown(
     }
 }
 
-fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "panic payload".to_string())
+use ucc_dbus::format_panic_payload;
+
+const MAX_DETACHED_BLOCKING_THREADS: usize = 32;
+static ACTIVE_DETACHED_BLOCKING_THREADS: AtomicUsize = AtomicUsize::new(0);
+static SIG_RESYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static DISC_REC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static LID_SEED_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
+static LID_HW_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct DetachedThreadPermit;
+
+impl DetachedThreadPermit {
+    fn try_acquire() -> Option<Self> {
+        let mut current = ACTIVE_DETACHED_BLOCKING_THREADS.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_DETACHED_BLOCKING_THREADS {
+                return None;
+            }
+            match ACTIVE_DETACHED_BLOCKING_THREADS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => current = next,
+            }
+        }
+    }
 }
 
-pub async fn run_detached_blocking_value<F, T>(thread_name: &'static str, f: F) -> Result<T, String>
+impl Drop for DetachedThreadPermit {
+    fn drop(&mut self) {
+        ACTIVE_DETACHED_BLOCKING_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct InFlightFlagGuard(&'static AtomicBool);
+
+impl InFlightFlagGuard {
+    fn try_acquire(flag: &'static AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for InFlightFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+async fn spawn_detached_blocking_inner<F, T>(
+    thread_name: &'static str,
+    in_flight: Option<&'static AtomicBool>,
+    f: F,
+) -> Result<T, String>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    let flag_guard =
+        match in_flight {
+            Some(flag) => Some(InFlightFlagGuard::try_acquire(flag).ok_or_else(|| {
+                format!("{thread_name} already in flight; skipping duplicate spawn")
+            })?),
+            None => None,
+        };
+    let permit = DetachedThreadPermit::try_acquire()
+        .ok_or_else(|| format!("{thread_name} skipped: detached blocking thread cap reached"))?;
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<T, String>>();
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name(thread_name.to_string())
         .spawn(move || {
+            let _flag_guard = flag_guard;
+            let _permit = permit;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
                 .map_err(format_panic_payload);
             let _ = tx.send(outcome);
         })
         .map_err(|err| format!("Failed spawning {thread_name}: {err}"))?;
     match rx.await {
-        Ok(res) => res,
+        Ok(res) => {
+            let _ = handle.join();
+            res
+        }
         Err(_) => Err(format!("{thread_name} channel closed unexpectedly")),
     }
+}
+
+/// Runs a blocking hardware/I/O closure on a dedicated OS thread (instead of
+/// `tokio::task::spawn_blocking`) so `tokio::runtime::Runtime::drop` is never stalled by wedged
+/// kernel I/O. Joins the OS thread when `rx.await` completes normally; if the caller's future is
+/// cancelled or times out, the thread is left detached to bound shutdown latency (`R8-P3-2`),
+/// bounded by [`MAX_DETACHED_BLOCKING_THREADS`] (`R8-P2-3`).
+pub async fn run_detached_blocking_value<F, T>(thread_name: &'static str, f: F) -> Result<T, String>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    spawn_detached_blocking_inner(thread_name, None, f).await
+}
+
+async fn run_detached_blocking_value_guarded<F, T>(
+    thread_name: &'static str,
+    in_flight: &'static AtomicBool,
+    f: F,
+) -> Result<T, String>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    spawn_detached_blocking_inner(thread_name, Some(in_flight), f).await
 }
 
 pub(crate) async fn run_detached_blocking<F>(thread_name: &'static str, f: F) -> Result<(), String>
@@ -272,10 +373,21 @@ where
     run_detached_blocking_value(thread_name, f).await
 }
 
+async fn run_detached_blocking_guarded<F>(
+    thread_name: &'static str,
+    in_flight: &'static AtomicBool,
+    f: F,
+) -> Result<(), String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    run_detached_blocking_value_guarded(thread_name, in_flight, f).await
+}
+
 fn startup_prime_timeout() -> Duration {
     if let Ok(raw) = std::env::var("UCC_PRIME_TIMEOUT_MS") {
         if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.max(10));
+            return Duration::from_millis(ms.clamp(10, 60_000));
         }
     }
     Duration::from_millis(1500)
@@ -284,7 +396,7 @@ fn startup_prime_timeout() -> Duration {
 fn startup_activate_timeout() -> Duration {
     if let Ok(raw) = std::env::var("UCC_ACTIVATE_TIMEOUT_MS") {
         if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.max(20));
+            return Duration::from_millis(ms.clamp(20, 120_000));
         }
     }
     Duration::from_millis(10_000)
@@ -299,31 +411,45 @@ fn spawn_periodic_worker(
 ) -> Option<(&'static str, std::thread::JoinHandle<()>)> {
     match std::thread::Builder::new()
         .name(thread_name.to_string())
-        .spawn(move || loop {
-            {
-                let mut stopped = worker_stop.0.lock().unwrap_or_else(|e| e.into_inner());
-                if *stopped {
-                    break;
+        .spawn(move || {
+            let mut next_tick = backend.clock.now() + interval;
+            loop {
+                {
+                    let mut stopped = worker_stop.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*stopped {
+                        let now = backend.clock.now();
+                        let Some(remaining) = next_tick.checked_duration_since(now) else {
+                            break;
+                        };
+                        let (guard, wait_res) = worker_stop
+                            .1
+                            .wait_timeout(stopped, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        stopped = guard;
+                        if wait_res.timed_out() {
+                            break;
+                        }
+                    }
+                    if *stopped {
+                        break;
+                    }
                 }
-                let (guard, _) = worker_stop
-                    .1
-                    .wait_timeout(stopped, interval)
-                    .unwrap_or_else(|e| e.into_inner());
-                stopped = guard;
-                if *stopped {
+                let now = backend.clock.now();
+                next_tick = match next_tick.checked_add(interval) {
+                    Some(t) if t > now => t,
+                    _ => now + interval,
+                };
+                let Some(_op_guard) = backend.enter_worker_hw_op() else {
                     break;
+                };
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&backend)))
+                {
+                    error!(
+                        "Periodic worker '{thread_name}' panicked: {}",
+                        format_panic_payload(payload)
+                    );
                 }
-            }
-            let Some(_op_guard) = backend.enter_worker_hw_op() else {
-                break;
-            };
-            if let Err(payload) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&backend)))
-            {
-                error!(
-                    "Periodic worker '{thread_name}' panicked: {}",
-                    format_panic_payload(payload)
-                );
             }
         }) {
         Ok(handle) => Some((thread_name, handle)),
@@ -377,52 +503,47 @@ async fn dispatch_signal_event(connection: &zbus::Connection, event: &DbusSignal
             .await
         {
             let emitter = iface.signal_emitter();
-            match event {
+            let res: zbus::Result<()> = match event {
                 DbusSignalEvent::ProfileChanged {
                     profile_id,
                     keyboard_profile_id,
                     fan_profile_id,
                 } => {
-                    let _ = UccdInterface::<LiveUccdBackend>::profile_changed(
+                    UccdInterface::<LiveUccdBackend>::profile_changed(
                         emitter,
                         profile_id,
                         keyboard_profile_id,
                         fan_profile_id,
                     )
-                    .await;
+                    .await
                 }
                 DbusSignalEvent::ModeReapplyPendingChanged { pending } => {
-                    let _ = UccdInterface::<LiveUccdBackend>::mode_reapply_pending_changed(
+                    UccdInterface::<LiveUccdBackend>::mode_reapply_pending_changed(
                         emitter, *pending,
                     )
-                    .await;
+                    .await
                 }
                 DbusSignalEvent::PowerStateChanged { state } => {
-                    let _ =
-                        UccdInterface::<LiveUccdBackend>::power_state_changed(emitter, state).await;
+                    UccdInterface::<LiveUccdBackend>::power_state_changed(emitter, state).await
                 }
                 DbusSignalEvent::PowerPolicyChanged { json } => {
-                    let _ =
-                        UccdInterface::<LiveUccdBackend>::power_policy_changed(emitter, json).await;
+                    UccdInterface::<LiveUccdBackend>::power_policy_changed(emitter, json).await
                 }
                 DbusSignalEvent::PowerDeviceStatusChanged { json } => {
-                    let _ = UccdInterface::<LiveUccdBackend>::power_device_status_changed(
-                        emitter, json,
-                    )
-                    .await;
+                    UccdInterface::<LiveUccdBackend>::power_device_status_changed(emitter, json)
+                        .await
                 }
                 DbusSignalEvent::LightbarSettingsChanged { json } => {
-                    let _ =
-                        UccdInterface::<LiveUccdBackend>::lightbar_settings_changed(emitter, json)
-                            .await;
+                    UccdInterface::<LiveUccdBackend>::lightbar_settings_changed(emitter, json).await
                 }
                 DbusSignalEvent::WaterCoolerStatusChanged { status } => {
-                    let _ = UccdInterface::<LiveUccdBackend>::water_cooler_status_changed(
-                        emitter, status,
-                    )
-                    .await;
+                    UccdInterface::<LiveUccdBackend>::water_cooler_status_changed(emitter, status)
+                        .await
                 }
-                DbusSignalEvent::LockSessionsRequested => {}
+                DbusSignalEvent::LockSessionsRequested => Ok(()),
+            };
+            if let Err(err) = res {
+                tracing::debug!(error = %err, "Failed emitting primary D-Bus signal");
             }
         }
 
@@ -431,55 +552,54 @@ async fn dispatch_signal_event(connection: &zbus::Connection, event: &DbusSignal
             .await
         {
             let emitter = iface.signal_emitter();
-            match event {
+            let res: zbus::Result<()> = match event {
                 DbusSignalEvent::ProfileChanged {
                     profile_id,
                     keyboard_profile_id,
                     fan_profile_id,
                 } => {
-                    let _ = UccdLegacyInterface::<LiveUccdBackend>::profile_changed(
+                    UccdLegacyInterface::<LiveUccdBackend>::profile_changed(
                         emitter,
                         profile_id,
                         keyboard_profile_id,
                         fan_profile_id,
                     )
-                    .await;
+                    .await
                 }
                 DbusSignalEvent::ModeReapplyPendingChanged { pending } => {
-                    let _ = UccdLegacyInterface::<LiveUccdBackend>::mode_reapply_pending_changed(
+                    UccdLegacyInterface::<LiveUccdBackend>::mode_reapply_pending_changed(
                         emitter, *pending,
                     )
-                    .await;
+                    .await
                 }
                 DbusSignalEvent::PowerStateChanged { state } => {
-                    let _ =
-                        UccdLegacyInterface::<LiveUccdBackend>::power_state_changed(emitter, state)
-                            .await;
+                    UccdLegacyInterface::<LiveUccdBackend>::power_state_changed(emitter, state)
+                        .await
                 }
                 DbusSignalEvent::PowerPolicyChanged { json } => {
-                    let _ =
-                        UccdLegacyInterface::<LiveUccdBackend>::power_policy_changed(emitter, json)
-                            .await;
+                    UccdLegacyInterface::<LiveUccdBackend>::power_policy_changed(emitter, json)
+                        .await
                 }
                 DbusSignalEvent::PowerDeviceStatusChanged { json } => {
-                    let _ = UccdLegacyInterface::<LiveUccdBackend>::power_device_status_changed(
+                    UccdLegacyInterface::<LiveUccdBackend>::power_device_status_changed(
                         emitter, json,
                     )
-                    .await;
+                    .await
                 }
                 DbusSignalEvent::LightbarSettingsChanged { json } => {
-                    let _ = UccdLegacyInterface::<LiveUccdBackend>::lightbar_settings_changed(
-                        emitter, json,
-                    )
-                    .await;
+                    UccdLegacyInterface::<LiveUccdBackend>::lightbar_settings_changed(emitter, json)
+                        .await
                 }
                 DbusSignalEvent::WaterCoolerStatusChanged { status } => {
-                    let _ = UccdLegacyInterface::<LiveUccdBackend>::water_cooler_status_changed(
+                    UccdLegacyInterface::<LiveUccdBackend>::water_cooler_status_changed(
                         emitter, status,
                     )
-                    .await;
+                    .await
                 }
-                DbusSignalEvent::LockSessionsRequested => {}
+                DbusSignalEvent::LockSessionsRequested => Ok(()),
+            };
+            if let Err(err) = res {
+                tracing::debug!(error = %err, "Failed emitting legacy D-Bus signal");
             }
         }
     }
@@ -710,14 +830,26 @@ impl DaemonRuntime {
         let mut shutdown_fut = std::pin::pin!(shutdown_fut);
 
         // Reject early with ZERO hardware writes if another owner already holds the public name.
-        if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&connection).await {
-            if let Ok(wb) = zbus::names::WellKnownName::try_from(bus_name.as_str()) {
-                if dbus_proxy.name_has_owner(wb.into()).await.unwrap_or(false) {
-                    return Err(zbus::Error::Failure(format!(
-                        "Refusing to start: bus name '{bus_name}' already owned"
-                    )));
-                }
+        let initial_owner_check = tokio::select! {
+            biased;
+            _ = &mut shutdown_fut => {
+                backend.begin_shutdown();
+                return Ok(None);
             }
+            res = tokio::time::timeout(Duration::from_secs(5), async {
+                let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&connection).await else {
+                    return Ok(false);
+                };
+                let Ok(wb) = zbus::names::WellKnownName::try_from(bus_name.as_str()) else {
+                    return Ok(false);
+                };
+                Ok::<bool, zbus::Error>(dbus_proxy.name_has_owner(wb.into()).await.unwrap_or(false))
+            }) => res,
+        };
+        if matches!(initial_owner_check, Ok(Ok(true))) {
+            return Err(zbus::Error::Failure(format!(
+                "Refusing to start: bus name '{bus_name}' already owned"
+            )));
         }
 
         // Mark activation pending BEFORE exporting D-Bus endpoints so premature write RPCs
@@ -733,53 +865,33 @@ impl DaemonRuntime {
                 + Duration::from_secs(5);
             backend.begin_shutdown();
             backend.set_activation_pending(false);
+            async fn release_dbus(
+                conn: &zbus::Connection,
+                name: &str,
+                deadline: tokio::time::Instant,
+            ) {
+                let now = tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now());
+                let dbus_remaining = deadline.saturating_duration_since(now);
+                let step_cap = (dbus_remaining / 4).min(Duration::from_secs(1));
+                let _ = tokio::time::timeout(step_cap, unregister_uccd_paths(conn)).await;
+                let _ = tokio::time::timeout(step_cap, conn.release_name(name)).await;
+                if name == ucc_dbus::DBUS_SERVICE {
+                    let _ = tokio::time::timeout(
+                        step_cap,
+                        conn.release_name(ucc_dbus::DBUS_SERVICE_ALT),
+                    )
+                    .await;
+                }
+            }
             if !hw_cleanup_needed && !backend.was_hardware_activated() {
                 if release_name {
-                    let cap =
-                        (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                            + Duration::from_secs(2))
-                        .min(deadline);
-                    let _ = tokio::time::timeout_at(cap, unregister_uccd_paths(&conn)).await;
-                    let cap =
-                        (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                            + Duration::from_secs(2))
-                        .min(deadline);
-                    let _ = tokio::time::timeout_at(cap, conn.release_name(name.as_str())).await;
-                    if name == ucc_dbus::DBUS_SERVICE {
-                        let cap_alt =
-                            (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                                + Duration::from_secs(1))
-                            .min(deadline);
-                        let _ = tokio::time::timeout_at(
-                            cap_alt,
-                            conn.release_name(ucc_dbus::DBUS_SERVICE_ALT),
-                        )
-                        .await;
-                    }
+                    release_dbus(&conn, &name, deadline).await;
                 }
                 return;
             }
             let handoff_guard = register_in_flight_shutdown(&name);
             if release_name {
-                let cap = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                    + Duration::from_secs(2))
-                .min(deadline);
-                let _ = tokio::time::timeout_at(cap, unregister_uccd_paths(&conn)).await;
-                let cap = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                    + Duration::from_secs(2))
-                .min(deadline);
-                let _ = tokio::time::timeout_at(cap, conn.release_name(name.as_str())).await;
-                if name == ucc_dbus::DBUS_SERVICE {
-                    let cap_alt =
-                        (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                            + Duration::from_secs(1))
-                        .min(deadline);
-                    let _ = tokio::time::timeout_at(
-                        cap_alt,
-                        conn.release_name(ucc_dbus::DBUS_SERVICE_ALT),
-                    )
-                    .await;
-                }
+                release_dbus(&conn, &name, deadline).await;
             }
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             let backend_timeout = Arc::clone(&backend);
@@ -813,12 +925,14 @@ impl DaemonRuntime {
                     }
                     let _ = done_tx.send(());
                 }) {
-                Ok(_) => {
+                Ok(handle) => {
                     if tokio::time::timeout_at(deadline, done_rx).await.is_err() {
                         backend_timeout.mark_shutdown_wait_expired();
                         error!(
                             "Timed out waiting for hardware cleanup after startup signal; continuing exit"
                         );
+                    } else {
+                        let _ = handle.join();
                     }
                 }
                 Err(err) => {
@@ -874,6 +988,9 @@ impl DaemonRuntime {
             prime_res = tokio::time::timeout(
                 prime_timeout,
                 run_detached_blocking("uccd-prime", move || {
+                    let Some(_op_guard) = prime_backend.enter_worker_hw_op() else {
+                        return;
+                    };
                     prime_backend.prime_read_only();
                 }),
             ) => {
@@ -912,24 +1029,39 @@ impl DaemonRuntime {
         // immediately so >64 bus signals during startup cannot fill zbus's bounded queue and
         // stall socket-reader for subsequent NameHasOwner / RequestName calls.
         debug!(bus_name = %bus_name, "Daemon startup: subscribing to NameOwnerChanged");
-        let early_noc_stream = match zbus::fdo::DBusProxy::new(&connection).await {
-            Err(err) => {
-                warn!("Failed to create DBusProxy for NameOwnerChanged watcher: {err}");
-                None
+        let early_noc_stream = tokio::select! {
+            biased;
+            _ = &mut shutdown_fut => {
+                abort_startup(connection, bus_name, backend, false, false).await;
+                return Ok(None);
             }
-            Ok(dbus_proxy) => match dbus_proxy
-                .receive_name_owner_changed_with_args(&[(2, "")])
-                .await
-            {
-                Err(err) => {
-                    warn!(
-                        "Failed to subscribe to NameOwnerChanged; D-Bus SessionBound leases remain degraded: {err}"
-                    );
-                    None
+            res = tokio::time::timeout(Duration::from_secs(5), async {
+                match zbus::fdo::DBusProxy::new(&connection).await {
+                    Err(err) => {
+                        warn!("Failed to create DBusProxy for NameOwnerChanged watcher: {err}");
+                        None
+                    }
+                    Ok(dbus_proxy) => match dbus_proxy
+                        .receive_name_owner_changed_with_args(&[(2, "")])
+                        .await
+                    {
+                        Err(err) => {
+                            warn!(
+                                "Failed to subscribe to NameOwnerChanged; D-Bus SessionBound leases remain degraded: {err}"
+                            );
+                            None
+                        }
+                        Ok(stream) => {
+                            backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
+                            Some(stream)
+                        }
+                    },
                 }
-                Ok(stream) => {
-                    backend.set_dbus_watcher_state(DbusWatcherState::Healthy);
-                    Some(stream)
+            }) => match res {
+                Ok(stream) => stream,
+                Err(_) => {
+                    warn!("Timed out subscribing to NameOwnerChanged during startup");
+                    None
                 }
             },
         };
@@ -945,23 +1077,61 @@ impl DaemonRuntime {
         }
 
         debug!(bus_name = %bus_name, "Daemon startup: registering D-Bus service objects");
-        if let Err(err) = register_uccd_service(&connection, Arc::clone(&backend), authorizer).await
-        {
-            backend.set_activation_pending(false);
-            return Err(err);
+        let register_res = tokio::select! {
+            biased;
+            _ = &mut shutdown_fut => {
+                abort_startup(connection, bus_name, backend, true, false).await;
+                return Ok(None);
+            }
+            res = tokio::time::timeout(
+                Duration::from_secs(5),
+                register_uccd_service(&connection, Arc::clone(&backend), authorizer),
+            ) => res,
+        };
+        match register_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    unregister_uccd_paths(&connection),
+                )
+                .await;
+                backend.set_activation_pending(false);
+                return Err(err);
+            }
+            Err(_) => {
+                abort_startup(connection, bus_name, backend, true, false).await;
+                return Err(zbus::Error::Failure(
+                    "Timed out registering uccd D-Bus service objects".to_string(),
+                ));
+            }
         }
 
         // Re-check right before acquiring public name to avoid any race while priming.
-        if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&connection).await {
-            if let Ok(wb) = zbus::names::WellKnownName::try_from(bus_name.as_str()) {
-                if dbus_proxy.name_has_owner(wb.into()).await.unwrap_or(false) {
-                    unregister_uccd_paths(&connection).await;
-                    backend.set_activation_pending(false);
-                    return Err(zbus::Error::Failure(format!(
-                        "Refusing to start: bus name '{bus_name}' acquired by another owner during startup"
-                    )));
-                }
+        let recheck_owner = tokio::select! {
+            biased;
+            _ = &mut shutdown_fut => {
+                abort_startup(connection, bus_name, backend, true, false).await;
+                return Ok(None);
             }
+            res = tokio::time::timeout(Duration::from_secs(5), async {
+                let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&connection).await else {
+                    return false;
+                };
+                let Ok(wb) = zbus::names::WellKnownName::try_from(bus_name.as_str()) else {
+                    return false;
+                };
+                dbus_proxy.name_has_owner(wb.into()).await.unwrap_or(false)
+            }) => res.unwrap_or(false),
+        };
+        if recheck_owner {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), unregister_uccd_paths(&connection))
+                    .await;
+            backend.set_activation_pending(false);
+            return Err(zbus::Error::Failure(format!(
+                "Refusing to start: bus name '{bus_name}' acquired by another owner during startup"
+            )));
         }
 
         debug!(bus_name = %bus_name, "Daemon startup: requesting primary bus name");
@@ -971,20 +1141,27 @@ impl DaemonRuntime {
                 abort_startup(connection, bus_name, backend, true, false).await;
                 return Ok(None);
             }
-            req_res = connection.request_name_with_flags(bus_name.as_str(), flags) => {
+            req_res = tokio::time::timeout(Duration::from_secs(5), connection.request_name_with_flags(bus_name.as_str(), flags)) => {
                 match req_res {
-                    Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {}
-                    Ok(reply) => {
-                        unregister_uccd_paths(&connection).await;
+                    Ok(Ok(zbus::fdo::RequestNameReply::PrimaryOwner)) => {}
+                    Ok(Ok(reply)) => {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), unregister_uccd_paths(&connection)).await;
                         backend.set_activation_pending(false);
                         return Err(zbus::Error::Failure(format!(
                             "Failed to acquire exclusive D-Bus name '{bus_name}': {reply:?}"
                         )));
                     }
-                    Err(err) => {
-                        unregister_uccd_paths(&connection).await;
+                    Ok(Err(err)) => {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), unregister_uccd_paths(&connection)).await;
                         backend.set_activation_pending(false);
                         return Err(err);
+                    }
+                    Err(_) => {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), unregister_uccd_paths(&connection)).await;
+                        backend.set_activation_pending(false);
+                        return Err(zbus::Error::Failure(format!(
+                            "Timed out acquiring exclusive D-Bus name '{bus_name}'"
+                        )));
                     }
                 }
             }
@@ -998,20 +1175,26 @@ impl DaemonRuntime {
                     abort_startup(connection, bus_name, backend, true, false).await;
                     return Ok(None);
                 }
-                alias_res = connection.request_name_with_flags(ucc_dbus::DBUS_SERVICE_ALT, flags) => {
+                alias_res = tokio::time::timeout(Duration::from_secs(5), connection.request_name_with_flags(ucc_dbus::DBUS_SERVICE_ALT, flags)) => {
                     match alias_res {
-                        Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {
+                        Ok(Ok(zbus::fdo::RequestNameReply::PrimaryOwner)) => {
                             alt_name_acquired = true;
                         }
-                        Ok(reply) => {
+                        Ok(Ok(reply)) => {
                             warn!(
                                 "Legacy alias D-Bus name '{}' not acquired as primary owner: {reply:?}",
                                 ucc_dbus::DBUS_SERVICE_ALT
                             );
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             warn!(
                                 "Failed to acquire legacy alias D-Bus name '{}': {err}",
+                                ucc_dbus::DBUS_SERVICE_ALT
+                            );
+                        }
+                        Err(_) => {
+                            warn!(
+                                "Timed out acquiring legacy alias D-Bus name '{}'",
                                 ucc_dbus::DBUS_SERVICE_ALT
                             );
                         }
@@ -1033,10 +1216,10 @@ impl DaemonRuntime {
                 match pred_res {
                     Ok(defaults) => defaults,
                     Err(reason) => {
-                        unregister_uccd_paths(&connection).await;
-                        let _ = connection.release_name(bus_name.as_str()).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(5), unregister_uccd_paths(&connection)).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(5), connection.release_name(bus_name.as_str())).await;
                         if alt_name_acquired {
-                            let _ = connection.release_name(ucc_dbus::DBUS_SERVICE_ALT).await;
+                            let _ = tokio::time::timeout(Duration::from_secs(5), connection.release_name(ucc_dbus::DBUS_SERVICE_ALT)).await;
                         }
                         backend.set_activation_pending(false);
                         return Err(zbus::Error::Failure(format!(
@@ -1080,10 +1263,22 @@ impl DaemonRuntime {
                         if backend.was_hardware_activated() || has_inherited_cpu_defaults {
                             abort_startup(connection, bus_name, backend, true, true).await;
                         } else {
-                            unregister_uccd_paths(&connection).await;
-                            let _ = connection.release_name(bus_name.as_str()).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                unregister_uccd_paths(&connection),
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                connection.release_name(bus_name.as_str()),
+                            )
+                            .await;
                             if alt_name_acquired {
-                                let _ = connection.release_name(ucc_dbus::DBUS_SERVICE_ALT).await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    connection.release_name(ucc_dbus::DBUS_SERVICE_ALT),
+                                )
+                                .await;
                             }
                             backend.set_activation_pending(false);
                         }
@@ -1110,6 +1305,7 @@ impl DaemonRuntime {
 
         // Always dispatch D-Bus signals emitted by backend methods (even when periodic workers are off).
         let sig_conn = connection.clone();
+        let b_sig = Arc::clone(&backend);
         let mut rx_sig_stop = stop_rx.clone();
         tasks.push(tokio::spawn(async move {
             loop {
@@ -1119,7 +1315,41 @@ impl DaemonRuntime {
                     recv = sig_rx.recv() => match recv {
                         Ok(event) => dispatch_signal_event(&sig_conn, &event).await,
                         Err(broadcast::error::RecvError::Lagged(n)) => {
-                            warn!("D-Bus signal dispatcher lagged behind by {n} events");
+                            warn!("D-Bus signal dispatcher lagged behind by {n} events; resyncing authoritative state");
+                            let b = Arc::clone(&b_sig);
+                            let resync_res = tokio::select! {
+                                biased;
+                                _ = rx_sig_stop.changed() => break,
+                                res = tokio::time::timeout(
+                                    Duration::from_secs(4),
+                                    run_detached_blocking_value_guarded("uccd-sig-resync", &SIG_RESYNC_IN_FLIGHT, move || {
+                                        b.collect_resync_signal_events()
+                                    }),
+                                ) => res,
+                            };
+                            match resync_res {
+                                Ok(Ok(events)) => {
+                                    for ev in events {
+                                        dispatch_signal_event(&sig_conn, &ev).await;
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    if err.contains("already in flight") {
+                                        debug!(
+                                            error = %err,
+                                            "D-Bus signal resync blocking task skipped"
+                                        );
+                                    } else {
+                                        error!(
+                                            error = %err,
+                                            "D-Bus signal resync blocking task failed"
+                                        );
+                                    }
+                                }
+                                Err(_) => {
+                                    warn!("D-Bus signal resync blocking task timed out after 4s");
+                                }
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -1141,7 +1371,7 @@ impl DaemonRuntime {
                     let b_run = Arc::clone(&b_disc);
                     let rec_fut = tokio::time::timeout(
                         Duration::from_secs(4),
-                        run_detached_blocking("uccd-disc-rec", move || {
+                        run_detached_blocking_guarded("uccd-disc-rec", &DISC_REC_IN_FLIGHT, move || {
                             if let Some(_g) = b_run.enter_worker_hw_op() {
                                 b_run.reconcile_power_state(false);
                                 b_run.reconcile_expired_temp_profile_leases();
@@ -1155,7 +1385,17 @@ impl DaemonRuntime {
                             match res {
                                 Ok(Ok(())) => {}
                                 Ok(Err(err)) => {
-                                    error!("Disconnect reconcile worker uccd-disc-rec failed: {err}");
+                                    if err.contains("already in flight") {
+                                        debug!("Disconnect reconcile worker uccd-disc-rec skipped: {err}");
+                                        disc_pair.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        tokio::select! {
+                                            biased;
+                                            _ = rx_disc_stop.changed() => return,
+                                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                        }
+                                    } else {
+                                        error!("Disconnect reconcile worker uccd-disc-rec failed: {err}");
+                                    }
                                 }
                                 Err(_) => {
                                     warn!("Timed out waiting for uccd-disc-rec after 4s");
@@ -1193,75 +1433,100 @@ impl DaemonRuntime {
                 let tel_backend = Arc::clone(&backend);
                 match std::thread::Builder::new()
                     .name("uccd-worker-tel".to_string())
-                    .spawn(move || loop {
-                        if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
-                            || tel_backend.is_shutting_down()
-                        {
-                            break;
-                        }
-                        if !tel_backend.get_sensor_data_collection_status() {
-                            let (lock, cvar) = &*tel_backend.telemetry_wake;
-                            let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                if tel_backend.is_shutting_down()
-                                    || tel_backend.get_sensor_data_collection_status()
-                                {
+                    .spawn(move || {
+                        let tel_interval = Duration::from_millis(800);
+                        let mut next_tick = tel_backend.clock.now() + tel_interval;
+                        loop {
+                            if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                || tel_backend.is_shutting_down()
+                            {
+                                break;
+                            }
+                            if !tel_backend.get_sensor_data_collection_status() {
+                                let (lock, cvar) = &*tel_backend.telemetry_wake;
+                                let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if tel_backend.is_shutting_down()
+                                        || tel_backend.get_sensor_data_collection_status()
+                                    {
+                                        break;
+                                    }
+                                    seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
+                                }
+                                next_tick = tel_backend.clock.now() + tel_interval;
+                                continue;
+                            }
+                            {
+                                let mut stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
+                                while !*stopped && !tel_backend.is_shutting_down() {
+                                    let now = tel_backend.clock.now();
+                                    let Some(remaining) = next_tick.checked_duration_since(now)
+                                    else {
+                                        break;
+                                    };
+                                    let (guard, wait_res) = stop
+                                        .1
+                                        .wait_timeout(stopped, remaining)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    stopped = guard;
+                                    if wait_res.timed_out() {
+                                        break;
+                                    }
+                                }
+                                if *stopped || tel_backend.is_shutting_down() {
                                     break;
                                 }
-                                seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
                             }
-                            continue;
-                        }
-                        {
-                            let stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
-                            if *stopped || tel_backend.is_shutting_down() {
+                            let now = tel_backend.clock.now();
+                            next_tick = match next_tick.checked_add(tel_interval) {
+                                Some(t) if t > now => t,
+                                _ => now + tel_interval,
+                            };
+                            if !tel_backend.get_sensor_data_collection_status()
+                                || tel_backend.is_telemetry_poll_blocked()
+                            {
+                                continue;
+                            }
+                            let Some(_op_guard) = tel_backend.enter_worker_hw_op() else {
                                 break;
+                            };
+                            if let Err(payload) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let snap = tel_backend.poll_telemetry_once_arc();
+                                    if !tel_backend.get_sensor_data_collection_status()
+                                        || tel_backend.is_telemetry_poll_blocked()
+                                    {
+                                        return;
+                                    }
+                                    let cpu_temp = snap.cpu.temp_c.filter(|t| t.is_finite());
+                                    let igpu_temp = snap
+                                        .igpu
+                                        .as_ref()
+                                        .and_then(|g| g.temp_c)
+                                        .filter(|t| t.is_finite());
+                                    let dgpu_temp = snap
+                                        .dgpu
+                                        .as_ref()
+                                        .and_then(|g| g.temp_c)
+                                        .filter(|t| t.is_finite());
+                                    let gpu_temp = match (igpu_temp, dgpu_temp) {
+                                        (Some(a), Some(b)) => Some(a.max(b)),
+                                        (Some(a), None) => Some(a),
+                                        (None, Some(b)) => Some(b),
+                                        (None, None) => None,
+                                    };
+                                    if cpu_temp.is_some() || gpu_temp.is_some() {
+                                        tel_backend
+                                            .facade()
+                                            .record_thermal_sample(cpu_temp, gpu_temp);
+                                    }
+                                }))
+                            {
+                                error!(
+                                    "Worker thread uccd-worker-tel panicked: {}",
+                                    format_panic_payload(payload)
+                                );
                             }
-                            let (guard, _) = stop
-                                .1
-                                .wait_timeout(stopped, Duration::from_millis(800))
-                                .unwrap_or_else(|e| e.into_inner());
-                            if *guard || tel_backend.is_shutting_down() {
-                                break;
-                            }
-                        }
-                        if !tel_backend.get_sensor_data_collection_status() {
-                            continue;
-                        }
-                        let Some(_op_guard) = tel_backend.enter_worker_hw_op() else {
-                            break;
-                        };
-                        if let Err(payload) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let snap = tel_backend.poll_telemetry_once();
-                                let cpu_temp = snap.cpu.temp_c;
-                                let igpu_temp = snap
-                                    .igpu
-                                    .as_ref()
-                                    .and_then(|g| g.temp_c)
-                                    .filter(|t| t.is_finite());
-                                let dgpu_temp = snap
-                                    .dgpu
-                                    .as_ref()
-                                    .and_then(|g| g.temp_c)
-                                    .filter(|t| t.is_finite());
-                                let gpu_temp = match (igpu_temp, dgpu_temp) {
-                                    (Some(a), Some(b)) => Some(a.max(b)),
-                                    (Some(a), None) => Some(a),
-                                    (None, Some(b)) => Some(b),
-                                    (None, None) => None,
-                                };
-                                if cpu_temp.is_some() || gpu_temp.is_some() {
-                                    tel_backend
-                                        .facade()
-                                        .record_thermal_sample(cpu_temp, gpu_temp);
-                                }
-                            }))
-                        {
-                            error!(
-                                "Worker thread uccd-worker-tel panicked: {}",
-                                format_panic_payload(payload)
-                            );
                         }
                     }) {
                     Ok(handle) => os_workers.push(("uccd-worker-tel", handle)),
@@ -1274,7 +1539,7 @@ impl DaemonRuntime {
                 Arc::clone(&worker_stop),
                 Arc::clone(&backend),
                 |b| {
-                    b.tick_fans_once();
+                    b.tick_fans_once_in_place();
                 },
             ) {
                 os_workers.push(w);
@@ -1612,15 +1877,13 @@ impl DaemonRuntime {
                     let wmi_stop = Arc::clone(&worker_stop);
                     let wmi_backend = Arc::clone(&backend);
                     let wmi_emitter = emitter;
+                    let wmi_action_queue = Arc::clone(&action_queue);
                     match std::thread::Builder::new()
                         .name("uccd-worker-wmi".to_string())
                         .spawn(move || {
                             #[cfg(target_os = "linux")]
                             let mut wmi_poll_pair = wmi_poll_pair;
                             use ucc_hardware::uwcc::wmi_events::wmi_code;
-                            const WMI_FAN_BOOST_AUTO_OFF_AA: u32 = 0x00AA;
-                            const WMI_FAN_BOOST_AUTO_OFF_AC: u32 = 0x00AC;
-                            const WMI_DGPU_THERMAL_LATCH: u32 = 0x00C8;
                             const ERR_LOG_INTERVAL: Duration = Duration::from_secs(30);
                             const THERMAL_WARN_INTERVAL: Duration = Duration::from_secs(60);
                             const WIN_LOCK_DEDUP_WINDOW: Duration = Duration::from_millis(400);
@@ -1740,7 +2003,7 @@ impl DaemonRuntime {
                                 if !waited_via_poll {
                                     let mut stopped =
                                         wmi_stop.0.lock().unwrap_or_else(|e| e.into_inner());
-                                    if *stopped {
+                                    if *stopped || wmi_backend.is_shutting_down() {
                                         break;
                                     }
                                     let (guard, _) = wmi_stop
@@ -1748,7 +2011,7 @@ impl DaemonRuntime {
                                         .wait_timeout(stopped, Duration::from_millis(50))
                                         .unwrap_or_else(|e| e.into_inner());
                                     stopped = guard;
-                                    if *stopped {
+                                    if *stopped || wmi_backend.is_shutting_down() {
                                         break;
                                     }
                                 }
@@ -1772,6 +2035,7 @@ impl DaemonRuntime {
                                                 evt.code,
                                                 wmi_code::OSD_CAPSLOCK
                                                     | wmi_code::OSD_NUMLOCK
+                                                    | wmi_code::OSD_SCROLLLOCK
                                                     | wmi_code::OSD_STATUS_D1
                                             ) {
                                                 continue;
@@ -1794,7 +2058,7 @@ impl DaemonRuntime {
                                                 }
                                                 continue;
                                             }
-                                            if evt.code == WMI_DGPU_THERMAL_LATCH {
+                                            if evt.code == wmi_code::SC_THERMAL_PROTECT {
                                                 if let Some(suppressed) = dgpu_thermal_warn_limiter
                                                     .record_event(wmi_backend.clock.as_ref())
                                                 {
@@ -1813,7 +2077,8 @@ impl DaemonRuntime {
                                             }
                                             // Route system EC events off the 50ms polling thread.
                                             let system_action: Option<&'static str> = match evt.code {
-                                                wmi_code::DC_ADAPTER_CHANGED => {
+                                                wmi_code::DC_ADAPTER_CHANGED
+                                                | wmi_code::PD_WARNING_OR_AC_CHG => {
                                                     if last_dc_adapter_trigger.is_some_and(|t| {
                                                         wmi_backend.clock.elapsed_since(t) < DC_ADAPTER_DEBOUNCE_WINDOW
                                                     }) {
@@ -1822,13 +2087,16 @@ impl DaemonRuntime {
                                                     last_dc_adapter_trigger = Some(wmi_backend.clock.now());
                                                     Some("dc_adapter_changed")
                                                 }
-                                                WMI_FAN_BOOST_AUTO_OFF_AA
-                                                | WMI_FAN_BOOST_AUTO_OFF_AC => {
+                                                wmi_code::MY_FAN_OVER_TEMP
+                                                | wmi_code::MY_BAT_HP_OFF => {
                                                     Some("sync_fan_boost_from_ec")
                                                 }
                                                 wmi_code::EV_SAFETY => Some("sync_ec_safety"),
                                                 wmi_code::FN_LOCK_TOGGLE => {
                                                     Some("sync_fn_lock_from_ec")
+                                                }
+                                                wmi_code::LIGHTBAR_TOGGLE => {
+                                                    Some("toggle_lightbar")
                                                 }
                                                 wmi_code::EV_HWOC => Some("sync_wc_pwup"),
                                                 _ => None,
@@ -1996,6 +2264,12 @@ impl DaemonRuntime {
                             {
                                 wmi_shutdown_efd = None;
                             }
+                            let (lock, cvar) = &*wmi_action_queue;
+                            {
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.1 = true;
+                            }
+                            cvar.notify_all();
                             warn!("Failed to spawn WMI poller worker: {err}");
                         }
                     }
@@ -2074,22 +2348,36 @@ impl DaemonRuntime {
         }
         let _ = self.stop_tx.send(true);
 
-        let mut handles = self.tasks;
+        let mut handles: Vec<Option<tokio::task::JoinHandle<()>>> =
+            self.tasks.into_iter().map(Some).collect();
         let graceful_budget = (timeout / 2).min(Duration::from_secs(2));
         let graceful_deadline =
             (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
                 + graceful_budget)
                 .min(deadline);
         let _ = tokio::time::timeout_at(graceful_deadline, async {
-            for handle in &mut handles {
-                let _ = handle.await;
+            for slot in &mut handles {
+                if let Some(handle) = slot.as_mut() {
+                    if let Err(err) = handle.await {
+                        if err.is_panic() {
+                            error!(error = %err, "Background async worker panicked before shutdown");
+                        }
+                    }
+                    *slot = None;
+                }
             }
         })
         .await;
 
         let mut remaining = Vec::new();
-        for handle in handles {
-            if !handle.is_finished() {
+        for handle in handles.into_iter().flatten() {
+            if handle.is_finished() {
+                if let Err(err) = handle.await {
+                    if err.is_panic() {
+                        error!(error = %err, "Background async worker panicked before shutdown");
+                    }
+                }
+            } else {
                 handle.abort();
                 remaining.push(handle);
             }
@@ -2101,7 +2389,14 @@ impl DaemonRuntime {
                 .min(deadline);
             let _ = tokio::time::timeout_at(abort_deadline, async {
                 for handle in &mut remaining {
-                    let _ = handle.await;
+                    if let Err(err) = handle.await {
+                        if err.is_panic() {
+                            error!(
+                                error = %err,
+                                "Background async worker panicked during shutdown abort"
+                            );
+                        }
+                    }
                 }
             })
             .await;
@@ -2184,13 +2479,15 @@ impl DaemonRuntime {
                 }
                 let _ = done_tx.send(());
             }) {
-            Ok(_) => {
+            Ok(handle) => {
                 if tokio::time::timeout_at(deadline, done_rx).await.is_err() {
                     backend_timeout.mark_shutdown_wait_expired();
                     error!(
                         "Timed out after {:?} waiting for hardware shutdown/fan-auto restore; continuing exit",
                         timeout
                     );
+                } else {
+                    let _ = handle.join();
                 }
             }
             Err(err) => {
@@ -2372,7 +2669,7 @@ async fn seed_lid_state_blocking(
     let b = Arc::clone(backend);
     let hw_fut = tokio::time::timeout(
         Duration::from_secs(4),
-        run_detached_blocking_value("uccd-lid-seed", move || {
+        run_detached_blocking_value_guarded("uccd-lid-seed", &LID_SEED_IN_FLIGHT, move || {
             let Some(_g) = b.enter_worker_hw_op() else {
                 return;
             };
@@ -2386,7 +2683,11 @@ async fn seed_lid_state_blocking(
             match res {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
-                    error!("Lid seed worker uccd-lid-seed failed: {err}");
+                    if err.contains("already in flight") {
+                        debug!("Lid seed worker uccd-lid-seed skipped: {err}");
+                    } else {
+                        error!("Lid seed worker uccd-lid-seed failed: {err}");
+                    }
                 }
                 Err(_) => {
                     warn!("Timed out waiting for uccd-lid-seed after 4s");
@@ -2408,7 +2709,7 @@ async fn handle_lid_change(
     let b = Arc::clone(backend);
     let hw_fut = tokio::time::timeout(
         Duration::from_secs(4),
-        run_detached_blocking_value("uccd-lid-hw", move || {
+        run_detached_blocking_value_guarded("uccd-lid-hw", &LID_HW_IN_FLIGHT, move || {
             let _g = b.enter_worker_hw_op()?;
             let transitioned = b.on_lid_state_changed(closed);
             if transitioned && closed && holds_inhibitor {
@@ -2424,7 +2725,11 @@ async fn handle_lid_change(
         res = hw_fut => match res {
             Ok(Ok(act)) => act,
             Ok(Err(err)) => {
-                error!("Lid hardware worker uccd-lid-hw failed: {err}");
+                if err.contains("already in flight") {
+                    debug!("Lid hardware worker uccd-lid-hw skipped: {err}");
+                } else {
+                    error!("Lid hardware worker uccd-lid-hw failed: {err}");
+                }
                 None
             }
             Err(_) => {
@@ -2490,6 +2795,163 @@ async fn handle_lid_change(
 }
 
 #[cfg(unix)]
+struct SleepOpRequest {
+    epoch: u64,
+    sleeping: bool,
+    done_tx: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(unix)]
+struct SleepWorkerState {
+    pending: Option<SleepOpRequest>,
+    stop: bool,
+}
+
+#[cfg(unix)]
+/// Single dedicated OS worker thread serializing `PrepareForSleep` suspend/resume transitions
+/// across logind monitor sessions so timeouts or session restarts cannot pile up detached threads
+/// or race on `sleep_op_lock` (`R8-P1-2`, `R8-P2-2`, `R8-P3-2`).
+struct SleepWorker {
+    shared: Arc<(Mutex<SleepWorkerState>, Condvar)>,
+    exited: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl SleepWorker {
+    fn spawn(backend: &Arc<LiveUccdBackend>) -> Result<Self, String> {
+        let shared = Arc::new((
+            Mutex::new(SleepWorkerState {
+                pending: None,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let w_shared = Arc::clone(&shared);
+        let w_exited = Arc::clone(&exited);
+        let b = Arc::clone(backend);
+        let handle = std::thread::Builder::new()
+            .name("uccd-sleep-hw".to_string())
+            .spawn(move || {
+                struct ExitGuard(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for ExitGuard {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *done = true;
+                        cvar.notify_all();
+                    }
+                }
+                let _exit_guard = ExitGuard(w_exited);
+                loop {
+                    let op = {
+                        let (lock, cvar) = &*w_shared;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.pending.is_none() && !guard.stop {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if guard.stop && guard.pending.is_none() {
+                            break;
+                        }
+                        guard.pending.take()
+                    };
+                    if let Some(op) = op {
+                        if let Some(_g) = b.enter_worker_hw_op() {
+                            let res =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    if op.sleeping {
+                                        b.on_system_suspend_epoch_from_worker(op.epoch);
+                                    } else {
+                                        b.on_system_resume_epoch(op.epoch);
+                                    }
+                                }));
+                            if let Err(payload) = res {
+                                let panic_msg = format_panic_payload(payload);
+                                error!(
+                                    epoch = op.epoch,
+                                    sleeping = op.sleeping,
+                                    panic = %panic_msg,
+                                    "uccd-sleep-hw panicked while handling PrepareForSleep epoch"
+                                );
+                                if !op.sleeping {
+                                    b.recover_from_failed_resume(op.epoch);
+                                }
+                            }
+                        }
+                        let _ = op.done_tx.send(());
+                    }
+                }
+            })
+            .map_err(|err| format!("Failed spawning uccd-sleep-hw: {err}"))?;
+        Ok(Self {
+            shared,
+            exited,
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(&self, epoch: u64, sleeping: bool) -> tokio::sync::oneshot::Receiver<()> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending = Some(SleepOpRequest {
+            epoch,
+            sleeping,
+            done_tx,
+        });
+        cvar.notify_one();
+        done_rx
+    }
+
+    fn cancel_pending(&self, epoch: u64) {
+        let (lock, _) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.pending.as_ref().is_some_and(|op| op.epoch == epoch) {
+            guard.pending = None;
+        }
+    }
+
+    fn is_exited(&self) -> bool {
+        let (lock, _) = &*self.exited;
+        *lock.lock().unwrap_or_else(|e| e.into_inner())
+            || self.handle.as_ref().is_some_and(|h| h.is_finished())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SleepWorker {
+    fn drop(&mut self) {
+        let already_finished = self.is_exited();
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stop = true;
+            guard.pending = None;
+            cvar.notify_all();
+        }
+        let finished = if already_finished {
+            true
+        } else {
+            let (lock, cvar) = &*self.exited;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !*done {
+                let (d, _) = cvar
+                    .wait_timeout(done, Duration::from_millis(25))
+                    .unwrap_or_else(|e| e.into_inner());
+                done = d;
+            }
+            *done
+        };
+        if finished {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 /// Best-effort systemd-logind & UPower monitor handling `PrepareForSleep` resume notifications,
 /// `handle-lid-switch` inhibitor coordination (`ISSUE-03`), and lid keyboard/cooler lighting (`M8.10`).
 async fn run_logind_monitor_loop(
@@ -2497,10 +2959,12 @@ async fn run_logind_monitor_loop(
     backend: Arc<LiveUccdBackend>,
     stop_rx: &mut watch::Receiver<bool>,
 ) {
+    let mut sleep_worker: Option<SleepWorker> = None;
     let mut backoff = Duration::from_secs(1);
     while !*stop_rx.borrow() {
         let session_started = ucc_hardware::traits::RealClock.now();
-        let exited_on_stop = run_logind_monitor_session(&connection, &backend, stop_rx).await;
+        let exited_on_stop =
+            run_logind_monitor_session(&connection, &backend, &mut sleep_worker, stop_rx).await;
         if exited_on_stop || *stop_rx.borrow() {
             break;
         }
@@ -2513,6 +2977,10 @@ async fn run_logind_monitor_loop(
             _ = stop_rx.changed() => break,
             _ = tokio::time::sleep(backoff) => {}
         }
+        tracing::debug!(
+            backoff_secs = backoff.as_secs(),
+            "logind/UPower monitor session ended; retrying"
+        );
         backoff = (backoff * 2).min(Duration::from_secs(30));
     }
 }
@@ -2521,6 +2989,7 @@ async fn run_logind_monitor_loop(
 async fn run_logind_monitor_session(
     connection: &zbus::Connection,
     backend: &Arc<LiveUccdBackend>,
+    sleep_worker: &mut Option<SleepWorker>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     let login_proxy_builder = match zbus::proxy::Builder::<zbus::Proxy<'_>>::new(connection)
@@ -2529,12 +2998,22 @@ async fn run_logind_monitor_session(
         .and_then(|b| b.interface("org.freedesktop.login1.Manager"))
     {
         Ok(b) => b.cache_properties(zbus::proxy::CacheProperties::No),
-        Err(_) => return false,
+        Err(err) => {
+            tracing::debug!(error = %err, "Failed configuring org.freedesktop.login1 proxy builder");
+            return false;
+        }
     };
     let login_proxy = match await_dbus_or_stop(stop_rx, login_proxy_builder.build()).await {
         DbusCallOutcome::Stopped => return true,
         DbusCallOutcome::Done(Ok(p)) => p,
-        DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => return false,
+        DbusCallOutcome::TimedOut => {
+            tracing::debug!("Timed out building org.freedesktop.login1 proxy");
+            return false;
+        }
+        DbusCallOutcome::Done(Err(err)) => {
+            tracing::debug!(error = %err, "Failed building org.freedesktop.login1 proxy");
+            return false;
+        }
     };
 
     match await_dbus_or_stop(stop_rx, login_proxy.get_property::<bool>("LidClosed")).await {
@@ -2544,7 +3023,12 @@ async fn run_logind_monitor_session(
                 return true;
             }
         }
-        DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => {}
+        DbusCallOutcome::TimedOut => {
+            tracing::debug!("Timed out reading initial login1 LidClosed property");
+        }
+        DbusCallOutcome::Done(Err(err)) => {
+            tracing::debug!(error = %err, "Failed reading initial login1 LidClosed property");
+        }
     }
 
     let mut sig_rx = Some(backend.subscribe_signals());
@@ -2554,7 +3038,14 @@ async fn run_logind_monitor_session(
         match await_dbus_or_stop(stop_rx, login_proxy.receive_signal("PrepareForSleep")).await {
             DbusCallOutcome::Stopped => return true,
             DbusCallOutcome::Done(Ok(s)) => s,
-            DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => return false,
+            DbusCallOutcome::TimedOut => {
+                tracing::debug!("Timed out subscribing to login1 PrepareForSleep");
+                return false;
+            }
+            DbusCallOutcome::Done(Err(err)) => {
+                tracing::debug!(error = %err, "Failed subscribing to login1 PrepareForSleep");
+                return false;
+            }
         };
     let Some(mut sleep_inhibitor_fd) = acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await
     else {
@@ -2578,10 +3069,24 @@ async fn run_logind_monitor_session(
             match await_dbus_or_stop(stop_rx, p.receive_signal("PropertiesChanged")).await {
                 DbusCallOutcome::Stopped => return true,
                 DbusCallOutcome::Done(Ok(s)) => Some(Box::pin(s)),
-                DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
+                DbusCallOutcome::TimedOut => {
+                    tracing::debug!("Timed out subscribing to login1 PropertiesChanged");
+                    None
+                }
+                DbusCallOutcome::Done(Err(err)) => {
+                    tracing::debug!(error = %err, "Failed subscribing to login1 PropertiesChanged");
+                    None
+                }
             }
         }
-        DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
+        DbusCallOutcome::TimedOut => {
+            tracing::debug!("Timed out creating login1 Properties proxy");
+            None
+        }
+        DbusCallOutcome::Done(Err(err)) => {
+            tracing::debug!(error = %err, "Failed creating login1 Properties proxy");
+            None
+        }
     };
 
     let mut upower_props_stream = match await_dbus_or_stop(
@@ -2600,27 +3105,59 @@ async fn run_logind_monitor_session(
             match await_dbus_or_stop(stop_rx, p.receive_signal("PropertiesChanged")).await {
                 DbusCallOutcome::Stopped => return true,
                 DbusCallOutcome::Done(Ok(s)) => Some(Box::pin(s)),
-                DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
+                DbusCallOutcome::TimedOut => {
+                    tracing::debug!("Timed out subscribing to UPower PropertiesChanged");
+                    None
+                }
+                DbusCallOutcome::Done(Err(err)) => {
+                    tracing::debug!(error = %err, "Failed subscribing to UPower PropertiesChanged");
+                    None
+                }
             }
         }
-        DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
+        DbusCallOutcome::TimedOut => {
+            tracing::debug!("Timed out creating UPower Properties proxy");
+            None
+        }
+        DbusCallOutcome::Done(Err(err)) => {
+            tracing::debug!(error = %err, "Failed creating UPower Properties proxy");
+            None
+        }
     };
 
-    let mut login_noc_stream =
-        match await_dbus_or_stop(stop_rx, zbus::fdo::DBusProxy::new(connection)).await {
+    let mut login_noc_stream = match await_dbus_or_stop(
+        stop_rx,
+        zbus::fdo::DBusProxy::new(connection),
+    )
+    .await
+    {
+        DbusCallOutcome::Stopped => return true,
+        DbusCallOutcome::Done(Ok(p)) => match await_dbus_or_stop(
+            stop_rx,
+            p.receive_name_owner_changed_with_args(&[(0, "org.freedesktop.login1")]),
+        )
+        .await
+        {
             DbusCallOutcome::Stopped => return true,
-            DbusCallOutcome::Done(Ok(p)) => match await_dbus_or_stop(
-                stop_rx,
-                p.receive_name_owner_changed_with_args(&[(0, "org.freedesktop.login1")]),
-            )
-            .await
-            {
-                DbusCallOutcome::Stopped => return true,
-                DbusCallOutcome::Done(Ok(s)) => Some(Box::pin(s)),
-                DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
-            },
-            DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
-        };
+            DbusCallOutcome::Done(Ok(s)) => Some(Box::pin(s)),
+            DbusCallOutcome::TimedOut => {
+                tracing::debug!("Timed out subscribing to login1 NameOwnerChanged");
+                None
+            }
+            DbusCallOutcome::Done(Err(err)) => {
+                tracing::debug!(error = %err, "Failed subscribing to login1 NameOwnerChanged");
+                None
+            }
+        },
+        DbusCallOutcome::TimedOut => {
+            tracing::debug!("Timed out creating DBusProxy for login1 NameOwnerChanged");
+            None
+        }
+        DbusCallOutcome::Done(Err(err)) => {
+            tracing::debug!(error = %err, "Failed creating DBusProxy for login1 NameOwnerChanged");
+            None
+        }
+    };
 
     if (login_props_stream.is_some() || upower_props_stream.is_some())
         && sync_lid_inhibitor(&login_proxy, backend, &mut inhibitor_fd, stop_rx).await
@@ -2628,6 +3165,25 @@ async fn run_logind_monitor_session(
         return true;
     }
 
+    if sleep_worker.as_ref().is_none_or(SleepWorker::is_exited) {
+        *sleep_worker = None;
+        match SleepWorker::spawn(backend) {
+            Ok(w) => *sleep_worker = Some(w),
+            Err(err) => {
+                error!("{err}");
+                return false;
+            }
+        }
+    }
+
+    let mut in_sleep_suspend = false;
+    let mut sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+    let mut sleep_inhibitor_retry_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> =
+        if sleep_inhibitor_fd.is_none() {
+            Some(Box::pin(tokio::time::sleep(sleep_inhibitor_retry_backoff)))
+        } else {
+            None
+        };
     let mut exited_on_stop = false;
     loop {
         if *stop_rx.borrow() {
@@ -2643,24 +3199,92 @@ async fn run_logind_monitor_session(
             maybe_sig = std::future::poll_fn(|cx| sleep_stream.as_mut().poll_next(cx)) => {
                 let Some(msg) = maybe_sig else { break; };
                 if let Ok((sleeping,)) = msg.body().deserialize::<(bool,)>() {
+                    if sleep_worker.as_ref().is_none_or(SleepWorker::is_exited) {
+                        *sleep_worker = None;
+                        match SleepWorker::spawn(backend) {
+                            Ok(w) => *sleep_worker = Some(w),
+                            Err(err) => {
+                                error!("{err}");
+                                if sleeping {
+                                    in_sleep_suspend = true;
+                                    sleep_inhibitor_retry_sleep = None;
+                                    let fallback_epoch = backend.begin_sleep_epoch();
+                                    backend.mark_suspending_immediate();
+                                    let b_fallback = Arc::clone(backend);
+                                    let suspend_timeout = Duration::from_millis(
+                                        SUSPEND_TEARDOWN_TIMEOUT_MS.load(Ordering::SeqCst).max(1),
+                                    );
+                                    let fallback_task = tokio::task::spawn_blocking(move || {
+                                        if let Some(_g) = b_fallback.enter_worker_hw_op() {
+                                            b_fallback
+                                                .on_system_suspend_epoch_from_worker(fallback_epoch);
+                                        }
+                                    });
+                                    let prep = tokio::time::timeout(suspend_timeout, fallback_task);
+                                    tokio::select! {
+                                        biased;
+                                        _ = stop_rx.changed() => {
+                                            backend.begin_sleep_epoch();
+                                            sleep_inhibitor_fd = None;
+                                            exited_on_stop = true;
+                                            break;
+                                        }
+                                        res = prep => {
+                                            match res {
+                                                Ok(Ok(())) => {}
+                                                Ok(Err(join_err)) => {
+                                                    warn!("fallback suspend teardown task failed: {join_err}");
+                                                }
+                                                Err(_) => {
+                                                    backend.begin_sleep_epoch();
+                                                    warn!(
+                                                        "fallback suspend teardown timed out after {}ms; releasing sleep inhibitor",
+                                                        suspend_timeout.as_millis()
+                                                    );
+                                                }
+                                            }
+                                            sleep_inhibitor_fd = None;
+                                        }
+                                    }
+                                } else {
+                                    in_sleep_suspend = false;
+                                    let recovery_epoch = backend.begin_sleep_epoch();
+                                    backend.recover_from_failed_resume(recovery_epoch);
+                                    if sleep_inhibitor_fd.is_none() {
+                                        sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+                                        sleep_inhibitor_retry_sleep = Some(Box::pin(
+                                            tokio::time::sleep(sleep_inhibitor_retry_backoff),
+                                        ));
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let Some(ref w) = *sleep_worker else {
+                        continue;
+                    };
                     let b = Arc::clone(backend);
                     let epoch = b.begin_sleep_epoch();
                     if sleeping {
+                        in_sleep_suspend = true;
+                        sleep_inhibitor_retry_sleep = None;
                         // F-28: Immediately mark suspending and engage the P0 arbiter fence BEFORE
                         // offloading hardware teardown so long-running P1-P4 mutations abort/reject
                         // and P0 fencing is guaranteed active before releasing `sleep_inhibitor_fd`.
                         b.mark_suspending_immediate();
-                        let prep = tokio::time::timeout(
-                            Duration::from_secs(4),
-                            run_detached_blocking("uccd-suspend-hw", move || {
-                                if let Some(_g) = b.enter_worker_hw_op() {
-                                    b.on_system_suspend_epoch(epoch);
-                                }
-                            }),
+                        let suspend_timeout = Duration::from_millis(
+                            SUSPEND_TEARDOWN_TIMEOUT_MS.load(Ordering::SeqCst).max(1),
                         );
+                        let done_rx = w.submit(epoch, true);
+                        let prep = tokio::time::timeout(suspend_timeout, done_rx);
                         tokio::select! {
                             biased;
                             _ = stop_rx.changed() => {
+                                if let Some(ref w) = *sleep_worker {
+                                    w.cancel_pending(epoch);
+                                }
+                                b.begin_sleep_epoch();
                                 sleep_inhibitor_fd = None;
                                 exited_on_stop = true;
                                 break;
@@ -2668,16 +3292,25 @@ async fn run_logind_monitor_session(
                             res = prep => {
                                 match res {
                                     Ok(Ok(())) => {}
-                                    Ok(Err(err)) => {
+                                    Ok(Err(_)) => {
+                                        *sleep_worker = None;
                                         error!(
                                             epoch,
-                                            "PrepareForSleep(true) hardware teardown worker failed: {err}"
+                                            "PrepareForSleep(true) hardware teardown worker channel closed"
                                         );
                                     }
                                     Err(_) => {
+                                        // R8-P1-2: Invalidate the timed-out epoch and cancel any unstarted
+                                        // pending op so a stalled worker acquiring `sleep_op_lock` late
+                                        // cannot race with a subsequent resume/sleep transition.
+                                        if let Some(ref w) = *sleep_worker {
+                                            w.cancel_pending(epoch);
+                                        }
+                                        b.begin_sleep_epoch();
                                         warn!(
                                             epoch,
-                                            "PrepareForSleep(true) hardware teardown timed out after 4s; P0 fence remains active before releasing sleep inhibitor"
+                                            timeout_ms = suspend_timeout.as_millis() as u64,
+                                            "PrepareForSleep(true) hardware teardown timed out after {suspend_timeout:?}; P0 fence remains active before releasing sleep inhibitor"
                                         );
                                     }
                                 }
@@ -2685,33 +3318,42 @@ async fn run_logind_monitor_session(
                         }
                         sleep_inhibitor_fd = None;
                     } else {
-                        let resume = tokio::time::timeout(
-                            Duration::from_secs(4),
-                            run_detached_blocking("uccd-resume-hw", move || {
-                                if let Some(_g) = b.enter_worker_hw_op() {
-                                    b.on_system_resume_epoch(epoch);
-                                }
-                            }),
-                        );
+                        in_sleep_suspend = false;
+                        let done_rx = w.submit(epoch, false);
+                        let resume = tokio::time::timeout(Duration::from_secs(4), done_rx);
                         tokio::select! {
                             biased;
                             _ = stop_rx.changed() => {
+                                if let Some(ref w) = *sleep_worker {
+                                    w.cancel_pending(epoch);
+                                }
+                                b.begin_sleep_epoch();
                                 exited_on_stop = true;
                                 break;
                             }
                             res = resume => {
                                 match res {
                                     Ok(Ok(())) => {}
-                                    Ok(Err(err)) => {
+                                    Ok(Err(_)) => {
+                                        *sleep_worker = None;
+                                        let recovery_epoch = b.begin_sleep_epoch();
+                                        b.recover_from_failed_resume(recovery_epoch);
                                         error!(
                                             epoch,
-                                            "PrepareForSleep(false) hardware resume worker failed: {err}"
+                                            "PrepareForSleep(false) hardware resume worker channel closed; armed watchdog resume recovery"
                                         );
                                     }
                                     Err(_) => {
+                                        // R8-P1-2 / W2-P0-1: Invalidate the timed-out epoch, cancel any unstarted
+                                        // pending op, and arm watchdog resume recovery so uccd cannot stay locked.
+                                        if let Some(ref w) = *sleep_worker {
+                                            w.cancel_pending(epoch);
+                                        }
+                                        let recovery_epoch = b.begin_sleep_epoch();
+                                        b.recover_from_failed_resume(recovery_epoch);
                                         warn!(
                                             epoch,
-                                            "PrepareForSleep(false) hardware resume worker timed out after 4s"
+                                            "PrepareForSleep(false) hardware resume worker timed out after 4s; armed watchdog resume recovery"
                                         );
                                     }
                                 }
@@ -2719,7 +3361,18 @@ async fn run_logind_monitor_session(
                         }
                         if sleep_inhibitor_fd.is_none() {
                             match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {
-                                Some(fd) => sleep_inhibitor_fd = fd,
+                                Some(fd) => {
+                                    sleep_inhibitor_fd = fd;
+                                    if sleep_inhibitor_fd.is_some() {
+                                        sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+                                        sleep_inhibitor_retry_sleep = None;
+                                    } else {
+                                        sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+                                        sleep_inhibitor_retry_sleep = Some(Box::pin(
+                                            tokio::time::sleep(sleep_inhibitor_retry_backoff),
+                                        ));
+                                    }
+                                }
                                 None => {
                                     exited_on_stop = true;
                                     break;
@@ -2761,13 +3414,31 @@ async fn run_logind_monitor_session(
                                     break;
                                 }
                             }
-                            DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => {}
+                            DbusCallOutcome::TimedOut => {
+                                tracing::debug!("Timed out reading login1 LidClosed after NameOwnerChanged");
+                            }
+                            DbusCallOutcome::Done(Err(err)) => {
+                                tracing::debug!(error = %err, "Failed reading login1 LidClosed after NameOwnerChanged");
+                            }
                         }
-                        match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {
-                            Some(fd) => sleep_inhibitor_fd = fd,
-                            None => {
-                                exited_on_stop = true;
-                                break;
+                        if !in_sleep_suspend {
+                            match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {
+                                Some(fd) => {
+                                    sleep_inhibitor_fd = fd;
+                                    if sleep_inhibitor_fd.is_some() {
+                                        sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+                                        sleep_inhibitor_retry_sleep = None;
+                                    } else {
+                                        sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+                                        sleep_inhibitor_retry_sleep = Some(Box::pin(
+                                            tokio::time::sleep(sleep_inhibitor_retry_backoff),
+                                        ));
+                                    }
+                                }
+                                None => {
+                                    exited_on_stop = true;
+                                    break;
+                                }
                             }
                         }
                         if (login_props_stream.is_some() || upower_props_stream.is_some())
@@ -2779,6 +3450,35 @@ async fn run_logind_monitor_session(
                             )
                             .await
                         {
+                            exited_on_stop = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = async {
+                match sleep_inhibitor_retry_sleep.as_mut() {
+                    Some(sleep) => sleep.as_mut().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                sleep_inhibitor_retry_sleep = None;
+                if !in_sleep_suspend && sleep_inhibitor_fd.is_none() {
+                    match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {
+                        Some(fd) => {
+                            sleep_inhibitor_fd = fd;
+                            if sleep_inhibitor_fd.is_some() {
+                                sleep_inhibitor_retry_backoff = Duration::from_secs(2);
+                                sleep_inhibitor_retry_sleep = None;
+                            } else {
+                                sleep_inhibitor_retry_backoff =
+                                    (sleep_inhibitor_retry_backoff * 2).min(Duration::from_secs(60));
+                                sleep_inhibitor_retry_sleep = Some(Box::pin(
+                                    tokio::time::sleep(sleep_inhibitor_retry_backoff),
+                                ));
+                            }
+                        }
+                        None => {
                             exited_on_stop = true;
                             break;
                         }

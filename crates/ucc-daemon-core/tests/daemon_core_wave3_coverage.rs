@@ -9,11 +9,13 @@
 //! - `arbiter.rs`, `arbiter_queue.rs`, and `arbiter_conflict.rs`
 //! - `executor.rs`, `executor_leases.rs`, `executor_dispatch.rs`, and `idempotency.rs`
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -938,7 +940,12 @@ fn arbiter_queue_aborted_pruning_p3_eviction_starvation_and_handoff_replacement(
                 |_| 77u32,
             )
         });
+        let wait_start = std::time::Instant::now();
         while arbiter.queued_len(HardwareDomain::SysfsCpu, ArbiterPriority::P2Interactive) == 0 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for P2 enqueue"
+            );
             std::thread::yield_now();
         }
         release.wait();
@@ -977,7 +984,12 @@ fn arbiter_queue_aborted_pruning_p3_eviction_starvation_and_handoff_replacement(
                 |_| 1u32,
             )
         });
+        let wait_start = std::time::Instant::now();
         while arbiter.queued_len(HardwareDomain::SysfsCpu, ArbiterPriority::P3Periodic) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for P3 enqueue"
+            );
             std::thread::yield_now();
         }
 
@@ -1038,7 +1050,12 @@ fn arbiter_queue_aborted_pruning_p3_eviction_starvation_and_handoff_replacement(
                 )
             }));
         }
+        let wait_start = std::time::Instant::now();
         while arbiter.queued_len(HardwareDomain::SysfsCpu, ArbiterPriority::P2Interactive) < 9 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for 9 P2 enqueues"
+            );
             std::thread::yield_now();
         }
         let a_p3 = Arc::clone(&arbiter);
@@ -1054,7 +1071,12 @@ fn arbiter_queue_aborted_pruning_p3_eviction_starvation_and_handoff_replacement(
                 },
             )
         });
+        let wait_start = std::time::Instant::now();
         while arbiter.queued_len(HardwareDomain::SysfsCpu, ArbiterPriority::P3Periodic) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for P3 enqueue"
+            );
             std::thread::yield_now();
         }
         release.wait();
@@ -1145,7 +1167,12 @@ fn arbiter_queue_aborted_pruning_p3_eviction_starvation_and_handoff_replacement(
         let h1 = std::thread::spawn(move || {
             a_h1.execute_lifecycle_handoff(HardwareDomain::Ec, Duration::from_secs(2), |_| 1u32)
         });
+        let wait_start = std::time::Instant::now();
         while arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for P0 enqueue"
+            );
             std::thread::yield_now();
         }
 
@@ -1362,7 +1389,14 @@ fn executor_idempotency_in_flight_conflicts_deadlines_waiters_and_sidecar_exhaus
             Some(now_ns + 5_000_000_000),
         )
     });
-    std::thread::sleep(Duration::from_millis(20));
+    let wait_w = std::time::Instant::now();
+    while exec.idempotency_waiter_count() < 1 {
+        assert!(
+            wait_w.elapsed() < Duration::from_secs(5),
+            "timed out waiting for th_waiter to block on idempotency_cv"
+        );
+        std::thread::yield_now();
+    }
     release.wait();
 
     let res_a = th_a.join().unwrap();
@@ -1437,7 +1471,14 @@ fn executor_idempotency_in_flight_conflicts_deadlines_waiters_and_sidecar_exhaus
             Some(now_ns + 5_000_000_000),
         )
     });
-    std::thread::sleep(Duration::from_millis(20));
+    let wait_g = std::time::Instant::now();
+    while exec.idempotency_waiter_count() < 1 {
+        assert!(
+            wait_g.elapsed() < Duration::from_secs(5),
+            "timed out waiting for th_g to block on idempotency_cv"
+        );
+        std::thread::yield_now();
+    }
     // Clear gate so Thread G does not block once woken by IdemGuard::drop.
     *port.gate.lock().unwrap() = None;
     release2.wait();

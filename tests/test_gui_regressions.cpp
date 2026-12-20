@@ -100,6 +100,7 @@ class ReproAuditDaemon : public QDBusVirtualObject {
   int m_readDelayMs = 0;
   int m_currentConcurrentReads = 0;
   int m_maxConcurrentReads = 0;
+  quint64 m_resetGen = 0;
   bool m_failGovEpp = false;
   QString m_lightbarSettingsJson;
   QString m_lightbarStatusJson;
@@ -130,6 +131,7 @@ public:
 
     // Test control helpers
     if (method == QStringLiteral("TestReset")) {
+      ++m_resetGen;
       m_writes = QJsonArray();
       m_customProfiles.clear();
       m_defaultProfiles.clear();
@@ -324,8 +326,9 @@ public:
         if (m_currentConcurrentReads > m_maxConcurrentReads)
           m_maxConcurrentReads = m_currentConcurrentReads;
         msg.setDelayedReply(true);
-        QTimer::singleShot(m_readDelayMs, this, [this, bus, msg, payload]() {
-          if (m_currentConcurrentReads > 0)
+        const quint64 gen = m_resetGen;
+        QTimer::singleShot(m_readDelayMs, this, [this, bus, msg, payload, gen]() {
+          if (m_resetGen == gen && m_currentConcurrentReads > 0)
             --m_currentConcurrentReads;
           bus.send(msg.createReply(payload));
         });
@@ -1808,6 +1811,70 @@ private slots:
     control(QStringLiteral("TestReadDelayMs"), {0});
     QTRY_VERIFY_WITH_TIMEOUT(overflowCompleted == kTotalOverflowCalls, 5000);
     QCOMPARE(overflowNullopt, static_cast<int>(ucc::detail::kMaxQueuedAsyncReads) + kOverflowExtra);
+  }
+
+  void testLegacyFanNameSelectsSameCurveInBothEditors() {
+    control(QStringLiteral("TestVisualFixture"));
+    control(QStringLiteral("TestBuiltinFanProfiles"),
+            {QStringLiteral(R"([{"id":"fan-silent","name":"Silent"},{"id":"fan-balanced","name":"Balanced"}])")});
+    control(QStringLiteral("TestCustomFanProfiles"),
+            {QStringLiteral(R"([{"id":"custom-curve","name":"max perfomance","json":{
+                "tableCPU":[{"temp":40,"speed":30},{"temp":85,"speed":100}],
+                "tableGPU":[{"temp":40,"speed":35},{"temp":80,"speed":100}]}}])")});
+    const auto profile = QStringLiteral(R"({"id":"custom-ac","name":"AC",
+        "fan":{"fanProfile":"max perfomance","sameSpeed":false}})");
+    control(QStringLiteral("TestCustomProfiles"), {QStringLiteral("[") + profile + "]"});
+    control(QStringLiteral("TestActiveProfile"), {profile});
+
+    ucc::MainWindow window;
+    window.show();
+    const auto id = QStringLiteral("custom-curve");
+    QTRY_COMPARE_WITH_TIMEOUT(window.m_profileFanProfileCombo->currentData().toString(), id, 3000);
+    QCOMPARE(window.m_fanControlTab->fanProfileCombo()->currentData().toString(), id);
+    QCOMPARE(window.m_currentFanProfile, id);
+    QVERIFY(!window.m_sameFanSpeedCheckBox->isChecked());
+    const auto &cpu = window.m_fanControlTab->cpuEditor()->points();
+    const auto &gpu = window.m_fanControlTab->gpuEditor()->points();
+    QCOMPARE(cpu.size(), 2);
+    QCOMPARE(gpu.size(), 2);
+    QCOMPARE(cpu.last().temp, 85.0);
+    QCOMPARE(gpu.first().duty, 35.0);
+
+    const auto fan = QJsonDocument::fromJson(window.buildProfileJSON().toUtf8())
+                         .object().value("fan").toObject();
+    QCOMPARE(fan.value("fanProfile").toString(), id);
+    QCOMPARE(fan.value("sameSpeed"), QJsonValue(false));
+    QCOMPARE(fan.value("tableCPU").toArray().size(), 2);
+    QCOMPARE(fan.value("tableGPU").toArray().size(), 2);
+    QCOMPARE(fan.value("tableCPU").toArray().last().toObject().value("temp").toInt(), 85);
+    QCOMPARE(fan.value("tableGPU").toArray().first().toObject().value("speed").toInt(), 35);
+  }
+
+  void testMissingFanProfileSurvivesReloadAndSave() {
+    control(QStringLiteral("TestVisualFixture"));
+    control(QStringLiteral("TestBuiltinFanProfiles"),
+            {QStringLiteral(R"([{"id":"fan-silent","name":"Silent"},{"id":"fan-balanced","name":"Balanced"}])")});
+    const auto profile = QStringLiteral(R"({"id":"custom-ac","name":"AC",
+        "fan":{"fanProfile":"old-fan","sameSpeed":false,
+               "tableCPU":[{"temp":40,"speed":30},{"temp":85,"speed":100}],
+               "tableGPU":[{"temp":40,"speed":35},{"temp":80,"speed":100}]}})");
+    control(QStringLiteral("TestCustomProfiles"), {QStringLiteral("[") + profile + "]"});
+    control(QStringLiteral("TestActiveProfile"), {profile});
+
+    ucc::MainWindow window;
+    window.show();
+    QTRY_COMPARE_WITH_TIMEOUT(window.m_currentLoadedProfile, QStringLiteral("custom-ac"), 3000);
+    auto *combo = window.m_profileFanProfileCombo;
+    QVERIFY(combo->count() > 0);
+    QCOMPARE(combo->currentIndex(), -1);
+    window.reloadFanProfiles(false);
+    QCOMPARE(combo->currentIndex(), -1);
+
+    const auto original = QJsonDocument::fromJson(profile.toUtf8()).object().value("fan").toObject();
+    const auto saved = QJsonDocument::fromJson(window.buildProfileJSON().toUtf8())
+                           .object().value("fan").toObject();
+    for (const auto &key : original.keys())
+      QCOMPARE(saved.value(key), original.value(key));
   }
 
   void testEmptyGovernorAndEppCombosRecoverOnProfileLoad() {

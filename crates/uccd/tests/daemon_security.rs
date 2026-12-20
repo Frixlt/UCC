@@ -697,7 +697,7 @@ fn t_hw_07_no_dgpu_returns_neutral_unknown_vendor() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
     let main_src =
@@ -726,15 +726,14 @@ fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
         return;
     };
     let tmp = tempfile::tempdir().unwrap();
-    let out = cmd
-        .arg("--start")
+    cmd.arg("--start")
         .env("XDG_RUNTIME_DIR", tmp.path())
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",
             "unix:path=/nonexistent/uccd_audit_test.sock",
         )
-        .env_remove("UCC_ALLOW_SESSION_BUS")
-        .output()
+        .env_remove("UCC_ALLOW_SESSION_BUS");
+    let out = common::run_output_with_timeout(cmd, std::time::Duration::from_secs(15))
         .expect("spawn uccd");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -919,7 +918,7 @@ fn ta_08_ta_09_temporary_wc_curves_drive_wc_auto_and_revert_restores_fan_profile
 
 #[cfg(unix)]
 #[test]
-fn sleep_state_store_rejects_symlink_and_oversized_file() {
+fn sleep_state_store_rejects_symlink_and_recovers_oversized_regular_file() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use uccd::{SleepState, SleepStateStore};
 
@@ -928,7 +927,7 @@ fn sleep_state_store_rejects_symlink_and_oversized_file() {
     std::fs::create_dir(&state_dir).unwrap();
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let uid = unsafe { nix::libc::geteuid() };
+    let uid = nix::unistd::geteuid().as_raw();
 
     // 1. Symlink at snapshot path must be rejected by both load() and save().
     let target_path = state_dir.join("real-target.json");
@@ -955,7 +954,7 @@ fn sleep_state_store_rejects_symlink_and_oversized_file() {
         "SleepStateStore::save must not follow symlink or modify target file"
     );
 
-    // 2. Oversized regular file (> 4096 bytes) must be rejected by both load() and save().
+    // Never parse oversized data. Only an owner-only regular file may be replaced.
     let oversized_path = state_dir.join("sleep-state-oversized.json");
     std::fs::write(&oversized_path, vec![b' '; 4097]).unwrap();
     std::fs::set_permissions(&oversized_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -965,8 +964,12 @@ fn sleep_state_store_rejects_symlink_and_oversized_file() {
         oversized_store.load().is_err(),
         "SleepStateStore::load must reject oversized (>4096-byte) snapshot"
     );
-    assert!(
-        oversized_store.save(&SleepState::default()).is_err(),
-        "SleepStateStore::save must reject oversized (>4096-byte) snapshot"
-    );
+    std::fs::set_permissions(&oversized_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(oversized_store.save(&SleepState::default()).is_err());
+    assert_eq!(std::fs::metadata(&oversized_path).unwrap().len(), 4097);
+    std::fs::set_permissions(&oversized_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let old_snapshot = std::fs::File::open(&oversized_path).unwrap();
+    oversized_store.save(&SleepState::default()).unwrap();
+    assert_eq!(old_snapshot.metadata().unwrap().len(), 4097);
+    assert_eq!(oversized_store.load().unwrap(), Some(SleepState::default()));
 }

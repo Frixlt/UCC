@@ -490,7 +490,7 @@ impl RamFanController {
     /// Validates and uploads a 16-level CPU & GPU curve into the 96-byte `RamFan 1.5` EC RAM
     /// region (`0x0F00..=0x0F5F`):
     /// 1. RMW `0x07C6 BIT(2) = 0` (disarm table latch while updating);
-    /// 2. RMW `0x07C5 BIT(7) = 1` (independent CPU/GPU tables);
+    /// 2. RMW `0x07C5 BIT(7)` according to `curve.table_mode` (`Split` = 1, `Unified` = 0);
     /// 3. Write CPU and GPU `UpT`, `DownT[1..16]`, and `Duty` bytes (diff-cached);
     /// 4. Verify `EC[0x0F00] != 0 || EC[0x0F01] != 0` and `EC[0x0F30] != 0 || EC[0x0F31] != 0`;
     /// 5. RMW `0x07C6 BIT(2) = 1` (latch custom RAM table).
@@ -520,7 +520,11 @@ impl RamFanController {
         }
 
         let oem6 = match self.transport.ec_read(reg::AP_OEM_6) {
-            Ok(val) => val,
+            Ok(val) if val != u8::MAX => val,
+            Ok(_) => {
+                state.applied_tables = None;
+                return Err(PlatformError::Unavailable);
+            }
             Err(err) => {
                 state.applied_tables = None;
                 return Err(err);
@@ -587,19 +591,37 @@ impl RamFanController {
                 prev_tables.as_ref().map(|(_, g)| g),
             )?;
             // 4. Verify both CPU and GPU tables are populated before latching.
-            if self.transport.ec_read(reg::CPU_UP_BASE)? == 0
-                && self.transport.ec_read(reg::CPU_UP_BASE + 1)? == 0
-            {
-                return Err(PlatformError::InvalidArgument(
-                    "RamFan 1.5 verification failed: EC[0x0F00..=0x0F01] are zero",
-                ));
+            // encode_fan_table guarantees UpT[0] <= RAMFAN_MAX_TEMP_C (115), so 0xFF on
+            // CPU_UP_BASE / GPU_UP_BASE is strictly an unmapped-EC / bus-fault sentinel.
+            let cpu0 = self.transport.ec_read(reg::CPU_UP_BASE)?;
+            if cpu0 == u8::MAX {
+                return Err(PlatformError::Unavailable);
             }
-            if self.transport.ec_read(reg::GPU_UP_BASE)? == 0
-                && self.transport.ec_read(reg::GPU_UP_BASE + 1)? == 0
-            {
-                return Err(PlatformError::InvalidArgument(
-                    "RamFan 1.5 verification failed: EC[0x0F30..=0x0F31] are zero",
-                ));
+            if cpu0 == 0 {
+                let cpu1 = self.transport.ec_read(reg::CPU_UP_BASE + 1)?;
+                if cpu1 == u8::MAX {
+                    return Err(PlatformError::Unavailable);
+                }
+                if cpu1 == 0 {
+                    return Err(PlatformError::InvalidArgument(
+                        "RamFan 1.5 verification failed: EC[0x0F00..=0x0F01] are zero",
+                    ));
+                }
+            }
+            let gpu0 = self.transport.ec_read(reg::GPU_UP_BASE)?;
+            if gpu0 == u8::MAX {
+                return Err(PlatformError::Unavailable);
+            }
+            if gpu0 == 0 {
+                let gpu1 = self.transport.ec_read(reg::GPU_UP_BASE + 1)?;
+                if gpu1 == u8::MAX {
+                    return Err(PlatformError::Unavailable);
+                }
+                if gpu1 == 0 {
+                    return Err(PlatformError::InvalidArgument(
+                        "RamFan 1.5 verification failed: EC[0x0F30..=0x0F31] are zero",
+                    ));
+                }
             }
             // 5. Latch custom table via fresh RMW so concurrent EC updates to 0x07C6 (e.g. BIT(6)) are preserved.
             self.rmw_ec_bits_locked(ec_guard, reg::AP_OEM_6, flags::ENABLE_UNIVERSAL_FAN_CTRL, 0)?;
@@ -635,8 +657,13 @@ impl RamFanController {
     }
 
     /// Triggers the 3-byte EC ROM-table reload handshake (`[0x0F5D..=0x0F5F] = [0xFD, 0xC9, profile_id]`)
-    /// and waits bounded cycles until EC firmware clears the handshake bytes after copying the
-    /// factory 96-byte table.
+    /// and waits up to ~500 ms until EC firmware overwrites BOTH handshake magic bytes with valid
+    /// non-`0xFF` values (`EC[0x0F5D] != 0xFD && EC[0x0F5E] != 0xC9 && != 0xFF`) after copying
+    /// the factory 96-byte table.
+    ///
+    /// Restores the prior `0x0F5D..=0x0F5F` bytes (best-effort) on partial write error, poll
+    /// read error, or timeout so out-of-range magic values (`0xFD`, `0xC9`) are never stranded in
+    /// EC RAM.
     pub fn reset_to_rom_table(
         transport: &dyn UwccTransport,
         profile_id: u8,
@@ -649,20 +676,89 @@ impl RamFanController {
                 "RamFan 1.5 ROM profile ID must be 1..=7",
             ));
         }
-        transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC0, RAMFAN_HANDSHAKE_MAGIC0)?;
-        transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC1, RAMFAN_HANDSHAKE_MAGIC1)?;
-        transport.ec_write(RAMFAN_HANDSHAKE_ADDR_PROFILE, profile_id)?;
-        for attempt in 0..20 {
-            let m0 = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC0)?;
-            let m1 = transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC1)?;
-            if m0 != RAMFAN_HANDSHAKE_MAGIC0 || m1 != RAMFAN_HANDSHAKE_MAGIC1 {
-                return Ok(());
+        let read_pre_handshake = |addr: u16| -> Result<u8, PlatformError> {
+            let val = transport.ec_read(addr)?;
+            if val == u8::MAX {
+                return Err(PlatformError::Unavailable);
             }
-            if attempt < 19 {
+            Ok(val)
+        };
+        let prev_m0 = read_pre_handshake(RAMFAN_HANDSHAKE_ADDR_MAGIC0)?;
+        let prev_m1 = read_pre_handshake(RAMFAN_HANDSHAKE_ADDR_MAGIC1)?;
+        let prev_prof = read_pre_handshake(RAMFAN_HANDSHAKE_ADDR_PROFILE)?;
+
+        let restore_prev = |wrote_m0: bool, wrote_m1: bool, wrote_prof: bool| {
+            if wrote_prof {
+                let _ = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_PROFILE, prev_prof);
+            }
+            if wrote_m1 {
+                let _ = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC1, prev_m1);
+            }
+            if wrote_m0 {
+                let _ = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC0, prev_m0);
+            }
+        };
+
+        transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC0, RAMFAN_HANDSHAKE_MAGIC0)?;
+        if let Err(err) = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_MAGIC1, RAMFAN_HANDSHAKE_MAGIC1)
+        {
+            restore_prev(true, false, false);
+            return Err(err);
+        }
+        if let Err(err) = transport.ec_write(RAMFAN_HANDSHAKE_ADDR_PROFILE, profile_id) {
+            restore_prev(true, true, false);
+            return Err(err);
+        }
+        // Fast-poll 5 x 1ms for instant/mock EC ack, then 50 x 10ms (~505ms total) for IT5571
+        // firmware thermal ticks (100-500ms).
+        for attempt in 0..55u8 {
+            let m0 = match transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC0) {
+                Ok(v) => v,
+                Err(err) => {
+                    restore_prev(true, true, true);
+                    return Err(err);
+                }
+            };
+            if m0 != RAMFAN_HANDSHAKE_MAGIC0 && m0 != u8::MAX {
+                let m1 = match transport.ec_read(RAMFAN_HANDSHAKE_ADDR_MAGIC1) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        restore_prev(true, true, true);
+                        return Err(err);
+                    }
+                };
+                if m1 != RAMFAN_HANDSHAKE_MAGIC1 && m1 != u8::MAX {
+                    return Ok(());
+                }
+            }
+            if attempt < 5 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
+            } else if attempt < 54 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
+        restore_prev(true, true, true);
         Err(PlatformError::Unavailable)
+    }
+
+    /// Controller-synchronized ROM-table reload: acquires `state`, disarms `0x07C6 BIT(2)` so
+    /// live GPU duty slots are never read while `[0xFD, 0xC9, profile_id]` is staged, invalidates
+    /// cached `applied_tables`, and executes [`Self::reset_to_rom_table`].
+    pub fn reset_to_rom_table_controller(&self, profile_id: u8) -> Result<(), PlatformError> {
+        let mut state = self.lock_state();
+        if !self.transport.is_available() {
+            return Err(PlatformError::Unavailable);
+        }
+        if !(1..=7).contains(&profile_id) {
+            return Err(PlatformError::InvalidArgument(
+                "RamFan 1.5 ROM profile ID must be 1..=7",
+            ));
+        }
+        self.rmw_ec_bits(reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL)?;
+        state.custom_active = false;
+        state.applied_tables = None;
+        state.applied_table_mode = None;
+        Self::reset_to_rom_table(self.transport.as_ref(), profile_id)
     }
 
     /// Clears `0x07C6 BIT(2)` and `0x0751 BIT(6)` via RMW, restoring EC firmware automatic
@@ -806,5 +902,333 @@ mod tests {
             transport.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_PROFILE),
             Some(100)
         );
+    }
+
+    #[test]
+    fn rc032_reset_to_rom_table_requires_both_magic_bytes_and_invalidates_controller_cache() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        struct StagedClearTransport {
+            inner: MockUwccTransport,
+            m0_reads: AtomicU8,
+        }
+
+        impl UwccTransport for StagedClearTransport {
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn get_info(&self) -> Result<crate::uwcc::uapi::UwccInfo, PlatformError> {
+                self.inner.get_info()
+            }
+            fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+                if addr == RAMFAN_HANDSHAKE_ADDR_MAGIC0 {
+                    let n = self.m0_reads.fetch_add(1, Ordering::AcqRel);
+                    // On poll 1: only MAGIC0 cleared, MAGIC1 still 0xC9 -> must NOT return yet.
+                    // On poll 2: MAGIC1 also clears -> handshake completes.
+                    if n == 1 {
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0, 75);
+                    } else if n >= 2 {
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, 85);
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_PROFILE, 95);
+                    }
+                }
+                self.inner.ec_read(addr)
+            }
+            fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+                self.inner.ec_write(addr, val)
+            }
+            fn smrw(
+                &self,
+                req: crate::uwcc::uapi::UwccSmrw,
+            ) -> Result<crate::uwcc::uapi::UwccSmrw, PlatformError> {
+                self.inner.smrw(req)
+            }
+            fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+                self.inner.pwup(enable, level)
+            }
+            fn poll_event(&self) -> Result<Option<crate::uwcc::uapi::UwccWmiEvent>, PlatformError> {
+                self.inner.poll_event()
+            }
+        }
+
+        let transport = Arc::new(StagedClearTransport {
+            inner: MockUwccTransport::new(),
+            m0_reads: AtomicU8::new(0),
+        });
+        let ctrl = RamFanController::new(Arc::clone(&transport) as _);
+        let curve = RamFanCurve::balanced_default();
+        ctrl.apply_curve(&curve).expect("initial apply_curve");
+        assert_ne!(
+            transport.inner.get_reg(reg::AP_OEM_6).unwrap_or(0) & flags::ENABLE_UNIVERSAL_FAN_CTRL,
+            0
+        );
+
+        ctrl.reset_to_rom_table_controller(2)
+            .expect("controller ROM reload");
+        // Must have disarmed 0x07C6 BIT(2) and waited until BOTH MAGIC0 and MAGIC1 cleared.
+        assert_eq!(
+            transport.inner.get_reg(reg::AP_OEM_6).unwrap_or(0) & flags::ENABLE_UNIVERSAL_FAN_CTRL,
+            0
+        );
+        assert_eq!(
+            transport.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1),
+            Some(85)
+        );
+        // Subsequent apply_curve with same curve must not short-circuit on stale cache.
+        ctrl.apply_curve(&curve).expect("re-apply after ROM reload");
+        assert_ne!(
+            transport.inner.get_reg(reg::AP_OEM_6).unwrap_or(0) & flags::ENABLE_UNIVERSAL_FAN_CTRL,
+            0
+        );
+    }
+
+    #[test]
+    fn rc036_reset_to_rom_table_rolls_back_on_poll_read_error_and_rejects_0xff() {
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+        struct FaultyPollTransport {
+            inner: MockUwccTransport,
+            fail_poll_read: AtomicBool,
+            m0_reads: AtomicU8,
+        }
+
+        impl UwccTransport for FaultyPollTransport {
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn get_info(&self) -> Result<crate::uwcc::uapi::UwccInfo, PlatformError> {
+                self.inner.get_info()
+            }
+            fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+                if addr == RAMFAN_HANDSHAKE_ADDR_MAGIC0 {
+                    let n = self.m0_reads.fetch_add(1, Ordering::AcqRel);
+                    if n >= 1 && self.fail_poll_read.load(Ordering::Acquire) {
+                        return Err(PlatformError::Io {
+                            context: "transient EC poll read failure",
+                            source: std::io::Error::other("simulated poll read error"),
+                        });
+                    }
+                    // Poll attempt 0 (n == 1): (0xFF, 80) -> tests m0 != u8::MAX guard.
+                    // Poll attempt 1 (n == 2): (70, 0xFF) -> tests m1 != u8::MAX guard.
+                    // Poll attempt 2 (n >= 3): (70, 80)   -> valid completion.
+                    if n == 1 {
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, 80);
+                        return Ok(u8::MAX);
+                    }
+                    if n == 2 {
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, u8::MAX);
+                        return Ok(70);
+                    }
+                    if n >= 3 {
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0, 70);
+                        self.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, 80);
+                    }
+                }
+                self.inner.ec_read(addr)
+            }
+            fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+                self.inner.ec_write(addr, val)
+            }
+            fn smrw(
+                &self,
+                req: crate::uwcc::uapi::UwccSmrw,
+            ) -> Result<crate::uwcc::uapi::UwccSmrw, PlatformError> {
+                self.inner.smrw(req)
+            }
+            fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+                self.inner.pwup(enable, level)
+            }
+            fn poll_event(&self) -> Result<Option<crate::uwcc::uapi::UwccWmiEvent>, PlatformError> {
+                self.inner.poll_event()
+            }
+        }
+
+        // 1. Poll read error must restore prior 0x0F5D..=0x0F5F bytes instead of stranding magic.
+        let t_err = FaultyPollTransport {
+            inner: MockUwccTransport::new(),
+            fail_poll_read: AtomicBool::new(true),
+            m0_reads: AtomicU8::new(0),
+        };
+        t_err.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0, 41);
+        t_err.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, 42);
+        t_err.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_PROFILE, 43);
+        let err = RamFanController::reset_to_rom_table(&t_err, 2)
+            .expect_err("poll ec_read error must fail");
+        assert!(matches!(err, PlatformError::Io { .. }));
+        assert_eq!(t_err.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0), Some(41));
+        assert_eq!(t_err.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1), Some(42));
+        assert_eq!(t_err.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_PROFILE), Some(43));
+
+        // 2. 0xFF bus-fault sentinel on attempt 0 must NOT be accepted as ROM reload completion.
+        let t_ff = FaultyPollTransport {
+            inner: MockUwccTransport::new(),
+            fail_poll_read: AtomicBool::new(false),
+            m0_reads: AtomicU8::new(0),
+        };
+        t_ff.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0, 10);
+        t_ff.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1, 20);
+        t_ff.inner.set_reg(RAMFAN_HANDSHAKE_ADDR_PROFILE, 30);
+        RamFanController::reset_to_rom_table(&t_ff, 3)
+            .expect("must wait past 0xFF sentinel until valid duty values appear");
+        assert!(
+            t_ff.m0_reads.load(Ordering::Acquire) >= 4,
+            "must reject both (0xFF, 80) and (70, 0xFF) bus-fault sentinels before accepting (70, 80) (reads={})",
+            t_ff.m0_reads.load(Ordering::Acquire)
+        );
+        assert_eq!(t_ff.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC0), Some(70));
+        assert_eq!(t_ff.inner.get_reg(RAMFAN_HANDSHAKE_ADDR_MAGIC1), Some(80));
+    }
+
+    #[test]
+    fn rc043_apply_curve_rejects_0xff_on_oem6_and_readback_without_clobber() {
+        let t = Arc::new(MockUwccTransport::new());
+        t.set_reg(reg::AP_OEM_6, u8::MAX);
+        let ctrl = RamFanController::new(Arc::clone(&t) as _);
+        let curve = RamFanCurve::balanced_default();
+        let res = ctrl.apply_curve(&curve);
+        assert!(matches!(res, Err(PlatformError::Unavailable)));
+        assert!(
+            t.journal().is_empty(),
+            "0xFF on AP_OEM_6 must abort before writing 0xFB to 0x07C6"
+        );
+
+        // RC-046/RC-047: step-4 readback returning 0xFF on CPU_UP_BASE, CPU_UP_BASE+1,
+        // GPU_UP_BASE, or GPU_UP_BASE+1 must fail closed without latching AP_OEM_6 BIT(2).
+        struct ReadbackFaultTransport {
+            inner: MockUwccTransport,
+            fault_addr: u16,
+        }
+        impl UwccTransport for ReadbackFaultTransport {
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn get_info(&self) -> Result<crate::uwcc::uapi::UwccInfo, PlatformError> {
+                self.inner.get_info()
+            }
+            fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+                if addr == self.fault_addr {
+                    return Ok(u8::MAX);
+                }
+                self.inner.ec_read(addr)
+            }
+            fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+                self.inner.ec_write(addr, val)
+            }
+            fn smrw(
+                &self,
+                req: crate::uwcc::uapi::UwccSmrw,
+            ) -> Result<crate::uwcc::uapi::UwccSmrw, PlatformError> {
+                self.inner.smrw(req)
+            }
+            fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+                self.inner.pwup(enable, level)
+            }
+            fn poll_event(&self) -> Result<Option<crate::uwcc::uapi::UwccWmiEvent>, PlatformError> {
+                self.inner.poll_event()
+            }
+        }
+        let zero_start_curve = RamFanCurve::from_points(
+            &[RamFanPoint::new(0, 0), RamFanPoint::new(60, 50)],
+            &[RamFanPoint::new(0, 0), RamFanPoint::new(60, 50)],
+        )
+        .expect("valid zero-start curve");
+        for fault_addr in [
+            reg::CPU_UP_BASE,
+            reg::CPU_UP_BASE + 1,
+            reg::GPU_UP_BASE,
+            reg::GPU_UP_BASE + 1,
+        ] {
+            let ft = Arc::new(ReadbackFaultTransport {
+                inner: MockUwccTransport::new(),
+                fault_addr,
+            });
+            ft.inner.set_reg(reg::AP_OEM_6, 0x00);
+            let fctrl = RamFanController::new(Arc::clone(&ft) as _);
+            let err = fctrl.apply_curve(&zero_start_curve);
+            assert!(
+                matches!(err, Err(PlatformError::Unavailable)),
+                "readback 0xFF at 0x{fault_addr:04X} must return Unavailable, got {err:?}"
+            );
+            assert_eq!(
+                ft.inner.get_reg(reg::AP_OEM_6).unwrap_or(0) & flags::ENABLE_UNIVERSAL_FAN_CTRL,
+                0,
+                "AP_OEM_6 BIT(2) must not be latched when readback at 0x{fault_addr:04X} returns 0xFF"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_to_rom_table_fails_closed_on_pre_read_error_or_0xff() {
+        struct PreReadFaultTransport {
+            inner: MockUwccTransport,
+            fault_addr: u16,
+            return_err: bool,
+        }
+        impl UwccTransport for PreReadFaultTransport {
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn get_info(&self) -> Result<crate::uwcc::uapi::UwccInfo, PlatformError> {
+                self.inner.get_info()
+            }
+            fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+                if addr == self.fault_addr {
+                    return if self.return_err {
+                        Err(PlatformError::Io {
+                            context: "simulated pre-write EC read error",
+                            source: std::io::Error::other("read failed"),
+                        })
+                    } else {
+                        Ok(u8::MAX)
+                    };
+                }
+                self.inner.ec_read(addr)
+            }
+            fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+                self.inner.ec_write(addr, val)
+            }
+            fn smrw(
+                &self,
+                req: crate::uwcc::uapi::UwccSmrw,
+            ) -> Result<crate::uwcc::uapi::UwccSmrw, PlatformError> {
+                self.inner.smrw(req)
+            }
+            fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+                self.inner.pwup(enable, level)
+            }
+            fn poll_event(&self) -> Result<Option<crate::uwcc::uapi::UwccWmiEvent>, PlatformError> {
+                self.inner.poll_event()
+            }
+        }
+
+        for addr in [
+            RAMFAN_HANDSHAKE_ADDR_MAGIC0,
+            RAMFAN_HANDSHAKE_ADDR_MAGIC1,
+            RAMFAN_HANDSHAKE_ADDR_PROFILE,
+        ] {
+            for return_err in [true, false] {
+                let transport = PreReadFaultTransport {
+                    inner: MockUwccTransport::new(),
+                    fault_addr: addr,
+                    return_err,
+                };
+                let res = RamFanController::reset_to_rom_table(&transport, 2);
+                if return_err {
+                    assert!(
+                        matches!(res, Err(PlatformError::Io { .. })),
+                        "pre-write read Err at 0x{addr:04X} must return Io error, got {res:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(res, Err(PlatformError::Unavailable)),
+                        "pre-write read 0xFF at 0x{addr:04X} must return Unavailable, got {res:?}"
+                    );
+                }
+                assert!(
+                    transport.inner.journal().is_empty(),
+                    "pre-write failure at 0x{addr:04X} (err={return_err}) must not write handshake bytes"
+                );
+            }
+        }
     }
 }

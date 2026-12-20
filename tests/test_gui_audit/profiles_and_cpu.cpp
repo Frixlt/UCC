@@ -2,7 +2,7 @@
 #include "GuiAudit.hpp"
 
 void GuiAudit::desktopPreferenceImportDoesNotContactTheDaemon() {
-    QTemporaryDir root;QFile input(root.path()+"/preferences.json");QVERIFY(input.open(QIODevice::WriteOnly));input.write("{\"theme\":\"dark\",\"startMinimized\":true}");input.close();
+    QTemporaryDir root;QVERIFY(root.isValid());QFile input(root.path()+"/preferences.json");QVERIFY(input.open(QIODevice::WriteOnly));input.write("{\"theme\":\"dark\",\"startMinimized\":true}");input.close();
     QSettings desktop("UniwillControlCenter","desktop"),appearance("UniwillControlCenter","appearance");const auto oldMin=desktop.value("startMinimized"),oldTheme=appearance.value("themeMode");
     const auto restore=qScopeGuard([&]{if(oldMin.isValid()) desktop.setValue("startMinimized",oldMin);else desktop.remove("startMinimized");if(oldTheme.isValid()) appearance.setValue("themeMode",oldTheme);else appearance.remove("themeMode");desktop.sync();appearance.sync();});
     const auto before=stats();QProcess importer;importer.start(QCoreApplication::applicationDirPath()+"/ucc-gui",{"--import-preferences",input.fileName(),"--preferences-only"});QVERIFY(importer.waitForStarted());QTRY_COMPARE(importer.state(),QProcess::NotRunning);

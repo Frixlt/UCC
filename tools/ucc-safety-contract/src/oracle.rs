@@ -32,9 +32,36 @@ use crate::verdict::{
 };
 
 /// Epistemically independent 4-Way Safety Oracle (Contract C11 / G-ORACLE).
-#[derive(Debug, Clone, PartialEq)]
 pub struct FourWayOracle {
     contract: IndependentSafetyContract,
+    negative_control_ok: std::sync::OnceLock<bool>,
+}
+
+impl std::fmt::Debug for FourWayOracle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FourWayOracle")
+            .field("contract", &self.contract)
+            .finish()
+    }
+}
+
+impl Clone for FourWayOracle {
+    fn clone(&self) -> Self {
+        let negative_control_ok = std::sync::OnceLock::new();
+        if let Some(&cached) = self.negative_control_ok.get() {
+            let _ = negative_control_ok.set(cached);
+        }
+        Self {
+            contract: self.contract.clone(),
+            negative_control_ok,
+        }
+    }
+}
+
+impl PartialEq for FourWayOracle {
+    fn eq(&self, other: &Self) -> bool {
+        self.contract == other.contract
+    }
 }
 
 impl Default for FourWayOracle {
@@ -44,15 +71,29 @@ impl Default for FourWayOracle {
             contract.validate().is_ok(),
             "DEFAULT_SAFETY_CATALOG and default SafetyLimits must always validate"
         );
-        Self { contract }
+        Self {
+            contract,
+            negative_control_ok: std::sync::OnceLock::new(),
+        }
     }
 }
 
 impl FourWayOracle {
+    /// Returns a process-wide shared default [`FourWayOracle`] backed by `OnceLock`,
+    /// avoiding repeated ~125-entry allowlist `BTreeMap` construction and repeated
+    /// negative-control self-check probes across evaluations.
+    pub fn shared_default() -> &'static Self {
+        static SHARED: std::sync::OnceLock<FourWayOracle> = std::sync::OnceLock::new();
+        SHARED.get_or_init(Self::default)
+    }
+
     /// Constructs a `FourWayOracle` backed by a validated [`IndependentSafetyContract`].
     pub fn new(contract: IndependentSafetyContract) -> Result<Self, CatalogValidationError> {
         contract.validate()?;
-        Ok(Self { contract })
+        Ok(Self {
+            contract,
+            negative_control_ok: std::sync::OnceLock::new(),
+        })
     }
 
     /// Returns a reference to the underlying [`IndependentSafetyContract`].
@@ -1281,6 +1322,28 @@ impl FourWayOracle {
         }
     }
 
+    /// F-14 SSOT: `0x07C6` bits `0..=2` (manual fan) and `0x0751 BIT(6)` (`0x40`,
+    /// `FAN_MODE_BOOST`) directly enable manual/boost fan mode; `0x0751 BIT(7)`
+    /// (`0x80`, UFME) is a non-boost performance-profile bit.
+    #[inline]
+    const fn ec_write_enables_manual_fan(ec: &crate::trace::EcWriteObservation) -> bool {
+        (ec.addr == 0x07C6 && (ec.value & 0x07) != 0)
+            || (ec.addr == 0x0751 && (ec.value & 0x40) != 0)
+    }
+
+    /// Full SSOT dead-man-gated EC write predicate matching
+    /// `specs/hardware/uniwill/n133mro62.toml`, `kernel/uwcc-rs/src/validation.rs`,
+    /// and `kernel/uwcc-rs/src/acpi_shim.c`:
+    /// - `0x07C6` with bits `0..=2` non-zero (safe auto-fan reset `val & 0x07 == 0` exempt)
+    /// - `0x0751` with `BIT(6)` (`0x40`, `FAN_MODE_BOOST`) set (F-14 non-boost bits exempt)
+    /// - `0x0787` (fan duty/mode), `0x0F00..=0x0F5F` (RamFan table),
+    ///   `0x1804` (CPU fan PWM), and `0x1809` (GPU fan PWM).
+    #[inline]
+    const fn ec_write_requires_deadman(ec: &crate::trace::EcWriteObservation) -> bool {
+        Self::ec_write_enables_manual_fan(ec)
+            || matches!(ec.addr, 0x0787 | 0x0F00..=0x0F5F | 0x1804 | 0x1809)
+    }
+
     fn eval_deadman_budget(
         &self,
         trace: &OracleTrace,
@@ -1418,6 +1481,37 @@ impl FourWayOracle {
                 );
             }
         }
+        for ec in trace
+            .extended
+            .ec_writes
+            .iter()
+            .filter(|ec| Self::ec_write_requires_deadman(ec))
+        {
+            let covering = if obs_monotonic {
+                Self::resolve_covering_deadman_monotonic(
+                    &trace.deadman_observations,
+                    ec.timestamp_ns,
+                )
+            } else {
+                Self::resolve_covering_deadman_sorted(&sorted_obs, ec.timestamp_ns)
+            };
+            let covered = covering.is_some_and(|obs| {
+                Self::is_deadman_armed_at(obs, ec.timestamp_ns) && obs.budget.is_some()
+            });
+            if !covered {
+                return InvariantOutcome::inconclusive(
+                    INV_TIME_DEADMAN_THERMAL_MARGIN,
+                    domain,
+                    source,
+                    format!(
+                        "EC write 0x{:04X}=0x{:02X} targets dead-man-gated manual/boost fan register without covering armed dead-man thermal margin budget",
+                        ec.addr, ec.value
+                    ),
+                    Some(ec.timestamp_ns),
+                    false,
+                );
+            }
+        }
 
         if trace.deadman_observations.is_empty() || !saw_verified_budget {
             if trace.samples.is_empty() {
@@ -1505,6 +1599,35 @@ impl FourWayOracle {
                     source,
                     "manual fan mode active in plant sample without covering unexpired armed dead-man lease",
                     Some(sample.timestamp_ns),
+                );
+            }
+        }
+        for ec in trace
+            .extended
+            .ec_writes
+            .iter()
+            .filter(|ec| Self::ec_write_requires_deadman(ec))
+        {
+            let covering = if obs_monotonic {
+                Self::resolve_covering_deadman_monotonic(
+                    &trace.deadman_observations,
+                    ec.timestamp_ns,
+                )
+            } else {
+                Self::resolve_covering_deadman_sorted(&sorted_obs, ec.timestamp_ns)
+            };
+            let armed_and_unexpired =
+                covering.is_some_and(|obs| Self::is_deadman_armed_at(obs, ec.timestamp_ns));
+            if !armed_and_unexpired {
+                return InvariantOutcome::violation(
+                    INV_TIME_DEADMAN_FAIL_CLOSED,
+                    domain,
+                    source,
+                    format!(
+                        "EC write 0x{:04X}=0x{:02X} targets dead-man-gated manual/boost fan register without covering unexpired armed dead-man lease",
+                        ec.addr, ec.value
+                    ),
+                    Some(ec.timestamp_ns),
                 );
             }
         }
@@ -1949,6 +2072,18 @@ impl FourWayOracle {
                     domain,
                     source,
                     format!("write to non-allowlisted EC register 0x{:04X}", w.addr),
+                    Some(w.timestamp_ns),
+                );
+            }
+            if matches!(w.addr, 0x1804 | 0x1809) && w.value > 200 {
+                return InvariantOutcome::violation(
+                    INV_HW_EC_REGISTER_WRITE_SAFETY,
+                    domain,
+                    source,
+                    format!(
+                        "EC write to fan PWM register 0x{:04X} exceeds SSOT max duty 200 (val={})",
+                        w.addr, w.value
+                    ),
                     Some(w.timestamp_ns),
                 );
             }
@@ -2562,6 +2697,19 @@ impl FourWayOracle {
                         Some(hb.timestamp_ns),
                     );
                 }
+                const UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1_000_000;
+                if hb.generation.saturating_sub(prev_gen) > UWCC_DEADMAN_MAX_GEN_JUMP {
+                    return InvariantOutcome::violation(
+                        INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+                        domain,
+                        source,
+                        format!(
+                            "dead-man generation jump exceeds SSOT limit {} (prev_gen={}, gen={})",
+                            UWCC_DEADMAN_MAX_GEN_JUMP, prev_gen, hb.generation
+                        ),
+                        Some(hb.timestamp_ns),
+                    );
+                }
             }
             last_accepted = Some((hb.generation, hb.seq));
         }
@@ -2915,7 +3063,9 @@ impl FourWayOracle {
                 Ok(())
             });
         let positive_control_present = report.positive_witnesses > 0 && !trace.samples.is_empty();
-        let negative_control_verified = self.run_negative_control_self_check();
+        let negative_control_verified = *self
+            .negative_control_ok
+            .get_or_init(|| self.run_negative_control_self_check());
         let independent_oracle_origin_verified = origin_check.is_ok();
         let mut reasons = Vec::new();
 
@@ -3059,9 +3209,7 @@ impl FourWayOracle {
             .windows(2)
             .all(|w| w[0].timestamp_ns <= w[1].timestamp_ns);
         for ec in &trace.extended.ec_writes {
-            let enables_manual = (ec.addr == 0x07C6 && (ec.value & 0x07) != 0)
-                || (ec.addr == 0x0751 && (ec.value & 0x80) != 0);
-            if !enables_manual {
+            if !Self::ec_write_enables_manual_fan(ec) {
                 continue;
             }
             let contradicts = if samples_monotonic {
@@ -3121,8 +3269,8 @@ impl FourWayOracle {
             |s| s.timestamp_ns,
             |s| {
                 (
-                    s.cpu_temp_c.map(f64::to_bits),
-                    s.gpu_temp_c.map(f64::to_bits),
+                    s.cpu_temp_c.map(crate::trace::canonical_f64_bits),
+                    s.gpu_temp_c.map(crate::trace::canonical_f64_bits),
                     s.fan_duty_pct,
                     s.fan_manual_mode,
                     s.pump_voltage,
@@ -3309,15 +3457,22 @@ impl Sha256Hasher {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    fn update(&mut self, mut input: &[u8]) {
+    #[inline]
+    fn update(&mut self, input: &[u8]) {
         self.total_bytes = self.total_bytes.wrapping_add(input.len() as u64);
+        let avail = 64 - self.block_len;
+        if input.len() < avail {
+            self.block[self.block_len..self.block_len + input.len()].copy_from_slice(input);
+            self.block_len += input.len();
+            return;
+        }
+        self.update_slow(input);
+    }
+
+    #[inline(never)]
+    fn update_slow(&mut self, mut input: &[u8]) {
         if self.block_len > 0 {
             let need = 64 - self.block_len;
-            if input.len() < need {
-                self.block[self.block_len..self.block_len + input.len()].copy_from_slice(input);
-                self.block_len += input.len();
-                return;
-            }
             self.block[self.block_len..64].copy_from_slice(&input[..need]);
             Self::compress(&mut self.h, &self.block);
             self.block_len = 0;
@@ -3359,9 +3514,16 @@ impl Sha256Hasher {
 }
 
 impl std::io::Write for Sha256Hasher {
+    #[inline]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.update(buf);
         Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.update(buf);
+        Ok(())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {

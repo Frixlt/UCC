@@ -427,37 +427,44 @@ fn write_bar(out: &mut String, value: f64, max_value: f64, width: usize) {
 pub fn render_tui_frame(session: &StandSession, width: usize) -> String {
     let w = width.clamp(60, 512);
     let mut out = String::with_capacity(w * 6 + 512);
-    render_tui_frame_into(&mut out, session, w);
+    let mut line_buf = String::with_capacity(w.max(128));
+    let mut verdict_buf = String::with_capacity(64);
+    render_tui_frame_into(&mut out, session, w, &mut line_buf, &mut verdict_buf);
     out
 }
 
-fn render_tui_frame_into(out: &mut String, session: &StandSession, width: usize) {
+fn render_tui_frame_into(
+    out: &mut String,
+    session: &StandSession,
+    width: usize,
+    line_buf: &mut String,
+    verdict_buf: &mut String,
+) {
     let w = width.clamp(60, 512);
-    let view = session.inspector_view();
-    let short_sha = &view.snapshot_sha256[..16.min(view.snapshot_sha256.len())];
-
-    let mut line_buf = String::with_capacity(w.max(128));
+    let frame = session.current_frame();
+    let short_sha = &frame.snapshot_sha256[..16.min(frame.snapshot_sha256.len())];
 
     push_rule(out, '=', w);
 
     line_buf.clear();
     line_buf.push_str(" UCC Simulation Stand TUI | Scenario: ");
-    sanitize_terminal_text_into(&mut line_buf, &view.scenario_name);
+    sanitize_terminal_text_into(line_buf, session.scenario_name());
     line_buf.push_str(" | Branch: ");
-    sanitize_terminal_text_into(&mut line_buf, &view.active_branch);
-    push_truncated_line(out, &line_buf, w);
+    sanitize_terminal_text_into(line_buf, session.active_branch_name());
+    push_truncated_line(out, line_buf, w);
 
     line_buf.clear();
     let _ = write!(
         line_buf,
         " Step: {}/{} | Verdict: ",
-        view.current_step,
-        view.total_steps.saturating_sub(1),
+        session.current_step(),
+        session.active_frames().len().saturating_sub(1),
     );
-    let verdict_raw = format!("{:?}", view.verdict);
-    sanitize_terminal_text_into(&mut line_buf, &verdict_raw);
+    verdict_buf.clear();
+    let _ = write!(verdict_buf, "{:?}", frame.verdict);
+    sanitize_terminal_text_into(line_buf, verdict_buf);
     let _ = write!(line_buf, " | Snapshot SHA256: {short_sha}...");
-    push_truncated_line(out, &line_buf, w);
+    push_truncated_line(out, line_buf, w);
 
     push_rule(out, '-', w);
 
@@ -465,57 +472,57 @@ fn render_tui_frame_into(out: &mut String, session: &StandSession, width: usize)
     let _ = write!(
         line_buf,
         " Clocks:   awake={:.3}s  boot={:.3}s",
-        view.awake_ns as f64 / 1e9,
-        view.boot_ns as f64 / 1e9,
+        frame.awake_ns as f64 / 1e9,
+        frame.boot_ns as f64 / 1e9,
     );
-    push_truncated_line(out, &line_buf, w);
+    push_truncated_line(out, line_buf, w);
 
     line_buf.clear();
-    let _ = write!(line_buf, " CPU Temp: {:5.1} C ", view.cpu_temp_c);
-    write_bar(&mut line_buf, view.cpu_temp_c, 110.0, 24);
-    push_truncated_line(out, &line_buf, w);
+    let _ = write!(line_buf, " CPU Temp: {:5.1} C ", frame.cpu_temp_c);
+    write_bar(line_buf, frame.cpu_temp_c, 110.0, 24);
+    push_truncated_line(out, line_buf, w);
 
     line_buf.clear();
-    let _ = write!(line_buf, " GPU Temp: {:5.1} C ", view.gpu_temp_c);
-    write_bar(&mut line_buf, view.gpu_temp_c, 100.0, 24);
-    push_truncated_line(out, &line_buf, w);
+    let _ = write!(line_buf, " GPU Temp: {:5.1} C ", frame.gpu_temp_c);
+    write_bar(line_buf, frame.gpu_temp_c, 100.0, 24);
+    push_truncated_line(out, line_buf, w);
 
     line_buf.clear();
-    let _ = write!(line_buf, " Heatsink: {:5.1} C ", view.heatsink_temp_c);
-    write_bar(&mut line_buf, view.heatsink_temp_c, 90.0, 24);
-    push_truncated_line(out, &line_buf, w);
+    let _ = write!(line_buf, " Heatsink: {:5.1} C ", frame.heatsink_temp_c);
+    write_bar(line_buf, frame.heatsink_temp_c, 90.0, 24);
+    push_truncated_line(out, line_buf, w);
 
     line_buf.clear();
-    let _ = write!(line_buf, " Fan Duty: {:5.1} % ", view.fan_duty_pct);
-    write_bar(&mut line_buf, view.fan_duty_pct, 100.0, 24);
-    push_truncated_line(out, &line_buf, w);
+    let _ = write!(line_buf, " Fan Duty: {:5.1} % ", frame.fan_duty_pct);
+    write_bar(line_buf, frame.fan_duty_pct, 100.0, 24);
+    push_truncated_line(out, line_buf, w);
 
     push_rule(out, '-', w);
 
     line_buf.clear();
     line_buf.push_str(" Branches: ");
-    for (idx, branch) in view.branch_names.iter().enumerate() {
+    for (idx, branch) in session.sorted_branch_names().enumerate() {
         if idx > 0 {
             line_buf.push_str(", ");
         }
-        sanitize_terminal_text_into(&mut line_buf, branch);
+        sanitize_terminal_text_into(line_buf, branch);
     }
     let _ = write!(
         line_buf,
         " | Fired Faults: {} | Pending Faults: {} | Profiles: ",
-        view.fired_faults, view.pending_faults,
+        frame.fired_faults, frame.pending_faults,
     );
-    if view.active_profiles.is_empty() {
+    if frame.active_profiles.is_empty() {
         line_buf.push_str("nominal");
     } else {
-        for (idx, profile) in view.active_profiles.iter().enumerate() {
+        for (idx, profile) in frame.active_profiles.iter().enumerate() {
             if idx > 0 {
                 line_buf.push_str(", ");
             }
-            sanitize_terminal_text_into(&mut line_buf, profile);
+            sanitize_terminal_text_into(line_buf, profile);
         }
     }
-    push_truncated_line(out, &line_buf, w);
+    push_truncated_line(out, line_buf, w);
 
     push_rule(out, '-', w);
 
@@ -675,6 +682,8 @@ pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
 
     let mut status_msg = String::from("READY (play/pause/stop/replay/n/p/seek/branch/switch/q)");
     let mut frame_buf = String::with_capacity(clamped_w * 8 + 512);
+    let mut line_buf = String::with_capacity(clamped_w.max(128));
+    let mut verdict_buf = String::with_capacity(64);
     let mut status_raw = String::with_capacity(clamped_w.max(128));
     loop {
         let current_status = clock.status();
@@ -683,7 +692,13 @@ pub fn run_interactive_tui_with_clock<R: BufRead, W: Write>(
             if guard.use_ansi {
                 frame_buf.push_str(ANSI_CLEAR_HOME);
             }
-            render_tui_frame_into(&mut frame_buf, session, clamped_w);
+            render_tui_frame_into(
+                &mut frame_buf,
+                session,
+                clamped_w,
+                &mut line_buf,
+                &mut verdict_buf,
+            );
             let state_tag = current_status.phase.label();
             status_raw.clear();
             let _ = std::fmt::Write::write_fmt(&mut status_raw, format_args!("[{state_tag}] "));

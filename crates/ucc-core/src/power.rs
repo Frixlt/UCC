@@ -500,6 +500,43 @@ impl PowerPolicy {
             status,
         }
     }
+
+    /// Evaluates current effective power mode and profile state with cross-user sensitive fields
+    /// (`owner`, `name`, `reason`) redacted for public/broadcast D-Bus status surfaces.
+    pub fn evaluate_redacted(
+        &self,
+        source: ProfileState,
+        water_cooler_connected: bool,
+    ) -> PolicyDecision {
+        let state = self.evaluate_state(source, water_cooler_connected);
+        let mut registered_apps = Vec::with_capacity(self.requests.len());
+
+        for req in self.requests.values() {
+            registered_apps.push(serde_json::json!({
+                "owner": "redacted",
+                "name": "redacted",
+                "reason": "",
+                "force_mode": req.mode,
+            }));
+        }
+
+        let status = serde_json::json!({
+            "real_power_source": state.source.mode_name(),
+            "current_mode": state.effective.mode_name(),
+            "manual_mode": state.manual_mode.as_str(),
+            "profile_state": state.profile_state.as_str(),
+            "water_cooler_connected": state.water_cooler_connected,
+            "registered_apps": registered_apps,
+            "revision": state.revision,
+        });
+
+        PolicyDecision {
+            source: state.source,
+            effective: state.effective,
+            profile_state: state.profile_state,
+            status,
+        }
+    }
 }
 
 #[cfg(test)]

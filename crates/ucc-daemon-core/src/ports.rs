@@ -6,7 +6,7 @@
 //! synthetic `Observation::write_through` values until a bound production or test hardware port
 //! confirms the underlying operation.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -131,7 +131,7 @@ type EffectHandler = Arc<dyn Fn(&EffectCommand) -> Result<(), DispatchReject> + 
 
 struct CompletedOpsRing {
     order: VecDeque<OpId>,
-    set: BTreeSet<OpId>,
+    set: HashSet<OpId>,
     cap: usize,
 }
 
@@ -139,7 +139,7 @@ impl CompletedOpsRing {
     fn new(cap: usize) -> Self {
         Self {
             order: VecDeque::with_capacity(cap),
-            set: BTreeSet::new(),
+            set: HashSet::with_capacity(cap),
             cap,
         }
     }
@@ -261,10 +261,10 @@ impl CommandPort for ArbiterCommandPort {
                 limit: self.arbiter.limits().limit_for(priority),
             }),
             Err(ArbiterError::StaleEpoch {
-                issued_epoch,
+                issued_epoch: _,
                 current_epoch,
             }) => Err(DispatchReject::StaleGeneration {
-                expected: issued_epoch,
+                expected: expected_gen,
                 actual: current_epoch,
             }),
             Err(ArbiterError::WorkerStopped { .. } | ArbiterError::DomainPoisoned { .. }) => {

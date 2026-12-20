@@ -1004,6 +1004,177 @@ private slots:
     // Synchronous call still works by lazily creating QDBusInterface on demand.
     QCOMPARE( client.isDeviceSupported(), std::optional< bool >( true ) );
   }
+
+  void lightbarPowerLimitMethodTimeoutAndStrictIntReply()
+  {
+    // Zone 5 P2: SetLightbarPowerLimitPercent is Polkit-gated and must get 45s timeout,
+    // while GetLightbarPowerLimitPercent is a Read getter with 12s timeout.
+    QCOMPARE( ucc::methodTimeoutMs( QStringLiteral( "SetLightbarPowerLimitPercent" ) ), 45000 );
+    QCOMPARE( ucc::methodTimeoutMs( QStringLiteral( "GetLightbarPowerLimitPercent" ) ), 12000 );
+
+    // Zone 5 P3: Exercise UccdClient::getLightbarPowerLimitPercentAsync() end-to-end over D-Bus
+    // with bool, string, and int replies to prove non-int replies are rejected (no implicit coercion).
+    class LightbarReplyObject : public QDBusVirtualObject
+    {
+    public:
+      std::atomic< int > mode{ 0 }; // 0=bool(true), 1=string("42"), 2=int(39), 3=int(0), 4=int(101)
+
+      QString introspect( const QString & ) const override
+      {
+        return QStringLiteral(
+          "<interface name=\"com.uniwill.uccd\">"
+          "<method name=\"GetLightbarPowerLimitPercent\"><arg type=\"i\" direction=\"out\"/></method>"
+          "</interface>" );
+      }
+
+      bool handleMessage( const QDBusMessage &msg, const QDBusConnection &bus ) override
+      {
+        if ( msg.member() == QLatin1String( "GetLightbarPowerLimitPercent" ) )
+        {
+          const int m = mode.load();
+          if ( m == 0 )
+            bus.send( msg.createReply( true ) );
+          else if ( m == 1 )
+            bus.send( msg.createReply( QStringLiteral( "42" ) ) );
+          else if ( m == 2 )
+            bus.send( msg.createReply( 39 ) );
+          else if ( m == 3 )
+            bus.send( msg.createReply( 0 ) );
+          else
+            bus.send( msg.createReply( 101 ) );
+          return true;
+        }
+        return false;
+      }
+    };
+
+    const QByteArray prevService = qgetenv( "UCCD_DBUS_SERVICE" );
+    const QByteArray prevSession = qgetenv( "UCCD_DBUS_SESSION" );
+    const bool hadService = qEnvironmentVariableIsSet( "UCCD_DBUS_SERVICE" );
+    const bool hadSession = qEnvironmentVariableIsSet( "UCCD_DBUS_SESSION" );
+    const auto restoreEnv = qScopeGuard( [&]() {
+      if ( hadService )
+        qputenv( "UCCD_DBUS_SERVICE", prevService );
+      else
+        qunsetenv( "UCCD_DBUS_SERVICE" );
+      if ( hadSession )
+        qputenv( "UCCD_DBUS_SESSION", prevSession );
+      else
+        qunsetenv( "UCCD_DBUS_SESSION" );
+    } );
+
+    const QString svcName = QStringLiteral( "org.test.uccd.lightbar_strict_int" );
+    const QString connName = QStringLiteral( "mock-uccd-lightbar-strict-int" );
+    auto thread = std::make_unique< QThread >();
+    thread->start();
+
+    LightbarReplyObject *mockObj = nullptr;
+    bool started = false;
+    QObject *dispatcher = new QObject();
+    dispatcher->moveToThread( thread.get() );
+    QMetaObject::invokeMethod(
+      dispatcher,
+      [&]() {
+        auto conn = QDBusConnection::connectToBus( QDBusConnection::SessionBus, connName );
+        if ( conn.isConnected() )
+        {
+          mockObj = new LightbarReplyObject();
+          const bool objOk = conn.registerVirtualObject( ucc::kDbusPathLatin1, mockObj );
+          const bool svcOk = objOk && conn.registerService( svcName );
+          if ( svcOk )
+            started = true;
+          else
+          {
+            conn.unregisterObject( ucc::kDbusPathLatin1 );
+            delete mockObj;
+            mockObj = nullptr;
+            QDBusConnection::disconnectFromBus( connName );
+          }
+        }
+        delete dispatcher;
+      },
+      Qt::BlockingQueuedConnection );
+
+    const auto stopMock = qScopeGuard( [&]() {
+      if ( mockObj )
+      {
+        QMetaObject::invokeMethod(
+          mockObj,
+          [&]() {
+            QDBusConnection conn( connName );
+            if ( conn.isConnected() )
+            {
+              conn.unregisterService( svcName );
+              conn.unregisterObject( ucc::kDbusPathLatin1 );
+            }
+            delete mockObj;
+            mockObj = nullptr;
+          },
+          Qt::BlockingQueuedConnection );
+        QDBusConnection::disconnectFromBus( connName );
+      }
+      thread->quit();
+      thread->wait();
+    } );
+
+    QVERIFY( started );
+    qputenv( "UCCD_DBUS_SERVICE", svcName.toUtf8() );
+    qputenv( "UCCD_DBUS_SESSION", "1" );
+
+    ucc::UccdClient client;
+    QVERIFY( client.isConnected() );
+
+    auto invokeGet = [&]( int replyMode, std::optional< int > &outVal, QString &outErr ) {
+      mockObj->mode.store( replyMode );
+      bool done = false;
+      outVal.reset();
+      outErr.clear();
+      QVERIFY(
+        client.getLightbarPowerLimitPercentAsync(
+          nullptr,
+          [&]( const std::optional< int > &v, const QString &e ) {
+            done = true;
+            outVal = v;
+            outErr = e;
+          } ) != nullptr );
+      QTRY_VERIFY_WITH_TIMEOUT( done, 3000 );
+    };
+
+    // bool(true) must NOT coerce to 1
+    std::optional< int > boolVal;
+    QString boolErr;
+    invokeGet( 0, boolVal, boolErr );
+    QVERIFY( !boolVal.has_value() );
+    QVERIFY( boolErr.contains( QStringLiteral( "Unexpected non-integer reply" ) ) );
+
+    // QString("42") must NOT coerce to 42
+    std::optional< int > strVal;
+    QString strErr;
+    invokeGet( 1, strVal, strErr );
+    QVERIFY( !strVal.has_value() );
+    QVERIFY( strErr.contains( QStringLiteral( "Unexpected non-integer reply" ) ) );
+
+    // int(39) must succeed
+    std::optional< int > intVal;
+    QString intErr;
+    invokeGet( 2, intVal, intErr );
+    QVERIFY2( intErr.isEmpty(), qPrintable( intErr ) );
+    QCOMPARE( intVal, std::optional< int >( 39 ) );
+
+    // sentinel 0 (auth/offload failure) must be rejected as std::nullopt
+    std::optional< int > zeroVal;
+    QString zeroErr;
+    invokeGet( 3, zeroVal, zeroErr );
+    QVERIFY( !zeroVal.has_value() );
+    QVERIFY( zeroErr.contains( QStringLiteral( "unavailable or out of range" ) ) );
+
+    // out-of-range 101 must be rejected as std::nullopt
+    std::optional< int > overVal;
+    QString overErr;
+    invokeGet( 4, overVal, overErr );
+    QVERIFY( !overVal.has_value() );
+    QVERIFY( overErr.contains( QStringLiteral( "unavailable or out of range" ) ) );
+  }
 };
 
 QTEST_GUILESS_MAIN( TestLibUccDbusAsync )

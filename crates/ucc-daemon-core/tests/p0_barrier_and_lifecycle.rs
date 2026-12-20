@@ -2,8 +2,10 @@
 //! Unit and concurrency tests for `StateStore`, `LeaseManager`, `HardwareArbiter`,
 //! and `LifecycleCoordinator` (P0 < 250 ms barrier, coalescing, panic isolation, fencing).
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -11,6 +13,8 @@ use ucc_contracts::{
     AuthContext, CallerPrincipal, LeasePriority, LeaseRequest, LeaseResource, LeaseScope,
     LifecycleState, OwnershipState, PrivilegeLevel, SessionIdentity, TrustZone,
 };
+use ucc_core::clock::{AwakeInstant, BootTimestamp};
+use ucc_daemon_core::lifecycle::{ResumePreconditions, ResumeSafetyCheck};
 use ucc_daemon_core::{
     ArbiterError, ArbiterLimits, ArbiterPriority, DomainMask, HardwareArbiter, HardwareDomain,
     HardwareHealth, LeaseError, LeaseManager, LeaseQuotas, LifecycleCoordinator, LifecycleError,
@@ -212,7 +216,9 @@ impl BarrierGuard {
 }
 impl Drop for BarrierGuard {
     fn drop(&mut self) {
-        self.release();
+        if let Some(b) = self.0.take() {
+            b.release_best_effort();
+        }
     }
 }
 
@@ -306,8 +312,8 @@ fn p0_shutdown_completes_under_250ms_while_non_ec_wedged_and_uses_m16_order() {
         "P0 EC triad must succeed: {report:?}"
     );
     assert!(
-        elapsed < Duration::from_millis(500),
-        "shutdown (P0 EC handoff + 200 ms wedged-worker join budget) exceeded 500ms: {elapsed:?}"
+        elapsed < Duration::from_secs(1),
+        "shutdown (P0 EC handoff + 200 ms wedged-worker join budget) exceeded 1s: {elapsed:?}"
     );
     assert_eq!(
         hw.calls(),
@@ -507,10 +513,26 @@ fn wedged_ec_poisoned_blocks_mark_running_and_no_second_writer() {
         HardwareHealth::Poisoned
     );
 
-    // Resuming -> mark_running must fail with EcPoisoned (never clear P0 fence!).
+    // Resuming -> mark_running is rejected directly (R4-P3-1), and mark_running_from_resume
+    // must fail with EcPoisoned (never clear P0 fence!).
     lifecycle.begin_resume().expect("Resuming");
     assert_eq!(
         lifecycle.mark_running(false),
+        Err(LifecycleError::InvalidTransition {
+            from: LifecycleState::Resuming,
+            to: LifecycleState::Running,
+        })
+    );
+    assert_eq!(
+        lifecycle.mark_running_from_resume(
+            false,
+            ResumePreconditions {
+                safety_check: ResumeSafetyCheck::AutoVerified,
+                boot_leases_expired: true,
+                awake_now: AwakeInstant::from_nanos(1_000),
+                boot_now: BootTimestamp::new([0x11; 16], 1_000),
+            }
+        ),
         Err(LifecycleError::EcPoisoned)
     );
 

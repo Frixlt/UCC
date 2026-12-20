@@ -23,7 +23,7 @@ jobs:
       pkgbuild_sha_only: ${{ steps.detect.outputs.pkgbuild_sha_only }}
     steps:
       - name: Checkout PR merge commit for diff inspection
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -45,7 +45,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Verify no ignored files are tracked in Git
@@ -136,17 +136,17 @@ jobs:
         if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
       - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust toolchain
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.99.1"
       - name: Install cargo-audit and cargo-deny
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.1
       - name: Run cargo audit
@@ -171,12 +171,12 @@ jobs:
         if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
       - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust toolchain
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.99.1"
           components: rustfmt
@@ -242,32 +242,44 @@ jobs:
           test -s kernel/uwcc-rs/modprobe/uwcc-blacklist-tuxedo.conf
           test -s kernel/uwcc-rs/modules-load/uwcc_rs.conf
           grep -qx 'uwcc_rs' kernel/uwcc-rs/modules-load/uwcc_rs.conf
+          shellcheck -S warning kernel/uwcc-rs/src/compile-core.sh kernel/uwcc-rs/tests/check-dkms.sh
+      - name: Build staged DKMS sources against Arch Linux and LTS headers
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        run: |
+          docker run --rm -v "$PWD/kernel/uwcc-rs:/uwcc:ro" \
+            archlinux:base-devel@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3 \
+            bash -ec 'pacman -Syu --noconfirm --needed rust rust-src kmod linux-headers linux-lts-headers &&
+              bash /uwcc/tests/check-dkms.sh /usr/lib/modules/*/build'
 
   rust-primary:
     name: rust fmt, clippy & tests (1.99.1)
     needs: [changes]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
         if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
       - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history is required for live evidence git-ancestry checks on verified requirements.
           fetch-depth: 0
           persist-credentials: false
-      - name: Install D-Bus runtime
+      - name: Install D-Bus runtime and fontconfig development headers
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
-          if ! command -v dbus-run-session >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+          pkgs=()
+          command -v dbus-run-session >/dev/null 2>&1 || pkgs+=(dbus)
+          command -v pkg-config >/dev/null 2>&1 || pkgs+=(pkg-config)
+          pkg-config --exists fontconfig >/dev/null 2>&1 || pkgs+=(libfontconfig1-dev)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
           fi
       - name: Install Rust toolchain
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.99.1"
           components: clippy, rustfmt
@@ -333,12 +345,12 @@ jobs:
         if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
       - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust toolchain
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.99.1"
       - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
@@ -377,7 +389,7 @@ jobs:
         if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
       - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install D-Bus runtime
@@ -388,7 +400,7 @@ jobs:
           fi
       - name: Install Rust toolchain
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.89.0"
           components: clippy
@@ -406,7 +418,8 @@ jobs:
             tools -> tools/target
       - name: Clippy (MSRV)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        run: cargo clippy --workspace --locked -- -D clippy::correctness
+        run: |
+          cargo clippy --workspace --locked -- -D clippy::correctness
       - name: Prefetch Phase 2/3 simulation workspace dependencies (MSRV)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: cargo fetch --manifest-path tools/Cargo.toml --locked
@@ -457,13 +470,13 @@ jobs:
             dbus gjs nodejs python3 fonts-dejavu-core
 
       - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Restore ccache
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2
         with:
           key: cmake-${{ matrix.build_type }}
 
@@ -599,7 +612,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout repository history for staleness verification
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false

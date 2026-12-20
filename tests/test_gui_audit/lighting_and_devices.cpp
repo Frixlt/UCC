@@ -3,7 +3,7 @@
 #include "PowerDevicesTab.hpp"
 
 void GuiAudit::standaloneTrayShowsModesAndHonorsCommandFailures() {
-    control("TestVisualFixture");QTemporaryDir root;ucc::SessionPaths paths{root.path()+"/sys",root.path()+"/pci",root.path()+"/proc",root.path()+"/nvidia"};ucc::DesktopTray tray(client.get(),paths);
+    control("TestVisualFixture");QTemporaryDir root;QVERIFY(root.isValid());ucc::SessionPaths paths{root.path()+"/sys",root.path()+"/pci",root.path()+"/proc",root.path()+"/nvidia"};ucc::DesktopTray tray(client.get(),paths);
     QAction *automatic=nullptr,*battery=nullptr;
     for(auto *action:tray.menu()->findChildren<QAction*>()) {if(action->data()==QString("auto")) automatic=action;if(action->data()==QString("bat")) battery=action;}
     QVERIFY(automatic);QVERIFY(battery);QTRY_VERIFY(automatic->isChecked());
@@ -36,7 +36,36 @@ void GuiAudit::batteryAndProcessPageStaysReadOnlyUntilConfirmed() {
 #ifdef UCC_READ_ONLY_PREVIEW
     QVERIFY(!selected->isEnabled());QVERIFY(!window.findChild<QPushButton*>("terminateGpuAll")->isEnabled());
 #else
-    QVERIFY(selected->isEnabled());QTimer::singleShot(0,[]{auto *box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());QVERIFY(box);const auto closeBox=qScopeGuard([box]{box->reject();});QCOMPARE(box->defaultButton(),box->button(QMessageBox::No));});QTest::mouseClick(selected,Qt::LeftButton);QCOMPARE(table->rowCount(),1);
+    QVERIFY(selected->isEnabled());
+    QTest::mouseClick(selected,Qt::LeftButton);
+    QMessageBox *box=nullptr;
+    QTRY_VERIFY((box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))!=nullptr);
+    QCOMPARE(box->defaultButton(),box->button(QMessageBox::No));
+    box->reject();
+    QTRY_VERIFY(QApplication::activeModalWidget()==nullptr);
+    QCOMPARE(table->rowCount(),1);
+    // Regression (Zone 7 P1): destroying parent widget while confirmation QMessageBox is open
+    // must not cause stack-dialog UAF/double-delete.
+    {
+      auto *ephemeralParent=new QWidget;
+      auto *ephemeralWidget=new ucc::SessionProcessesWidget({},widget->monitor(),ephemeralParent);
+      ephemeralParent->show();
+      ephemeralWidget->setSnapshot(snapshot);
+      auto *ephemeralTable=ephemeralWidget->findChild<QTableWidget*>("sessionGpuProcesses");QVERIFY(ephemeralTable);
+      ephemeralTable->selectRow(0);
+      auto *ephemeralBtn=ephemeralWidget->findChild<QPushButton*>("terminateGpuSelected");QVERIFY(ephemeralBtn);
+      QTest::mouseClick(ephemeralBtn,Qt::LeftButton);
+      QPointer<QMessageBox> ephemeralBox;
+      QTRY_VERIFY((ephemeralBox=qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))!=nullptr);
+      // Regression (Zone 7 P3): re-entrant confirmTermination while a dialog is already open
+      // must focus the existing dialog instead of stacking duplicate QMessageBox instances.
+      ephemeralWidget->confirmTermination(snapshot["processes"].toArray());
+      QCoreApplication::processEvents();
+      QCOMPARE(ephemeralWidget->findChildren<QMessageBox*>().size(),1);
+      delete ephemeralParent;
+      QCoreApplication::processEvents();
+      QVERIFY(ephemeralBox.isNull());
+    }
 #endif
     const auto output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");if(!output.isEmpty()) {QTest::qWait(350);QVERIFY(QDir().mkpath(output));QVERIFY(window.grab().save(output+"/battery-processes.png"));QVERIFY(ucc::DesktopTray::statusIcon({{"current_mode","ac"},{"manual_mode","bat"}},snapshot,"max perfomance").pixmap(64,64).save(output+"/tray-manual.png"));}
     window.showMinimized();QTRY_VERIFY_WITH_TIMEOUT(!widget->monitor()->isActive(),2000);window.hide();QTRY_VERIFY_WITH_TIMEOUT(!widget->monitor()->isActive(),2000);
@@ -193,10 +222,13 @@ void GuiAudit::sparseKeyboardZonesKeepSavedPhysicalIndices() {
     const auto buttons=keyboard.findChildren<QPushButton *>();
     int count=0;for(auto *button:buttons) count+=button->property("ledId").isValid();
     QCOMPARE(count,4);
+    bool found56=false;
     for(auto *button:buttons) if(button->property("ledId").toInt()==56) {
+      found56=true;
       QCOMPARE(button->property("zoneId").toInt(),2);
       QCOMPARE(button->text(),QString("Enter"));
     }
+    QVERIFY(found56);
   }
 void GuiAudit::deviceMatrixKeepsThreeIndependentModes() {
     control("TestVisualFixture");ucc::MainWindow window;window.resize(1280,900);window.show();

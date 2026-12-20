@@ -21,7 +21,7 @@ use ucc_hardware::{CoolerMode, CoolerState, DeviceVendor, MetricsHistoryStore};
 use zbus::zvariant::OwnedValue;
 
 const MAX_STATE_MAP_JSON_BYTES: usize = 64 * 1024;
-const ARBITER_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const ARBITER_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 thread_local! {
     static IN_ARBITED_WRITE: std::cell::Cell<Option<(HardwareDomain, Option<u64>)>> =
@@ -46,33 +46,34 @@ impl LiveUccdBackend {
         priority: ArbiterPriority,
         op: impl FnOnce() -> T,
     ) -> Option<T> {
-        if let Some((active_domain, admitted_epoch)) = IN_ARBITED_WRITE.with(std::cell::Cell::get) {
-            if active_domain != domain
-                || self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned
-            {
-                return None;
-            }
-            let still_admitted = match admitted_epoch {
-                Some(epoch) => {
-                    if self.was_hardware_activated() {
-                        self.facade.allows_claimed_runtime_mutation() == Some(epoch)
-                    } else {
-                        matches!(
-                            self.facade.arbiter().ownership_and_epoch(),
-                            (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == epoch
-                        ) && !self.facade.arbiter().p0_latch_active()
-                            && self.facade.allows_mutation()
-                    }
+        let prev_slot = IN_ARBITED_WRITE.with(std::cell::Cell::get);
+        if let Some((active_domain, admitted_epoch)) = prev_slot {
+            if active_domain == domain {
+                if self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned {
+                    return None;
                 }
-                None => !self.was_hardware_activated() && self.facade.allows_mutation(),
-            };
-            return still_admitted.then(op);
+                let still_admitted = match admitted_epoch {
+                    Some(epoch) => {
+                        if self.was_hardware_activated() {
+                            self.facade.allows_claimed_runtime_mutation() == Some(epoch)
+                        } else {
+                            matches!(
+                                self.facade.arbiter().ownership_and_epoch(),
+                                (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == epoch
+                            ) && !self.facade.arbiter().p0_latch_active()
+                                && self.facade.allows_mutation()
+                        }
+                    }
+                    None => !self.was_hardware_activated() && self.facade.allows_mutation(),
+                };
+                return still_admitted.then(op);
+            }
         }
 
-        struct ReentrancyGuard;
+        struct ReentrancyGuard(Option<(HardwareDomain, Option<u64>)>);
         impl Drop for ReentrancyGuard {
             fn drop(&mut self) {
-                IN_ARBITED_WRITE.with(|slot| slot.set(None));
+                IN_ARBITED_WRITE.with(|slot| slot.set(self.0));
             }
         }
 
@@ -86,7 +87,7 @@ impl LiveUccdBackend {
             )
         {
             IN_ARBITED_WRITE.with(|slot| slot.set(Some((domain, None))));
-            let _reentrancy_guard = ReentrancyGuard;
+            let _reentrancy_guard = ReentrancyGuard(prev_slot);
             return self.allows_runtime_mutation().then(op);
         }
 
@@ -111,7 +112,7 @@ impl LiveUccdBackend {
                     return None;
                 }
                 IN_ARBITED_WRITE.with(|slot| slot.set(Some((domain, Some(admitted_epoch)))));
-                let _reentrancy_guard = ReentrancyGuard;
+                let _reentrancy_guard = ReentrancyGuard(prev_slot);
                 Some(op())
             }
             _ => None,
@@ -121,9 +122,17 @@ impl LiveUccdBackend {
     /// Selects the `HardwareArbiter` domain matching `set_nvidia_power_offset_impl`
     /// (`sysfs` -> EC `read_ctgp_limits()` -> `Nvml`, `R3-W4-1`).
     pub fn nvidia_power_offset_domain(&self) -> HardwareDomain {
-        if self.nvidia_ctgp_sysfs_path().is_some() {
+        if self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+            || self.nvidia_ctgp_sysfs_path().is_some()
+        {
             HardwareDomain::SysfsDevice
-        } else if self.platform.read_ctgp_limits().is_some() {
+        } else if self.is_ec_poisoned()
+            || (!self.write_aborted_by_shutdown()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && self.platform.read_ctgp_limits().is_some())
+            // Re-check poison state after the probe to catch mid-probe poisoning.
+            || self.is_ec_poisoned()
+        {
             HardwareDomain::Ec
         } else {
             HardwareDomain::Nvml
@@ -132,11 +141,20 @@ impl LiveUccdBackend {
 
     /// Maps platform performance profile to CONTRACT.md §2.3 `pmscMode` label.
     pub(super) fn read_pmsc_mode_label(&self) -> Option<&'static str> {
-        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+        if self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
+        {
             return None;
         }
         if let Ok(mode) = self.platform.read_pmsc_mode() {
             return Some(mode);
+        }
+        if self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
+        {
+            return None;
         }
         let code = self.platform.read_perf_profile().ok()?;
         match self.capabilities.device.vendor {
@@ -253,8 +271,8 @@ impl LiveUccdBackend {
                 }
             }
         }
-        let persisted = self
-            .update_settings(|s| {
+        let (persisted_opt, durability_unknown) = self.update_settings_with_commit_deferred(
+            |s| {
                 s.experimental.mode_button_0x00b0_action = trimmed.to_string();
                 if trimmed == "firmware" {
                     s.experimental.hotkey_actions.remove("mode_button");
@@ -264,8 +282,10 @@ impl LiveUccdBackend {
                         .insert("mode_button".to_string(), trimmed.to_string());
                 }
                 Some(())
-            })
-            .is_some();
+            },
+            || {},
+        );
+        let persisted = persisted_opt.is_some();
         if !persisted {
             let mut rollback_failed = false;
             if !self.is_vendor_unsupported() && self.platform.is_available() {
@@ -283,6 +303,9 @@ impl LiveUccdBackend {
                 }
             }
             drop(_reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
+            }
             if rollback_failed
                 && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                 && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -296,6 +319,10 @@ impl LiveUccdBackend {
                 });
             }
             return false;
+        }
+        drop(_reconcile_guard);
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
         }
         !self.is_tx_journal_blocked()
     }
@@ -375,8 +402,8 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            let persisted = self
-                .update_settings(|s| {
+            let (persisted_opt, durability_unknown) = self.update_settings_with_commit_deferred(
+                |s| {
                     if act_t == "default" || act_t == "firmware" {
                         s.experimental.hotkey_actions.remove("mode_button");
                         s.experimental.mode_button_0x00b0_action = "firmware".to_string();
@@ -389,8 +416,10 @@ impl LiveUccdBackend {
                         }
                     }
                     Some(())
-                })
-                .is_some();
+                },
+                || {},
+            );
+            let persisted = persisted_opt.is_some();
             if !persisted {
                 let mut rollback_failed = false;
                 if !self.is_vendor_unsupported() && self.platform.is_available() {
@@ -408,6 +437,9 @@ impl LiveUccdBackend {
                     }
                 }
                 drop(_reconcile_guard);
+                if durability_unknown {
+                    self.facade.mark_journal_durability_unknown();
+                }
                 if rollback_failed
                     && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -422,6 +454,10 @@ impl LiveUccdBackend {
                     });
                 }
                 return false;
+            }
+            drop(_reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
             }
             return !self.is_tx_journal_blocked();
         }
@@ -451,6 +487,74 @@ impl Drop for TempFanCurvesReconcileGuard<'_> {
         if self.0.facade.needs_temp_fan_curves_reconcile() {
             self.0.notify_power_event();
         }
+    }
+}
+
+impl LiveUccdBackend {
+    fn get_fan_data_for_index(&self, idx: usize) -> HashMap<String, OwnedValue> {
+        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
+            let temp = tick.temps_c.get(idx).copied().flatten().unwrap_or(-1);
+            let speed = tick
+                .speeds_percent
+                .get(idx)
+                .copied()
+                .flatten()
+                .map(i32::from)
+                .unwrap_or(-1);
+            (tick.timestamp_ms, temp, speed)
+        });
+        let ec_blocked = || {
+            self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.write_aborted_by_shutdown()
+        };
+        if let Some((timestamp_ms, temp, speed)) = cached {
+            let rpm = {
+                let rpms = self.read_rw(&self.latest_fan_rpms);
+                if rpms.len() > idx {
+                    rpms[idx]
+                } else if ec_blocked()
+                    || (idx > 0 && self.capabilities.device.number_of_fans <= idx)
+                {
+                    None
+                } else {
+                    drop(rpms);
+                    if let Some(_op_guard) = self.enter_worker_hw_op() {
+                        if ec_blocked() {
+                            None
+                        } else {
+                            self.platform.read_fan_rpm(idx).ok()
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
+        }
+        if ec_blocked() {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
+        };
+        if ec_blocked() {
+            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
+        }
+        let temp = self.platform.read_fan_temp(idx).unwrap_or(-1);
+        if ec_blocked() {
+            return Self::fan_map_with_rpm(unix_ms(), temp, -1, None);
+        }
+        let speed = self
+            .platform
+            .read_fan_speed_percent(idx)
+            .map(i32::from)
+            .unwrap_or(-1);
+        if ec_blocked() {
+            return Self::fan_map_with_rpm(unix_ms(), temp, speed, None);
+        }
+        let rpm = self.platform.read_fan_rpm(idx).ok();
+        Self::fan_map_with_rpm(unix_ms(), temp, speed, rpm)
     }
 }
 
@@ -522,123 +626,15 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_data_cpu(&self) -> HashMap<String, OwnedValue> {
-        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
-            let temp = tick.temps_c.first().copied().flatten().unwrap_or(-1);
-            let speed = tick
-                .speeds_percent
-                .first()
-                .copied()
-                .flatten()
-                .map(i32::from)
-                .unwrap_or(-1);
-            (tick.timestamp_ms, temp, speed)
-        });
-        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
-        if let Some((timestamp_ms, temp, speed)) = cached {
-            let rpm = {
-                let rpms = self.read_rw(&self.latest_fan_rpms);
-                if !rpms.is_empty() {
-                    rpms[0]
-                } else if ec_blocked {
-                    None
-                } else {
-                    drop(rpms);
-                    self.platform.read_fan_rpm(0).ok()
-                }
-            };
-            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
-        }
-        if ec_blocked {
-            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
-        }
-        let temp = self.platform.read_fan_temp(0).unwrap_or(-1);
-        let speed = self
-            .platform
-            .read_fan_speed_percent(0)
-            .map(i32::from)
-            .unwrap_or(-1);
-        let rpm = self.platform.read_fan_rpm(0).ok();
-        Self::fan_map_with_rpm(unix_ms(), temp, speed, rpm)
+        self.get_fan_data_for_index(0)
     }
 
     fn get_fan_data_gpu1(&self) -> HashMap<String, OwnedValue> {
-        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
-            let temp = tick.temps_c.get(1).copied().flatten().unwrap_or(-1);
-            let speed = tick
-                .speeds_percent
-                .get(1)
-                .copied()
-                .flatten()
-                .map(i32::from)
-                .unwrap_or(-1);
-            (tick.timestamp_ms, temp, speed)
-        });
-        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
-        if let Some((timestamp_ms, temp, speed)) = cached {
-            let rpm = {
-                let rpms = self.read_rw(&self.latest_fan_rpms);
-                if rpms.len() > 1 {
-                    rpms[1]
-                } else if ec_blocked || self.capabilities.device.number_of_fans <= 1 {
-                    None
-                } else {
-                    drop(rpms);
-                    self.platform.read_fan_rpm(1).ok()
-                }
-            };
-            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
-        }
-        if ec_blocked {
-            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
-        }
-        let temp = self.platform.read_fan_temp(1).unwrap_or(-1);
-        let speed = self
-            .platform
-            .read_fan_speed_percent(1)
-            .map(i32::from)
-            .unwrap_or(-1);
-        let rpm = self.platform.read_fan_rpm(1).ok();
-        Self::fan_map_with_rpm(unix_ms(), temp, speed, rpm)
+        self.get_fan_data_for_index(1)
     }
 
     fn get_fan_data_gpu2(&self) -> HashMap<String, OwnedValue> {
-        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
-            let temp = tick.temps_c.get(2).copied().flatten().unwrap_or(-1);
-            let speed = tick
-                .speeds_percent
-                .get(2)
-                .copied()
-                .flatten()
-                .map(i32::from)
-                .unwrap_or(-1);
-            (tick.timestamp_ms, temp, speed)
-        });
-        let ec_blocked = self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst);
-        if let Some((timestamp_ms, temp, speed)) = cached {
-            let rpm = {
-                let rpms = self.read_rw(&self.latest_fan_rpms);
-                if rpms.len() > 2 {
-                    rpms[2]
-                } else if ec_blocked || self.capabilities.device.number_of_fans <= 2 {
-                    None
-                } else {
-                    drop(rpms);
-                    self.platform.read_fan_rpm(2).ok()
-                }
-            };
-            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
-        }
-        if ec_blocked {
-            return Self::fan_map_with_rpm(unix_ms(), -1, -1, None);
-        }
-        let temp = self.platform.read_fan_temp(2).unwrap_or(-1);
-        let speed = self
-            .platform
-            .read_fan_speed_percent(2)
-            .map(i32::from)
-            .unwrap_or(-1);
-        let rpm = self.platform.read_fan_rpm(2).ok();
-        Self::fan_map_with_rpm(unix_ms(), temp, speed, rpm)
+        self.get_fan_data_for_index(2)
     }
 
     fn webcam_sw_available(&self) -> bool {
@@ -646,10 +642,23 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_webcam_sw_status(&self) -> bool {
-        self.webcam_sw_available_impl()
-            && !self.is_ec_poisoned()
-            && !self.cooler_suspending.load(Ordering::SeqCst)
-            && self.platform.read_webcam().unwrap_or(false)
+        if !self.webcam_sw_available_impl()
+            || self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
+        {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return false;
+        };
+        if self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
+        {
+            return false;
+        }
+        self.platform.read_webcam().unwrap_or(false)
     }
 
     fn set_webcam(&self, enabled: bool) -> bool {
@@ -680,13 +689,14 @@ impl UccdBackend for LiveUccdBackend {
             if !self.set_webcam_internal(enabled) {
                 return false;
             }
-            let persisted = self.persist_active_profile_and_settings(
-                |_| {},
-                |prof| {
-                    prof.webcam.use_status = true;
-                    prof.webcam.status = enabled;
-                },
-            );
+            let (persisted, durability_unknown) = self
+                .persist_active_profile_and_settings_deferred(
+                    |_| {},
+                    |prof| {
+                        prof.webcam.use_status = true;
+                        prof.webcam.status = enabled;
+                    },
+                );
             if !persisted {
                 let rollback_failed = if self.rollback_aborted() {
                     true
@@ -725,6 +735,9 @@ impl UccdBackend for LiveUccdBackend {
                     }
                 }
                 drop(_reconcile_guard);
+                if durability_unknown {
+                    self.facade.mark_journal_durability_unknown();
+                }
                 if rollback_failed
                     && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                     && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -763,13 +776,14 @@ impl UccdBackend for LiveUccdBackend {
                     *base = enabled;
                 }
             }
-            if self.is_tx_journal_blocked() {
-                return false;
-            }
-            if changed {
+            if changed && !durability_unknown && !self.is_tx_journal_blocked() {
                 self.emit_profile_changed(&updated);
             }
-            true
+            drop(_reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
+            }
+            !self.is_tx_journal_blocked()
         })
         .unwrap_or(false)
     }
@@ -779,11 +793,31 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_keyboard_backlight_control_supported(&self) -> bool {
-        let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-        if !ctrl.is_available() {
-            let _ = ctrl.init();
+        {
+            let ctrl = self.lock_mutex(&self.keyboard_ctrl);
+            if ctrl.is_available() {
+                return true;
+            }
         }
-        ctrl.is_available()
+        if !self.is_hid_lighting_poisoned()
+            && !self.is_ec_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.write_aborted_by_shutdown()
+        {
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+                if !ctrl.is_available()
+                    && !self.is_hid_lighting_poisoned()
+                    && !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.write_aborted_by_shutdown()
+                {
+                    let _ = ctrl.init();
+                }
+                return ctrl.is_available();
+            }
+        }
+        self.lock_mutex(&self.keyboard_ctrl).is_available()
     }
 
     fn set_display_brightness(&self, brightness: i32) -> bool {
@@ -804,6 +838,7 @@ impl UccdBackend for LiveUccdBackend {
                 if self
                     .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                     .is_err()
+                    || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
                 {
                     return false;
                 }
@@ -863,7 +898,10 @@ impl UccdBackend for LiveUccdBackend {
         }
         let (power_draw, max_power_limit) =
             if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
-                (snap.cpu.power_w.unwrap_or(-1.0), snap.cpu.max_power_limit_w)
+                (
+                    snap.cpu.power_w.filter(|v| v.is_finite()).unwrap_or(-1.0),
+                    snap.cpu.max_power_limit_w.filter(|v| v.is_finite()),
+                )
             } else {
                 (-1.0, None)
             };
@@ -879,30 +917,44 @@ impl UccdBackend for LiveUccdBackend {
         if self.platform.is_available()
             && !self.is_ec_poisoned()
             && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.write_aborted_by_shutdown()
         {
-            let ch = self.capabilities.tdp_channels;
-            if ch > 0 {
-                payload.pl1_w = self.platform.read_tdp(0).ok();
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                let hw_ok = || {
+                    !self.is_ec_poisoned()
+                        && !self.cooler_suspending.load(Ordering::SeqCst)
+                        && !self.write_aborted_by_shutdown()
+                };
+                if hw_ok() {
+                    let ch = self.capabilities.tdp_channels;
+                    if ch > 0 {
+                        payload.pl1_w = self.platform.read_tdp(0).ok();
+                    }
+                    if ch > 1 && hw_ok() {
+                        payload.pl2_w = self.platform.read_tdp(1).ok();
+                    }
+                    if ch > 2 && hw_ok() {
+                        payload.pl4_w = self.platform.read_tdp(2).ok();
+                    }
+                    if hw_ok() {
+                        if let Ok(tcc_offset) = self.platform.read_tcc_offset() {
+                            payload.tcc_limit_c = Some(i32::from(105u8.saturating_sub(tcc_offset)));
+                        }
+                    }
+                    if hw_ok() {
+                        payload.pmsc_mode = self.read_pmsc_mode_label();
+                    }
+                }
             }
-            if ch > 1 {
-                payload.pl2_w = self.platform.read_tdp(1).ok();
-            }
-            if ch > 2 {
-                payload.pl4_w = self.platform.read_tdp(2).ok();
-            }
-            if let Ok(tcc_offset) = self.platform.read_tcc_offset() {
-                payload.tcc_limit_c = Some(i32::from(105u8.saturating_sub(tcc_offset)));
-            }
-            payload.pmsc_mode = self.read_pmsc_mode_label();
         }
         serde_json::to_string(&payload).unwrap_or_else(|_| DISABLED_CPU_POWER_JSON.to_string())
     }
 
     fn consume_mode_reapply_pending(&self) -> bool {
-        let prev = self
-            .mode_reapply_notice_pending
-            .swap(false, Ordering::SeqCst);
+        let mut notice = self.lock_mutex(&self.mode_reapply_notice_pending);
+        let prev = *notice;
         if prev {
+            *notice = false;
             self.emit_signal(DbusSignalEvent::ModeReapplyPendingChanged { pending: false });
         }
         prev
@@ -927,12 +979,17 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_power_policy_json(&self) -> String {
-        // F-35: Strictly read-only on OffloadLane::Read; prune expired requests in memory and
-        // signal the background power worker instead of mutating hardware synchronously.
+        // F-35 / W3-P2-10: Strictly read-only on OffloadLane::Read and redacted so
+        // unprivileged Read callers cannot see other users' owner/name/reason strings.
         if self.expire_due_power_requests() {
             self.notify_power_event();
         }
-        self.current_decision().status.to_string()
+        let phys_src = self.detect_physical_power_source();
+        let wc_connected = self.water_cooler_connected.load(Ordering::SeqCst);
+        self.read_rw(&self.power_policy)
+            .evaluate_redacted(phys_src, wc_connected)
+            .status
+            .to_string()
     }
 
     fn get_power_device_settings_json(&self) -> String {
@@ -950,13 +1007,7 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let ok = self
-            .run_arbited_write(
-                HardwareDomain::SysfsCpu,
-                ArbiterPriority::P2Interactive,
-                || self.set_power_device_settings_json_impl(json_str),
-            )
-            .unwrap_or(false);
+        let ok = self.set_power_device_settings_json_impl(json_str);
         if ok {
             self.client_mutated_power_devices
                 .store(true, Ordering::SeqCst);
@@ -975,15 +1026,13 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_lightbar_settings_json(&self) -> String {
-        self.lock_mutex(&self.lightbar_ctrl)
-            .settings_json()
-            .to_string()
+        let val = self.lock_mutex(&self.lightbar_ctrl).settings_json();
+        val.to_string()
     }
 
     fn get_lightbar_status_json(&self) -> String {
-        self.lock_mutex(&self.lightbar_ctrl)
-            .status_json()
-            .to_string()
+        let val = self.lock_mutex(&self.lightbar_ctrl).status_json();
+        val.to_string()
     }
 
     fn set_lightbar_settings_json(&self, json_str: &str) -> bool {
@@ -1027,6 +1076,7 @@ impl UccdBackend for LiveUccdBackend {
                 if self
                     .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                     .is_err()
+                    || self.is_hid_lighting_poisoned()
                 {
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                     return false;
@@ -1074,6 +1124,7 @@ impl UccdBackend for LiveUccdBackend {
                 if self
                     .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                     .is_err()
+                    || self.is_hid_lighting_poisoned()
                 {
                     self.lightbar_animating.store(false, Ordering::SeqCst);
                     return false;
@@ -1221,7 +1272,7 @@ impl UccdBackend for LiveUccdBackend {
             }
             let prof = {
                 let settings = self.read_rw(&self.settings);
-                settings.get_profile(id).cloned()
+                settings.get_profile_or_builtin(id).cloned()
             };
             let Some(prof) = prof else {
                 return false;
@@ -1354,7 +1405,12 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        self.run_legacy_fan_curves_mutation(|| self.revert_fan_profiles_legacy_impl())
+        let reverted =
+            self.run_legacy_fan_curves_mutation(|| self.revert_fan_profiles_legacy_impl());
+        if reverted && self.water_cooler_enabled.load(Ordering::SeqCst) {
+            self.replay_active_cooler_profile();
+        }
+        reverted
     }
 
     fn has_temporary_fan_curves(&self) -> bool {
@@ -1377,6 +1433,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_cpu_frequency_limits_json(&self) -> String {
+        let cpu_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsCpu)
+        };
+        if cpu_blocked() {
+            return "{}".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "{}".to_string();
+        };
+        if cpu_blocked() {
+            return "{}".to_string();
+        }
         let Some(first) = self.first_online_cpu_dir() else {
             return "{}".to_string();
         };
@@ -1574,42 +1644,76 @@ impl UccdBackend for LiveUccdBackend {
             let key = parsed.as_str().to_string();
             if profile_id.trim().is_empty() {
                 let mut base_changed = false;
-                let cleared = self
-                    .update_settings_with_commit(
-                        |s| {
-                            if self.is_tx_journal_blocked()
-                                || self.cooler_suspending.load(Ordering::SeqCst)
-                                || !self.allows_runtime_mutation()
-                            {
-                                return None;
-                            }
-                            s.state_map.remove(&key);
-                            Some(())
-                        },
-                        || {
-                            let next_base = self.base_profile_id_for_current_power_state();
-                            let pre_snap = self.facade.state_store().load();
-                            base_changed = next_base != pre_snap.desired.base_profile_id;
-                            let has_active_override =
-                                self.facade.active_temp_profile_lease_target().is_some()
-                                    || self.read_rw(&self.temp_profile_name).is_some()
-                                    || pre_snap.desired.active_profile_id
-                                        != pre_snap.desired.base_profile_id;
-                            if base_changed && has_active_override && !self.is_tx_journal_blocked()
-                            {
-                                self.facade.state_store().commit_transition(|st| {
-                                    st.desired.base_profile_id = next_base.clone();
+                let mut pending_base_sync: Option<(String, u64, u64)> = None;
+                let (cleared_opt, dur_unknown) = self.update_settings_with_commit_deferred(
+                    |s| {
+                        if self.is_tx_journal_blocked()
+                            || self.cooler_suspending.load(Ordering::SeqCst)
+                            || !self.allows_runtime_mutation()
+                        {
+                            return None;
+                        }
+                        s.state_map.remove(&key);
+                        Some(())
+                    },
+                    || {
+                        let next_base = self.base_profile_id_for_current_power_state();
+                        let pre_snap = self.facade.state_store().load();
+                        base_changed = next_base != pre_snap.desired.base_profile_id;
+                        let has_active_override =
+                            self.facade.active_temp_profile_lease_target().is_some()
+                                || self.read_rw(&self.temp_profile_name).is_some()
+                                || pre_snap.desired.active_profile_id
+                                    != pre_snap.desired.base_profile_id;
+                        let sync_seq = self
+                            .base_profile_sync_seq
+                            .fetch_add(1, Ordering::SeqCst)
+                            .wrapping_add(1);
+                        if base_changed && has_active_override && !self.is_tx_journal_blocked() {
+                            let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                            pending_base_sync = Some((next_base, commit_epoch, sync_seq));
+                        }
+                    },
+                );
+                if dur_unknown {
+                    self.facade.mark_journal_durability_unknown();
+                }
+                let cleared = cleared_opt.is_some() && !dur_unknown;
+                if cleared {
+                    if let Some((next_base, commit_epoch, sync_seq)) = pending_base_sync {
+                        if !self.is_tx_journal_blocked() {
+                            let _ = self.facade.state_store().try_commit_transition_result(
+                                None,
+                                |st| {
+                                    if self.profile_commit_epoch.load(Ordering::SeqCst)
+                                        != commit_epoch
+                                        || self.base_profile_sync_seq.load(Ordering::SeqCst)
+                                            != sync_seq
+                                    {
+                                        return Err(());
+                                    }
+                                    let mut changed = false;
+                                    if st.desired.base_profile_id != next_base {
+                                        st.desired.base_profile_id = next_base.clone();
+                                        changed = true;
+                                    }
                                     if let Some(live_lease) =
                                         self.facade.active_temp_profile_lease_target()
                                     {
-                                        st.desired.active_profile_id = live_lease;
+                                        if st.desired.active_profile_id != live_lease {
+                                            st.desired.active_profile_id = live_lease;
+                                            changed = true;
+                                        }
                                     }
-                                });
-                            }
-                        },
-                    )
-                    .is_some();
-                if cleared {
+                                    if changed {
+                                        Ok(())
+                                    } else {
+                                        Err(())
+                                    }
+                                },
+                            );
+                        }
+                    }
                     if self.expire_due_power_requests() {
                         self.notify_power_event();
                     }
@@ -1628,7 +1732,7 @@ impl UccdBackend for LiveUccdBackend {
             for _ in 0..3 {
                 let resolved = {
                     let s = self.read_rw(&self.settings);
-                    s.get_profile(profile_id).cloned()
+                    s.get_profile_or_builtin(profile_id).cloned()
                 };
                 let Some(prof) = resolved else {
                     return false;
@@ -1657,44 +1761,79 @@ impl UccdBackend for LiveUccdBackend {
                     }
                 } else {
                     let mut base_changed = false;
-                    let updated = self
-                        .update_settings_with_commit(
-                            |s| {
-                                if self.is_tx_journal_blocked()
-                                    || self.cooler_suspending.load(Ordering::SeqCst)
-                                    || !self.allows_runtime_mutation()
-                                    || !s.profiles.contains_key(&prof.id)
-                                {
-                                    return None;
-                                }
-                                s.state_map.insert(key.clone(), prof.id.clone());
-                                Some(())
-                            },
-                            || {
-                                let next_base = self.base_profile_id_for_current_power_state();
-                                let pre_snap = self.facade.state_store().load();
-                                base_changed = next_base != pre_snap.desired.base_profile_id;
-                                let has_active_override =
-                                    self.facade.active_temp_profile_lease_target().is_some()
-                                        || self.read_rw(&self.temp_profile_name).is_some()
-                                        || pre_snap.desired.active_profile_id
-                                            != pre_snap.desired.base_profile_id;
-                                if base_changed
-                                    && has_active_override
-                                    && !self.is_tx_journal_blocked()
-                                {
-                                    self.facade.state_store().commit_transition(|st| {
-                                        st.desired.base_profile_id = next_base.clone();
+                    let mut pending_base_sync: Option<(String, u64, u64)> = None;
+                    let (updated_opt, dur_unknown) = self.update_settings_with_commit_deferred(
+                        |s| {
+                            if self.is_tx_journal_blocked()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                                || !self.allows_runtime_mutation()
+                                || s.get_profile_or_builtin(&prof.id).is_none()
+                            {
+                                return None;
+                            }
+                            s.state_map.insert(key.clone(), prof.id.clone());
+                            Some(())
+                        },
+                        || {
+                            let next_base = self.base_profile_id_for_current_power_state();
+                            let pre_snap = self.facade.state_store().load();
+                            base_changed = next_base != pre_snap.desired.base_profile_id;
+                            let has_active_override =
+                                self.facade.active_temp_profile_lease_target().is_some()
+                                    || self.read_rw(&self.temp_profile_name).is_some()
+                                    || pre_snap.desired.active_profile_id
+                                        != pre_snap.desired.base_profile_id;
+                            let sync_seq = self
+                                .base_profile_sync_seq
+                                .fetch_add(1, Ordering::SeqCst)
+                                .wrapping_add(1);
+                            if base_changed && has_active_override && !self.is_tx_journal_blocked()
+                            {
+                                let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                                pending_base_sync = Some((next_base, commit_epoch, sync_seq));
+                            }
+                        },
+                    );
+                    if dur_unknown {
+                        self.facade.mark_journal_durability_unknown();
+                    }
+                    let updated = updated_opt.is_some() && !dur_unknown;
+                    if updated {
+                        if let Some((next_base, commit_epoch, sync_seq)) = pending_base_sync {
+                            if !self.is_tx_journal_blocked() {
+                                let _ = self.facade.state_store().try_commit_transition_result(
+                                    None,
+                                    |st| {
+                                        if self.profile_commit_epoch.load(Ordering::SeqCst)
+                                            != commit_epoch
+                                            || self.base_profile_sync_seq.load(Ordering::SeqCst)
+                                                != sync_seq
+                                        {
+                                            return Err(());
+                                        }
+                                        let mut changed = false;
+                                        if st.desired.base_profile_id != next_base {
+                                            st.desired.base_profile_id = next_base.clone();
+                                            changed = true;
+                                        }
                                         if let Some(live_lease) =
                                             self.facade.active_temp_profile_lease_target()
                                         {
-                                            st.desired.active_profile_id = live_lease;
+                                            if st.desired.active_profile_id != live_lease {
+                                                st.desired.active_profile_id = live_lease;
+                                                changed = true;
+                                            }
                                         }
-                                    });
-                                }
-                            },
-                        )
-                        .is_some();
+                                        if changed {
+                                            Ok(())
+                                        } else {
+                                            Err(())
+                                        }
+                                    },
+                                );
+                            }
+                        }
+                    }
                     if updated && base_changed {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                         self.notify_power_event();
@@ -1771,7 +1910,7 @@ impl UccdBackend for LiveUccdBackend {
                             updates.push((key, String::new()));
                             continue;
                         }
-                        let Some(prof) = s.get_profile(v).cloned() else {
+                        let Some(prof) = s.get_profile_or_builtin(v).cloned() else {
                             return false;
                         };
                         if prof.validate().is_err() {
@@ -1809,53 +1948,87 @@ impl UccdBackend for LiveUccdBackend {
                     }
                 } else {
                     let mut base_changed = false;
-                    let updated = self
-                        .update_settings_with_commit(
-                            |s| {
-                                if self.is_tx_journal_blocked()
-                                    || self.cooler_suspending.load(Ordering::SeqCst)
-                                    || !self.allows_runtime_mutation()
-                                    || updates.iter().any(|(_, prof_id)| {
-                                        !prof_id.is_empty() && !s.profiles.contains_key(prof_id)
-                                    })
-                                {
-                                    return None;
+                    let mut pending_base_sync: Option<(String, u64, u64)> = None;
+                    let (updated_opt, dur_unknown) = self.update_settings_with_commit_deferred(
+                        |s| {
+                            if self.is_tx_journal_blocked()
+                                || self.cooler_suspending.load(Ordering::SeqCst)
+                                || !self.allows_runtime_mutation()
+                                || updates.iter().any(|(_, prof_id)| {
+                                    !prof_id.is_empty()
+                                        && s.get_profile_or_builtin(prof_id).is_none()
+                                })
+                            {
+                                return None;
+                            }
+                            for (k, prof_id) in &updates {
+                                if prof_id.is_empty() {
+                                    s.state_map.remove(k);
+                                } else {
+                                    s.state_map.insert(k.clone(), prof_id.clone());
                                 }
-                                for (k, prof_id) in &updates {
-                                    if prof_id.is_empty() {
-                                        s.state_map.remove(k);
-                                    } else {
-                                        s.state_map.insert(k.clone(), prof_id.clone());
-                                    }
-                                }
-                                Some(())
-                            },
-                            || {
-                                let next_base = self.base_profile_id_for_current_power_state();
-                                let pre_snap = self.facade.state_store().load();
-                                base_changed = next_base != pre_snap.desired.base_profile_id;
-                                let has_active_override =
-                                    self.facade.active_temp_profile_lease_target().is_some()
-                                        || self.read_rw(&self.temp_profile_name).is_some()
-                                        || pre_snap.desired.active_profile_id
-                                            != pre_snap.desired.base_profile_id;
-                                if base_changed
-                                    && has_active_override
-                                    && !self.is_tx_journal_blocked()
-                                {
-                                    self.facade.state_store().commit_transition(|st| {
-                                        st.desired.base_profile_id = next_base.clone();
+                            }
+                            Some(())
+                        },
+                        || {
+                            let next_base = self.base_profile_id_for_current_power_state();
+                            let pre_snap = self.facade.state_store().load();
+                            base_changed = next_base != pre_snap.desired.base_profile_id;
+                            let has_active_override =
+                                self.facade.active_temp_profile_lease_target().is_some()
+                                    || self.read_rw(&self.temp_profile_name).is_some()
+                                    || pre_snap.desired.active_profile_id
+                                        != pre_snap.desired.base_profile_id;
+                            let sync_seq = self
+                                .base_profile_sync_seq
+                                .fetch_add(1, Ordering::SeqCst)
+                                .wrapping_add(1);
+                            if base_changed && has_active_override && !self.is_tx_journal_blocked()
+                            {
+                                let commit_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                                pending_base_sync = Some((next_base, commit_epoch, sync_seq));
+                            }
+                        },
+                    );
+                    if dur_unknown {
+                        self.facade.mark_journal_durability_unknown();
+                    }
+                    let updated = updated_opt.is_some() && !dur_unknown;
+                    if updated {
+                        if let Some((next_base, commit_epoch, sync_seq)) = pending_base_sync {
+                            if !self.is_tx_journal_blocked() {
+                                let _ = self.facade.state_store().try_commit_transition_result(
+                                    None,
+                                    |st| {
+                                        if self.profile_commit_epoch.load(Ordering::SeqCst)
+                                            != commit_epoch
+                                            || self.base_profile_sync_seq.load(Ordering::SeqCst)
+                                                != sync_seq
+                                        {
+                                            return Err(());
+                                        }
+                                        let mut changed = false;
+                                        if st.desired.base_profile_id != next_base {
+                                            st.desired.base_profile_id = next_base.clone();
+                                            changed = true;
+                                        }
                                         if let Some(live_lease) =
                                             self.facade.active_temp_profile_lease_target()
                                         {
-                                            st.desired.active_profile_id = live_lease;
+                                            if st.desired.active_profile_id != live_lease {
+                                                st.desired.active_profile_id = live_lease;
+                                                changed = true;
+                                            }
                                         }
-                                    });
-                                }
-                            },
-                        )
-                        .is_some();
-                    if updated {
+                                        if changed {
+                                            Ok(())
+                                        } else {
+                                            Err(())
+                                        }
+                                    },
+                                );
+                            }
+                        }
                         let dec = self.current_decision();
                         let cleared_active = updates.iter().any(|(k, prof_id)| {
                             prof_id.is_empty()
@@ -1897,12 +2070,29 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn odm_power_limits_json(&self) -> String {
-        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+        let ec_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+        };
+        if ec_blocked() {
             return "[]".to_string();
         }
-        let mut entries = Vec::new();
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if ec_blocked() {
+            return "[]".to_string();
+        }
+        let mut entries = Vec::with_capacity(self.capabilities.tdp_channels);
         for idx in 0..self.capabilities.tdp_channels {
+            if ec_blocked() {
+                return "[]".to_string();
+            }
             if let Ok((min_w, max_w)) = self.platform.read_tdp_limits(idx) {
+                if ec_blocked() {
+                    return "[]".to_string();
+                }
                 let cur = self.platform.read_tdp(idx).unwrap_or(-1);
                 entries.push(json!({
                     "index": idx,
@@ -1920,11 +2110,34 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_keyboard_backlight_states_json(&self) -> String {
-        let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-        if ctrl.current_states().is_empty() && ctrl.is_available() {
-            ctrl.hydrate_from_hardware();
+        let needs_hydrate = {
+            let ctrl = self.lock_mutex(&self.keyboard_ctrl);
+            if !ctrl.current_states().is_empty() || !ctrl.is_available() {
+                return ctrl.current_states_json();
+            }
+            true
+        };
+        if needs_hydrate
+            && !self.is_hid_lighting_poisoned()
+            && !self.is_ec_poisoned()
+            && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.write_aborted_by_shutdown()
+        {
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+                if ctrl.current_states().is_empty()
+                    && ctrl.is_available()
+                    && !self.is_hid_lighting_poisoned()
+                    && !self.is_ec_poisoned()
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && !self.write_aborted_by_shutdown()
+                {
+                    ctrl.hydrate_from_hardware();
+                }
+                return ctrl.current_states_json();
+            }
         }
-        ctrl.current_states_json()
+        self.lock_mutex(&self.keyboard_ctrl).current_states_json()
     }
 
     fn set_keyboard_backlight_states_json(&self, keyboard_backlight_states_json: &str) -> bool {
@@ -1989,110 +2202,107 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        let mut updated_active_after_delete: Option<(UccProfile, u64)> = None;
+        let mut updated_active_after_delete: Option<UccProfile> = None;
         let unique_removed_name: std::cell::RefCell<(Option<String>, Vec<String>)> =
             std::cell::RefCell::new((None, Vec::new()));
-        let deleted = self
-            .update_settings_with_commit(
-                |s| {
-                    if !self.allows_runtime_mutation()
-                        || self.cooler_suspending.load(Ordering::SeqCst)
-                    {
-                        return None;
-                    }
-                    let removed = s
-                        .custom_keyboard_profiles
-                        .as_mut()
-                        .and_then(|m| m.remove(id))?;
-                    let trimmed_name = removed.name.trim();
-                    let name_still_present = !trimmed_name.is_empty()
-                        && s.custom_keyboard_profiles.as_ref().is_some_and(|m| {
-                            m.values()
-                                .any(|e| e.name.trim().eq_ignore_ascii_case(trimmed_name))
-                        });
-                    let colliding_keys: Vec<String> = if trimmed_name.is_empty() {
-                        Vec::new()
-                    } else {
-                        s.custom_keyboard_profiles
-                            .as_ref()
-                            .map(|m| {
-                                m.keys()
-                                    .filter(|k| k.trim().eq_ignore_ascii_case(trimmed_name))
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    };
-                    let removed_name = (!trimmed_name.is_empty() && !name_still_present)
-                        .then(|| trimmed_name.to_string());
-                    let matches_removed = |val: &str| {
-                        let t = val.trim();
-                        t == id
-                            || (removed_name
-                                .as_deref()
-                                .is_some_and(|n| t.eq_ignore_ascii_case(n))
-                                && !colliding_keys.iter().any(|k| k == t))
-                    };
-                    for prof in s.profiles.values_mut() {
-                        if prof
-                            .selected_keyboard_profile
+        let (deleted_opt, durability_unknown) = self.update_settings_with_commit_deferred(
+            |s| {
+                if !self.allows_runtime_mutation() || self.cooler_suspending.load(Ordering::SeqCst)
+                {
+                    return None;
+                }
+                let removed = s
+                    .custom_keyboard_profiles
+                    .as_mut()
+                    .and_then(|m| m.remove(id))?;
+                let trimmed_name = removed.name.trim();
+                let name_still_present = !trimmed_name.is_empty()
+                    && s.custom_keyboard_profiles.as_ref().is_some_and(|m| {
+                        m.values()
+                            .any(|e| e.name.trim().eq_ignore_ascii_case(trimmed_name))
+                    });
+                let colliding_keys: Vec<String> = if trimmed_name.is_empty() {
+                    Vec::new()
+                } else {
+                    s.custom_keyboard_profiles
+                        .as_ref()
+                        .map(|m| {
+                            m.keys()
+                                .filter(|k| k.trim().eq_ignore_ascii_case(trimmed_name))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let removed_name = (!trimmed_name.is_empty() && !name_still_present)
+                    .then(|| trimmed_name.to_string());
+                let matches_removed = |val: &str| {
+                    let t = val.trim();
+                    t == id
+                        || (removed_name
                             .as_deref()
-                            .is_some_and(matches_removed)
-                        {
-                            prof.selected_keyboard_profile = None;
-                        }
-                        if matches_removed(&prof.keyboard.keyboard_profile_id) {
-                            prof.keyboard.keyboard_profile_id.clear();
-                        }
-                    }
-                    *unique_removed_name.borrow_mut() = (removed_name, colliding_keys);
-                    Some(())
-                },
-                || {
-                    let removed_info = unique_removed_name.borrow();
-                    let (ref removed_name, ref colliding_keys) = *removed_info;
-                    let matches_removed = |val: &str| {
-                        let t = val.trim();
-                        t == id
-                            || (removed_name
-                                .as_deref()
-                                .is_some_and(|n| t.eq_ignore_ascii_case(n))
-                                && !colliding_keys.iter().any(|k| k == t))
-                    };
-                    let mut active = self.write_rw(&self.active_profile);
-                    let mut active_changed = false;
-                    if active
+                            .is_some_and(|n| t.eq_ignore_ascii_case(n))
+                            && !colliding_keys.iter().any(|k| k == t))
+                };
+                for prof in s.profiles.values_mut() {
+                    if prof
                         .selected_keyboard_profile
                         .as_deref()
                         .is_some_and(matches_removed)
                     {
-                        active.selected_keyboard_profile = None;
-                        active_changed = true;
+                        prof.selected_keyboard_profile = None;
                     }
-                    if matches_removed(&active.keyboard.keyboard_profile_id) {
-                        active.keyboard.keyboard_profile_id.clear();
-                        active_changed = true;
+                    if matches_removed(&prof.keyboard.keyboard_profile_id) {
+                        prof.keyboard.keyboard_profile_id.clear();
                     }
-                    let updated = active_changed.then(|| active.clone());
-                    drop(active);
-                    if let Some(ref prof) = updated {
-                        self.sync_latest_committed_profile(prof);
-                    }
-                    updated_active_after_delete = updated
-                        .map(|prof| (prof, self.profile_commit_epoch.load(Ordering::SeqCst)));
-                },
-            )
-            .is_some();
-        if deleted && !self.is_tx_journal_blocked() {
-            if let Some((ref prof, commit_epoch)) = updated_active_after_delete {
-                if self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch {
-                    self.emit_profile_changed(prof);
                 }
+                *unique_removed_name.borrow_mut() = (removed_name, colliding_keys);
+                Some(())
+            },
+            || {
+                let removed_info = unique_removed_name.borrow();
+                let (ref removed_name, ref colliding_keys) = *removed_info;
+                let matches_removed = |val: &str| {
+                    let t = val.trim();
+                    t == id
+                        || (removed_name
+                            .as_deref()
+                            .is_some_and(|n| t.eq_ignore_ascii_case(n))
+                            && !colliding_keys.iter().any(|k| k == t))
+                };
+                let mut active = self.write_rw(&self.active_profile);
+                let mut active_changed = false;
+                if active
+                    .selected_keyboard_profile
+                    .as_deref()
+                    .is_some_and(matches_removed)
+                {
+                    active.selected_keyboard_profile = None;
+                    active_changed = true;
+                }
+                if matches_removed(&active.keyboard.keyboard_profile_id) {
+                    active.keyboard.keyboard_profile_id.clear();
+                    active_changed = true;
+                }
+                let updated = active_changed.then(|| active.clone());
+                drop(active);
+                if let Some(ref prof) = updated {
+                    self.sync_latest_committed_profile(prof);
+                }
+                updated_active_after_delete = updated;
+            },
+        );
+        let deleted = deleted_opt.is_some();
+        if deleted && !durability_unknown && !self.is_tx_journal_blocked() {
+            if let Some(ref prof) = updated_active_after_delete {
+                self.emit_profile_changed(prof);
             }
-            true
-        } else {
-            false
         }
+        drop(_reconcile_guard);
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
+        }
+        deleted && !self.is_tx_journal_blocked()
     }
 
     fn get_custom_fan_profiles_json(&self) -> String {
@@ -2137,15 +2347,46 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_charging_profiles_available(&self) -> String {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return "[]".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if sysfs_blocked() {
+            return "[]".to_string();
+        }
         if let Some((avail_path, _)) = self.charging_profile_paths() {
             let tokens = self.read_whitespace_tokens(&avail_path);
             return serde_json::to_string(&tokens).unwrap_or_else(|_| "[]".to_string());
+        }
+        if sysfs_blocked() || self.is_ec_poisoned() {
+            return "[]".to_string();
         }
         let tokens = self.platform.charging_profiles_available();
         serde_json::to_string(&tokens).unwrap_or_else(|_| "[]".to_string())
     }
 
     fn get_current_charging_profile(&self) -> String {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return String::new();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return String::new();
+        };
+        if sysfs_blocked() {
+            return String::new();
+        }
         if let Some((_, current_path)) = self.charging_profile_paths() {
             return self
                 .sysfs
@@ -2153,7 +2394,7 @@ impl UccdBackend for LiveUccdBackend {
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
         }
-        if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+        if sysfs_blocked() || self.is_ec_poisoned() {
             return String::new();
         }
         self.platform.read_charging_profile().unwrap_or_default()
@@ -2166,8 +2407,24 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        let paths = self.charging_profile_paths();
-        let domain = if paths.is_some() {
+        let sysfs_poisoned = self.is_domain_poisoned(HardwareDomain::SysfsDevice);
+        let paths = if sysfs_poisoned {
+            None
+        } else {
+            let Some(_probe_guard) = self.enter_worker_hw_op() else {
+                return false;
+            };
+            if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
+                return false;
+            }
+            if self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
+                None
+            } else {
+                self.charging_profile_paths()
+            }
+        };
+        let sysfs_poisoned = sysfs_poisoned || self.is_domain_poisoned(HardwareDomain::SysfsDevice);
+        let domain = if sysfs_poisoned || paths.is_some() {
             HardwareDomain::SysfsDevice
         } else {
             HardwareDomain::Ec
@@ -2181,9 +2438,11 @@ impl UccdBackend for LiveUccdBackend {
                 return false;
             }
             let Some((avail_path, current_path)) = paths else {
-                if self
-                    .check_mutation_gate(MutationGatePolicy::PreLock)
-                    .is_err()
+                if domain != HardwareDomain::Ec
+                    || self
+                        .check_mutation_gate(MutationGatePolicy::PreLock)
+                        .is_err()
+                    || self.is_ec_poisoned()
                 {
                     return false;
                 }
@@ -2198,6 +2457,13 @@ impl UccdBackend for LiveUccdBackend {
                 };
                 return self.commit_platform_charging_profile(desc, &prev_hw);
             };
+            if self
+                .check_mutation_gate(MutationGatePolicy::PreLock)
+                .is_err()
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+            {
+                return false;
+            }
             let avail = self.read_whitespace_tokens(&avail_path);
             if !avail.iter().any(|p| p == desc) {
                 return false;
@@ -2221,6 +2487,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_charging_priorities_available(&self) -> String {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return "[]".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if sysfs_blocked() {
+            return "[]".to_string();
+        }
         let Some((avail_path, _)) = self.charging_priority_paths() else {
             return "[]".to_string();
         };
@@ -2229,6 +2509,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_current_charging_priority(&self) -> String {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return String::new();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return String::new();
+        };
+        if sysfs_blocked() {
+            return String::new();
+        }
         let Some((_, current_path)) = self.charging_priority_paths() else {
             return String::new();
         };
@@ -2254,6 +2548,13 @@ impl UccdBackend for LiveUccdBackend {
                 };
                 let desc = priority_descriptor.trim();
                 if desc.is_empty() {
+                    return false;
+                }
+                if self
+                    .check_mutation_gate(MutationGatePolicy::PreLock)
+                    .is_err()
+                    || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+                {
                     return false;
                 }
                 let Some((avail_path, current_path)) = self.charging_priority_paths() else {
@@ -2291,6 +2592,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_charge_start_threshold(&self) -> i32 {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return -1;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return -1;
+        };
+        if sysfs_blocked() {
+            return -1;
+        }
         let Some(bat) = self.discover_battery_dir() else {
             return -1;
         };
@@ -2302,6 +2617,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_charge_end_threshold(&self) -> i32 {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return -1;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return -1;
+        };
+        if sysfs_blocked() {
+            return -1;
+        }
         let Some(bat) = self.discover_battery_dir() else {
             return -1;
         };
@@ -2323,6 +2652,13 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         };
         if !ucc_dbus::CHARGE_START_THRESHOLD_RANGE.contains(&value) {
+            return false;
+        }
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        {
             return false;
         }
         let Some(bat) = self.discover_battery_dir() else {
@@ -2378,6 +2714,13 @@ impl UccdBackend for LiveUccdBackend {
         if !ucc_dbus::CHARGE_END_THRESHOLD_RANGE.contains(&value) {
             return false;
         }
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        {
+            return false;
+        }
         let Some(bat) = self.discover_battery_dir() else {
             return false;
         };
@@ -2419,6 +2762,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_charge_type(&self) -> String {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return String::new();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return String::new();
+        };
+        if sysfs_blocked() {
+            return String::new();
+        }
         let Some(bat) = self.discover_battery_dir() else {
             return String::new();
         };
@@ -2435,6 +2792,16 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
+        let trimmed = type_val.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-'))
+            || ucc_core::ChargeType::parse(trimmed).is_none()
+        {
+            return false;
+        }
         self.run_arbited_write(
             HardwareDomain::SysfsDevice,
             ArbiterPriority::P2Interactive,
@@ -2442,8 +2809,11 @@ impl UccdBackend for LiveUccdBackend {
                 let Some(_op_guard) = self.enter_hardware_op() else {
                     return false;
                 };
-                let trimmed = type_val.trim();
-                if trimmed.is_empty() {
+                if self
+                    .check_mutation_gate(MutationGatePolicy::PreLock)
+                    .is_err()
+                    || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+                {
                     return false;
                 }
                 let Some(bat) = self.discover_battery_dir() else {
@@ -2473,19 +2843,44 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fn_lock_supported(&self) -> bool {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return false;
+        };
+        if sysfs_blocked() {
+            return false;
+        }
         if self.discover_fn_lock_path().is_some() {
             return true;
         }
-        if !self.platform.is_available()
-            || self.is_ec_poisoned()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-        {
+        if sysfs_blocked() || !self.platform.is_available() || self.is_ec_poisoned() {
             return false;
         }
         self.platform.read_fn_lock().is_ok()
     }
 
     fn get_fn_lock_status(&self) -> bool {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return false;
+        };
+        if sysfs_blocked() {
+            return false;
+        }
         if let Some(path) = self.discover_fn_lock_path() {
             return self
                 .sysfs
@@ -2493,10 +2888,7 @@ impl UccdBackend for LiveUccdBackend {
                 .ok()
                 .is_some_and(|s| matches!(s.trim(), "1" | "true" | "enabled"));
         }
-        if !self.platform.is_available()
-            || self.is_ec_poisoned()
-            || self.cooler_suspending.load(Ordering::SeqCst)
-        {
+        if sysfs_blocked() || !self.platform.is_available() || self.is_ec_poisoned() {
             return false;
         }
         self.platform.read_fn_lock().unwrap_or(false)
@@ -2505,8 +2897,24 @@ impl UccdBackend for LiveUccdBackend {
     fn set_fn_lock_status(&self, status: bool) -> Result<(), String> {
         self.check_mutation_gate(MutationGatePolicy::PreLock)
             .map_err(str::to_string)?;
-        let path = self.discover_fn_lock_path();
-        let domain = if path.is_some() {
+        let sysfs_poisoned = self.is_domain_poisoned(HardwareDomain::SysfsDevice);
+        let path = if sysfs_poisoned {
+            None
+        } else {
+            let Some(_probe_guard) = self.enter_worker_hw_op() else {
+                return Err("Hardware control is unavailable".to_string());
+            };
+            if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
+                return Err("Hardware control is unavailable".to_string());
+            }
+            if self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
+                None
+            } else {
+                self.discover_fn_lock_path()
+            }
+        };
+        let sysfs_poisoned = sysfs_poisoned || self.is_domain_poisoned(HardwareDomain::SysfsDevice);
+        let domain = if sysfs_poisoned || path.is_some() {
             HardwareDomain::SysfsDevice
         } else {
             HardwareDomain::Ec
@@ -2521,6 +2929,10 @@ impl UccdBackend for LiveUccdBackend {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
             self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
                 .map_err(str::to_string)?;
+            if self.is_domain_poisoned(domain) {
+                return Err("Hardware domain is poisoned".to_string());
+            }
+            let durability_unknown;
             if let Some(path) = path {
                 let prev_val = self
                     .sysfs
@@ -2530,34 +2942,51 @@ impl UccdBackend for LiveUccdBackend {
                     .filter(|s| !s.is_empty());
                 self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
                     .map_err(str::to_string)?;
+                if self.is_domain_poisoned(domain) {
+                    return Err("Hardware domain is poisoned".to_string());
+                }
                 self.sysfs
                     .write(&path, if status { "1" } else { "0" })
-                    .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
-                let persisted = self
-                    .update_settings(|s| {
+                    .map_err(|e| {
+                        tracing::warn!(
+                            path = %path.display(),
+                            status,
+                            error = %e,
+                            "set_fn_lock_status: failed writing sysfs value"
+                        );
+                        "Failed to write Fn-Lock status".to_string()
+                    })?;
+                let (persisted_opt, dur_unknown) = self.update_settings_with_commit_deferred(
+                    |s| {
                         s.fn_lock_enabled = Some(status);
                         Some(())
-                    })
-                    .is_some();
-                if !persisted {
-                    let rollback_failed = if self.rollback_aborted() {
-                        true
-                    } else if let Some(prev) = prev_val {
-                        if let Err(err) = self.sysfs.write(&path, &prev) {
-                            tracing::warn!(
-                                path = %path.display(),
-                                prev,
-                                error = %err,
-                                "set_fn_lock_status: failed rolling back sysfs value"
-                            );
+                    },
+                    || {},
+                );
+                durability_unknown = dur_unknown;
+                if persisted_opt.is_none() {
+                    let rollback_failed =
+                        if self.rollback_aborted() || self.is_domain_poisoned(domain) {
                             true
+                        } else if let Some(prev) = prev_val {
+                            if let Err(err) = self.sysfs.write(&path, &prev) {
+                                tracing::warn!(
+                                    path = %path.display(),
+                                    prev,
+                                    error = %err,
+                                    "set_fn_lock_status: failed rolling back sysfs value"
+                                );
+                                true
+                            } else {
+                                false
+                            }
                         } else {
-                            false
-                        }
-                    } else {
-                        true
-                    };
+                            true
+                        };
                     drop(_reconcile_guard);
+                    if durability_unknown {
+                        self.facade.mark_journal_durability_unknown();
+                    }
                     if rollback_failed
                         && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                         && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -2578,36 +3007,52 @@ impl UccdBackend for LiveUccdBackend {
                 let prev_val = self.platform.read_fn_lock().ok();
                 self.check_mutation_gate(MutationGatePolicy::UnderHwLock)
                     .map_err(str::to_string)?;
+                if self.is_domain_poisoned(domain) {
+                    return Err("Hardware domain is poisoned".to_string());
+                }
                 self.platform.set_fn_lock(status).map_err(|e| match e {
                     ucc_hardware::PlatformError::Unsupported(_) => {
                         "Fn-Lock control is not supported on this device".to_string()
                     }
-                    other => format!("Failed to write Fn-Lock status: {other}"),
+                    other => {
+                        tracing::warn!(
+                            status,
+                            error = %other,
+                            "set_fn_lock_status: failed writing platform Fn-Lock"
+                        );
+                        "Failed to write Fn-Lock status".to_string()
+                    }
                 })?;
-                let persisted = self
-                    .update_settings(|s| {
+                let (persisted_opt, dur_unknown) = self.update_settings_with_commit_deferred(
+                    |s| {
                         s.fn_lock_enabled = Some(status);
                         Some(())
-                    })
-                    .is_some();
-                if !persisted {
-                    let rollback_failed = if self.rollback_aborted() {
-                        true
-                    } else if let Some(prev) = prev_val {
-                        if let Err(err) = self.platform.set_fn_lock(prev) {
-                            tracing::warn!(
-                                prev,
-                                error = %err,
-                                "set_fn_lock_status: failed rolling back platform fn_lock value"
-                            );
+                    },
+                    || {},
+                );
+                durability_unknown = dur_unknown;
+                if persisted_opt.is_none() {
+                    let rollback_failed =
+                        if self.rollback_aborted() || self.is_domain_poisoned(domain) {
                             true
+                        } else if let Some(prev) = prev_val {
+                            if let Err(err) = self.platform.set_fn_lock(prev) {
+                                tracing::warn!(
+                                    prev,
+                                    error = %err,
+                                    "set_fn_lock_status: failed rolling back platform fn_lock value"
+                                );
+                                true
+                            } else {
+                                false
+                            }
                         } else {
-                            false
-                        }
-                    } else {
-                        true
-                    };
+                            true
+                        };
                     drop(_reconcile_guard);
+                    if durability_unknown {
+                        self.facade.mark_journal_durability_unknown();
+                    }
                     if rollback_failed
                         && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                         && !self.cooler_suspending.load(Ordering::SeqCst)
@@ -2624,6 +3069,10 @@ impl UccdBackend for LiveUccdBackend {
                     return Err("Failed to persist Fn-Lock status".to_string());
                 }
                 self.client_mutated_fn_lock.store(true, Ordering::SeqCst);
+            }
+            drop(_reconcile_guard);
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
             }
             if self.is_tx_journal_blocked() {
                 return Err("Fn-Lock settings durability uncertain".to_string());
@@ -2682,14 +3131,32 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_nvidia_power_ctrl_default_power_limit(&self) -> i32 {
-        if self.nvidia_ctgp_sysfs_path().is_none() {
-            if let Some((min_w, _)) = self.platform.read_ctgp_limits() {
-                return min_w;
+        let sysfs_poisoned = self.is_domain_poisoned(HardwareDomain::SysfsDevice);
+        let hw_blocked =
+            || self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst);
+        if !sysfs_poisoned && !hw_blocked() {
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                if !hw_blocked()
+                    && !self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+                    && self.nvidia_ctgp_sysfs_path().is_none()
+                    && !hw_blocked()
+                    && !self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+                    && !self.is_ec_poisoned()
+                {
+                    if let Some((min_w, _)) = self.platform.read_ctgp_limits() {
+                        return min_w;
+                    }
+                }
             }
         }
         if let Some(base_w) = self.cached_nvidia_default_power_limit_w() {
             if base_w.is_finite() && base_w > 0.0 {
-                return base_w.round() as i32;
+                let rounded = base_w.round();
+                if rounded <= i32::MAX as f64 {
+                    if let Ok(v) = i32::try_from(rounded as i64) {
+                        return v;
+                    }
+                }
             }
         }
         self.read_rw(&self.latest_telemetry)
@@ -2704,21 +3171,44 @@ impl UccdBackend for LiveUccdBackend {
                             .filter(|w| w.is_finite() && *w > 0.0)
                     })
             })
-            .map(|w| w.round() as i32)
+            .and_then(|w| {
+                let rounded = w.round();
+                (rounded <= i32::MAX as f64)
+                    .then(|| i32::try_from(rounded as i64).ok())
+                    .flatten()
+            })
             .unwrap_or(0)
     }
 
     fn get_nvidia_power_ctrl_max_power_limit(&self) -> i32 {
-        if self.nvidia_ctgp_sysfs_path().is_none() {
-            if let Some((_, max_w)) = self.platform.read_ctgp_limits() {
-                return max_w;
+        let sysfs_poisoned = self.is_domain_poisoned(HardwareDomain::SysfsDevice);
+        let hw_blocked =
+            || self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst);
+        if !sysfs_poisoned && !hw_blocked() {
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                if !hw_blocked()
+                    && !self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+                    && self.nvidia_ctgp_sysfs_path().is_none()
+                    && !hw_blocked()
+                    && !self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+                    && !self.is_ec_poisoned()
+                {
+                    if let Some((_, max_w)) = self.platform.read_ctgp_limits() {
+                        return max_w;
+                    }
+                }
             }
         }
         self.read_rw(&self.latest_telemetry)
             .as_ref()
             .and_then(|s| s.dgpu.as_ref())
             .and_then(|d| d.max_power_limit_w.filter(|w| w.is_finite() && *w > 0.0))
-            .map(|w| w.round() as i32)
+            .and_then(|w| {
+                let rounded = w.round();
+                (rounded <= i32::MAX as f64)
+                    .then(|| i32::try_from(rounded as i64).ok())
+                    .flatten()
+            })
             .unwrap_or(0)
     }
 
@@ -2736,9 +3226,30 @@ impl UccdBackend for LiveUccdBackend {
                         && d.max_power_limit_w
                             .is_some_and(|w| w.is_finite() && w > 0.0)
                 });
-        has_nvml_limit
-            || self.nvidia_ctgp_sysfs_path().is_some()
-            || self.platform.read_ctgp_limits().is_some()
+        if has_nvml_limit {
+            return true;
+        }
+        let hw_blocked =
+            || self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst);
+        if hw_blocked() || self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return false;
+        };
+        if hw_blocked() || self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
+            return false;
+        }
+        if self.nvidia_ctgp_sysfs_path().is_some() {
+            return true;
+        }
+        if hw_blocked()
+            || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+            || self.is_ec_poisoned()
+        {
+            return false;
+        }
+        self.platform.read_ctgp_limits().is_some()
     }
 
     fn set_nvidia_power_offset(&self, offset: i32) -> bool {
@@ -2751,14 +3262,36 @@ impl UccdBackend for LiveUccdBackend {
         if !self.get_nvidia_power_ctrl_available() {
             return false;
         }
-        let domain = self.nvidia_power_offset_domain();
+        let domain = {
+            let Some(_probe_guard) = self.enter_worker_hw_op() else {
+                return false;
+            };
+            if self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.nvidia_power_offset_domain()
+        };
         self.run_arbited_write(domain, ArbiterPriority::P2Interactive, || {
-            self.set_nvidia_power_offset_impl(offset)
+            self.set_nvidia_power_offset_impl_for_domain(offset, Some(domain))
         })
         .unwrap_or(false)
     }
 
     fn get_available_governors(&self) -> String {
+        let cpu_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsCpu)
+        };
+        if cpu_blocked() {
+            return "[]".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if cpu_blocked() {
+            return "[]".to_string();
+        }
         let Some(first) = self.first_online_cpu_dir() else {
             return "[]".to_string();
         };
@@ -2768,6 +3301,20 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_available_epps(&self) -> String {
+        let cpu_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsCpu)
+        };
+        if cpu_blocked() {
+            return "[]".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if cpu_blocked() {
+            return "[]".to_string();
+        }
         let Some(first) = self.first_online_cpu_dir() else {
             return "[]".to_string();
         };
@@ -2778,10 +3325,38 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_cpu_core_count(&self) -> i32 {
+        let cpu_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsCpu)
+        };
+        if cpu_blocked() {
+            return 0;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return 0;
+        };
+        if cpu_blocked() {
+            return 0;
+        }
         self.read_present_cpu_count()
     }
 
     fn get_cpu_topology_json(&self) -> String {
+        let cpu_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(HardwareDomain::SysfsCpu)
+        };
+        if cpu_blocked() {
+            return "[]".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "[]".to_string();
+        };
+        if cpu_blocked() {
+            return "[]".to_string();
+        }
         self.read_cpu_topology_cached_json()
     }
 
@@ -2823,18 +3398,24 @@ impl UccdBackend for LiveUccdBackend {
                 if self
                     .check_mutation_gate(MutationGatePolicy::UnderHwLock)
                     .is_err()
+                    || self.is_ble_cooler_poisoned()
                 {
                     return false;
                 }
-                let persisted = self.persist_active_profile_and_settings(
-                    |s| {
-                        s.water_cooler_enabled = Some(enable);
-                    },
-                    |prof| {
-                        prof.fan.enable_water_cooler = enable;
-                    },
-                );
+                let (persisted, durability_unknown) = self
+                    .persist_active_profile_and_settings_deferred(
+                        |s| {
+                            s.water_cooler_enabled = Some(enable);
+                        },
+                        |prof| {
+                            prof.fan.enable_water_cooler = enable;
+                        },
+                    );
                 if !persisted {
+                    drop(_reconcile_guard);
+                    if durability_unknown {
+                        self.facade.mark_journal_durability_unknown();
+                    }
                     return false;
                 }
                 self.water_cooler_user_disabled
@@ -2847,18 +3428,21 @@ impl UccdBackend for LiveUccdBackend {
                     (prev, active.clone())
                 };
                 self.sync_latest_committed_profile(&updated);
-                if self.is_tx_journal_blocked() {
-                    return false;
+                if !durability_unknown && !self.is_tx_journal_blocked() {
+                    if prev_profile_enabled != enable {
+                        self.emit_profile_changed(&updated);
+                    }
+                    if prev_enabled != enable {
+                        self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
+                            status: if enable { "enabled" } else { "disabled" }.to_string(),
+                        });
+                    }
                 }
-                if prev_profile_enabled != enable {
-                    self.emit_profile_changed(&updated);
+                drop(_reconcile_guard);
+                if durability_unknown {
+                    self.facade.mark_journal_durability_unknown();
                 }
-                if prev_enabled != enable {
-                    self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
-                        status: if enable { "enabled" } else { "disabled" }.to_string(),
-                    });
-                }
-                true
+                !self.is_tx_journal_blocked()
             },
         )
         .unwrap_or(false)
@@ -3041,7 +3625,7 @@ impl UccdBackend for LiveUccdBackend {
         self.read_rw(&self.latest_telemetry)
             .as_ref()
             .and_then(|s| s.cpu.freq_mhz)
-            .map(|f| f as i32)
+            .and_then(|f| i32::try_from(f).ok())
             .unwrap_or(-1)
     }
 
@@ -3064,6 +3648,127 @@ impl UccdBackend for LiveUccdBackend {
 
     fn get_hotkey_actions_json(&self) -> String {
         self.get_hotkey_actions_json_impl()
+    }
+
+    fn get_lightbar_power_limit_percent(&self) -> i32 {
+        i32::from(
+            self.read_rw(&self.settings)
+                .experimental
+                .lightbar_power_limit_percent,
+        )
+    }
+
+    fn set_lightbar_power_limit_percent(&self, percent: i32) -> bool {
+        let min_pct = i32::from(ucc_core::MIN_LIGHTBAR_POWER_LIMIT_PERCENT);
+        let max_pct = i32::from(ucc_core::MAX_LIGHTBAR_POWER_LIMIT_PERCENT);
+        if !(min_pct..=max_pct).contains(&percent) {
+            return false;
+        }
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_err()
+            || self.is_hid_lighting_poisoned()
+        {
+            return false;
+        }
+        let pct = percent as u8;
+        let mut prev_pct = pct;
+        {
+            let Some(_op_guard) = self.enter_hardware_op() else {
+                return false;
+            };
+            let (persisted_opt, durability_unknown) = self.update_settings_with_commit_deferred(
+                |s| {
+                    if !self.allows_runtime_mutation()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        return None;
+                    }
+                    prev_pct = s.experimental.lightbar_power_limit_percent;
+                    s.experimental.lightbar_power_limit_percent = pct;
+                    Some(())
+                },
+                || {},
+            );
+            if durability_unknown {
+                self.facade.mark_journal_durability_unknown();
+            }
+            if persisted_opt.is_none() || self.is_tx_journal_blocked() {
+                return false;
+            }
+        }
+        let applied = match self.run_arbited_write(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            || {
+                let Some(_op_guard) = self.enter_hardware_op() else {
+                    return false;
+                };
+                if self.is_vendor_unsupported() {
+                    return true;
+                }
+                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                if self
+                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                    .is_err()
+                    || self.is_hid_lighting_poisoned()
+                {
+                    return false;
+                }
+                let live_pct = self
+                    .read_rw(&self.settings)
+                    .experimental
+                    .lightbar_power_limit_percent;
+                match lb.set_power_limit_percent(live_pct) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            percent = live_pct,
+                            error = %err,
+                            "set_lightbar_power_limit_percent: live lightbar re-apply failed"
+                        );
+                        false
+                    }
+                }
+            },
+        ) {
+            Some(ok) => ok,
+            None => {
+                tracing::warn!(
+                    percent = pct,
+                    "set_lightbar_power_limit_percent: arbiter rejected HidLighting write"
+                );
+                false
+            }
+        };
+        if !applied {
+            let mut rolled_back = false;
+            if prev_pct != pct
+                && self.allows_runtime_mutation()
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+                && !self.is_tx_journal_blocked()
+            {
+                let (rb_opt, rb_dur_unknown) = self.update_settings_with_commit_deferred(
+                    |s| {
+                        if s.experimental.lightbar_power_limit_percent == pct {
+                            s.experimental.lightbar_power_limit_percent = prev_pct;
+                            Some(())
+                        } else {
+                            None
+                        }
+                    },
+                    || {},
+                );
+                if rb_dur_unknown {
+                    self.facade.mark_journal_durability_unknown();
+                }
+                rolled_back = rb_opt.is_some();
+            }
+            if !rolled_back {
+                self.set_mode_reapply_pending(true);
+            }
+        }
+        applied
     }
 
     fn set_hotkey_action(&self, key: String, action: String) -> bool {
@@ -3455,12 +4160,17 @@ impl UccdBackend for LiveUccdBackend {
                 }) {
                 Ok(h) => h,
                 Err(err) => {
+                    tracing::error!(
+                        correlation_id,
+                        error = %err,
+                        "failed spawning action executor worker"
+                    );
                     return ExecuteActionResponseDto {
                         contract_version: CONTRACT_VERSION,
                         correlation_id,
                         outcome: ActionOutcome::Rejected(ActionError::retryable(
                             ActionErrorCode::HardwareUnavailable,
-                            format!("failed spawning action executor worker: {err}"),
+                            "action executor worker unavailable",
                         )),
                     };
                 }
@@ -3574,13 +4284,21 @@ impl UccdBackend for LiveUccdBackend {
                 let _ = envelope.reply.send(res);
             }
 
-            handle.join().unwrap_or_else(|_| ExecuteActionResponseDto {
-                contract_version: CONTRACT_VERSION,
-                correlation_id,
-                outcome: ActionOutcome::Rejected(ActionError::retryable(
-                    ActionErrorCode::HardwareUnavailable,
-                    "action executor worker panicked",
-                )),
+            handle.join().unwrap_or_else(|payload| {
+                let msg = ucc_dbus::panic_payload_str(payload.as_ref());
+                tracing::error!(
+                    correlation_id,
+                    panic = %msg,
+                    "action executor worker panicked"
+                );
+                ExecuteActionResponseDto {
+                    contract_version: CONTRACT_VERSION,
+                    correlation_id,
+                    outcome: ActionOutcome::Rejected(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "action executor worker panicked",
+                    )),
+                }
             })
         });
 
@@ -3601,7 +4319,9 @@ impl UccdBackend for LiveUccdBackend {
             }
         }
         if deferred_watcher_mismatch_reconcile_power && !self.write_aborted_by_shutdown() {
-            self.reconcile_power_state(false);
+            if let Some(_op_guard) = self.enter_hardware_op() {
+                self.reconcile_power_state(false);
+            }
         }
         if (deferred_watcher_mismatch_reconcile_leases || deferred_watcher_mismatch_reconcile_power)
             && !self.write_aborted_by_shutdown()
@@ -3618,7 +4338,9 @@ impl UccdBackend for LiveUccdBackend {
         {
             let (_revoked_leases, revoked_power) = self.revoke_caller_session_state(caller);
             if revoked_power && !self.write_aborted_by_shutdown() {
-                self.reconcile_power_state(false);
+                if let Some(_op_guard) = self.enter_hardware_op() {
+                    self.reconcile_power_state(false);
+                }
             }
             if !self.write_aborted_by_shutdown() {
                 self.reconcile_expired_temp_profile_leases();
@@ -3851,7 +4573,15 @@ impl LiveUccdBackend {
                             allow_during_resume,
                         );
                     }
-                    let Some((committed_phys_src, wc_connected, dec_revision)) = ({
+                    let Some((
+                        committed_phys_src,
+                        wc_connected,
+                        dec_revision,
+                        committed,
+                        commit_epoch,
+                        base_sync_seq,
+                        reapply_pending,
+                    )) = ({
                         let _guard = self.lock_mutex(&self.hw_reconcile_lock);
                         let still_allowed = if allow_during_resume {
                             self.allows_runtime_resume_reconcile()
@@ -3892,7 +4622,6 @@ impl LiveUccdBackend {
                             return false;
                         }
                         let committed = self.resolve_profile_with_fan_preset(&target_profile);
-                        *self.write_rw(&self.active_profile) = committed.clone();
                         *self.write_rw(&self.temp_profile_name) = None;
                         *self.lock_mutex(&self.temporary_fan_curves) = None;
                         *self.lock_mutex(&self.temporary_saved_fan_profile_id) = None;
@@ -3900,42 +4629,68 @@ impl LiveUccdBackend {
                             .clear_temporary_curves();
                         self.facade.clear_applied_temp_fan_lease();
                         *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
-                        let commit_epoch = self
-                            .profile_commit_epoch
+                        let commit_epoch = {
+                            let mut active_guard = self.write_rw(&self.active_profile);
+                            *active_guard = committed.clone();
+                            self.active_profile_replace_seq
+                                .fetch_add(1, Ordering::SeqCst);
+                            self.profile_commit_epoch
+                                .fetch_add(1, Ordering::SeqCst)
+                                .saturating_add(1)
+                        };
+                        let base_sync_seq = self
+                            .base_profile_sync_seq
                             .fetch_add(1, Ordering::SeqCst)
                             .saturating_add(1);
                         let reapply_pending = self.mode_reapply_pending.load(Ordering::SeqCst)
                             || self.cooler_suspending.load(Ordering::SeqCst)
-                            || self.is_ec_poisoned();
-                        let _ = self
-                            .facade
-                            .sync_committed_base_profile_at_epoch_with_options(
-                                &committed.id,
-                                false,
-                                true,
-                                reapply_pending,
-                                Some((&self.profile_commit_epoch, commit_epoch)),
-                            );
-                        self.emit_profile_changed(&committed);
-                        Some((committed_phys_src, wc_connected, dec.revision))
-                    }) else {
+                            || self.is_ec_poisoned()
+                            || self.is_tx_journal_blocked();
+                        Some((
+                            committed_phys_src,
+                            wc_connected,
+                            dec.revision,
+                            committed,
+                            commit_epoch,
+                            base_sync_seq,
+                            reapply_pending,
+                        ))
+                    })
+                    else {
                         return false;
                     };
-                    if self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
-                        && self.detect_physical_power_source() == committed_phys_src
+                    let _ = self
+                        .facade
+                        .sync_committed_base_profile_at_epoch_with_guards(
+                            &committed.id,
+                            false,
+                            true,
+                            reapply_pending,
+                            Some(&self.mode_reapply_pending),
+                            Some((&self.profile_commit_epoch, commit_epoch)),
+                            Some((&self.base_profile_sync_seq, base_sync_seq)),
+                        );
+                    if self.profile_commit_epoch.load(Ordering::SeqCst) == commit_epoch
+                        && !self.is_tx_journal_blocked()
+                    {
+                        self.emit_profile_changed(&committed);
+                    }
                     {
                         let policy_guard = self.read_rw(&self.power_policy);
+                        let mut last = self.lock_mutex(&self.last_policy_json);
                         if policy_guard.revision() == dec_revision
                             && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+                            && self.detect_physical_power_source() == committed_phys_src
                         {
                             let policy_json = policy_guard
-                                .evaluate(committed_phys_src, wc_connected)
+                                .evaluate_redacted(committed_phys_src, wc_connected)
                                 .status
                                 .to_string();
-                            let mut last = self.lock_mutex(&self.last_policy_json);
                             let had_prev = last.is_some();
                             if last.as_deref() != Some(policy_json.as_str()) {
                                 *last = Some(policy_json.clone());
+                                drop(last);
+                                drop(policy_guard);
                                 if had_prev {
                                     self.emit_signal(DbusSignalEvent::PowerPolicyChanged {
                                         json: policy_json,
@@ -3962,7 +4717,7 @@ impl LiveUccdBackend {
                 }
                 let found = {
                     let settings = self.read_rw(&self.settings);
-                    settings.get_profile(profile_name).cloned()
+                    settings.get_profile_or_builtin(profile_name).cloned()
                 };
                 let Some(prof) = found else {
                     return false;
@@ -4011,11 +4766,11 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
         if self.has_active_temp_fan_curves_lease() {
             return false;
         }
         self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P2Interactive, || {
+            let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
             if self.has_active_temp_fan_curves_lease() {
                 return false;
             }
@@ -4190,7 +4945,7 @@ impl LiveUccdBackend {
     pub(super) fn resolve_temp_profile_alias(&self, profile_id: &str) -> String {
         let trimmed = profile_id.trim();
         let s = self.read_rw(&self.settings);
-        if let Some(p) = s.get_profile(trimmed) {
+        if let Some(p) = s.get_profile_or_builtin(trimmed) {
             return p.id.clone();
         }
         if let Some(p) = s
@@ -4242,7 +4997,7 @@ impl LiveUccdBackend {
         }
         let prof = {
             let settings = self.read_rw(&self.settings);
-            settings.get_profile(trimmed).cloned()
+            settings.get_profile_or_builtin(trimmed).cloned()
         };
         let Some(prof) = prof else {
             return Err(ActionError::non_retryable(
@@ -4265,35 +5020,44 @@ impl LiveUccdBackend {
             .as_str()
             .to_string();
         let mut validation_err: Option<ActionError> = None;
-        let persisted = self.update_settings(|s| {
-            if self.is_tx_journal_blocked()
-                || self.cooler_suspending.load(Ordering::SeqCst)
-                || !self.allows_runtime_mutation()
-            {
-                return None;
-            }
-            let Some(live_prof) = s.get_profile(&prof.id).cloned() else {
-                validation_err = Some(ActionError::non_retryable(
-                    ActionErrorCode::ValidationError,
-                    format!("unknown profile_id: {trimmed}"),
-                ));
-                return None;
-            };
-            if let Err(err) = live_prof.validate() {
-                validation_err = Some(ActionError::non_retryable(
-                    ActionErrorCode::ValidationError,
-                    format!("invalid profile {trimmed}: {err}"),
-                ));
-                return None;
-            }
-            s.state_map.insert(state_key.clone(), live_prof.id.clone());
-            Some(live_prof.id)
-        });
+        let persisted = self.update_settings_with_commit(
+            |s| {
+                if self.is_tx_journal_blocked()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || !self.allows_runtime_mutation()
+                {
+                    return None;
+                }
+                let Some(live_prof) = s.get_profile_or_builtin(&prof.id).cloned() else {
+                    validation_err = Some(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("unknown profile_id: {trimmed}"),
+                    ));
+                    return None;
+                };
+                if let Err(err) = live_prof.validate() {
+                    validation_err = Some(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        format!("invalid profile {trimmed}: {err}"),
+                    ));
+                    return None;
+                }
+                s.state_map.insert(state_key.clone(), live_prof.id.clone());
+                Some(live_prof.id)
+            },
+            || {
+                self.base_profile_sync_seq.fetch_add(1, Ordering::SeqCst);
+            },
+        );
         if let Some(err) = validation_err {
             return Err(err);
         }
         match persisted {
             Some(persisted_id) if !self.is_tx_journal_blocked() => {
+                *self.lock_mutex(&self.last_applied_profile_state) = None;
+                if self.facade.active_temp_profile_lease_target().is_none() {
+                    self.notify_power_event();
+                }
                 Ok(serde_json::json!({ "profile_id": persisted_id }))
             }
             _ => Err(ActionError::retryable(
@@ -4356,13 +5120,39 @@ impl LiveUccdBackend {
                 start_percent,
                 end_percent,
             } => {
-                let domain = if self.has_charge_threshold_sysfs_pair() {
+                let domain = if self.is_domain_poisoned(HardwareDomain::SysfsDevice) {
                     HardwareDomain::SysfsDevice
                 } else {
-                    HardwareDomain::Ec
+                    let Some(_probe_guard) = self.enter_worker_hw_op() else {
+                        return Err(ActionError::retryable(
+                            ActionErrorCode::HardwareUnavailable,
+                            "hardware controller rejected or failed command",
+                        ));
+                    };
+                    if self.write_aborted_by_shutdown()
+                        || self.cooler_suspending.load(Ordering::SeqCst)
+                    {
+                        return Err(ActionError::retryable(
+                            ActionErrorCode::HardwareUnavailable,
+                            "hardware controller rejected or failed command",
+                        ));
+                    }
+                    if self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+                        || self.has_charge_threshold_sysfs_pair()
+                        // Re-check poison state after the probe to catch mid-probe poisoning.
+                        || self.is_domain_poisoned(HardwareDomain::SysfsDevice)
+                    {
+                        HardwareDomain::SysfsDevice
+                    } else {
+                        HardwareDomain::Ec
+                    }
                 };
                 self.run_arbited_write(domain, ArbiterPriority::P2Interactive, || {
-                    self.set_charge_thresholds_pair(*start_percent, *end_percent)
+                    self.set_charge_thresholds_pair_for_domain(
+                        *start_percent,
+                        *end_percent,
+                        Some(domain),
+                    )
                 })
                 .unwrap_or_else(|| {
                     Err(ActionError::retryable(
@@ -4469,11 +5259,13 @@ impl LiveUccdBackend {
                         {
                             false
                         } else {
-                            let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
                             self.run_arbited_write(
                                 HardwareDomain::Ec,
                                 ArbiterPriority::P2Interactive,
-                                || self.apply_fan_profiles_impl(fan_profiles_json),
+                                || {
+                                    let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
+                                    self.apply_fan_profiles_impl(fan_profiles_json)
+                                },
                             )
                             .unwrap_or(false)
                         }
@@ -4485,13 +5277,20 @@ impl LiveUccdBackend {
                         {
                             false
                         } else {
-                            let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
-                            self.run_arbited_write(
-                                HardwareDomain::Ec,
-                                ArbiterPriority::P2Interactive,
-                                || self.revert_fan_profiles_impl(),
-                            )
-                            .unwrap_or(false)
+                            let reverted = self
+                                .run_arbited_write(
+                                    HardwareDomain::Ec,
+                                    ArbiterPriority::P2Interactive,
+                                    || {
+                                        let _fan_io = self.lock_mutex(&self.fan_curves_io_lock);
+                                        self.revert_fan_profiles_impl()
+                                    },
+                                )
+                                .unwrap_or(false);
+                            if reverted && self.water_cooler_enabled.load(Ordering::SeqCst) {
+                                self.replay_active_cooler_profile();
+                            }
+                            reverted
                         }
                     }
                     CoreCommand::SetNvidiaPowerOffset { offset_watts } => {

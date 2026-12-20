@@ -93,27 +93,41 @@ fn rjson(p: &Path) -> Res<Value> { serde_json::from_str(&crate::read_regular_to_
 fn wjson(p: &Path, v: &Value, m: u32) -> Res<()> {
     crate::atomic_write_bytes(p, format!("{}\n", serde_json::to_string_pretty(v).map_err(err)?).as_bytes(), Some(m)).map_err(err)
 }
-#[rustfmt::skip]
-fn sha256(p: &Path) -> Res<String> { crate::sha256_reader(&mut fs::File::open(p).map_err(err)?).map_err(err) }
-#[rustfmt::skip]
-fn copy_p(src: &Path, dst: &Path) -> Res<()> {
-    if let Some(p) = dst.parent() { fs::create_dir_all(p).map_err(err)?; }
-    fs::copy(src, dst).map(|_| ()).map_err(err)
+fn sha256(p: &Path) -> Res<String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let mut file = opts.open(p).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(format!("not a regular file: {}", p.display()));
+    }
+    crate::sha256_reader(&mut file).map_err(err)
 }
+fn copy_p(src: &Path, dst: &Path) -> Res<()> {
+    let bytes = crate::read_regular_bytes_nofollow(src, None).map_err(err)?;
+    crate::atomic_write_bytes(dst, &bytes, None).map_err(err)
+}
+#[rustfmt::skip]
 fn safe_join(root: &Path, raw: &str) -> Res<PathBuf> {
     let rel = Path::new(raw);
-    let ok = !raw.is_empty()
-        && !rel.is_absolute()
-        && rel
-            .components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-    let out = root.join(rel);
-    let sym = fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink());
-    if ok && !sym {
-        Ok(out)
-    } else {
-        Err(format!("unsafe path: {raw}"))
+    let (mut cur, mut has_normal) = (root.to_path_buf(), false);
+    if raw.is_empty() || rel.is_absolute() { return Err(format!("unsafe path: {raw}")); }
+    for c in rel.components() {
+        match c {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                has_normal = true;
+                cur.push(seg);
+                if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) { return Err(format!("unsafe path: {raw}")); }
+            }
+            _ => return Err(format!("unsafe path: {raw}")),
+        }
     }
+    if has_normal { Ok(cur) } else { Err(format!("unsafe path: {raw}")) }
 }
 pub fn run_import_offline_cli(args: &[String]) -> Res<Value> {
     let fl = "--data-dir --data --output-dir --output --capabilities --settings --tcc-dir --tcc-archive --brightness";
@@ -191,24 +205,112 @@ pub fn verify_junit_report(path: &Path, label: &str, allow_failure: bool) -> Res
     if !text.contains("<testsuite") {
         return Err(format!("{label}: no <testsuite>"));
     }
-    let attr = |tag: &str, k: &str| -> usize {
-        let r = tag
-            .split_once(&format!("{k}="))
-            .map_or("", |(_, x)| x.trim_start());
-        let q = r.bytes().next().filter(|&b| b == b'"' || b == b'\'');
-        q.and_then(|q| r[1..].split(q as char).next()?.parse().ok())
-            .unwrap_or(0)
+    let attr = |tag: &str, k: &str| -> Res<usize> {
+        let bytes = tag.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+            i += 1;
+        }
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] == b'/' {
+                break;
+            }
+            let name_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'/'
+            {
+                i += 1;
+            }
+            let name = &tag[name_start..i];
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'=' {
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let (val_start, val_end) = match bytes.get(i).copied() {
+                Some(q @ (b'"' | b'\'')) => {
+                    i += 1;
+                    let s = i;
+                    while i < bytes.len() && bytes[i] != q {
+                        i += 1;
+                    }
+                    let e = i;
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    (s, e)
+                }
+                Some(_) => {
+                    let s = i;
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                        i += 1;
+                    }
+                    (s, i)
+                }
+                None => break,
+            };
+            if name == k {
+                return tag[val_start..val_end]
+                    .parse::<usize>()
+                    .map_err(|_| format!("{label}: invalid `{k}` attribute"));
+            }
+        }
+        Ok(0)
     };
     let (mut total, mut decl, mut failed) = (0usize, 0usize, 0usize);
-    for part in text.split('<').skip(1) {
-        let tag = part.split('>').next().unwrap_or("").trim_start();
-        if tag.starts_with("testsuite") && !tag.starts_with("testsuites") {
-            total += attr(tag, "tests");
-            decl += attr(tag, "failures") + attr(tag, "errors");
-        } else if matches!(
-            tag.split(|c: char| c.is_whitespace() || c == '/').next(),
-            Some("failure" | "error")
-        ) {
+    let mut rest = text.as_str();
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt + 1..];
+        if let Some(after_comment) = rest.strip_prefix("!--") {
+            let Some(end) = after_comment.find("-->") else {
+                return Err(format!("{label}: truncated XML"));
+            };
+            rest = &after_comment[end + 3..];
+            continue;
+        }
+        if let Some(after_cdata) = rest.strip_prefix("![CDATA[") {
+            let Some(end) = after_cdata.find("]]>") else {
+                return Err(format!("{label}: truncated XML"));
+            };
+            rest = &after_cdata[end + 3..];
+            continue;
+        }
+        let mut quote: Option<u8> = None;
+        let mut gt = None;
+        for (idx, b) in rest.bytes().enumerate() {
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    gt = Some(idx);
+                    break;
+                }
+                None => {}
+            }
+        }
+        let Some(gt_idx) = gt else {
+            return Err(format!("{label}: truncated XML"));
+        };
+        let tag = rest[..gt_idx].trim_start();
+        rest = &rest[gt_idx + 1..];
+        let tag_name = tag.split(|c: char| c.is_whitespace() || c == '/').next();
+        if tag_name == Some("testsuite") {
+            total = total.saturating_add(attr(tag, "tests")?);
+            decl = decl
+                .saturating_add(attr(tag, "failures")?)
+                .saturating_add(attr(tag, "errors")?);
+        } else if matches!(tag_name, Some("failure" | "error")) {
             failed += 1;
         }
     }
@@ -223,8 +325,12 @@ pub fn prepare_deployment_cli(
     r: &dyn CommandRunner,
     dry: bool,
 ) -> Res<Value> {
-    let fl = "--build --data --tcc-dir --tcc-archive --normal-tests --preview-tests --sysfs-leds --capabilities";
-    let (kv, bs, p) = crate::parse_kv(args, fl, "--allow-gui-audit-failure")?;
+    let fl = "--build --data --tcc-dir --tcc-archive --normal-tests --preview-tests --sysfs-leds --capabilities --package";
+    let (kv, bs, p) = crate::parse_kv(
+        args,
+        fl,
+        "--allow-gui-audit-failure --allow-runtime-only-pkg",
+    )?;
     let out = PathBuf::from(
         p.first()
             .filter(|_| p.len() == 1)
@@ -245,9 +351,17 @@ pub fn prepare_deployment_cli(
     } else {
         b
     };
-    let (st_s, bn_s) = (stage.to_string_lossy(), bins.to_string_lossy());
-    run_ok(r, "cargo", &["xtask", "install-runtime", &st_s, &bn_s], &[])?;
-    install_user_systemd_units(root, &stage)?;
+    let stage_usr = stage.join("usr");
+    fs::create_dir_all(&stage_usr).map_err(err)?;
+    let (st_usr_s, bn_s) = (stage_usr.to_string_lossy(), bins.to_string_lossy());
+    run_ok(
+        r,
+        "cargo",
+        &["xtask", "install-runtime", &st_usr_s, &bn_s],
+        &[],
+    )?;
+    install_user_systemd_units(root, &stage_usr)?;
+    install_system_package_assets(root, &stage)?;
     let caps = bundle.join("capabilities.json");
     if let Some(cp) = kv.get("--capabilities") {
         copy_p(Path::new(cp), &caps)?;
@@ -297,13 +411,47 @@ pub fn prepare_deployment_cli(
     )?;
     let pkg_name = format!("{PACKAGE_NAME}.pkg.tar.zst");
     let pkg = bundle.join(&pkg_name);
-    if !dry {
-        run_ok(
-            r,
-            "bsdtar",
-            &["--zstd", "-cf", &pkg.to_string_lossy(), "-C", &st_s, "."],
-            &[],
-        )?;
+    if let Some(prebuilt) = kv.get("--package") {
+        let src = Path::new(prebuilt);
+        let entries = run_ok(r, "bsdtar", &["-tf", &src.to_string_lossy()], &[])?;
+        let has_leading_pkginfo = entries
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take_while(|line| line.starts_with('.') && !line.starts_with("./"))
+            .any(|line| line == ".PKGINFO");
+        if !has_leading_pkginfo {
+            return Err(format!(
+                "prebuilt package must have .PKGINFO among leading metadata entries: {}",
+                src.display()
+            ));
+        }
+        copy_p(src, &pkg)?;
+    } else if !dry {
+        if !bs.contains("--allow-runtime-only-pkg") {
+            return Err(
+                "building a full Arch package requires a prebuilt makepkg artifact via --package <path.pkg.tar.zst>; \
+                 prepare-deployment staging only contains Rust runtime binaries (missing ucc-gui, .desktop, icons, GNOME extension, and docs). \
+                 Pass --allow-runtime-only-pkg only for an intentional runtime-only archive"
+                    .to_string(),
+            );
+        }
+        let install_src = root.join("ucc.install");
+        if install_src.is_file() {
+            crate::atomic_write_bytes(
+                &stage.join(".INSTALL"),
+                &fs::read(&install_src).map_err(err)?,
+                Some(0o644),
+            )
+            .map_err(err)?;
+        }
+        write_arch_pkginfo(&stage, root)?;
+        let st_s = stage.to_string_lossy().into_owned();
+        let pkg_s = pkg.to_string_lossy().into_owned();
+        let top_entries = collect_stage_archive_entries(&stage)?;
+        let mut tar_args: Vec<&str> = vec!["--zstd", "-cf", &pkg_s, "-C", &st_s];
+        tar_args.extend(top_entries.iter().map(String::as_str));
+        run_ok(r, "bsdtar", &tar_args, &[])?;
     } else if !pkg.exists() {
         crate::atomic_write_bytes(&pkg, b"", Some(0o644)).map_err(err)?;
     }
@@ -356,11 +504,22 @@ impl<'a> DeploymentManager<'a> {
     }
     pub fn install(&mut self) -> Res<PathBuf> {
         let (manifest, pkg) = self.verify_bundle()?;
-        let ts = SystemTime::now()
+        // A failed single-package query is ambiguous. Require a successful local inventory.
+        let package_preexisting = run_ok(self.runner, "pacman", &["-Qq"], &[])?
+            .lines()
+            .any(|name| name == PACKAGE_NAME);
+        let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let backup = self.root.join(format!("var/lib/ucc/backups/deploy-{ts}"));
-        fs::create_dir_all(&backup).map_err(err)?;
+            .unwrap_or_default();
+        let backups_dir = self.root.join("var/lib/ucc/backups");
+        fs::create_dir_all(&backups_dir).map_err(err)?;
+        let backup = backups_dir.join(format!(
+            "deploy-{}-{:09}-{}",
+            now.as_secs(),
+            now.subsec_nanos(),
+            std::process::id()
+        ));
+        fs::create_dir(&backup).map_err(err)?;
         let mut units = Map::new();
         for &u in OLD_UNITS.iter().chain(NEW_UNITS.iter()) {
             let a = run_raw(self.runner, "systemctl", &["is-active", u], &[])?.stdout;
@@ -371,6 +530,7 @@ impl<'a> DeploymentManager<'a> {
         self.state = json!({
             "phase": "initialized", "package": PACKAGE_NAME, "manifest": manifest,
             "package_installed": false, "package_install_started": true,
+            "package_preexisting": package_preexisting,
             "services_touched": false, "units": units
         });
         self.save()?;
@@ -397,7 +557,9 @@ impl<'a> DeploymentManager<'a> {
             self.save()
         })();
         if let Err(e) = res {
-            let _ = self.rollback();
+            if let Err(rb_err) = self.rollback() {
+                return Err(format!("{e}; rollback also failed: {rb_err}"));
+            }
             return Err(e);
         }
         Ok(backup)
@@ -407,22 +569,50 @@ impl<'a> DeploymentManager<'a> {
         if self.state.is_null() {
             return Err("no state for rollback".into());
         }
+        let mut errs: Vec<String> = Vec::new();
         let touched = self.state["services_touched"].as_bool().unwrap_or(false);
         if touched {
-            sc_u(self.runner, "disable --now", &NEW_UNITS, false)?;
+            if let Err(e) = sc_u(self.runner, "disable --now", &NEW_UNITS, false) {
+                errs.push(e);
+            }
         }
-        if self.state["package_installed"] == true || self.state["package_install_started"] == true
-        {
-            let pkg = self.state["package"].as_str().unwrap_or(PACKAGE_NAME);
-            let _ = run_ok(self.runner, "pacman", &["-Rns", "--noconfirm", pkg], &[]);
+        let pkg_installed = self.state["package_installed"] == true;
+        let pkg_started = self.state["package_install_started"] == true;
+        // A legacy backup lacks this field. Only a confirmed fresh install is removable.
+        if self.state["package_preexisting"] == false && (pkg_installed || pkg_started) {
+            if let Err(e) = run_ok(self.runner, "pacman", &["-Rns", "--noconfirm", PACKAGE_NAME], &[]) {
+                let still_present = pkg_installed
+                    || run_raw(self.runner, "pacman", &["-Qq", PACKAGE_NAME], &[])
+                        .map(|o| o.status == 0)
+                        .unwrap_or(true);
+                if still_present {
+                    errs.push(e);
+                }
+            }
         }
         if touched {
-            let _ = sc(self.runner, &["daemon-reload"]);
-            for u in OLD_UNITS {
-                let st = &self.state["units"][u];
-                if st["enabled"] == "enabled" { let _ = sc(self.runner, &["enable", u]); }
-                if st["active"] == "active" { let _ = sc(self.runner, &["start", u]); }
+            if let Err(e) = sc(self.runner, &["daemon-reload"]) {
+                errs.push(e);
             }
+            for &u in OLD_UNITS.iter().chain(NEW_UNITS.iter()) {
+                let st = &self.state["units"][u];
+                if st["enabled"] == "enabled" {
+                    if let Err(e) = sc(self.runner, &["enable", u]) {
+                        errs.push(e);
+                    }
+                }
+                if st["active"] == "active" {
+                    if let Err(e) = sc(self.runner, &["start", u]) {
+                        errs.push(e);
+                    }
+                }
+            }
+        }
+        if !errs.is_empty() {
+            self.state["phase"] = json!("rollback_failed");
+            self.state["rollback_errors"] = json!(errs);
+            let _ = self.save();
+            return Err(errs.join("; "));
         }
         self.state["phase"] = json!("rolled_back");
         self.save()
@@ -506,10 +696,21 @@ impl<'a> DesktopTransition<'a> {
         let bk = self.directory.join("backup");
         for (rel, had) in st["files"].as_object().into_iter().flatten() {
             if had == true {
-                copy_p(&bk.join(rel), &safe_join(&self.home, rel)?)?;
+                copy_p(&safe_join(&bk, rel)?, &safe_join(&self.home, rel)?)?;
             }
         }
-        for u in st["old_units"].as_array().into_iter().flatten().filter_map(Value::as_str) { let _ = sc(self.runner, &["--user", "start", u]); }
+        let mut errs: Vec<String> = Vec::new();
+        for u in st["old_units"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if let Err(e) = sc(self.runner, &["--user", "start", u]) {
+                errs.push(e);
+            }
+        }
+        if !errs.is_empty() {
+            st["phase"] = json!("restore_failed");
+            st["restore_errors"] = json!(errs);
+            let _ = self.save_st(st);
+            return Err(errs.join("; "));
+        }
         st["phase"] = json!("restored");
         self.save_st(st)
     }
@@ -588,6 +789,316 @@ pub fn run_parser_check(repo_root: &Path, versions_matched: usize, sbom_json: &s
     Ok(json!({"versions_matched": versions_matched, "json_files_checked": json_files.len(), "sbom_components": sbom_components, "importer_self_test": true}))
 }
 
+fn write_arch_pkginfo(stage: &Path, repo_root: &Path) -> Res<()> {
+    let cargo_toml_path = repo_root.join("Cargo.toml");
+    let cargo_toml = fs::read_to_string(&cargo_toml_path).map_err(err)?;
+    let doc: toml_edit::DocumentMut = cargo_toml.parse().map_err(err)?;
+    let raw_ver = doc
+        .get("workspace")
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "missing [workspace.package].version in {}",
+                cargo_toml_path.display()
+            )
+        })?;
+    let pkgver = raw_ver.split_once('-').map_or_else(
+        || raw_ver.to_string(),
+        |(base, pre)| format!("{base}{}", pre.replace(['-', '.'], "")),
+    );
+    let arch = std::env::consts::ARCH;
+    let builddate = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut size: u64 = 0;
+    let mut stack = vec![stage.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(err)? {
+            let entry = entry.map_err(err)?;
+            let path = entry.path();
+            if dir == stage && entry.file_name() == ".PKGINFO" {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).map_err(err)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                size = size.saturating_add(meta.len());
+            }
+        }
+    }
+    let pkgbuild_path = repo_root.join("PKGBUILD");
+    let pkgbuild_text = crate::read_regular_to_string_nofollow(&pkgbuild_path).map_err(|e| {
+        format!(
+            "failed to read PKGBUILD metadata from {}: {e}",
+            pkgbuild_path.display()
+        )
+    })?;
+    let pkgrel = parse_pkgbuild_scalar(&pkgbuild_text, "pkgrel")
+        .ok_or_else(|| format!("missing pkgrel in {}", pkgbuild_path.display()))?;
+    let epoch = parse_pkgbuild_scalar(&pkgbuild_text, "epoch");
+    let full_pkgver = match epoch.as_deref().filter(|e| !e.is_empty() && *e != "0") {
+        Some(ep) => format!("{ep}:{pkgver}-{pkgrel}"),
+        None => format!("{pkgver}-{pkgrel}"),
+    };
+    let pkgdesc = parse_pkgbuild_scalar(&pkgbuild_text, "pkgdesc").unwrap_or_else(|| {
+        "Uniwill Control Center (Rust daemon, CLI, Qt GUI, and desktop tray)".to_string()
+    });
+    let url = parse_pkgbuild_scalar(&pkgbuild_text, "url")
+        .unwrap_or_else(|| "https://github.com/Frixlt/UCC".to_string());
+    let license = parse_pkgbuild_array(&pkgbuild_text, "license");
+    let depends = parse_pkgbuild_array(&pkgbuild_text, "depends");
+    if depends.is_empty() {
+        return Err(format!("missing depends in {}", pkgbuild_path.display()));
+    }
+    let optdepends = parse_pkgbuild_array(&pkgbuild_text, "optdepends");
+    let provides = parse_pkgbuild_array(&pkgbuild_text, "provides");
+    let conflicts = parse_pkgbuild_array(&pkgbuild_text, "conflicts");
+    let replaces = parse_pkgbuild_array(&pkgbuild_text, "replaces");
+    let backup = parse_pkgbuild_array(&pkgbuild_text, "backup");
+    let mut pkginfo = format!(
+        "pkgname = {PACKAGE_NAME}\n\
+         pkgbase = {PACKAGE_NAME}\n\
+         pkgver = {full_pkgver}\n\
+         pkgdesc = {pkgdesc}\n\
+         url = {url}\n\
+         builddate = {builddate}\n\
+         packager = ucc-xtask <noreply@localhost>\n\
+         size = {size}\n\
+         arch = {arch}\n"
+    );
+    let expand_ver = |s: &str| {
+        let ep = epoch.as_deref().unwrap_or("0");
+        s.replace("${epoch}", ep)
+            .replace("$epoch", ep)
+            .replace("${pkgver}", &pkgver)
+            .replace("$pkgver", &pkgver)
+            .replace("${pkgrel}", &pkgrel)
+            .replace("$pkgrel", &pkgrel)
+    };
+    for (key, values) in [
+        ("license", &license),
+        ("depend", &depends),
+        ("optdepend", &optdepends),
+        ("provides", &provides),
+        ("conflict", &conflicts),
+        ("replaces", &replaces),
+        ("backup", &backup),
+    ] {
+        for val in values {
+            pkginfo.push_str(&format!("{key} = {}\n", expand_ver(val)));
+        }
+    }
+    crate::atomic_write_bytes(&stage.join(".PKGINFO"), pkginfo.as_bytes(), Some(0o644)).map_err(err)
+}
+
+fn parse_pkgbuild_scalar(text: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(&prefix) {
+            let rest = rest.trim();
+            if rest.starts_with('(') {
+                continue;
+            }
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut escaped = false;
+            let mut end = rest.len();
+            for (idx, ch) in rest.char_indices() {
+                if in_single {
+                    if ch == '\'' {
+                        in_single = false;
+                    }
+                } else if in_double {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        in_double = false;
+                    }
+                } else if ch == '\'' {
+                    in_single = true;
+                } else if ch == '"' {
+                    in_double = true;
+                } else if ch == '#' {
+                    end = idx;
+                    break;
+                }
+            }
+            let val = rest[..end].trim().trim_matches('\'').trim_matches('"');
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn parse_pkgbuild_array(text: &str, key: &str) -> Vec<String> {
+    let prefix = format!("{key}=(");
+    let mut start_idx = None;
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with(&prefix) {
+            let leading = line.len() - trimmed.len();
+            start_idx = Some(offset + leading + prefix.len());
+            break;
+        }
+        offset += line.len();
+    }
+    let Some(start) = start_idx else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+    let mut escaped = false;
+
+    for ch in text[start..].chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if escaped {
+                current.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if escaped {
+            current.push(ch);
+            in_token = true;
+            escaped = false;
+            continue;
+        }
+        match ch {
+            ')' => {
+                if in_token && !current.is_empty() {
+                    items.push(std::mem::take(&mut current));
+                }
+                break;
+            }
+            '#' if !in_token => {
+                in_comment = true;
+            }
+            '\'' => {
+                in_single = true;
+                in_token = true;
+            }
+            '"' => {
+                in_double = true;
+                in_token = true;
+            }
+            '\\' => {
+                escaped = true;
+                in_token = true;
+            }
+            c if c.is_whitespace() => {
+                if in_token {
+                    if !current.is_empty() {
+                        items.push(std::mem::take(&mut current));
+                    }
+                    in_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                in_token = true;
+            }
+        }
+    }
+    items
+}
+
+fn install_system_package_assets(repo_root: &Path, stage: &Path) -> Res<()> {
+    let assets = [
+        ("uccd/uccd.8", "usr/share/man/man8/uccd.8"),
+        ("uccd/uccd.service", "usr/lib/systemd/system/uccd.service"),
+        (
+            "uccd/uccd-sleep.service",
+            "usr/lib/systemd/system/uccd-sleep.service",
+        ),
+        (
+            "uccd/com.uniwill.uccd.conf",
+            "usr/share/dbus-1/system.d/com.uniwill.uccd.conf",
+        ),
+        (
+            "uccd/com.uniwill.uccd.service",
+            "usr/share/dbus-1/system-services/com.uniwill.uccd.service",
+        ),
+        (
+            "uccd/com.uniwill.uccd.policy",
+            "usr/share/polkit-1/actions/com.uniwill.uccd.policy",
+        ),
+    ];
+    for (src_rel, dst_rel) in assets {
+        let src = repo_root.join(src_rel);
+        if !src.is_file() {
+            return Err(format!("missing system package asset: {}", src.display()));
+        }
+        let dst = stage.join(dst_rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(err)?;
+        }
+        crate::atomic_write_bytes(&dst, &fs::read(&src).map_err(err)?, Some(0o644)).map_err(err)?;
+    }
+    crate::atomic_symlink(
+        Path::new("uccd-sleep.service"),
+        &stage.join("usr/lib/systemd/system/uccd-pre-sleep.service"),
+    )
+    .map_err(err)?;
+    fs::create_dir_all(stage.join("etc/ucc")).map_err(err)?;
+    Ok(())
+}
+
+fn collect_stage_archive_entries(stage: &Path) -> Res<Vec<String>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(stage).map_err(err)? {
+        let entry = entry.map_err(err)?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "non-UTF-8 entry in staging directory".to_string())?;
+        entries.push(name);
+    }
+    entries.sort();
+    // Ensure .PKGINFO is always first (required by pacman/libalpm).
+    if let Some(pos) = entries.iter().position(|e| e == ".PKGINFO") {
+        let pkginfo = entries.remove(pos);
+        entries.insert(0, pkginfo);
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,5 +1111,209 @@ mod tests {
         assert!(verify_junit_report(&p, "t", false).is_err());
         assert_eq!(verify_junit_report(&p, "t", true).unwrap(), 2);
         assert_eq!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"purl":"pkg:cargo/a@1"}]}"#).unwrap(), 1);
+    }
+
+    #[test]
+    fn write_arch_pkginfo_emits_required_pacman_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(stage.join("usr/bin")).unwrap();
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"1.2.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("PKGBUILD"),
+            "pkgrel=1\n\
+             epoch=1\n\
+             pkgdesc='Test UCC package'\n\
+             url='https://example.invalid/ucc'\n\
+             license=('GPL-3.0-or-later')\n\
+             depends=('qt6-base' 'dbus')\n\
+             optdepends=('uwcc-dkms>=1.1.3: native driver')\n\
+             provides=(\"uniwill-control-center=$epoch:$pkgver\")\n\
+             conflicts=('tuxedo-drivers')\n\
+             replaces=('frixit-control-center')\n\
+             backup=('etc/xdg/autostart/ucc-desktop-tray.desktop')\n",
+        )
+        .unwrap();
+        fs::write(stage.join("usr/bin/uccd"), b"binary-payload").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/nonexistent/target", stage.join("usr/bin/broken-link"))
+                .unwrap();
+            std::os::unix::fs::symlink(&stage, stage.join("usr/cycle-link")).unwrap();
+        }
+
+        write_arch_pkginfo(&stage, &repo).unwrap();
+        // Second call must remain idempotent (not include prior .PKGINFO in size).
+        write_arch_pkginfo(&stage, &repo).unwrap();
+        let pkginfo = fs::read_to_string(stage.join(".PKGINFO")).unwrap();
+        assert!(pkginfo.contains(&format!("pkgname = {PACKAGE_NAME}\n")));
+        assert!(pkginfo.contains("pkgver = 1:1.2.0-1\n"), "{pkginfo}");
+        assert!(pkginfo.contains("depend = qt6-base\n"), "{pkginfo}");
+        assert!(pkginfo.contains("depend = dbus\n"), "{pkginfo}");
+        assert!(
+            pkginfo.contains("optdepend = uwcc-dkms>=1.1.3: native driver\n"),
+            "{pkginfo}"
+        );
+        assert!(
+            pkginfo.contains("provides = uniwill-control-center=1:1.2.0\n"),
+            "{pkginfo}"
+        );
+        assert!(pkginfo.contains("conflict = tuxedo-drivers\n"), "{pkginfo}");
+        assert!(
+            pkginfo.contains("replaces = frixit-control-center\n"),
+            "{pkginfo}"
+        );
+        assert!(
+            pkginfo.contains("backup = etc/xdg/autostart/ucc-desktop-tray.desktop\n"),
+            "{pkginfo}"
+        );
+        assert!(pkginfo.contains("size = 14\n"));
+        assert!(pkginfo.contains("arch = "));
+        assert!(pkginfo.contains("builddate = "));
+
+        let entries = collect_stage_archive_entries(&stage).unwrap();
+        assert_eq!(entries.first().map(String::as_str), Some(".PKGINFO"));
+        assert!(
+            entries.iter().all(|e| !e.starts_with("./")),
+            "archive entries must not have ./ prefix: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn install_system_package_assets_fails_closed_and_matches_stage_dist() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(repo.join("uccd")).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+
+        // Missing assets must fail closed instead of silently skipping.
+        assert!(install_system_package_assets(&repo, &stage).is_err());
+
+        for f in [
+            "uccd.8",
+            "uccd.service",
+            "uccd-sleep.service",
+            "com.uniwill.uccd.conf",
+            "com.uniwill.uccd.service",
+            "com.uniwill.uccd.policy",
+        ] {
+            fs::write(repo.join("uccd").join(f), format!("content:{f}")).unwrap();
+        }
+
+        install_system_package_assets(&repo, &stage).unwrap();
+        assert!(stage.join("usr/share/man/man8/uccd.8").is_file());
+        assert!(stage.join("etc/ucc").is_dir());
+        let link = stage.join("usr/lib/systemd/system/uccd-pre-sleep.service");
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            Path::new("uccd-sleep.service")
+        );
+    }
+
+    #[test]
+    fn write_arch_pkginfo_parses_workspace_version_normalizes_prerelease_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+
+        // Missing [workspace.package].version must fail closed (no silent "1.2.0" fallback).
+        fs::write(repo.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        assert!(write_arch_pkginfo(&stage, &repo).is_err());
+
+        // Distracting earlier version + prerelease SemVer in [workspace.package], missing PKGBUILD.
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace.dependencies]\nfoo = { version = \"0.1.0\" }\n[workspace.package]\nversion = \"1.2.1-rc.1\"\n",
+        )
+        .unwrap();
+        assert!(write_arch_pkginfo(&stage, &repo).is_err());
+
+        fs::write(
+            repo.join("PKGBUILD"),
+            "pkgrel=1\nlicense=('GPL-3.0-or-later')\ndepends=('dbus')\n",
+        )
+        .unwrap();
+        write_arch_pkginfo(&stage, &repo).unwrap();
+        let pkginfo = fs::read_to_string(stage.join(".PKGINFO")).unwrap();
+        assert!(pkginfo.contains("pkgver = 1.2.1rc1-1\n"), "{pkginfo}");
+    }
+
+    #[test]
+    fn parse_pkgbuild_array_handles_quoted_parens_comments_and_real_pkgbuild() {
+        let sample = "\
+optdepends=('uwcc-dkms>=1.1.3: driver (/dev/uwcc, dead-man UAPI)' # inline comment)\n\
+            'tuxedo-drivers: legacy interface'\n\
+            # full-line comment with )\n\
+            \"bluez: Bluetooth (BLE) cooler\")\n";
+        let parsed = parse_pkgbuild_array(sample, "optdepends");
+        assert_eq!(
+            parsed,
+            vec![
+                "uwcc-dkms>=1.1.3: driver (/dev/uwcc, dead-man UAPI)",
+                "tuxedo-drivers: legacy interface",
+                "bluez: Bluetooth (BLE) cooler",
+            ]
+        );
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let real_pkgbuild = fs::read_to_string(repo_root.join("PKGBUILD")).unwrap();
+        let real_optdepends = parse_pkgbuild_array(&real_pkgbuild, "optdepends");
+        assert_eq!(real_optdepends.len(), 5, "{real_optdepends:?}");
+        assert!(real_optdepends[0].contains("(/dev/uwcc, protected dead-man UAPI)"));
+        assert!(real_optdepends
+            .iter()
+            .any(|s| s.starts_with("tuxedo-drivers:")));
+        assert!(real_optdepends.iter().any(|s| s.starts_with("bluez:")));
+        assert!(real_optdepends.iter().any(|s| s.starts_with("kscreen:")));
+        assert!(real_optdepends
+            .iter()
+            .any(|s| s.starts_with("qt6-wayland:")));
+    }
+
+    #[test]
+    fn pkgbuild_scalar_inline_comments_and_braced_version_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"1.2.1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("PKGBUILD"),
+            "epoch=2 # epoch comment\n\
+             pkgrel=3 # release bump\n\
+             pkgdesc='Uniwill Control Center # not a comment'\n\
+             license=('GPL-3.0-or-later')\n\
+             depends=('dbus')\n\
+             provides=(\"ucc=${epoch}:${pkgver}-${pkgrel}\")\n",
+        )
+        .unwrap();
+
+        write_arch_pkginfo(&stage, &repo).unwrap();
+        let pkginfo = fs::read_to_string(stage.join(".PKGINFO")).unwrap();
+        assert!(pkginfo.contains("pkgver = 2:1.2.1-3\n"), "{pkginfo}");
+        assert!(
+            pkginfo.contains("pkgdesc = Uniwill Control Center # not a comment\n"),
+            "{pkginfo}"
+        );
+        assert!(pkginfo.contains("provides = ucc=2:1.2.1-3\n"), "{pkginfo}");
     }
 }

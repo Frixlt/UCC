@@ -289,7 +289,7 @@ impl PowerEventDispatcher {
                             match task {
                                 PendingSleepTask::Suspend { epoch } => {
                                     if let Some(_g) = worker_backend.enter_worker_hw_op() {
-                                        worker_backend.on_system_suspend_epoch(epoch);
+                                        worker_backend.on_system_suspend_epoch_from_worker(epoch);
                                     }
                                 }
                                 PendingSleepTask::Resume { epoch } => {
@@ -330,7 +330,7 @@ impl PowerEventDispatcher {
                                     worker_backend.reconcile_power_state(false);
                                 }
                                 worker_backend.reconcile_expired_temp_profile_leases();
-                                let _ = worker_backend.tick_fans_once();
+                                worker_backend.tick_fans_once_in_place();
                                 poll_windows_telemetry_tick(&worker_backend);
                             }
                         }
@@ -342,10 +342,20 @@ impl PowerEventDispatcher {
                         }
                         cvar.notify_all();
                     }
-                    if res.is_err() {
-                        tracing::error!("Windows SCM power event worker caught panic");
+                    if let Err(payload) = res {
+                        tracing::error!(
+                            "Windows SCM power event worker caught panic: {}",
+                            ucc_dbus::panic_payload_str(payload.as_ref())
+                        );
                     }
                 }
+            })
+            .map_err(|err| {
+                tracing::error!(
+                    worker = "uccd-win-power",
+                    error = %err,
+                    "Failed to spawn Windows SCM power event worker"
+                );
             })
             .ok();
         Self {
@@ -363,23 +373,27 @@ impl PowerEventDispatcher {
         let (lock, cvar) = &*self.queue;
         match kind {
             PowerEventKind::Suspend => {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if state.closed {
+                    return None;
+                }
                 let epoch = self.backend.begin_sleep_epoch();
                 self.backend.mark_suspending_immediate();
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if !state.closed {
-                    state.sleep = Some(PendingSleepTask::Suspend { epoch });
-                    cvar.notify_all();
-                    return Some(epoch);
-                }
-                None
+                state.sleep = Some(PendingSleepTask::Suspend { epoch });
+                cvar.notify_all();
+                Some(epoch)
             }
             PowerEventKind::ResumeAutomatic | PowerEventKind::ResumeSuspend => {
-                let epoch = self.backend.begin_sleep_epoch();
                 let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if !state.closed {
-                    state.sleep = Some(PendingSleepTask::Resume { epoch });
-                    cvar.notify_all();
+                if state.closed {
+                    return None;
                 }
+                let epoch = self.backend.begin_sleep_epoch();
+                if let Some(PendingSleepTask::Suspend { epoch: superseded }) = state.sleep {
+                    state.completed_suspend_epoch = state.completed_suspend_epoch.max(superseded);
+                }
+                state.sleep = Some(PendingSleepTask::Resume { epoch });
+                cvar.notify_all();
                 None
             }
             PowerEventKind::PowerStatusChange => {
@@ -409,7 +423,10 @@ impl PowerEventDispatcher {
         let (lock, cvar) = queue;
         let deadline = backend.clock.now() + timeout;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !state.closed && state.completed_suspend_epoch < epoch {
+        while !state.closed
+            && state.completed_suspend_epoch < epoch
+            && backend.sleep_epoch.load(Ordering::SeqCst) <= epoch
+        {
             let now = backend.clock.now();
             if now >= deadline {
                 tracing::warn!(
@@ -424,7 +441,11 @@ impl PowerEventDispatcher {
                 .wait_timeout(state, wait_dur)
                 .unwrap_or_else(|e| e.into_inner());
             state = guard;
-            if wait_res.timed_out() && !state.closed && state.completed_suspend_epoch < epoch {
+            if wait_res.timed_out()
+                && !state.closed
+                && state.completed_suspend_epoch < epoch
+                && backend.sleep_epoch.load(Ordering::SeqCst) <= epoch
+            {
                 tracing::warn!(
                     epoch,
                     timeout_ms = timeout.as_millis() as u64,
@@ -809,45 +830,43 @@ impl Drop for BackendShutdownGuard<'_> {
     }
 }
 
-/// Activates hardware on `backend`, serves `server` until its shutdown flag is set or its
-/// transport drains, and guarantees `backend.shutdown()` on exit (normal, error, or panic).
-///
-/// Per-client disconnect cleanup (`UccdBackend::on_client_disconnected`) is enforced by
-/// [`NamedPipeServer::run_until_shutdown`] on EOF, error, timeout, or shutdown.
-pub fn run_named_pipe_server_lifecycle<T: NamedPipeTransport>(
-    server: &NamedPipeServer<T>,
-    backend: &LiveUccdBackend,
-) -> Result<ServerStats, NamedPipeError> {
-    run_named_pipe_server_lifecycle_with_readiness(server, backend, || {})
-}
-
 /// Runs one periodic telemetry poll on Windows (matching the Unix `uccd-worker-tel`
 /// loop in `orchestrator.rs`), updating `latest_telemetry`, monitor `history`, lazy
 /// NVML attach / cTGP reapply, and facade thermal samples (`R15-R2-01`).
 fn poll_windows_telemetry_tick(backend: &LiveUccdBackend) {
-    if !backend.get_sensor_data_collection_status() {
+    if !backend.get_sensor_data_collection_status() || backend.is_telemetry_poll_blocked() {
         return;
     }
-    let snap = backend.poll_telemetry_once();
-    let cpu_temp = snap.cpu.temp_c;
-    let igpu_temp = snap
-        .igpu
-        .as_ref()
-        .and_then(|g| g.temp_c)
-        .filter(|t| t.is_finite());
-    let dgpu_temp = snap
-        .dgpu
-        .as_ref()
-        .and_then(|g| g.temp_c)
-        .filter(|t| t.is_finite());
-    let gpu_temp = match (igpu_temp, dgpu_temp) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    if cpu_temp.is_some() || gpu_temp.is_some() {
-        backend.facade().record_thermal_sample(cpu_temp, gpu_temp);
+    #[cfg(windows)]
+    {
+        let _ = backend.poll_telemetry_once_arc();
+    }
+    #[cfg(not(windows))]
+    {
+        let snap = backend.poll_telemetry_once_arc();
+        if !backend.get_sensor_data_collection_status() || backend.is_telemetry_poll_blocked() {
+            return;
+        }
+        let cpu_temp = snap.cpu.temp_c.filter(|t| t.is_finite());
+        let igpu_temp = snap
+            .igpu
+            .as_ref()
+            .and_then(|g| g.temp_c)
+            .filter(|t| t.is_finite());
+        let dgpu_temp = snap
+            .dgpu
+            .as_ref()
+            .and_then(|g| g.temp_c)
+            .filter(|t| t.is_finite());
+        let gpu_temp = match (igpu_temp, dgpu_temp) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if cpu_temp.is_some() || gpu_temp.is_some() {
+            backend.facade().record_thermal_sample(cpu_temp, gpu_temp);
+        }
     }
 }
 
@@ -925,15 +944,25 @@ fn spawn_periodic_worker(backend: Arc<LiveUccdBackend>) -> PeriodicWorkerStopGua
                                 worker_backend.reconcile_power_state(false);
                             }
                             worker_backend.reconcile_expired_temp_profile_leases();
-                            let _ = worker_backend.tick_fans_once();
+                            worker_backend.tick_fans_once_in_place();
                             poll_windows_telemetry_tick(&worker_backend);
                         }
                     }
                 }));
-                if res.is_err() {
-                    tracing::error!("Windows periodic worker caught panic");
+                if let Err(payload) = res {
+                    tracing::error!(
+                        "Windows periodic worker caught panic: {}",
+                        ucc_dbus::panic_payload_str(payload.as_ref())
+                    );
                 }
             }
+        })
+        .map_err(|err| {
+            tracing::error!(
+                worker = "uccd-win-periodic",
+                error = %err,
+                "Failed to spawn Windows periodic worker"
+            );
         })
         .ok();
     PeriodicWorkerStopGuard {
@@ -1002,7 +1031,7 @@ where
 /// 2. Call `backend.begin_shutdown()` before waiting on the worker thread so in-flight hardware
 ///    operations abort and EC fan handoff is guaranteed.
 /// 3. Join `uccd-win-periodic` with a bounded 2-second deadline (`join_thread_with_deadline`),
-///    followed by [`BackendShutdownGuard`] completing hardware handoff.
+///    followed by `BackendShutdownGuard` completing hardware handoff.
 pub fn run_named_pipe_server_lifecycle_arc_with_readiness<T, F>(
     server: &NamedPipeServer<T>,
     backend: Arc<LiveUccdBackend>,
@@ -1047,6 +1076,10 @@ where
     if server.is_shutdown() {
         return Ok(ServerStats::default());
     }
+    // `bind_active_service_backend` attaches `PowerEventDispatcher` (`uccd-win-power`),
+    // which already runs the 1-second periodic tick loop in Windows SCM service mode;
+    // pass `None` to avoid spawning a duplicate `uccd-win-periodic` worker (unlike
+    // console mode `run_named_pipe_server_lifecycle_arc_with_readiness`, which passes `Some(...)`).
     run_named_pipe_server_body_with_readiness(server, backend.as_ref(), None, on_ready)
 }
 
@@ -1127,8 +1160,7 @@ where
 #[cfg(windows)]
 mod win32_scm {
     use super::*;
-    use std::ffi::{c_void, OsStr};
-    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::c_void;
     use std::ptr;
     use std::sync::OnceLock;
 
@@ -1181,9 +1213,7 @@ mod win32_scm {
         fn GetLastError() -> u32;
     }
 
-    fn encode_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(Some(0)).collect()
-    }
+    use ucc_dbus::encode_wide;
 
     /// Real Win32 [`ServiceStatusReporter`] backed by `advapi32::SetServiceStatus`
     /// with a late-bound atomic handle so `slot.lifecycle` can be published before
@@ -1235,6 +1265,7 @@ mod win32_scm {
             // SAFETY: `raw` was obtained from `RegisterServiceCtrlHandlerExW`.
             let ok = unsafe { SetServiceStatus(raw as *mut c_void, &native) };
             if ok == 0 {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
                 let code = unsafe { GetLastError() };
                 return Err(ServiceError::ScmError {
                     code,
@@ -1308,11 +1339,17 @@ mod win32_scm {
             }
             res
         }))
-        .unwrap_or(ERROR_CALL_NOT_IMPLEMENTED)
+        .unwrap_or_else(|payload| {
+            tracing::error!(
+                "Windows SCM service control handler panicked: {}",
+                ucc_dbus::panic_payload_str(payload.as_ref())
+            );
+            ERROR_CALL_NOT_IMPLEMENTED
+        })
     }
 
     extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let reporter = Win32ServiceStatusReporter::new_unbound();
             let (config, runner, lifecycle) = {
                 let mut guard = active_service_slot()
@@ -1328,12 +1365,14 @@ mod win32_scm {
                     reporter.clone(),
                 )));
                 // Publish lifecycle BEFORE RegisterServiceCtrlHandlerExW so an immediate
-                // SCM control callback never sees `None`.
+                // SCM control callback never sees `None`; clear it below if registration fails.
                 slot.lifecycle = Some(Arc::clone(&lc));
                 (cfg, run, lc)
             };
 
             let wide_name = encode_wide(&config.service_name);
+            // SAFETY: `wide_name` is a NUL-terminated UTF-16 string, `service_ctrl_handler` matches
+            // `LPHANDLER_FUNCTION_EX`, and `lpContext` is NULL.
             let raw_handle = unsafe {
                 RegisterServiceCtrlHandlerExW(
                     wide_name.as_ptr(),
@@ -1342,6 +1381,12 @@ mod win32_scm {
                 )
             };
             if !reporter.bind_raw(raw_handle) {
+                let mut guard = active_service_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = guard.as_mut() {
+                    slot.lifecycle = None;
+                }
                 return;
             }
 
@@ -1378,10 +1423,18 @@ mod win32_scm {
             });
 
             let exit_code = match runner {
-                Some(run_fn) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Some(run_fn) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_fn(stop_flag, mark_ready)
-                }))
-                .unwrap_or(1),
+                })) {
+                    Ok(code) => code,
+                    Err(payload) => {
+                        tracing::error!(
+                            "Windows SCM service runner panicked: {}",
+                            ucc_dbus::panic_payload_str(payload.as_ref())
+                        );
+                        1
+                    }
+                },
                 None => 0,
             };
 
@@ -1398,7 +1451,12 @@ mod win32_scm {
             if stop_failed {
                 let _ = guard.force_mark_stopped(exit_code);
             }
-        }));
+        })) {
+            tracing::error!(
+                "Windows SCM service_main panicked: {}",
+                ucc_dbus::panic_payload_str(payload.as_ref())
+            );
+        }
     }
 
     /// RAII guard that binds a [`LiveUccdBackend`] to the active Windows SCM lifecycle
@@ -1515,6 +1573,7 @@ mod win32_scm {
         // and `wide_name` remains alive until the dispatcher returns.
         let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
         let last_err = if ok == 0 {
+            // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             unsafe { GetLastError() }
         } else {
             0

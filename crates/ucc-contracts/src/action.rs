@@ -58,10 +58,22 @@ pub fn check_json_depth(raw: &str, max_depth: usize) -> Result<(), ActionError> 
                 depth += 1;
             }
             b'}' | b']' => {
-                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "Unmatched closing bracket in JSON",
+                    ));
+                }
+                depth -= 1;
             }
             _ => {}
         }
+    }
+    if in_string || depth != 0 {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            "Unterminated string or bracket in JSON",
+        ));
     }
     Ok(())
 }
@@ -389,6 +401,15 @@ impl ActionPayload {
                     PrivilegeLevel::ManageHardware
                 }
                 CoreCommand::ManagePluginReserved { .. } => PrivilegeLevel::ManagePlugins,
+                CoreCommand::SetPowerDeviceSettings { settings_json } => {
+                    if validate_and_classify_power_device_settings_json(settings_json)
+                        .unwrap_or(true)
+                    {
+                        PrivilegeLevel::ManageHardware
+                    } else {
+                        PrivilegeLevel::Control
+                    }
+                }
                 CoreCommand::SetActiveProfile { .. }
                 | CoreCommand::SetTempProfile { .. }
                 | CoreCommand::ClearTempProfile
@@ -400,7 +421,6 @@ impl ActionPayload {
                 | CoreCommand::SetDisplayBrightness { .. }
                 | CoreCommand::SetWebcam { .. }
                 | CoreCommand::SetFnLockStatus { .. }
-                | CoreCommand::SetPowerDeviceSettings { .. }
                 | CoreCommand::SetKeyboardBacklightStates { .. }
                 | CoreCommand::SetLightbarSettings { .. }
                 | CoreCommand::SetWaterCoolerFanSpeed { .. }
@@ -474,7 +494,10 @@ impl ActionPayload {
                             format!("SetBatchStateMap state_key '{k}' is not a valid power state"),
                         ));
                     }
-                    validate_identifier(v, "SetBatchStateMap value")?;
+                    // Empty string clears/unmaps the power-state binding (matches uccd set_batch_state_map).
+                    if !v.is_empty() {
+                        validate_identifier(v, "SetBatchStateMap value")?;
+                    }
                 }
             }
             CoreCommand::ApplyProfile { profile_json }
@@ -548,10 +571,10 @@ impl ActionPayload {
                             raw,
                             "AcquireLease(TempFanCurves) payload.fan_profiles_json",
                         )?;
-                        if !matches!(raw.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
+                        if !matches!(raw.trim_start().as_bytes().first(), Some(b'{')) {
                             return Err(ActionError::non_retryable(
                                 ActionErrorCode::ValidationError,
-                                "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON object or array",
+                                "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON object",
                             ));
                         }
                     }
@@ -619,7 +642,10 @@ impl ActionPayload {
                         format!("SetStateMap state_key '{state_key}' is not a valid power state"),
                     ));
                 }
-                validate_identifier(profile_id, "profile_id")?;
+                // Empty string clears/unmaps the power-state binding (matches uccd set_state_map).
+                if !profile_id.is_empty() {
+                    validate_identifier(profile_id, "profile_id")?;
+                }
             }
             CoreCommand::SetMuxBootMode { mode } => {
                 if *mode > 2 {
@@ -731,10 +757,10 @@ fn validate_temp_fan_curves_lease_and_parse(
         };
         let parsed =
             parse_nested_json_str(raw, "AcquireLease(TempFanCurves) payload.fan_profiles_json")?;
-        if !(parsed.is_object() || parsed.is_array()) {
+        if !parsed.is_object() {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::ValidationError,
-                "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON object or array",
+                "AcquireLease(TempFanCurves) payload.fan_profiles_json must be a JSON object",
             ));
         }
         Some(parsed)
@@ -891,24 +917,20 @@ fn validate_manual_pump_voltage_field(v: &Value) -> Result<(), ActionError> {
 
 /// Validates that a profile JSON object does not request forbidden PumpVoltage::V12.
 pub fn validate_profile_pump_safety(val: &Value) -> Result<(), ActionError> {
-    let Some(fan) = val.get("fan") else {
-        return Ok(());
-    };
-    if fan.is_null() {
-        return Ok(());
+    if let Some(fan) = val.get("fan") {
+        if !fan.is_null() && !fan.is_object() {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::SafetyRejected,
+                "profile fan section must be a JSON object or null",
+            ));
+        }
     }
-    if !fan.is_object() {
-        return Err(ActionError::non_retryable(
-            ActionErrorCode::SafetyRejected,
-            "profile fan section must be a JSON object or null",
-        ));
-    }
-    validate_fan_profile_pump_safety(fan, 0)
+    validate_fan_profile_pump_safety(val, 0)
 }
 
 /// Recursively validates fan profile JSON (including nested maps & aliases) against V12.
 pub fn validate_fan_profile_pump_safety(val: &Value, depth: usize) -> Result<(), ActionError> {
-    if depth > MAX_ACTION_JSON_DEPTH {
+    if depth >= MAX_ACTION_JSON_DEPTH {
         return Err(ActionError::non_retryable(
             ActionErrorCode::ValidationError,
             format!("fan profile JSON nesting exceeds {MAX_ACTION_JSON_DEPTH}"),
@@ -925,9 +947,7 @@ pub fn validate_fan_profile_pump_safety(val: &Value, depth: usize) -> Result<(),
                 }
             }
             for (k, v) in obj {
-                if !matches!(k.as_str(), "tablePump" | "pump" | "manualPumpVoltage")
-                    && (v.is_object() || v.is_array())
-                {
+                if k.as_str() != "manualPumpVoltage" && (v.is_object() || v.is_array()) {
                     validate_fan_profile_pump_safety(v, depth + 1)?;
                 }
             }
@@ -1097,11 +1117,57 @@ impl ActionRequest {
                     PrivilegeLevel::Control
                 })
             }
+            ActionPayload::Core(CoreCommand::SetPowerDeviceSettings { settings_json }) => {
+                let privileged = validate_and_classify_power_device_settings_json(settings_json)?;
+                Ok(if privileged {
+                    PrivilegeLevel::ManageHardware
+                } else {
+                    PrivilegeLevel::Control
+                })
+            }
             _ => {
                 self.payload.validate_pre_auth()?;
                 self.payload.validate_safety()?;
                 Ok(self.payload.required_privilege())
             }
+        }
+    }
+
+    /// Best-effort privilege classification when `validate_pre_auth_and_privilege()` fails.
+    ///
+    /// Preserves fail-closed `ManageHardware` escalation for nested JSON payloads
+    /// (`profile_json`, `fan_profiles_json`, `settings_json`, and `AcquireLease(TempFanCurves)` `payload`)
+    /// without panicking or bypassing size/depth limits.
+    #[must_use]
+    pub fn best_effort_required_privilege(&self) -> PrivilegeLevel {
+        let base = self.payload.required_privilege();
+        if base == PrivilegeLevel::ManageHardware {
+            return base;
+        }
+        let nested_privileged = match &self.payload {
+            ActionPayload::Core(
+                CoreCommand::ApplyProfile { profile_json }
+                | CoreCommand::AddCustomProfile { profile_json }
+                | CoreCommand::SaveCustomProfile { profile_json }
+                | CoreCommand::UpdateCustomProfile { profile_json },
+            ) => profile_requires_manage_hardware(profile_json),
+            ActionPayload::Core(CoreCommand::ApplyFanProfiles { fan_profiles_json }) => {
+                fan_profile_requires_manage_hardware(fan_profiles_json)
+            }
+            ActionPayload::Core(CoreCommand::AcquireLease {
+                resource: LeaseResource::TempFanCurves,
+                payload,
+                ..
+            }) => temp_fan_curves_payload_requires_manage_hardware(payload),
+            ActionPayload::Core(CoreCommand::SetPowerDeviceSettings { settings_json }) => {
+                validate_and_classify_power_device_settings_json(settings_json).unwrap_or(true)
+            }
+            _ => false,
+        };
+        if nested_privileged {
+            PrivilegeLevel::ManageHardware
+        } else {
+            base
         }
     }
 
@@ -1138,6 +1204,9 @@ impl ActionRequest {
                 payload,
                 ..
             }) => validate_temp_fan_curves_lease_and_parse(*ttl_ms, payload).map(|_| ()),
+            ActionPayload::Core(CoreCommand::SetPowerDeviceSettings { settings_json }) => {
+                validate_and_classify_power_device_settings_json(settings_json).map(|_| ())
+            }
             _ => {
                 self.payload.validate_pre_auth()?;
                 self.payload.validate_safety()
@@ -1145,7 +1214,8 @@ impl ActionRequest {
         }
     }
 
-    fn parse_raw_pre_auth(raw: &str) -> Result<Self, ActionError> {
+    /// Bounded pre-auth JSON deserializer without running payload validation or safety checks.
+    pub fn parse_raw_pre_auth(raw: &str) -> Result<Self, ActionError> {
         if raw.len() > MAX_ACTION_REQUEST_BYTES {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::ValidationError,
@@ -1386,13 +1456,7 @@ pub fn profile_value_requires_manage_hardware(val: &Value) -> bool {
         return true;
     }
 
-    let Some(fan_val) = root.get("fan") else {
-        return false;
-    };
-    if fan_val.is_null() {
-        return false;
-    }
-    fan_profile_value_requires_manage_hardware(fan_val, 0)
+    fan_profile_value_requires_manage_hardware_inner(val, 0, true)
 }
 
 fn manual_fan_speed_requires_manage_hardware(v: &Value) -> bool {
@@ -1401,6 +1465,8 @@ fn manual_fan_speed_requires_manage_hardware(v: &Value) -> bool {
         Value::Number(n) => {
             if let Some(s) = n.as_i64() {
                 s == 0 || s < -1
+            } else if n.is_u64() {
+                true
             } else if let Some(f) = n.as_f64() {
                 !f.is_finite() || (f < 1.0 && f != -1.0)
             } else {
@@ -1436,6 +1502,14 @@ fn bool_safety_switch_disabled(v: &Value) -> bool {
 /// Recursive fail-closed check on a parsed fan profile JSON value (handles aliases & nested maps).
 #[must_use]
 pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> bool {
+    fan_profile_value_requires_manage_hardware_inner(val, depth, false)
+}
+
+fn fan_profile_value_requires_manage_hardware_inner(
+    val: &Value,
+    depth: usize,
+    root_is_ucc_profile: bool,
+) -> bool {
     if depth >= MAX_ACTION_JSON_DEPTH {
         return true;
     }
@@ -1482,6 +1556,9 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
             // regardless of whether a water-cooler fan table is present or non-empty.
             for k in ["tableCPU", "cpu", "tableGPU", "gpu"] {
                 if let Some(v) = obj.get(k) {
+                    if root_is_ucc_profile && depth == 0 && k == "cpu" && v.is_object() {
+                        continue;
+                    }
                     if !v.is_null() && !v.is_array() {
                         return true;
                     }
@@ -1495,27 +1572,20 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
                     k.as_str(),
                     "tablePump"
                         | "pump"
-                        | "tableWaterCoolerFan"
-                        | "waterCoolerFan"
-                        | "water_cooler_fan"
-                        | "tableCPU"
-                        | "cpu"
-                        | "tableGPU"
-                        | "gpu"
                         | "manualPumpVoltage"
                         | "useControl"
                         | "autoControlWC"
                         | "enableWaterCooler"
                         | "manualFanSpeed"
                 ) && matches!(v, Value::Object(_) | Value::Array(_))
-                    && fan_profile_value_requires_manage_hardware(v, depth + 1)
+                    && fan_profile_value_requires_manage_hardware_inner(v, depth + 1, false)
             })
         }
         Value::Array(arr) => {
             depth == 0
                 || arr.iter().any(|item| match item {
                     Value::Object(_) | Value::Array(_) => {
-                        fan_profile_value_requires_manage_hardware(item, depth + 1)
+                        fan_profile_value_requires_manage_hardware_inner(item, depth + 1, false)
                     }
                     _ => false,
                 })
@@ -1549,4 +1619,157 @@ pub fn fan_profile_requires_manage_hardware(fan_json: &str) -> bool {
         return true;
     };
     fan_profile_value_requires_manage_hardware(&val, 0)
+}
+
+/// Validates a `SetPowerDeviceSettings` JSON payload (size, depth, JSON object) and classifies
+/// whether it requests privileged kernel/service/wakeup/power/root-helper mutations (`sys`,
+/// `service`, `pci`, `wifi`, `*wakeup*`, non-empty `aspm`, `noTurbo`, non-null `keepNvidiaAwake`,
+/// or `lid` wakeup/system-power actions) requiring `PrivilegeLevel::ManageHardware` (`W2-P1-1`, `W2-P2-1`, `W3-P1-3`).
+pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bool, ActionError> {
+    if json.len() > MAX_ACTION_REQUEST_BYTES {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("settings_json exceeds maximum size ({MAX_ACTION_REQUEST_BYTES} bytes)"),
+        ));
+    }
+    check_json_depth(json, MAX_ACTION_JSON_DEPTH)?;
+    let val: Value = serde_json::from_str(json).map_err(|e| {
+        ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!("invalid settings_json: {e}"),
+        )
+    })?;
+    let Some(obj) = val.as_object() else {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            "Settings must be a JSON object",
+        ));
+    };
+    let mut requires_manage_hardware = false;
+    if let Some(v) = obj.get("keepNvidiaAwake") {
+        if !v.is_null() {
+            if !v.is_boolean() {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "keepNvidiaAwake must be a boolean",
+                ));
+            }
+            requires_manage_hardware = true;
+        }
+    }
+    if let Some(devices_val) = obj.get("devices") {
+        if !devices_val.is_null() {
+            let Some(devices) = devices_val.as_array() else {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "devices must be a JSON array",
+                ));
+            };
+            for entry in devices {
+                let Some(entry_obj) = entry.as_object() else {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "each devices entry must be a JSON object",
+                    ));
+                };
+                if let Some(path_val) = entry_obj.get("path") {
+                    if !path_val.is_null() {
+                        let path = path_val.as_str().ok_or_else(|| {
+                            ActionError::non_retryable(
+                                ActionErrorCode::ValidationError,
+                                "devices[].path must be a string",
+                            )
+                        })?;
+                        validate_identifier_with_max_len(path, "devices[].path", 512)?;
+                    }
+                }
+                if let Some(dtype_val) = entry_obj.get("type") {
+                    let dtype = dtype_val.as_str().ok_or_else(|| {
+                        ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            "devices[].type must be a string",
+                        )
+                    })?;
+                    let dtype_norm = dtype.trim().to_ascii_lowercase();
+                    if matches!(dtype_norm.as_str(), "sys" | "service" | "pci" | "wifi")
+                        || dtype_norm.contains("wakeup")
+                    {
+                        requires_manage_hardware = true;
+                    }
+                } else {
+                    requires_manage_hardware = true;
+                }
+            }
+        }
+    }
+    if let Some(cpu_val) = obj.get("cpu") {
+        if !cpu_val.is_null() {
+            let Some(cpu_map) = cpu_val.as_object() else {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "cpu must be a JSON object",
+                ));
+            };
+            for mode_cfg in cpu_map.values() {
+                if mode_cfg.is_null() {
+                    continue;
+                }
+                let Some(mode_obj) = mode_cfg.as_object() else {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "cpu mode entry must be a JSON object",
+                    ));
+                };
+                if let Some(aspm_val) = mode_obj.get("aspm") {
+                    if !aspm_val.is_null() {
+                        let Some(s) = aspm_val.as_str() else {
+                            return Err(ActionError::non_retryable(
+                                ActionErrorCode::ValidationError,
+                                "cpu.*.aspm must be a string",
+                            ));
+                        };
+                        if !s.trim().is_empty() {
+                            requires_manage_hardware = true;
+                        }
+                    }
+                }
+                if mode_obj.get("noTurbo").is_some_and(|v| !v.is_null()) {
+                    requires_manage_hardware = true;
+                }
+            }
+        }
+    }
+    if let Some(lid_val) = obj.get("lid") {
+        if !lid_val.is_null() {
+            let Some(lid) = lid_val.as_object() else {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "lid must be a JSON object",
+                ));
+            };
+            if lid
+                .get("wakeOnlyLidAndKeyboard")
+                .is_some_and(|v| !v.is_null())
+            {
+                requires_manage_hardware = true;
+            }
+            for mode_key in ["ac", "type_c", "bat"] {
+                if let Some(v) = lid.get(mode_key) {
+                    if !v.is_null() {
+                        let Some(s) = v.as_str() else {
+                            return Err(ActionError::non_retryable(
+                                ActionErrorCode::ValidationError,
+                                format!("lid.{mode_key} must be a string"),
+                            ));
+                        };
+                        let mode_norm = s.trim().to_ascii_lowercase();
+                        if matches!(mode_norm.as_str(), "poweroff" | "hibernate" | "suspend") {
+                            requires_manage_hardware = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(requires_manage_hardware)
 }

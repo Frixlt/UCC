@@ -10,8 +10,31 @@ import tempfile
 import unittest
 
 _ENV_CHECKER = os.environ.get('UCC_IMPORT_CHECK_BIN')
-CHECKER = Path(_ENV_CHECKER) if _ENV_CHECKER else None
 _IN_CI = os.environ.get('CI', '').strip().lower() not in {'', '0', 'false', 'no'}
+
+
+def _resolve_default_checker():
+    if _ENV_CHECKER:
+        return Path(_ENV_CHECKER)
+    repo_root = Path(__file__).resolve().parents[1]
+    raw_target = os.environ.get('CARGO_TARGET_DIR', '').strip()
+    if raw_target:
+        p = Path(raw_target)
+        target_dir = p if p.is_absolute() else (repo_root / p)
+    else:
+        target_dir = repo_root / 'target'
+    triple = os.environ.get('CARGO_BUILD_TARGET', '').strip()
+    base_dir = (target_dir / triple) if triple else target_dir
+    profile = os.environ.get('UCC_TEST_PROFILE', '').strip().lower()
+    order = ('release', 'debug') if profile == 'release' else ('debug', 'release')
+    for prof in order:
+        cand = base_dir / prof / 'ucc-import-check'
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+CHECKER = _resolve_default_checker()
 
 
 @unittest.skipUnless(CHECKER is not None or _IN_CI, 'UCC_IMPORT_CHECK_BIN not configured')

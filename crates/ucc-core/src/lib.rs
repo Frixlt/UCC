@@ -51,6 +51,7 @@ pub use profile::{
     ProfileLidLighting, ProfileWebcam, UccProfile, NVIDIA_CTGP_OFFSET_MAX, NVIDIA_CTGP_OFFSET_MIN,
 };
 pub use settings::{
-    default_mode_btn, ExperimentalSettings, VALID_HOTKEY_ACTIONS, VALID_HOTKEY_IDS,
-    VALID_MODE_BUTTON_ACTIONS,
+    default_mode_btn, ExperimentalSettings, DEFAULT_LIGHTBAR_POWER_LIMIT_PERCENT,
+    MAX_LIGHTBAR_POWER_LIMIT_PERCENT, MIN_LIGHTBAR_POWER_LIMIT_PERCENT, VALID_HOTKEY_ACTIONS,
+    VALID_HOTKEY_IDS, VALID_MODE_BUTTON_ACTIONS,
 };

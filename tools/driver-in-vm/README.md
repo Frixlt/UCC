@@ -14,6 +14,8 @@ Reproducible clean-room QEMU/KVM harness that compiles and loads the real `uwcc_
 
 ## Usage
 
+Install matching kernel headers and the compiler's `rust-src` component. Use `--tcg-only` for software emulation without probing KVM.
+
 ```bash
 python3 tools/driver-in-vm/run_driver_in_vm.py --report-out evidence/artifacts/stand_driver_vm_report.json
 ```

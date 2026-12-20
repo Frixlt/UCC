@@ -196,28 +196,6 @@ mod manual_pump_voltage_serde {
 }
 
 /// Fan and water cooler control settings within a profile.
-fn deserialize_validated_fan_points<'de, D>(deserializer: D) -> Result<Vec<FanPoint>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let pts = Option::<Vec<FanPoint>>::deserialize(deserializer)?.unwrap_or_default();
-    for pt in &pts {
-        pt.validate().map_err(serde::de::Error::custom)?;
-    }
-    Ok(pts)
-}
-
-fn deserialize_validated_pump_points<'de, D>(deserializer: D) -> Result<Vec<PumpPoint>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let pts = Option::<Vec<PumpPoint>>::deserialize(deserializer)?.unwrap_or_default();
-    for pt in &pts {
-        pt.validate().map_err(serde::de::Error::custom)?;
-    }
-    Ok(pts)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileFanControl {
@@ -255,25 +233,25 @@ pub struct ProfileFanControl {
     #[serde(
         rename = "tableCPU",
         default,
-        deserialize_with = "deserialize_validated_fan_points"
+        deserialize_with = "deserialize_null_default"
     )]
     pub table_cpu: Vec<FanPoint>,
     #[serde(
         rename = "tableGPU",
         default,
-        deserialize_with = "deserialize_validated_fan_points"
+        deserialize_with = "deserialize_null_default"
     )]
     pub table_gpu: Vec<FanPoint>,
     #[serde(
         rename = "tablePump",
         default,
-        deserialize_with = "deserialize_validated_pump_points"
+        deserialize_with = "deserialize_null_default"
     )]
     pub table_pump: Vec<PumpPoint>,
     #[serde(
         rename = "tableWaterCoolerFan",
         default,
-        deserialize_with = "deserialize_validated_fan_points"
+        deserialize_with = "deserialize_null_default"
     )]
     pub table_water_cooler_fan: Vec<FanPoint>,
 }
@@ -748,7 +726,7 @@ impl UccProfile {
     /// Legacy cross-entry monotonicity (TDP/fan curves) and charging threshold bounds remain
     /// enforced by [`Self::validate`] so `ucc-config` can quarantine a single quirky v1.x
     /// legacy profile without rejecting the entire `settings.json` file.
-    fn validate_serde_invariants(&self) -> Result<(), ValidationError> {
+    fn validate_common_invariants(&self) -> Result<(), ValidationError> {
         if self.id.trim().is_empty() {
             return Err(ValidationError::Custom(
                 "profile id must not be empty".to_string(),
@@ -769,47 +747,56 @@ impl UccProfile {
                 )));
             }
         }
-        const RESERVED_PROFILE_KEYS: &[&str] = &[
-            "id",
-            "name",
-            "description",
-            "display",
-            "cpu",
-            "webcam",
-            "fan",
-            "keyboard",
-            "lid",
-            "odmProfile",
-            "odmPowerLimits",
-            "nvidiaCTGPOffset",
-            "nvidiaDynamicBoostW",
-            "selectedKeyboardProfile",
-            "charging",
-            "chargingProfile",
-            "chargingPriority",
-            "chargeType",
-            "chargeStartThreshold",
-            "chargeEndThreshold",
-        ];
-        for reserved in RESERVED_PROFILE_KEYS {
-            if self.extra.contains_key(*reserved) {
-                return Err(ValidationError::Custom(format!(
-                    "profile.extra must not shadow known key '{reserved}'"
-                )));
+        if !self.extra.is_empty() {
+            const RESERVED_PROFILE_KEYS: &[&str] = &[
+                "id",
+                "name",
+                "description",
+                "display",
+                "cpu",
+                "webcam",
+                "fan",
+                "keyboard",
+                "lid",
+                "odmProfile",
+                "odmPowerLimits",
+                "nvidiaCTGPOffset",
+                "nvidiaDynamicBoostW",
+                "selectedKeyboardProfile",
+                "charging",
+                "chargingProfile",
+                "chargingPriority",
+                "chargeType",
+                "chargeStartThreshold",
+                "chargeEndThreshold",
+            ];
+            for reserved in RESERVED_PROFILE_KEYS {
+                if self.extra.contains_key(*reserved) {
+                    return Err(ValidationError::Custom(format!(
+                        "profile.extra must not shadow known key '{reserved}'"
+                    )));
+                }
             }
         }
-        for reserved in [
-            "keyboardProfileName",
-            "keyboardProfileId",
-            "keyboardProfileData",
-        ] {
-            if self.keyboard.extra.contains_key(reserved) {
-                return Err(ValidationError::Custom(format!(
-                    "profile.keyboard.extra must not shadow known key '{reserved}'"
-                )));
+        if !self.keyboard.extra.is_empty() {
+            for reserved in [
+                "keyboardProfileName",
+                "keyboardProfileId",
+                "keyboardProfileData",
+            ] {
+                if self.keyboard.extra.contains_key(reserved) {
+                    return Err(ValidationError::Custom(format!(
+                        "profile.keyboard.extra must not shadow known key '{reserved}'"
+                    )));
+                }
             }
         }
         self.display.validate()?;
+        Ok(())
+    }
+
+    fn validate_serde_invariants(&self) -> Result<(), ValidationError> {
+        self.validate_common_invariants()?;
         self.cpu.validate(&[])?;
         if let Some(speed) = self.fan.manual_fan_speed {
             if speed > 100 {
@@ -843,7 +830,7 @@ impl UccProfile {
     /// - Fan speed, pump voltage, and curve/pump monotonicity
     /// - Charging policy thresholds (`20..=95` / `20..=100`, `start < end`)
     pub fn validate(&self) -> Result<(), ValidationError> {
-        self.validate_serde_invariants()?;
+        self.validate_common_invariants()?;
         self.cpu.validate(&self.odm_power_limits)?;
         self.fan.validate()?;
         self.charging.validate()?;

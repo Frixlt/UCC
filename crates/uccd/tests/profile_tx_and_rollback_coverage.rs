@@ -111,6 +111,7 @@ struct HookPlatform {
     odm_readback_override: Mutex<Option<i32>>,
     fail_set_perf_profile: AtomicBool,
     fail_set_tdp_channel: Mutex<Option<usize>>,
+    fail_set_tdp_unsupported: AtomicBool,
     tdp_readback_override: Mutex<HashMap<usize, i32>>,
     fail_set_tcc_offset: AtomicBool,
     fail_set_webcam: AtomicBool,
@@ -142,6 +143,7 @@ impl HookPlatform {
             odm_readback_override: Mutex::new(None),
             fail_set_perf_profile: AtomicBool::new(false),
             fail_set_tdp_channel: Mutex::new(None),
+            fail_set_tdp_unsupported: AtomicBool::new(false),
             tdp_readback_override: Mutex::new(HashMap::new()),
             fail_set_tcc_offset: AtomicBool::new(false),
             fail_set_webcam: AtomicBool::new(false),
@@ -169,6 +171,7 @@ impl HookPlatform {
         *self.odm_readback_override.lock().unwrap() = None;
         self.fail_set_perf_profile.store(false, Ordering::SeqCst);
         *self.fail_set_tdp_channel.lock().unwrap() = None;
+        self.fail_set_tdp_unsupported.store(false, Ordering::SeqCst);
         self.tdp_readback_override.lock().unwrap().clear();
         self.fail_set_tcc_offset.store(false, Ordering::SeqCst);
         self.fail_set_webcam.store(false, Ordering::SeqCst);
@@ -255,6 +258,11 @@ impl PlatformBackend for HookPlatform {
         let hook = self.on_set_tdp.lock().unwrap().take();
         if let Some(mut f) = hook {
             f(index, watts);
+        }
+        if self.fail_set_tdp_unsupported.load(Ordering::SeqCst) {
+            return Err(PlatformError::Unsupported(
+                "Loaded uwcc_rs kernel module uses legacy dead-man UAPI; upgrade/reload uwcc-rs DKMS for C03 token support (fail-closed)",
+            ));
         }
         {
             let mut slot = self.fail_set_tdp_channel.lock().unwrap();
@@ -398,6 +406,7 @@ struct HookSysfs {
     fail_write_substr: Mutex<Option<String>>,
     fail_read_substr: Mutex<Option<String>>,
     on_write: Mutex<Option<SysfsWriteHook>>,
+    on_write_substr: Mutex<Option<(String, SysfsWriteHook)>>,
 }
 
 impl HookSysfs {
@@ -407,7 +416,15 @@ impl HookSysfs {
             fail_write_substr: Mutex::new(None),
             fail_read_substr: Mutex::new(None),
             on_write: Mutex::new(None),
+            on_write_substr: Mutex::new(None),
         })
+    }
+
+    fn set_on_write_matching<F>(&self, substr: &str, f: F)
+    where
+        F: FnMut(&Path, &str) + Send + 'static,
+    {
+        *self.on_write_substr.lock().unwrap() = Some((substr.to_string(), Box::new(f)));
     }
 
     fn set_fail_write(&self, substr: Option<&str>) {
@@ -429,11 +446,26 @@ impl Sysfs for HookSysfs {
     }
 
     fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
+        let p_norm = path.to_string_lossy().replace('\\', "/");
         let maybe_hook = {
             let mut guard = self.on_write.lock().unwrap();
             guard.take()
         };
         if let Some(mut f) = maybe_hook {
+            f(path, content);
+        }
+        let maybe_match_hook = {
+            let mut guard = self.on_write_substr.lock().unwrap();
+            if guard
+                .as_ref()
+                .is_some_and(|(pat, _)| p_norm.contains(pat.as_str()))
+            {
+                guard.take().map(|(_, f)| f)
+            } else {
+                None
+            }
+        };
+        if let Some(mut f) = maybe_match_hook {
             f(path, content);
         }
         let p_norm = path.to_string_lossy().replace('\\', "/");
@@ -1038,19 +1070,19 @@ fn incomplete_rollback_marks_partial_degraded_and_records_compensation_failed() 
     assert_eq!(snap.transition_status, TransitionStatus::PartialDegraded);
     assert!(snap.applied.mode_reapply_pending);
 
-    // Durable journal must contain a CompensationFailed terminal record.
-    let journal_raw = std::fs::read_to_string(rig.backend.tx_journal().path()).unwrap();
+    // Durable journal must contain a CompensationFailed terminal record and mark the tx unresolved.
+    let report = rig.backend.tx_journal().replay_and_recover().unwrap();
     assert!(
-        journal_raw.contains("CompensationFailed")
-            || journal_raw.contains("compensation_failed")
-            || rig
-                .backend
-                .tx_journal()
-                .replay_and_recover()
-                .unwrap()
-                .unresolved_tx_ids
-                .is_empty(),
-        "Journal must persist CompensationFailed cleanly"
+        report
+            .valid_entries
+            .iter()
+            .any(|(_, e)| e.state == WriteState::CompensationFailed),
+        "Journal must persist a CompensationFailed terminal record; entries={:?}",
+        report.valid_entries
+    );
+    assert!(
+        !report.unresolved_tx_ids.is_empty(),
+        "CompensationFailed transaction must remain unresolved until subsequent convergence"
     );
 
     // Clear faults and commit a clean profile -> converges back out of PartialDegraded.
@@ -1684,8 +1716,9 @@ fn non_controlled_fan_wmi_events_mode_button_fallback_and_lease_reconcile() {
     rig.backend.reconcile_expired_temp_profile_leases();
     let policy_val: Value = serde_json::from_str(&rig.backend.get_power_policy_json()).unwrap();
     let apps = policy_val["registered_apps"].as_array().unwrap();
-    assert!(apps.iter().any(|a| a["name"] == "long-app"));
-    assert!(!apps.iter().any(|a| a["name"] == "short-app"));
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0]["name"], "redacted");
+    assert_eq!(apps[0]["owner"], "redacted");
 }
 
 // ============================================================================
@@ -1848,6 +1881,13 @@ fn tx_journal_entries_have_valid_terminal_write_states_after_commit_and_rollback
     assert!(rig.backend.set_active_profile(&prof.id));
     let recovery = rig.backend.tx_journal().replay_and_recover().unwrap();
     assert!(recovery.unresolved_tx_ids.is_empty());
+    assert!(
+        recovery
+            .valid_entries
+            .iter()
+            .any(|(_, e)| e.state == WriteState::ConfirmedApplied),
+        "expected ConfirmedApplied entry in tx journal after commit"
+    );
 
     // Failed commit with clean rollback -> journal replay still shows zero unresolved transactions.
     rig.platform
@@ -1867,7 +1907,13 @@ fn tx_journal_entries_have_valid_terminal_write_states_after_commit_and_rollback
 
     let recovery2 = rig.backend.tx_journal().replay_and_recover().unwrap();
     assert!(recovery2.unresolved_tx_ids.is_empty());
-    let _ = WriteState::ConfirmedApplied;
+    assert!(
+        recovery2
+            .valid_entries
+            .iter()
+            .any(|(_, e)| e.state == WriteState::Compensated),
+        "expected Compensated entry in tx journal after clean rollback"
+    );
 }
 
 // ============================================================================
@@ -1977,6 +2023,7 @@ fn phase2_live_abort_and_supersede_sweep_across_subsystems() {
 
     // Sweep 1: Live-suspend abort at each hardware stage (pre-ODM TDP, ODM, post-ODM TDP,
     // normal ODM, normal TDP, brightness, webcam, charging, cTGP, Dynamic Boost, keyboard).
+    #[derive(Debug)]
     enum Stage {
         PreOdmTdp,
         PreOdmOdm,
@@ -2006,76 +2053,94 @@ fn phase2_live_abort_and_supersede_sweep_across_subsystems() {
         rig.platform.reset_faults();
         rig.sysfs.set_fail_write(None);
         *rig.sysfs.on_write.lock().unwrap() = None;
+        *rig.sysfs.on_write_substr.lock().unwrap() = None;
         *rig.lighting.on_kb_write.lock().unwrap() = None;
         let b = Arc::clone(&rig.backend);
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hf = Arc::clone(&hook_fired);
 
         match stage {
             Stage::PreOdmTdp => {
                 rig.platform.odm_unavailable.store(true, Ordering::SeqCst);
                 *rig.platform.on_set_tdp.lock().unwrap() = Some(Box::new(move |_, _| {
+                    hf.store(true, Ordering::SeqCst);
                     b.mark_suspending_immediate();
                 }));
             }
             Stage::PreOdmOdm => {
                 rig.platform.odm_unavailable.store(true, Ordering::SeqCst);
                 *rig.platform.on_set_perf_profile.lock().unwrap() = Some(Box::new(move || {
+                    hf.store(true, Ordering::SeqCst);
                     b.mark_suspending_immediate();
                 }));
             }
             Stage::NormalOdm => {
                 *rig.platform.on_set_perf_profile.lock().unwrap() = Some(Box::new(move || {
+                    hf.store(true, Ordering::SeqCst);
                     b.mark_suspending_immediate();
                 }));
             }
             Stage::NormalTdp => {
                 *rig.platform.on_set_tdp.lock().unwrap() = Some(Box::new(move |_, _| {
+                    hf.store(true, Ordering::SeqCst);
                     b.mark_suspending_immediate();
                 }));
             }
             Stage::Brightness => {
-                *rig.sysfs.on_write.lock().unwrap() = Some(Box::new(move |path, _| {
-                    if path
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                        .contains("intel_backlight/brightness")
-                    {
+                rig.sysfs
+                    .set_on_write_matching("intel_backlight/brightness", move |_, _| {
+                        hf.store(true, Ordering::SeqCst);
                         b.mark_suspending_immediate();
-                    }
-                }));
+                    });
             }
             Stage::Webcam => {
                 *rig.platform.on_set_webcam.lock().unwrap() = Some(Box::new(move || {
+                    hf.store(true, Ordering::SeqCst);
                     b.mark_suspending_immediate();
                 }));
             }
             Stage::Charging => {
-                *rig.sysfs.on_write.lock().unwrap() = Some(Box::new(move |path, _| {
-                    if path.to_string_lossy().contains("charge_control_") {
+                rig.sysfs
+                    .set_on_write_matching("charge_control_", move |_, _| {
+                        hf.store(true, Ordering::SeqCst);
                         b.mark_suspending_immediate();
-                    }
-                }));
+                    });
             }
             Stage::Ctgp => {
-                *rig.sysfs.on_write.lock().unwrap() = Some(Box::new(move |path, _| {
-                    if path.to_string_lossy().contains("ctgp_offset") {
-                        b.mark_suspending_immediate();
-                    }
-                }));
+                rig.sysfs.set_on_write_matching("ctgp_offset", move |_, _| {
+                    hf.store(true, Ordering::SeqCst);
+                    b.mark_suspending_immediate();
+                });
             }
             Stage::DynamicBoost => {
                 *rig.platform.on_set_dynamic_boost.lock().unwrap() = Some(Box::new(move || {
+                    hf.store(true, Ordering::SeqCst);
                     b.mark_suspending_immediate();
                 }));
             }
             Stage::Keyboard => {
                 *rig.lighting.on_kb_write.lock().unwrap() = Some(Box::new(move || {
+                    hf.store(true, Ordering::SeqCst);
                     b.mark_suspending_immediate();
                 }));
             }
         }
 
-        // Note: `on_write` is one-shot; if CPU governor fired first, still recovers cleanly.
-        let _ = rig.backend.set_active_profile(&prof_a.id);
+        let applied = rig.backend.set_active_profile(&prof_a.id);
+        assert!(
+            hook_fired.load(Ordering::SeqCst),
+            "stage {stage:?} fault-injection hook must fire"
+        );
+        assert!(!applied, "stage {stage:?} live suspend abort must fail");
+        assert_eq!(
+            rig.backend
+                .facade()
+                .state_store()
+                .snapshot()
+                .transition_status,
+            ucc_daemon_core::TransitionStatus::PartialDegraded,
+            "stage {stage:?} live suspend abort must mark PartialDegraded"
+        );
 
         // Resume to clear suspending fence before next stage.
         rig.platform.reset_faults();
@@ -2286,9 +2351,8 @@ fn lightbar_restart_restore_empty_state_map_dc_fallback_and_startup_emergency_ha
         let lb_cfg = json!({
             "managed": true,
             "welcome_anim": false,
-            "mode": "solid",
             "power_settings": {
-                "ac": { "enabled": true, "brightness": 200, "color": { "r": 0, "g": 128, "b": 255 } }
+                "ac": { "enabled": true, "brightness_val": 200, "color_mode": [0, 128, 255] }
             }
         });
         assert!(b1.set_lightbar_settings_json(&lb_cfg.to_string()));
@@ -2297,6 +2361,11 @@ fn lightbar_restart_restore_empty_state_map_dc_fallback_and_startup_emergency_ha
         // Second session reads persisted `settings.lightbar` and configures lightbar during `activate_hardware()`.
         let b2 = make_backend();
         b2.activate_hardware();
+        assert!(b2.was_hardware_activated());
+        let restored_lb: serde_json::Value =
+            serde_json::from_str(&b2.get_lightbar_settings_json()).unwrap();
+        assert_eq!(restored_lb["managed"], true);
+        assert_eq!(restored_lb["power_settings"]["ac"]["brightness_val"], 200);
     }
 
     // Part B: Empty `state_map` fallback (`backend.rs:2551-2555`, `profile_tx.rs:2267, 2865, 2917`),
@@ -2698,4 +2767,47 @@ fn ucc_05_and_ucc_23_journal_commit_waits_for_fan_device_and_blocks_confirmed_on
         );
         assert_eq!(rig.platform.read_tdp(0).ok(), Some(50));
     }
+}
+
+#[test]
+fn unsupported_tdp_write_does_not_attempt_zero_watt_rollback_or_latch_tx_journal() {
+    let rig = build_rig(true);
+    // Simulate firmware unapplied baseline returning 0W while legacy uwcc_rs rejects TDP writes
+    // fail-closed with PlatformError::Unsupported before issuing any hardware mutation.
+    rig.platform
+        .tdp_readback_override
+        .lock()
+        .unwrap()
+        .insert(0, 0);
+    rig.platform
+        .fail_set_tdp_unsupported
+        .store(true, Ordering::SeqCst);
+
+    let mut prof = default_office_profile();
+    prof.id = "legacy-uwcc-tdp".into();
+    prof.name = "Legacy UWCC TDP".into();
+    prof.odm_profile_name = None;
+    prof.odm_power_limits = vec![45];
+    assert!(rig
+        .backend
+        .save_custom_profile(&serde_json::to_string(&prof).unwrap()));
+
+    // Apply fails because set_tdp(0, 45) returns Unsupported, but since no hardware channel was
+    // written, rollback MUST NOT try to write 0W and MUST NOT leave unresolved TxJournal entries.
+    assert!(!rig.backend.set_active_profile(&prof.id));
+
+    let replay = rig
+        .backend
+        .tx_journal()
+        .replay_and_recover()
+        .expect("replay tx journal after Unsupported set_tdp");
+    assert!(
+        replay.unresolved_tx_ids.is_empty(),
+        "Unsupported set_tdp must not leave unresolved TxJournal entries: {:?}",
+        replay.unresolved_tx_ids
+    );
+    assert!(
+        !rig.backend.facade().is_profile_journal_blocked(),
+        "Unsupported set_tdp must not latch profile journal into fail-closed"
+    );
 }

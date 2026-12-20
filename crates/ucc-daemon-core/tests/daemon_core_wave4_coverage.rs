@@ -8,10 +8,12 @@
 //! - `controllers.rs`, `controllers_helpers.rs`, `lease.rs`, `lease_ops.rs`, `state.rs`,
 //!   `event_bus.rs`, `telemetry.rs`
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -195,8 +197,9 @@ impl P0SafetyHardwarePort for FansAutoErrP0Hw {
 }
 
 /// Drops with a panic when dropped on the caller thread (e.g. when the arbiter
-/// rejects `execute_lifecycle_handoff` because workers are already stopped).
-struct PanicOnDropP0Hw;
+/// rejects `execute_lifecycle_handoff` because workers are already stopped),
+/// recording that `Drop` actually executed before panicking.
+struct PanicOnDropP0Hw(Arc<AtomicBool>);
 impl P0SafetyHardwarePort for PanicOnDropP0Hw {
     fn set_pwup(&self, _enabled: bool, _delay_s: u8) -> Result<(), String> {
         Ok(())
@@ -210,6 +213,7 @@ impl P0SafetyHardwarePort for PanicOnDropP0Hw {
 }
 impl Drop for PanicOnDropP0Hw {
     fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
         panic!("simulated panic during P0 handoff cleanup");
     }
 }
@@ -300,12 +304,21 @@ fn lifecycle_invalid_transitions_fans_auto_error_and_panic_guards() {
         assert_eq!(state.load().transition_status, TransitionStatus::Converged);
 
         // Stop arbiter workers so execute_lifecycle_handoff rejects and drops the sole Arc<PanicOnDropP0Hw>
-        // synchronously on the caller thread while P0FlightGuard is armed.
+        // synchronously on the caller thread; arbiter catch_unwind isolates the drop panic while suspend
+        // degrades EC and transitions cleanly to Suspended/Unknown.
         arbiter.shutdown_workers();
-        let panic_res = catch_unwind(AssertUnwindSafe(|| {
-            let _ = coord.suspend(Arc::new(PanicOnDropP0Hw));
-        }));
-        let _ = panic_res;
+        let dropped = Arc::new(AtomicBool::new(false));
+        let report = coord
+            .suspend(Arc::new(PanicOnDropP0Hw(Arc::clone(&dropped))))
+            .expect("suspend isolates PanicOnDropP0Hw drop panic");
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "PanicOnDropP0Hw::drop must run"
+        );
+        assert!(
+            !report.errors.is_empty(),
+            "expected P0 handoff error report"
+        );
         assert_eq!(coord.phase(), LifecycleState::Suspended);
         assert!(!coord.sleep_inhibitor_held());
         assert_eq!(
@@ -315,7 +328,7 @@ fn lifecycle_invalid_transitions_fans_auto_error_and_panic_guards() {
         assert_eq!(state.load().transition_status, TransitionStatus::Unknown);
     }
 
-    // 1c. P0FlightGuard::drop when EC is already Poisoned (preserves Poisoned).
+    // 1c. P0FlightGuard::drop on unwind when EC is already Poisoned (preserves Poisoned).
     {
         let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
         let state = Arc::new(StateStore::new(StateSnapshot::default()));
@@ -333,10 +346,18 @@ fn lifecycle_invalid_transitions_fans_auto_error_and_panic_guards() {
         );
         arbiter.shutdown_workers();
 
+        let dropped = Arc::new(AtomicBool::new(false));
         let panic_res = catch_unwind(AssertUnwindSafe(|| {
-            let _ = coord.suspend(Arc::new(PanicOnDropP0Hw));
+            let _ = coord.suspend(Arc::new(PanicOnDropP0Hw(Arc::clone(&dropped))));
         }));
-        let _ = panic_res;
+        assert!(
+            panic_res.is_err(),
+            "expected PanicOnDropP0Hw unwind on Poisoned early-return"
+        );
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "PanicOnDropP0Hw::drop must run"
+        );
         assert_eq!(coord.phase(), LifecycleState::Suspended);
         assert_eq!(
             arbiter.domain_health(HardwareDomain::Ec),
@@ -356,10 +377,16 @@ fn lifecycle_invalid_transitions_fans_auto_error_and_panic_guards() {
         let _ep = coord.mark_running(false).expect("mark_running");
 
         arbiter.shutdown_workers();
-        let panic_res = catch_unwind(AssertUnwindSafe(|| {
-            let _ = coord.shutdown(Arc::new(PanicOnDropP0Hw));
-        }));
-        let _ = panic_res;
+        let dropped = Arc::new(AtomicBool::new(false));
+        let report = coord.shutdown(Arc::new(PanicOnDropP0Hw(Arc::clone(&dropped))));
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "PanicOnDropP0Hw::drop must run"
+        );
+        assert!(
+            !report.errors.is_empty(),
+            "expected P0 handoff error report"
+        );
         assert_eq!(coord.phase(), LifecycleState::Stopped);
         assert!(!coord.sleep_inhibitor_held());
         assert_eq!(
@@ -373,7 +400,7 @@ fn lifecycle_invalid_transitions_fans_auto_error_and_panic_guards() {
         assert!(!cached.errors.is_empty());
     }
 
-    // 1e. ShutdownGuard::drop when EC is already Poisoned (preserves Poisoned).
+    // 1e. ShutdownGuard::drop on unwind when EC is already Poisoned (preserves Poisoned).
     {
         let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
         let state = Arc::new(StateStore::new(StateSnapshot::default()));
@@ -387,10 +414,18 @@ fn lifecycle_invalid_transitions_fans_auto_error_and_panic_guards() {
         arbiter.mark_domain_poisoned(HardwareDomain::Ec);
         arbiter.shutdown_workers();
 
+        let dropped = Arc::new(AtomicBool::new(false));
         let panic_res = catch_unwind(AssertUnwindSafe(|| {
-            let _ = coord.shutdown(Arc::new(PanicOnDropP0Hw));
+            let _ = coord.shutdown(Arc::new(PanicOnDropP0Hw(Arc::clone(&dropped))));
         }));
-        let _ = panic_res;
+        assert!(
+            panic_res.is_err(),
+            "expected PanicOnDropP0Hw unwind on Poisoned early-return"
+        );
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "PanicOnDropP0Hw::drop must run"
+        );
         assert_eq!(coord.phase(), LifecycleState::Stopped);
         assert_eq!(
             arbiter.domain_health(HardwareDomain::Ec),
@@ -478,12 +513,13 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
         let disp_t = std::thread::spawn(move || {
             p2.dispatch(effect_cmd(3, OffloadLane::Display), auth_token(active_ep))
         });
-        for _ in 0..2_000 {
-            if arbiter.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P2Interactive) >= 1
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        let wait_start = std::time::Instant::now();
+        while arbiter.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P2Interactive) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for SysfsDevice P2 enqueue"
+            );
+            std::thread::yield_now();
         }
 
         // Engage P0 fence so epoch advances while disp_t is queued.
@@ -652,11 +688,13 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
                 |_tok| 99u8,
             )
         });
-        for _ in 0..2000 {
-            if arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) >= 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        let wait_start = std::time::Instant::now();
+        while arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for EC P0 enqueue"
+            );
+            std::thread::yield_now();
         }
 
         let a_sd1 = Arc::clone(&arbiter);
@@ -764,8 +802,15 @@ fn arbiter_ports_queue_conflict_and_shutdown_edge_cases() {
         );
         release.wait();
         let _ = blk_t.join();
-        // Brief pause so worker drains aborted tasks and loops back to wait.
-        std::thread::sleep(Duration::from_millis(15));
+        // Wait deterministically until worker drains aborted tasks and loops back to wait.
+        let drain_start = std::time::Instant::now();
+        while arbiter.queued_count(HardwareDomain::SysfsDevice) > 0 {
+            assert!(
+                drain_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for worker to drain aborted tasks"
+            );
+            std::thread::yield_now();
+        }
         arbiter.shutdown_workers();
     }
 }
@@ -1064,7 +1109,14 @@ fn executor_dispatch_leases_and_helpers_coverage() {
                 None,
             ))
         });
-        std::thread::sleep(Duration::from_millis(25));
+        let wait_start = std::time::Instant::now();
+        while exec.active_non_cas_count() < 4 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for w1..w3 to pass dispatch admission"
+            );
+            std::thread::yield_now();
+        }
 
         state.commit_transition(|st| {
             st.applied.durability_unknown = true;
@@ -1141,7 +1193,14 @@ fn executor_dispatch_leases_and_helpers_coverage() {
                 None,
             ))
         });
-        std::thread::sleep(Duration::from_millis(25));
+        let wait_start = std::time::Instant::now();
+        while exec.active_non_cas_count() < 4 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for w4..w6 to pass dispatch admission"
+            );
+            std::thread::yield_now();
+        }
 
         state.commit_transition(|st| {
             st.observed.lifecycle = LifecycleState::Suspended;
@@ -1200,7 +1259,14 @@ fn executor_dispatch_leases_and_helpers_coverage() {
                 None,
             ))
         });
-        std::thread::sleep(Duration::from_millis(5));
+        let wait_b = std::time::Instant::now();
+        while exec.idempotency_waiter_count() < 1 {
+            assert!(
+                wait_b.elapsed() < Duration::from_secs(5),
+                "timed out waiting for t_b to enter idempotency wait"
+            );
+            std::thread::yield_now();
+        }
         clock.advance_awake(Duration::from_secs(10));
         let out_b = t_b.join().expect("t_b");
         assert!(matches!(
@@ -1695,12 +1761,14 @@ fn controllers_lease_state_event_bus_and_telemetry_coverage() {
         let cool_ref = Arc::new(cooling);
         let c2 = Arc::clone(&cool_ref);
         let pump_t =
-            std::thread::spawn(move || c2.set_water_cooler_pump_voltage(11, 2_000, |_v| Ok(())));
-        for _ in 0..2000 {
-            if arbiter.queued_len(HardwareDomain::BleCooler, ArbiterPriority::P2Interactive) >= 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::spawn(move || c2.set_water_cooler_pump_voltage(2, 2_000, |_v| Ok(())));
+        let wait_start = std::time::Instant::now();
+        while arbiter.queued_len(HardwareDomain::BleCooler, ArbiterPriority::P2Interactive) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for BleCooler P2 enqueue"
+            );
+            std::thread::yield_now();
         }
         let _ = arbiter.engage_p0_fence(OwnershipState::Revoking(0));
         release.wait();

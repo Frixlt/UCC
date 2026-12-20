@@ -232,6 +232,8 @@ pub mod uwcc_ec_reg {
 
     /// AC adapter detected voltage in `0.1 V` units (`0x0448`, RO, e.g. `200` = `20.0 V`).
     pub const ADAPTER_VOLTAGE_DECI_V: u16 = 0x0448;
+    /// EC AC/DC power source status (`BIT(0)` = AC/DC adapter present).
+    pub const POWER_SOURCE_STATUS: u16 = 0x0490;
     /// AC adapter current/power rating register (`0x0449`, RO).
     pub const ADAPTER_CURRENT_RATING: u16 = 0x0449;
     /// AC adapter type & turbo capability flags (`0x049F`, RO).
@@ -303,16 +305,18 @@ pub mod uwcc_ec_reg {
     pub const OEM_BYTE5_WHISPER_REQ_BIT: u8 = 1 << 6;
 }
 
-/// Configured backend selection policy (`Auto`, `Uwcc`, or `TuxedoIo`).
+/// Configured backend selection policy (`Auto`, `Uwcc`, `TuxedoIo`, or `WindowsWmi`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PlatformBackendSelection {
-    /// Prefer `/dev/uwcc` when available, otherwise fall back to `/dev/tuxedo_io`.
+    /// Prefer `/dev/uwcc` when available, otherwise fall back to `/dev/tuxedo_io` (or Windows WMI on Windows).
     #[default]
     Auto,
     /// Force native `/dev/uwcc` backend.
     Uwcc,
     /// Force legacy `/dev/tuxedo_io` backend.
     TuxedoIo,
+    /// Force Windows driverless `wmiacpi.sys` backend.
+    WindowsWmi,
 }
 
 impl PlatformBackendSelection {
@@ -322,6 +326,7 @@ impl PlatformBackendSelection {
             Self::Auto => "auto",
             Self::Uwcc => "uwcc",
             Self::TuxedoIo => "tuxedo_io",
+            Self::WindowsWmi => "windows_wmi",
         }
     }
 }
@@ -332,15 +337,18 @@ impl fmt::Display for PlatformBackendSelection {
     }
 }
 
-/// Parses a user/config string (`"auto"`, `"uwcc"`, `"tuxedo_io"`, `"tuxedo-io"`) into
-/// [`PlatformBackendSelection`].
+/// Parses a user/config string (`"auto"`, `"uwcc"`, `"tuxedo_io"`, `"tuxedo-io"`,
+/// `"windows_wmi"`, `"wmi"`) into [`PlatformBackendSelection`].
 pub fn parse_backend_selection(raw: &str) -> Result<PlatformBackendSelection, PlatformError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(PlatformBackendSelection::Auto),
         "uwcc" => Ok(PlatformBackendSelection::Uwcc),
         "tuxedo_io" | "tuxedo-io" | "tuxedoio" => Ok(PlatformBackendSelection::TuxedoIo),
+        "windows_wmi" | "windows-wmi" | "windowswmi" | "wmi" => {
+            Ok(PlatformBackendSelection::WindowsWmi)
+        }
         _ => Err(PlatformError::InvalidArgument(
-            "Backend selection must be 'auto', 'uwcc', or 'tuxedo_io'",
+            "Backend selection must be 'auto', 'uwcc', 'tuxedo_io', or 'windows_wmi'",
         )),
     }
 }
@@ -377,6 +385,24 @@ impl SmrwPowerLimits {
             ctgp_max_w: 175,
             dynamic_boost_min_w: 0,
             dynamic_boost_max_w: 25,
+            tcc_max_offset_c: 0,
+        }
+    }
+
+    /// Conservative fallback bounds for non-`0x1A` Uniwill chassis when `SMRW` is unavailable.
+    pub const fn conservative_generic_default() -> Self {
+        Self {
+            pl1_min_w: 15,
+            pl1_max_w: 100,
+            pl2_min_w: 20,
+            pl2_max_w: 120,
+            pl4_min_w: 25,
+            pl4_max_w: 150,
+            base_tgp_w: 0,
+            ctgp_min_w: 0,
+            ctgp_max_w: 0,
+            dynamic_boost_min_w: 0,
+            dynamic_boost_max_w: 0,
             tcc_max_offset_c: 0,
         }
     }
@@ -471,11 +497,11 @@ impl SmrwPowerLimits {
         let sentinel = i32::from(u16::MAX);
         if pl1_min_w <= 0
             || pl1_min_w > pl1_max_w
-            || pl1_max_w > 255
+            || pl1_max_w > 254
             || pl1_max_w == sentinel
             || pl2_min_w <= 0
             || pl2_min_w > pl2_max_w
-            || pl2_max_w > 255
+            || pl2_max_w > 254
             || pl2_max_w == sentinel
             || pl4_min_w <= 0
             || pl4_min_w > pl4_max_w
@@ -534,6 +560,8 @@ pub struct UwccBackend {
     transport: Arc<dyn UwccTransport>,
     ramfan: RamFanController,
     webcam: Option<UsbWebcamController>,
+    has_ec_lightbar_power_reg: bool,
+    has_charge_start_reg: bool,
     info: UwccInfo,
     pl4_doubled: bool,
     ramfan_supported: bool,
@@ -542,6 +570,9 @@ pub struct UwccBackend {
     /// (`0x0743`, `0x0726`/`0x0727`/`0x0751`, `0x0767`, `0x07C5`/`0x07C6`).
     /// Lock ordering: `manual_fan_targets` -> `ramfan.state` -> `ec_rmw_lock`.
     ec_rmw_lock: Arc<Mutex<()>>,
+    /// Serializes `UWCC_HB_CLAIM` (`claim_fan_owner_with_retry`) outside `deadman_lease`
+    /// so concurrent `heartbeat_deadman*` calls never stall behind retry sleeps/ioctls.
+    deadman_claim_lock: Mutex<()>,
     /// Leaf lock tracking active kernel dead-man lease (`UWCC_IOC_HEARTBEAT`).
     deadman_lease: Mutex<DeadmanLeaseState>,
     /// Lock-free mirror of `deadman_lease.claimed` so read-only `is_deadman_lease_claimed()`
@@ -575,26 +606,36 @@ impl UwccBackend {
         }
         let has_ec = api_version_valid && (info.flags & UWCC_FLAG_HAS_EC) != 0;
         // Read-only hardware PL4 scaling bit (0x0727 BIT(7)): NEVER write BIT(7).
+        // Reject 0xFF (unmapped EC register / bus-fault sentinel) fail-closed.
         let pl4_doubled = has_ec
             && transport
                 .ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE)
-                .is_ok_and(|v| (v & uwcc_ec_reg::CUSTOM_MODE_PL4D_BIT) != 0);
+                .is_ok_and(|v| v != u8::MAX && (v & uwcc_ec_reg::CUSTOM_MODE_PL4D_BIT) != 0);
         // EC 0x078E BIT(6) advertises native RamFan 1.5 table support (0x0F00..=0x0F5F).
+        // Reject 0xFF (unmapped EC register / bus-fault sentinel) fail-closed.
         let ramfan_supported = has_ec
             && transport
                 .ec_read(uwcc_ec_reg::FAN_CTRL_CAPS)
-                .is_ok_and(|v| (v & uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT) != 0);
+                .is_ok_and(|v| v != u8::MAX && (v & uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT) != 0);
 
         let smrw_limits = if api_version_valid {
             probe_smrw_limits(
                 transport.as_ref(),
                 info.flags,
+                info.project_id,
                 pl4_doubled,
                 ramfan_supported,
             )
         } else {
             SmrwPowerLimits::chassis_0x1a_default()
         };
+        let cpu_vendor = sysfs
+            .as_deref()
+            .map(crate::detection::CpuVendor::read_from_sysfs)
+            .unwrap_or(crate::detection::CpuVendor::Unknown);
+        let chassis_profile = dmi.map(|d| {
+            crate::detection::disambiguate_chassis_profile(d, cpu_vendor, Some(info.project_id))
+        });
         let webcam = sysfs.map(UsbWebcamController::new);
         let has_webcam_sysfs = webcam.is_some();
 
@@ -619,7 +660,7 @@ impl UwccBackend {
                 fan_control: has_ec && (info.flags & UWCC_FLAG_HAS_DEADMAN_TOKEN) != 0,
                 tdp_control: has_ec,
                 charging_thresholds: has_ec,
-                ctgp_supported: has_ec,
+                ctgp_supported: has_ec && smrw_limits.ctgp_max_w > 0,
                 water_cooler_supported,
                 webcam_switch: api_version_valid && has_webcam_sysfs,
                 ..DeviceCapabilities::default()
@@ -636,11 +677,14 @@ impl UwccBackend {
             transport,
             ramfan,
             webcam,
+            has_ec_lightbar_power_reg: chassis_profile.is_none_or(|p| p.has_ec_lightbar_power_reg),
+            has_charge_start_reg: chassis_profile.is_none_or(|p| p.has_charge_start_reg),
             info,
             pl4_doubled,
             ramfan_supported,
             manual_fan_targets: Mutex::new([None, None]),
             ec_rmw_lock,
+            deadman_claim_lock: Mutex::new(()),
             deadman_lease: Mutex::new(DeadmanLeaseState::default()),
             deadman_claimed: AtomicBool::new(false),
             explicit_fan_boost: AtomicBool::new(false),
@@ -802,11 +846,32 @@ impl UwccBackend {
             }
             return Ok(0);
         }
+        {
+            let lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+            if lease.claimed {
+                return Ok(lease.owner_generation);
+            }
+        }
+        let _claim_guard = self
+            .deadman_claim_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+            if lease.claimed {
+                return Ok(lease.owner_generation);
+            }
+        }
+        let issued_gen = self.claim_fan_owner_with_retry()?;
+        if issued_gen == 0 || issued_gen == u64::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "kernel returned invalid dead-man owner_generation",
+            ));
+        }
         let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
         if lease.claimed {
             return Ok(lease.owner_generation);
         }
-        let issued_gen = self.claim_fan_owner_with_retry()?;
         lease.claimed = true;
         lease.owner_generation = issued_gen;
         lease.next_seq = 1;
@@ -836,6 +901,11 @@ impl UwccBackend {
     /// and notifies `PWBT` when advertised.
     pub fn set_ctgp(&self, watts: i32) -> Result<(), PlatformError> {
         self.require_ec()?;
+        if self.smrw_limits.ctgp_max_w <= 0 {
+            return Err(PlatformError::Unsupported(
+                "cTGP not supported by SMRW hardware limits",
+            ));
+        }
         if !(self.smrw_limits.ctgp_min_w..=self.smrw_limits.ctgp_max_w).contains(&watts) {
             return Err(PlatformError::InvalidArgument(
                 "cTGP wattage outside SMRW hardware limits",
@@ -849,8 +919,8 @@ impl UwccBackend {
         }
         let offset_raw = offset as u8;
         let ec_guard = self.lock_ec_rmw();
-        let prev_offset = self.transport.ec_read(uwcc_ec_reg::CTGP_WATTS)?;
-        let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CTGP_DB_CTRL)?;
+        let prev_offset = self.read_ec_ctrl(uwcc_ec_reg::CTGP_WATTS)?;
+        let prev_ctrl = self.read_ec_ctrl(uwcc_ec_reg::CTGP_DB_CTRL)?;
         let next_ctrl = prev_ctrl | uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT;
 
         let mut mutated_offset = false;
@@ -921,6 +991,11 @@ impl UwccBackend {
     /// RMW `0x0743` (`BIT(0)` apply trigger with `BIT(1)` set when enabling or cleared when 0), and notifies `PWDB` when advertised.
     pub fn set_dynamic_boost(&self, watts: i32) -> Result<(), PlatformError> {
         self.require_ec()?;
+        if self.smrw_limits.dynamic_boost_max_w <= 0 {
+            return Err(PlatformError::Unsupported(
+                "Dynamic Boost not supported by SMRW hardware limits",
+            ));
+        }
         if !(self.smrw_limits.dynamic_boost_min_w..=self.smrw_limits.dynamic_boost_max_w)
             .contains(&watts)
         {
@@ -934,8 +1009,8 @@ impl UwccBackend {
 
         let ec_guard = self.lock_ec_rmw();
         let prev_tpp = self.transport.ec_read(uwcc_ec_reg::DB_TPP_TARGET)?;
-        let prev_db = self.transport.ec_read(uwcc_ec_reg::DYNAMIC_BOOST_WATTS)?;
-        let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CTGP_DB_CTRL)?;
+        let prev_db = self.read_ec_ctrl(uwcc_ec_reg::DYNAMIC_BOOST_WATTS)?;
+        let prev_ctrl = self.read_ec_ctrl(uwcc_ec_reg::CTGP_DB_CTRL)?;
         let next_ctrl = if raw > 0 {
             prev_ctrl | uwcc_ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT
         } else {
@@ -1022,6 +1097,9 @@ impl UwccBackend {
     pub fn read_lid_logo_ec(&self) -> Result<(bool, u8, u8, u8, u8), PlatformError> {
         self.require_ec()?;
         let ab = self.transport.ec_read(uwcc_ec_reg::LOGO_BRIGHTNESS)?;
+        if ab == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
         if (ab & uwcc_ec_reg::LOGO_EXISTS_BIT) == 0 {
             return Err(PlatformError::Unsupported(
                 "Lid logo EC hardware not present",
@@ -1034,10 +1112,15 @@ impl UwccBackend {
             0x20 => 63,
             _ => 0,
         };
-        let unscale = |v: u8| -> u8 { ((u16::from(v.min(50)) * 255 + 25) / 50) as u8 };
-        let r = unscale(self.transport.ec_read(uwcc_ec_reg::LOGO_R)?);
-        let g = unscale(self.transport.ec_read(uwcc_ec_reg::LOGO_G)?);
-        let b = unscale(self.transport.ec_read(uwcc_ec_reg::LOGO_B)?);
+        let unscale = |v: u8| -> Result<u8, PlatformError> {
+            if v == u8::MAX {
+                return Err(PlatformError::Unavailable);
+            }
+            Ok(((u16::from(v.min(50)) * 255 + 25) / 50) as u8)
+        };
+        let r = unscale(self.transport.ec_read(uwcc_ec_reg::LOGO_R)?)?;
+        let g = unscale(self.transport.ec_read(uwcc_ec_reg::LOGO_G)?)?;
+        let b = unscale(self.transport.ec_read(uwcc_ec_reg::LOGO_B)?)?;
         Ok((brightness > 0, r, g, b, brightness))
     }
 
@@ -1049,21 +1132,28 @@ impl UwccBackend {
             .transport
             .ec_read(uwcc_ec_reg::ADAPTER_VOLTAGE_DECI_V)?;
         let raw_07cc = self.transport.ec_read(uwcc_ec_reg::PD_PORT_STATUS)?;
-        let dc_connected = if (raw_07cc & 0x0F) != 0 {
-            (raw_07cc & uwcc_ec_reg::PD_DC_CONNECTED_BIT) != 0
+        let eff_07cc = if raw_07cc == u8::MAX { 0 } else { raw_07cc };
+        let port_known_mask = uwcc_ec_reg::PD_DC_CONNECTED_BIT | uwcc_ec_reg::PD_TYPEC_ACTIVE_MASK;
+        let dc_connected = if (eff_07cc & port_known_mask) != 0 {
+            (eff_07cc & uwcc_ec_reg::PD_DC_CONNECTED_BIT) != 0
         } else {
-            (self.transport.ec_read(0x0490).unwrap_or(0) & 0x01) != 0
+            let raw_0490 = self.transport.ec_read(uwcc_ec_reg::POWER_SOURCE_STATUS)?;
+            raw_0490 != u8::MAX && (raw_0490 & 0x01) != 0
         };
-        let usb_pd_connected = (raw_07cc & uwcc_ec_reg::PD_TYPEC_ACTIVE_MASK) != 0;
-        let pd1 = self.transport.ec_read(uwcc_ec_reg::PD_PORT1_WATTS)?;
-        let pd2 = self.transport.ec_read(uwcc_ec_reg::PD_PORT2_WATTS)?;
-        let pd_max = pd1.max(pd2);
-        let epr_active = (self
-            .transport
-            .ec_read(uwcc_ec_reg::PD_HIGH_POWER_EPR)
-            .unwrap_or(0)
-            & uwcc_ec_reg::PD_EPR_ACTIVE_BIT)
-            != 0;
+        let usb_pd_connected = (eff_07cc & uwcc_ec_reg::PD_TYPEC_ACTIVE_MASK) != 0;
+        let (pd_max, epr_active) = if usb_pd_connected {
+            let sanitize_pd_watts = |v: u8| if v == u8::MAX || v > 240 { 0 } else { v };
+            let pd1 = sanitize_pd_watts(self.transport.ec_read(uwcc_ec_reg::PD_PORT1_WATTS)?);
+            let pd2 = sanitize_pd_watts(self.transport.ec_read(uwcc_ec_reg::PD_PORT2_WATTS)?);
+            let raw_07ac = self
+                .transport
+                .ec_read(uwcc_ec_reg::PD_HIGH_POWER_EPR)
+                .unwrap_or(0);
+            let epr = raw_07ac != u8::MAX && (raw_07ac & uwcc_ec_reg::PD_EPR_ACTIVE_BIT) != 0;
+            (pd1.max(pd2), epr)
+        } else {
+            (0, false)
+        };
         Ok(PowerAdapterInfo {
             dc_connected,
             usb_pd_connected,
@@ -1073,7 +1163,8 @@ impl UwccBackend {
             usb_pd_watts: (usb_pd_connected && pd_max > 0).then(|| u16::from(pd_max)),
             voltage_mv: decode_adapter_voltage_mv(raw_0448),
             epr_active,
-            turbo_supported: (raw_049f & uwcc_ec_reg::ADAPTER_TURBO_SUPPORT_BIT) != 0,
+            turbo_supported: raw_049f != u8::MAX
+                && (raw_049f & uwcc_ec_reg::ADAPTER_TURBO_SUPPORT_BIT) != 0,
         })
     }
 
@@ -1136,6 +1227,43 @@ impl UwccBackend {
             cycle_count,
             temp_deci_k,
         })
+    }
+
+    /// Resets RamFan 1.5 EC RAM (`0x0F00..=0x0F5F`) to a factory ROM profile (`1..=7`) under
+    /// fail-closed `fan_control` + `ramfan_supported` capability gates, dead-man lease gating,
+    /// and the canonical `manual_fan_targets -> ramfan.state -> ec_rmw_lock` lock hierarchy.
+    pub fn reset_ramfan_to_rom_table(&self, profile_id: u8) -> Result<(), PlatformError> {
+        self.require_ec()?;
+        if !self.capabilities.device.fan_control {
+            return Err(PlatformError::Unsupported(
+                "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed)",
+            ));
+        }
+        if !self.ramfan_supported {
+            return Err(PlatformError::Unsupported(
+                "RamFan 1.5 curves unsupported on this EC",
+            ));
+        }
+        if !(1..=7).contains(&profile_id) {
+            return Err(PlatformError::InvalidArgument(
+                "RamFan 1.5 ROM profile ID must be 1..=7",
+            ));
+        }
+        let mut targets = self
+            .manual_fan_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deadman_gen = self.ensure_deadman_claimed()?;
+        let res = self.ramfan.reset_to_rom_table_controller(profile_id);
+        if let Err(ref err) = res {
+            if Self::is_deadman_lease_lost(err) {
+                self.invalidate_deadman_lease_if_gen(deadman_gen);
+            }
+        }
+        if !self.ramfan.is_custom_active() {
+            *targets = [None, None];
+        }
+        res
     }
 
     /// Enables or disables EC keystroke forwarding (`0x0741 BIT(3)`, `ITE_KBD_EFFECT_REACTIVE`)
@@ -1203,6 +1331,17 @@ impl UwccBackend {
         self.ec_rmw_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Reads an EC control/data register and rejects the `0xFF` (`u8::MAX`)
+    /// unmapped-register / bus-fault sentinel fail-closed with [`PlatformError::Unavailable`].
+    /// Do NOT use for `DB_TPP_TARGET` (`0x0745`), which legitimately stores `0xFF` when enabled.
+    fn read_ec_ctrl(&self, reg: u16) -> Result<u8, PlatformError> {
+        let val = self.transport.ec_read(reg)?;
+        if val == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok(val)
+    }
+
     fn rmw_ec_bits_locked(
         &self,
         _ec_guard: &MutexGuard<'_, ()>,
@@ -1250,10 +1389,10 @@ impl UwccBackend {
         &self,
         ec_guard: &MutexGuard<'_, ()>,
     ) -> Result<EcRmwRollbackLog, PlatformError> {
-        let prev_ap_oem = self.transport.ec_read(uwcc_ec_reg::AP_OEM)?;
-        let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
-        let prev_cume = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?;
-        let prev_fan_mode = self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE)?;
+        let prev_ap_oem = self.read_ec_ctrl(uwcc_ec_reg::AP_OEM)?;
+        let prev_ctrl = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
+        let prev_cume = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?;
+        let prev_fan_mode = self.read_ec_ctrl(uwcc_ec_reg::FAN_MANUAL_MODE)?;
 
         let fan_mode_mask = uwcc_ec_reg::FAN_MODE_USER_BIT
             | uwcc_ec_reg::FAN_MODE_TURBO_BIT
@@ -1262,6 +1401,11 @@ impl UwccBackend {
             & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
 
         let deadman_gen = if next_fan_mode != prev_fan_mode {
+            if !self.capabilities.device.fan_control {
+                return Err(PlatformError::Unsupported(
+                    "EC fan control capability unavailable for 0x1A custom mode UFME latch",
+                ));
+            }
             Some(self.ensure_deadman_claimed()?)
         } else {
             None
@@ -1269,40 +1413,60 @@ impl UwccBackend {
 
         let mut mutated = [(0u16, 0u8, 0u8); 6];
         let mut mutated_len = 0usize;
+        let push_mutated = |buf: &mut [(u16, u8, u8); 6], len: &mut usize, entry: (u16, u8, u8)| {
+            if let Some(slot) = buf.get_mut(*len) {
+                *slot = entry;
+                *len += 1;
+                Ok(())
+            } else {
+                Err(PlatformError::InvalidArgument(
+                    "internal error: 0x1A EC rollback buffer capacity exceeded",
+                ))
+            }
+        };
         let res = (|| -> Result<(), PlatformError> {
             let next_ap_oem = prev_ap_oem | uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
             if next_ap_oem != prev_ap_oem {
                 self.transport.ec_write(uwcc_ec_reg::AP_OEM, next_ap_oem)?;
-                mutated[mutated_len] = (
-                    uwcc_ec_reg::AP_OEM,
-                    uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
-                    prev_ap_oem & uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
-                );
-                mutated_len += 1;
+                push_mutated(
+                    &mut mutated,
+                    &mut mutated_len,
+                    (
+                        uwcc_ec_reg::AP_OEM,
+                        uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+                        prev_ap_oem & uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+                    ),
+                )?;
             }
             let next_ctrl = prev_ctrl | uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT;
             if next_ctrl != prev_ctrl {
                 self.transport
                     .ec_write(uwcc_ec_reg::CUSTOM_MODE_CTRL, next_ctrl)?;
-                mutated[mutated_len] = (
-                    uwcc_ec_reg::CUSTOM_MODE_CTRL,
-                    uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
-                    prev_ctrl & uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
-                );
-                mutated_len += 1;
+                push_mutated(
+                    &mut mutated,
+                    &mut mutated_len,
+                    (
+                        uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                        uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                        prev_ctrl & uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                    ),
+                )?;
             }
             let next_cume = prev_cume | uwcc_ec_reg::CUSTOM_MODE_CUME_BIT;
             if next_cume != prev_cume {
                 self.transport
                     .ec_write(uwcc_ec_reg::CUSTOM_MODE_ENABLE, next_cume)?;
-                mutated[mutated_len] = (
-                    uwcc_ec_reg::CUSTOM_MODE_ENABLE,
-                    uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
-                    prev_cume & uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
-                );
-                mutated_len += 1;
+                push_mutated(
+                    &mut mutated,
+                    &mut mutated_len,
+                    (
+                        uwcc_ec_reg::CUSTOM_MODE_ENABLE,
+                        uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
+                        prev_cume & uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
+                    ),
+                )?;
             }
-            if let Ok(prev_shadow) = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW) {
+            if let Ok(prev_shadow) = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW) {
                 let next_shadow = prev_shadow | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
                 if next_shadow != prev_shadow {
                     if let Err(err) = self
@@ -1311,12 +1475,15 @@ impl UwccBackend {
                     {
                         tracing::debug!(%err, "Optional EC 0x07E8 AC-shadow latch skipped");
                     } else {
-                        mutated[mutated_len] = (
-                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
-                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
-                            prev_shadow & uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
-                        );
-                        mutated_len += 1;
+                        push_mutated(
+                            &mut mutated,
+                            &mut mutated_len,
+                            (
+                                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                                uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                                prev_shadow & uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                            ),
+                        )?;
                     }
                 }
             }
@@ -1332,41 +1499,56 @@ impl UwccBackend {
                     }
                     return Err(err);
                 }
-                mutated[mutated_len] = (
-                    uwcc_ec_reg::FAN_MANUAL_MODE,
-                    fan_mode_mask,
-                    prev_fan_mode & fan_mode_mask,
-                );
-                mutated_len += 1;
+                push_mutated(
+                    &mut mutated,
+                    &mut mutated_len,
+                    (
+                        uwcc_ec_reg::FAN_MANUAL_MODE,
+                        fan_mode_mask,
+                        prev_fan_mode & fan_mode_mask,
+                    ),
+                )?;
             }
             if !self.custom_mode_0706_unsupported.load(Ordering::Relaxed) {
-                let prev_0706 = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_0706).ok();
-                if let Err(err) = self.transport.ec_write(
-                    uwcc_ec_reg::CUSTOM_MODE_0706,
-                    uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE,
-                ) {
-                    let is_unsupported = matches!(
-                        &err,
-                        PlatformError::Unsupported(_) | PlatformError::InvalidArgument(_)
-                    ) || matches!(
-                        &err,
-                        PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
-                            if matches!(
-                                source.kind(),
-                                std::io::ErrorKind::PermissionDenied
-                                    | std::io::ErrorKind::InvalidInput
-                                    | std::io::ErrorKind::Unsupported
-                            )
-                    );
-                    if is_unsupported {
-                        self.custom_mode_0706_unsupported
-                            .store(true, Ordering::Relaxed);
+                let prev_0706 = match self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_0706) {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "Failed to read EC 0x0706 prior value before optional custom-mode latch"
+                        );
+                        None
                     }
-                    tracing::debug!(%err, "Optional EC 0x0706 custom-mode latch skipped");
-                } else if let Some(prev) = prev_0706 {
-                    if prev != uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE {
-                        mutated[mutated_len] = (uwcc_ec_reg::CUSTOM_MODE_0706, 0xFF, prev);
-                        mutated_len += 1;
+                };
+                if prev_0706 != Some(uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE) {
+                    if let Err(err) = self.transport.ec_write(
+                        uwcc_ec_reg::CUSTOM_MODE_0706,
+                        uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE,
+                    ) {
+                        let is_unsupported = matches!(
+                            &err,
+                            PlatformError::Unsupported(_) | PlatformError::InvalidArgument(_)
+                        ) || matches!(
+                            &err,
+                            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed { source, .. })
+                                if matches!(
+                                    source.kind(),
+                                    std::io::ErrorKind::PermissionDenied
+                                        | std::io::ErrorKind::InvalidInput
+                                        | std::io::ErrorKind::Unsupported
+                                )
+                        );
+                        if is_unsupported {
+                            self.custom_mode_0706_unsupported
+                                .store(true, Ordering::Relaxed);
+                        }
+                        tracing::debug!(%err, "Optional EC 0x0706 custom-mode latch skipped");
+                    } else if let Some(prev) = prev_0706 {
+                        push_mutated(
+                            &mut mutated,
+                            &mut mutated_len,
+                            (uwcc_ec_reg::CUSTOM_MODE_0706, 0xFF, prev),
+                        )?;
                     }
                 }
             }
@@ -1374,7 +1556,12 @@ impl UwccBackend {
         })();
 
         if let Err(err) = res {
-            let _ = self.rollback_ec_rmw_entries(ec_guard, &mutated[..mutated_len]);
+            if !self.rollback_ec_rmw_entries(ec_guard, &mutated[..mutated_len]) {
+                tracing::error!(
+                    mutated_len,
+                    "EC 0x1A rollback failed after enable error; EC may remain partially configured"
+                );
+            }
             return Err(err);
         }
         Ok((mutated, mutated_len))
@@ -1426,10 +1613,16 @@ impl UwccBackend {
     ///   post-F-14 kernels (where `0x0786` is decoupled from manual fan control) never arm a
     ///   spurious 15 s dead-man timer.
     /// - Only if the kernel rejects the write with a dead-man lease error (`-EACCES` / `-ESTALE`
-    ///   / `-EPIPE`) and `UWCC_FLAG_HAS_DEADMAN_TOKEN` is advertised, acquires `self.deadman_lease`
-    ///   before invoking `claim_fan_owner(0)`, updates lease state under the lock, releases the
-    ///   lock, and retries `ec_write(0x0786, raw)`.
+    ///   / `-EPIPE`) and `UWCC_FLAG_HAS_DEADMAN_TOKEN` is advertised, serializes via
+    ///   `self.deadman_claim_lock`, updates/releases `self.deadman_lease` before invoking
+    ///   `claim_fan_owner_with_retry()` (so concurrent heartbeats never stall across retry sleeps),
+    ///   re-acquires `self.deadman_lease` to record the new generation, and retries
+    ///   `ec_write(0x0786, raw)`.
     fn write_tcc_reg_compat(&self, raw: u8) -> Result<(), PlatformError> {
+        self.write_tcc_reg_compat_inner(raw, true)
+    }
+
+    fn write_tcc_reg_compat_inner(&self, raw: u8, retry_claim: bool) -> Result<(), PlatformError> {
         let prev_gen = self.current_deadman_gen();
         match self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw) {
             Ok(()) => Ok(()),
@@ -1439,37 +1632,71 @@ impl UwccBackend {
             {
                 let initial_lease_lost = Self::is_deadman_lease_lost(&err);
                 let issued_gen = {
-                    let mut lease = self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut cleared_prev = false;
-                    if let Some(expected_gen) = prev_gen {
-                        if lease.claimed && lease.owner_generation == expected_gen {
-                            lease.claimed = false;
-                            self.deadman_claimed.store(false, Ordering::Release);
-                            cleared_prev = true;
+                    let _claim_guard = self
+                        .deadman_claim_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let (reused_gen, cleared_prev) = {
+                        let mut lease =
+                            self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut cleared_prev = false;
+                        if let Some(expected_gen) = prev_gen {
+                            if lease.claimed && lease.owner_generation == expected_gen {
+                                lease.claimed = false;
+                                self.deadman_claimed.store(false, Ordering::Release);
+                                cleared_prev = true;
+                            }
                         }
-                    }
-                    if lease.claimed {
-                        // A concurrent thread already re-claimed a fresh generation while our
-                        // first ec_write was in-flight; reuse it instead of issuing a duplicate
-                        // claim_fan_owner(0) that the kernel would reject with -EBUSY.
-                        lease.owner_generation
+                        if lease.claimed {
+                            // A concurrent thread already re-claimed a fresh generation while our
+                            // first ec_write was in-flight; reuse it instead of issuing a duplicate
+                            // claim_fan_owner(0) that the kernel would reject with -EBUSY.
+                            (Some(lease.owner_generation), cleared_prev)
+                        } else {
+                            (None, cleared_prev)
+                        }
+                    };
+                    if let Some(gen) = reused_gen {
+                        gen
                     } else {
-                        match self.claim_fan_owner_with_retry() {
+                        let claim_res = if retry_claim {
+                            self.claim_fan_owner_with_retry()
+                        } else {
+                            self.transport.claim_fan_owner(0)
+                        };
+                        match claim_res {
                             Ok(issued_gen) => {
-                                lease.claimed = true;
-                                lease.owner_generation = issued_gen;
-                                lease.next_seq = 1;
-                                lease.last_proof_cycle_seq = 0;
-                                self.deadman_claimed.store(true, Ordering::Release);
-                                issued_gen
+                                if issued_gen == 0 || issued_gen == u64::MAX {
+                                    return Err(PlatformError::InvalidArgument(
+                                        "kernel returned invalid dead-man owner_generation",
+                                    ));
+                                }
+                                let mut lease =
+                                    self.deadman_lease.lock().unwrap_or_else(|e| e.into_inner());
+                                if lease.claimed {
+                                    lease.owner_generation
+                                } else {
+                                    lease.claimed = true;
+                                    lease.owner_generation = issued_gen;
+                                    lease.next_seq = 1;
+                                    lease.last_proof_cycle_seq = 0;
+                                    self.deadman_claimed.store(true, Ordering::Release);
+                                    issued_gen
+                                }
                             }
                             Err(claim_err) => {
                                 if cleared_prev
                                     && !initial_lease_lost
                                     && Self::is_deadman_claim_busy(&claim_err)
                                 {
-                                    lease.claimed = true;
-                                    self.deadman_claimed.store(true, Ordering::Release);
+                                    let mut lease = self
+                                        .deadman_lease
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if !lease.claimed && Some(lease.owner_generation) == prev_gen {
+                                        lease.claimed = true;
+                                        self.deadman_claimed.store(true, Ordering::Release);
+                                    }
                                 }
                                 return Err(claim_err);
                             }
@@ -1508,6 +1735,14 @@ impl UwccBackend {
         }
         self.write_tcc_reg_compat(0x00)
     }
+
+    fn clear_tcc_override_on_drop(&self) -> Result<(), PlatformError> {
+        self.require_ec()?;
+        if let Ok(0x00) = self.transport.ec_read(uwcc_ec_reg::TCC_OFFSET_C) {
+            return Ok(());
+        }
+        self.write_tcc_reg_compat_inner(0x00, false)
+    }
 }
 
 impl Drop for UwccBackend {
@@ -1520,22 +1755,43 @@ impl Drop for UwccBackend {
                 0,
                 uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT | 0x03,
             );
+            if let Err(ref err) = latch_res {
+                tracing::warn!(
+                    %err,
+                    "uwcc: failed to disarm RamFan 1.5 latch (0x07C6) during UwccBackend::drop"
+                );
+            }
             let fan_clear_mask = uwcc_ec_reg::FAN_MODE_USER_BIT
                 | uwcc_ec_reg::FAN_MODE_BOOST_BIT
                 | uwcc_ec_reg::FAN_MODE_HIGH_BIT
                 | uwcc_ec_reg::FAN_MODE_TURBO_BIT;
             let fan_clear_res = self.rmw_ec_bits(uwcc_ec_reg::FAN_MANUAL_MODE, 0, fan_clear_mask);
+            if let Err(ref err) = fan_clear_res {
+                tracing::warn!(
+                    %err,
+                    "uwcc: failed to clear FAN_MANUAL_MODE (0x0751) during UwccBackend::drop"
+                );
+            }
             self.ramfan
                 .clear_cached_state(latch_res.is_ok(), fan_clear_res.is_ok());
             // 2. On 0x1A, clear CUME (0x0727 BIT(6), preserving PL4D BIT(7)) and 0x0726 BIT(7)
             //    only if UFME was cleared above, avoiding a drop into 45 W Office mode.
             let custom_clear_ok = if fan_clear_res.is_ok() && self.is_chassis_0x1a() {
-                self.disable_custom_mode_0x1a().is_ok()
+                match self.disable_custom_mode_0x1a() {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "uwcc: failed to disable 0x1A custom mode during UwccBackend::drop"
+                        );
+                        false
+                    }
+                }
             } else {
                 fan_clear_res.is_ok()
             };
             // 3. Clear TCC override (0x0786 = 0x00) on exit so CPU TjMax returns to stock (F-14).
-            if let Err(err) = self.clear_tcc_override() {
+            if let Err(err) = self.clear_tcc_override_on_drop() {
                 tracing::warn!(
                     %err,
                     "uwcc: failed to clear TCC override (0x0786=0x00) during UwccBackend::drop"
@@ -1544,11 +1800,16 @@ impl Drop for UwccBackend {
             // 4. Release AP_EXIST (0x0741 BIT(0)) only when fan/CUME teardown succeeded so we
             //    never leave EC stuck in CUME=1/UFME=1 with AP_EXIST=0.
             if custom_clear_ok {
-                let _ = self.rmw_ec_bits(
+                if let Err(err) = self.rmw_ec_bits(
                     uwcc_ec_reg::AP_OEM,
                     0,
                     uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
-                );
+                ) {
+                    tracing::warn!(
+                        %err,
+                        "uwcc: failed to release AP_EXIST (0x0741) during UwccBackend::drop"
+                    );
+                }
             }
         }
     }
@@ -1591,15 +1852,31 @@ fn merge_ec_factory_tdp_ceilings(
 fn probe_smrw_limits(
     transport: &dyn UwccTransport,
     flags: u32,
+    project_id: u32,
     pl4_doubled: bool,
     ramfan_supported: bool,
 ) -> SmrwPowerLimits {
-    let fallback_default = || {
-        let mut limits = SmrwPowerLimits::chassis_0x1a_default();
+    let normalize_pl4 = |limits: &mut SmrwPowerLimits| {
         if pl4_doubled {
-            limits.pl4_max_w = 500;
+            // 2 W/LSB encoding: cap pl4_max_w at 508 W (0xFE * 2) so encoded raw never hits 0xFF.
+            limits.pl4_max_w = (limits.pl4_max_w.min(508) & !1).max(limits.pl4_min_w);
+        }
+    };
+    let fallback_default = || {
+        let mut limits = if project_id == CHASSIS_PROJECT_0X1A {
+            SmrwPowerLimits::chassis_0x1a_default()
+        } else {
+            SmrwPowerLimits::conservative_generic_default()
+        };
+        if pl4_doubled {
+            limits.pl4_max_w = if project_id == CHASSIS_PROJECT_0X1A {
+                500
+            } else {
+                300
+            };
         }
         merge_ec_factory_tdp_ceilings(transport, flags, pl4_doubled, ramfan_supported, &mut limits);
+        normalize_pl4(&mut limits);
         limits
     };
 
@@ -1624,11 +1901,12 @@ fn probe_smrw_limits(
                 ramfan_supported,
                 &mut limits,
             );
+            normalize_pl4(&mut limits);
             return limits;
         }
     }
 
-    // 2. Fall back to legacy 20-byte u16-pair SMRW layout, then chassis 0x1A defaults.
+    // 2. Fall back to legacy 20-byte u16-pair SMRW layout, then chassis defaults.
     let req20 = UwccSmrw {
         offset: SMRW_POWER_LIMITS_OFFSET,
         len: SMRW_POWER_LIMITS_LEN,
@@ -1640,9 +1918,11 @@ fn probe_smrw_limits(
         .and_then(|resp| SmrwPowerLimits::decode(&resp.data))
     {
         if !pl4_doubled {
-            limits.pl4_max_w = limits.pl4_max_w.min(255).max(limits.pl4_min_w);
+            // Cap raw single-byte PL4 at 254 W so it never collides with 0xFF EC bus-fault sentinel.
+            limits.pl4_max_w = limits.pl4_max_w.min(254).max(limits.pl4_min_w);
         }
         merge_ec_factory_tdp_ceilings(transport, flags, pl4_doubled, ramfan_supported, &mut limits);
+        normalize_pl4(&mut limits);
         return limits;
     }
 
@@ -1682,8 +1962,9 @@ pub fn decode_dc_adapter_watts(raw_049f: u8) -> Option<u16> {
 }
 
 /// Decodes EC adapter voltage register `0x0448` (`0.1 V` units) into millivolts.
+/// Rejects `0xFF` (`u8::MAX`) unmapped/bus-fault sentinel values.
 pub fn decode_adapter_voltage_mv(raw_0448: u8) -> Option<u32> {
-    if raw_0448 >= 50 {
+    if (50..u8::MAX).contains(&raw_0448) {
         Some(u32::from(raw_0448) * 100)
     } else {
         None
@@ -1692,11 +1973,14 @@ pub fn decode_adapter_voltage_mv(raw_0448: u8) -> Option<u32> {
 
 /// Maps raw EC BIOS project registers (`0x074D`, `0x074C`, `0x07CA`) to the canonical
 /// 74-case `BIOS_PROJECT_ID` enum value (including permutations `28..=30`, gap `41..=63`,
-/// and `-22` shift for `64..=73`).
+/// and `-22` shift for `64..=73`). Treats `0x00` and `0xFF` on `0x074D` as unmapped so
+/// older EC firmware falls back to `0x074C`/`0x07CA`.
 pub fn decode_bios_project_id(raw_074d: u8, raw_074c: u8, raw_07ca: u8) -> u8 {
-    let raw = if raw_074d > 0 {
+    let raw = if raw_074d > 0 && raw_074d != u8::MAX {
         raw_074d
-    } else if (raw_07ca & 1) != 0 {
+    } else if raw_074c == u8::MAX {
+        return 0;
+    } else if raw_07ca != u8::MAX && (raw_07ca & 1) != 0 {
         raw_074c & 0x3F
     } else {
         raw_074c & 0x0F
@@ -1767,6 +2051,11 @@ impl PlatformBackend for UwccBackend {
             }
         };
         let raw = self.transport.ec_read(reg)?;
+        // Valid EC duty is 0..=200; reject out-of-range raw values (201..=255) instead of
+        // clamping them to Ok(100), which would falsify UCC-02 dead-man readback verification.
+        if raw > 200 {
+            return Err(PlatformError::Unavailable);
+        }
         Ok(ec_duty_to_percent(raw))
     }
 
@@ -1815,9 +2104,7 @@ impl PlatformBackend for UwccBackend {
             }
         };
 
-        // Compute combined CPU/GPU manual targets so shared FAN_MODE_BOOST (0x0751 BIT(6)) and
-        // RamFan 1.5 split tables account for BOTH fans instead of letting a cooler GPU overwrite
-        // a 100% CPU fan target.
+        // Serialize both RamFan tables and the shared boost bit with the same target snapshot.
         let mut targets_guard = self
             .manual_fan_targets
             .lock()
@@ -1825,44 +2112,69 @@ impl PlatformBackend for UwccBackend {
         let deadman_gen = self.ensure_deadman_claimed()?;
         let mut next_targets = *targets_guard;
         next_targets[fan_idx] = Some(percent);
-        // Default any unset peer fan to fail-safe 100% instead of mirroring `percent`,
-        // while computing `max_target` ONLY from explicitly commanded targets so a
-        // cold-start single-fan low-speed write does not spuriously latch Fan Boost.
+        // An unset peer gets a fail-safe table, not a vote for global boost.
         let cpu_target = next_targets[0].unwrap_or(100);
         let gpu_target = next_targets[1].unwrap_or(100);
-        let max_target = next_targets.into_iter().flatten().max().unwrap_or(percent);
         let explicit_boost = self.explicit_fan_boost.load(Ordering::Acquire);
 
         // On Uniwill 0x1A with RamFan 1.5 (0x078E BIT(6) == 1), legacy 0x1804/0x1809 are unmapped
         // (read back 0xFF) and firmware caps non-RamFan/non-boost duty at ~57-58% (~3400 RPM).
         // Drive independent CPU/GPU targets across the full 0..=100% range via RamFan 1.5 while
-        // preserving Custom mode (CUME + 0x0726 BIT(7) + UFME) and latching BOOST at >= 98%.
+        // preserving Custom mode (CUME + 0x0726 BIT(7) + UFME). BOOST forces
+        // both fans to maximum, so only engage it when both targets request it.
         if self.is_chassis_0x1a() && self.ramfan_supported {
+            let shared_target = match next_targets {
+                [Some(cpu), Some(gpu)] => cpu.min(gpu),
+                _ => 0,
+            };
             // With F-31 fixed (`duty[0]` encodes `points[0].duty_percent` rather than forcing 0x00),
-            // 0% target uses `(115°C, 0%) -> (115°C, 100%)` so slot 0 holds 0% below the thermal
-            // ceiling while slot 1..15 provide the fail-safe 100% emergency step.
-            let cpu_off = [
-                RamFanPoint::new(RAMFAN_MAX_TEMP_C, 0),
-                RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100),
-            ];
-            let cpu_on = [RamFanPoint::new(0, 0), RamFanPoint::new(1, cpu_target)];
-            let gpu_off = [
-                RamFanPoint::new(RAMFAN_MAX_TEMP_C, 0),
-                RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100),
-            ];
-            let gpu_on = [RamFanPoint::new(0, 0), RamFanPoint::new(1, gpu_target)];
-            let cpu_points: &[RamFanPoint] = if cpu_target == 0 { &cpu_off } else { &cpu_on };
-            let gpu_points: &[RamFanPoint] = if gpu_target == 0 { &gpu_off } else { &gpu_on };
-            let curve = RamFanCurve::from_points(cpu_points, gpu_points)?;
+            // 0% target uses `(79°C, 0%) -> (80°C, 30%) -> (RAMFAN_MAX_TEMP_C, 100%)` so slot 0
+            // holds 0% below 80°C while the upper points step to 30% and 100% as a thermal ramp.
+            let build_points = |target: u8| -> ([RamFanPoint; 4], usize) {
+                if target == 0 {
+                    (
+                        [
+                            RamFanPoint::new(79, 0),
+                            RamFanPoint::new(80, 30),
+                            RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100),
+                            RamFanPoint::default(),
+                        ],
+                        3,
+                    )
+                } else if target < 30 {
+                    (
+                        [
+                            RamFanPoint::new(0, 0),
+                            RamFanPoint::new(1, target),
+                            RamFanPoint::new(90, 30),
+                            RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100),
+                        ],
+                        4,
+                    )
+                } else {
+                    (
+                        [
+                            RamFanPoint::new(0, 0),
+                            RamFanPoint::new(1, target),
+                            RamFanPoint::default(),
+                            RamFanPoint::default(),
+                        ],
+                        2,
+                    )
+                }
+            };
+            let (cpu_points, cpu_len) = build_points(cpu_target);
+            let (gpu_points, gpu_len) = build_points(gpu_target);
+            let curve = RamFanCurve::from_points(&cpu_points[..cpu_len], &gpu_points[..gpu_len])?;
 
             // Hold locks continuously in strict order `manual_fan_targets -> ramfan.state -> ec_rmw_lock`
             // across mode setup, RamFan curve upload, and masked RMW rollback.
             self.ramfan.with_state_and_ec_lock(
                 |ramfan_state, ec_guard| -> Result<(), PlatformError> {
-                    let prev_ap_oem = self.transport.ec_read(uwcc_ec_reg::AP_OEM)?;
-                    let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
-                    let prev_cume = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?;
-                    let prev_fan_mode = self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE)?;
+                    let prev_ap_oem = self.read_ec_ctrl(uwcc_ec_reg::AP_OEM)?;
+                    let prev_ctrl = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
+                    let prev_cume = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?;
+                    let prev_fan_mode = self.read_ec_ctrl(uwcc_ec_reg::FAN_MANUAL_MODE)?;
 
                     let mut mutated_ap_oem = false;
                     let mut mutated_ctrl = false;
@@ -1881,8 +2193,7 @@ impl PlatformBackend for UwccBackend {
                         // drops into 45 W Office mode or stays in unlatched manual fan mode.
                         let oem6_disarmed = apply_curve_failed
                             && self
-                                .transport
-                                .ec_read(uwcc_ec_reg::AP_OEM_6)
+                                .read_ec_ctrl(uwcc_ec_reg::AP_OEM_6)
                                 .map(|v| (v & uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT) == 0)
                                 .unwrap_or(true);
                         if mutated_fan_mode || oem6_disarmed {
@@ -1968,9 +2279,7 @@ impl PlatformBackend for UwccBackend {
                                 .ec_write(uwcc_ec_reg::CUSTOM_MODE_ENABLE, next_cume)?;
                             mutated_cume = true;
                         }
-                        if let Ok(prev_s) =
-                            self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW)
-                        {
+                        if let Ok(prev_s) = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW) {
                             let next_s = prev_s | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
                             if next_s != prev_s
                                 && self
@@ -1992,9 +2301,9 @@ impl PlatformBackend for UwccBackend {
                         } else {
                             explicit_boost
                         };
-                        if effective_explicit_boost || max_target >= 98 {
+                        if effective_explicit_boost || shared_target >= 98 {
                             next_fan_mode |= uwcc_ec_reg::FAN_MODE_BOOST_BIT;
-                        } else if max_target < 95 {
+                        } else if shared_target < 95 {
                             next_fan_mode &= !uwcc_ec_reg::FAN_MODE_BOOST_BIT;
                         }
                         if next_fan_mode != prev_fan_mode {
@@ -2052,6 +2361,8 @@ impl PlatformBackend for UwccBackend {
             return Ok(());
         }
 
+        // Legacy PWM has no independent full-range tables.
+        let max_target = next_targets.into_iter().flatten().max().unwrap_or(percent);
         let duty = percent_to_ec_duty(percent);
         let peer_idx = 1 - fan_idx;
         let peer_reg = match peer_idx {
@@ -2129,10 +2440,10 @@ impl PlatformBackend for UwccBackend {
             };
             (|| -> Result<(), PlatformError> {
                 if self.is_chassis_0x1a() {
-                    let prev_ap_oem = self.transport.ec_read(uwcc_ec_reg::AP_OEM)?;
-                    let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
-                    let prev_cume = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?;
-                    let prev_oem6 = self.transport.ec_read(uwcc_ec_reg::AP_OEM_6)?;
+                    let prev_ap_oem = self.read_ec_ctrl(uwcc_ec_reg::AP_OEM)?;
+                    let prev_ctrl = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
+                    let prev_cume = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?;
+                    let prev_oem6 = self.read_ec_ctrl(uwcc_ec_reg::AP_OEM_6)?;
 
                     let setup_res = (|| -> Result<(), PlatformError> {
                         let next_ap_oem = prev_ap_oem | uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
@@ -2152,9 +2463,7 @@ impl PlatformBackend for UwccBackend {
                                 .ec_write(uwcc_ec_reg::CUSTOM_MODE_ENABLE, next_cume)?;
                             mutated_cume = Some(prev_cume);
                         }
-                        if let Ok(prev_s) =
-                            self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW)
-                        {
+                        if let Ok(prev_s) = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW) {
                             let next_s = prev_s | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
                             if next_s != prev_s
                                 && self
@@ -2184,7 +2493,7 @@ impl PlatformBackend for UwccBackend {
                     }
                     should_invalidate_ramfan = true;
                 }
-                let prev = match self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE) {
+                let prev = match self.read_ec_ctrl(uwcc_ec_reg::FAN_MANUAL_MODE) {
                     Ok(v) => v,
                     Err(err) => {
                         rollback_0x1a(
@@ -2198,7 +2507,7 @@ impl PlatformBackend for UwccBackend {
                     }
                 };
                 let prev_peer = if unset_peer {
-                    self.transport.ec_read(peer_reg).ok()
+                    self.read_ec_ctrl(peer_reg).ok()
                 } else {
                     None
                 };
@@ -2322,8 +2631,9 @@ impl PlatformBackend for UwccBackend {
         let res = self.ramfan.restore_firmware_auto_clearing(clear_mask);
         self.explicit_fan_boost
             .store(self.ramfan.is_fan_boost_enabled(), Ordering::Release);
-        *targets_guard = [None, None];
-        if let Err(err) = &res {
+        if res.is_ok() {
+            *targets_guard = [None, None];
+        } else if let Err(err) = &res {
             if Self::is_deadman_lease_lost(err) {
                 if let Some(gen) = deadman_gen {
                     self.invalidate_deadman_lease_if_gen(gen);
@@ -2336,7 +2646,11 @@ impl PlatformBackend for UwccBackend {
     fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
         self.require_ec()?;
         let reg = Self::tdp_reg(index)?;
-        let raw = i32::from(self.transport.ec_read(reg)?);
+        let raw_byte = self.transport.ec_read(reg)?;
+        if raw_byte == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        let raw = i32::from(raw_byte);
         if index == 2 && self.pl4_doubled {
             Ok(raw * 2)
         } else {
@@ -2363,12 +2677,25 @@ impl PlatformBackend for UwccBackend {
         }
         let reg = Self::tdp_reg(index)?;
         let encoded = if index == 2 && self.pl4_doubled {
-            watts / 2
+            let half = watts / 2;
+            if watts % 2 != 0 {
+                tracing::warn!(
+                    requested_watts = watts,
+                    applied_watts = half * 2,
+                    "PL4 register uses 2W units; truncating odd watt value"
+                );
+            }
+            half
         } else {
             watts
         };
         let raw = u8::try_from(encoded)
             .map_err(|_| PlatformError::InvalidArgument("Power limit out of byte range"))?;
+        if raw == u8::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "Encoded TDP 0xFF (255) collides with EC bus-fault sentinel",
+            ));
+        }
         let ec_guard = self.lock_ec_rmw();
         if self.is_chassis_0x1a() {
             // On Uniwill 0x1A, custom PL1/PL2/PL4 only take effect in Custom mode (CUME + 0x0726
@@ -2386,13 +2713,26 @@ impl PlatformBackend for UwccBackend {
             }
             Ok(())
         } else {
-            let prev = self.transport.ec_read(uwcc_ec_reg::AP_OEM)?;
+            let deadman_gen = self.current_deadman_gen();
+            let prev = self.read_ec_ctrl(uwcc_ec_reg::AP_OEM)?;
             let next = prev | uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
             let mutated = next != prev;
             if mutated {
-                self.transport.ec_write(uwcc_ec_reg::AP_OEM, next)?;
+                if let Err(err) = self.transport.ec_write(uwcc_ec_reg::AP_OEM, next) {
+                    if Self::is_deadman_lease_lost(&err) {
+                        if let Some(gen) = deadman_gen {
+                            self.invalidate_deadman_lease_if_gen(gen);
+                        }
+                    }
+                    return Err(err);
+                }
             }
             if let Err(err) = self.transport.ec_write(reg, raw) {
+                if Self::is_deadman_lease_lost(&err) {
+                    if let Some(gen) = deadman_gen {
+                        self.invalidate_deadman_lease_if_gen(gen);
+                    }
+                }
                 if mutated {
                     let _ = self.rollback_ec_rmw_entries(
                         &ec_guard,
@@ -2432,13 +2772,17 @@ impl PlatformBackend for UwccBackend {
         // 2. TBME (0x0751 BIT(4)) -> "turbo"
         // 3. UFME (0x0751 BIT(7)) -> "office"
         // 4. else                 -> "gaming"
-        let cume = (self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?
-            & uwcc_ec_reg::CUSTOM_MODE_CUME_BIT)
-            != 0;
-        if cume {
+        let cume_raw = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?;
+        if cume_raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        if (cume_raw & uwcc_ec_reg::CUSTOM_MODE_CUME_BIT) != 0 {
             return Ok("custom");
         }
         let fan_ctrl = self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE)?;
+        if fan_ctrl == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
         if (fan_ctrl & uwcc_ec_reg::FAN_MODE_TURBO_BIT) != 0 {
             return Ok("turbo");
         }
@@ -2466,13 +2810,10 @@ impl PlatformBackend for UwccBackend {
                         .unwrap_or_else(|e| e.into_inner());
                     self.ramfan
                         .with_state_and_ec_lock(|ramfan_state, ec_guard| {
-                            let prev_oem6 = self.transport.ec_read(uwcc_ec_reg::AP_OEM_6)?;
-                            let prev_ctrl =
-                                self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
-                            let prev_cume =
-                                self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?;
-                            let prev_fan_mode =
-                                self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE)?;
+                            let prev_oem6 = self.read_ec_ctrl(uwcc_ec_reg::AP_OEM_6)?;
+                            let prev_ctrl = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
+                            let prev_cume = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?;
+                            let prev_fan_mode = self.read_ec_ctrl(uwcc_ec_reg::FAN_MANUAL_MODE)?;
 
                             let fan_mode_mask = uwcc_ec_reg::FAN_MODE_USER_BIT
                                 | uwcc_ec_reg::FAN_MODE_TURBO_BIT
@@ -2525,7 +2866,9 @@ impl PlatformBackend for UwccBackend {
                                         & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT
                                             | uwcc_ec_reg::FAN_MODE_BOOST_BIT);
                                     if next_fan_mode != prev_fan_mode {
-                                        deadman_gen = Some(self.ensure_deadman_claimed()?);
+                                        if deadman_gen.is_none() {
+                                            deadman_gen = Some(self.ensure_deadman_claimed()?);
+                                        }
                                         if let Err(err) = self
                                             .transport
                                             .ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next_fan_mode)
@@ -2582,7 +2925,7 @@ impl PlatformBackend for UwccBackend {
                                     }
                                 }
                                 if let Ok(prev_shadow) =
-                                    self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW)
+                                    self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW)
                                 {
                                     let next_shadow =
                                         prev_shadow & !uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
@@ -2726,6 +3069,9 @@ impl PlatformBackend for UwccBackend {
     fn read_pwup_level(&self) -> Result<u32, PlatformError> {
         self.require_ec()?;
         let raw = self.transport.ec_read(uwcc_ec_reg::LC_STATUS)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
         Ok(u32::from(
             (raw >> uwcc_ec_reg::LC_OC_LEVEL_SHIFT) & uwcc_ec_reg::LC_OC_LEVEL_MASK,
         ))
@@ -2770,10 +3116,12 @@ impl PlatformBackend for UwccBackend {
         // When software cTGP override is latched (0x0743 BIT(2)), read back the programmed
         // register 0x0744 first: EC live telemetry 0x0788 updates asynchronously (or stays at
         // idle/P8 value), which would otherwise fail immediate post-write verification.
-        let ctgp_override_active = self
-            .transport
-            .ec_read(uwcc_ec_reg::CTGP_DB_CTRL)
-            .is_ok_and(|ctrl| (ctrl & uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT) != 0);
+        let ctgp_override_active =
+            self.transport
+                .ec_read(uwcc_ec_reg::CTGP_DB_CTRL)
+                .is_ok_and(|ctrl| {
+                    ctrl != u8::MAX && (ctrl & uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT) != 0
+                });
         let mut initial_offset: Option<Result<u8, PlatformError>> = None;
         if ctgp_override_active {
             let res = self.transport.ec_read(uwcc_ec_reg::CTGP_WATTS);
@@ -2812,7 +3160,7 @@ impl PlatformBackend for UwccBackend {
         self.require_ec()?;
         let mut initial_raw: Option<Result<u8, PlatformError>> = None;
         if let Ok(ctrl) = self.transport.ec_read(uwcc_ec_reg::CTGP_DB_CTRL) {
-            if (ctrl & uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT) != 0 {
+            if ctrl != u8::MAX && (ctrl & uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT) != 0 {
                 let res = self.transport.ec_read(uwcc_ec_reg::DYNAMIC_BOOST_WATTS);
                 if let Ok(raw) = res {
                     if raw != u8::MAX {
@@ -2909,7 +3257,7 @@ impl PlatformBackend for UwccBackend {
         }
         self.transport
             .ec_read(uwcc_ec_reg::LOGO_BRIGHTNESS)
-            .is_ok_and(|val| (val & uwcc_ec_reg::LOGO_EXISTS_BIT) != 0)
+            .is_ok_and(|val| val != u8::MAX && (val & uwcc_ec_reg::LOGO_EXISTS_BIT) != 0)
     }
 
     fn set_lid_logo_ec(
@@ -2923,6 +3271,9 @@ impl PlatformBackend for UwccBackend {
         self.require_ec()?;
         let ec_guard = self.lock_ec_rmw();
         let prev_ab = self.transport.ec_read(uwcc_ec_reg::LOGO_BRIGHTNESS)?;
+        if prev_ab == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
         if (prev_ab & uwcc_ec_reg::LOGO_EXISTS_BIT) == 0 {
             return Err(PlatformError::Unsupported(
                 "Lid logo EC hardware not present",
@@ -2931,7 +3282,7 @@ impl PlatformBackend for UwccBackend {
         let preserved_low = (prev_ab & 0x1F) | uwcc_ec_reg::LOGO_EXISTS_BIT;
         let enable_logo = enabled && brightness > 0 && (r != 0 || g != 0 || b != 0);
         // Guard 0x07C5 BIT(5) so we never clobber Whisper Mode BIT(6) or other flags.
-        let oem5 = self.transport.ec_read(uwcc_ec_reg::OEM_BYTE5)?;
+        let oem5 = self.read_ec_ctrl(uwcc_ec_reg::OEM_BYTE5)?;
         let mut mutated_oem5 = false;
         if (oem5 & uwcc_ec_reg::OEM_BYTE5_WHISPER_REQ_BIT) == 0 {
             let next_oem5 = if enable_logo {
@@ -2971,9 +3322,9 @@ impl PlatformBackend for UwccBackend {
                 _ => 0x80,
             };
             (|| -> Result<(), PlatformError> {
-                let pr = self.transport.ec_read(uwcc_ec_reg::LOGO_R)?;
-                let pg = self.transport.ec_read(uwcc_ec_reg::LOGO_G)?;
-                let pb = self.transport.ec_read(uwcc_ec_reg::LOGO_B)?;
+                let pr = self.read_ec_ctrl(uwcc_ec_reg::LOGO_R)?;
+                let pg = self.read_ec_ctrl(uwcc_ec_reg::LOGO_G)?;
+                let pb = self.read_ec_ctrl(uwcc_ec_reg::LOGO_B)?;
                 prev_rgb = Some((pr, pg, pb));
                 self.transport.ec_write(uwcc_ec_reg::LOGO_R, sr)?;
                 wrote_r = true;
@@ -2984,7 +3335,7 @@ impl PlatformBackend for UwccBackend {
                 self.transport
                     .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low | br_bits)?;
                 wrote_brightness = true;
-                let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
+                let prev_commit = self.read_ec_ctrl(uwcc_ec_reg::LOGO_COMMIT)?;
                 self.transport.ec_write(
                     uwcc_ec_reg::LOGO_COMMIT,
                     prev_commit | uwcc_ec_reg::LOGO_COMMIT_VAL,
@@ -2995,7 +3346,7 @@ impl PlatformBackend for UwccBackend {
                 self.transport
                     .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low)?;
                 wrote_brightness = true;
-                let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
+                let prev_commit = self.read_ec_ctrl(uwcc_ec_reg::LOGO_COMMIT)?;
                 self.transport.ec_write(
                     uwcc_ec_reg::LOGO_COMMIT,
                     prev_commit | uwcc_ec_reg::LOGO_COMMIT_VAL,
@@ -3034,6 +3385,9 @@ impl PlatformBackend for UwccBackend {
     }
 
     fn set_lightbar_power(&self, enabled: bool) -> Result<(), PlatformError> {
+        if !self.has_ec_lightbar_power_reg {
+            return Err(PlatformError::Unsupported("No legacy lightbar EC switch"));
+        }
         self.require_ec()?;
         // Always keep BIT(0) (LIGHTBAR_APP_EXISTS) set; toggle BIT(2) (S0_OFF: 0 = on, 1 = off).
         if enabled {
@@ -3053,7 +3407,11 @@ impl PlatformBackend for UwccBackend {
 
     fn read_fn_lock(&self) -> Result<bool, PlatformError> {
         self.require_ec()?;
-        Ok((self.transport.ec_read(uwcc_ec_reg::FN_LOCK)? & uwcc_ec_reg::FN_LOCK_BIT) != 0)
+        let raw = self.transport.ec_read(uwcc_ec_reg::FN_LOCK)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok((raw & uwcc_ec_reg::FN_LOCK_BIT) != 0)
     }
 
     fn set_fn_lock(&self, enabled: bool) -> Result<(), PlatformError> {
@@ -3067,7 +3425,11 @@ impl PlatformBackend for UwccBackend {
 
     fn read_win_lock(&self) -> Result<bool, PlatformError> {
         self.require_ec()?;
-        Ok((self.transport.ec_read(uwcc_ec_reg::WIN_LOCK)? & uwcc_ec_reg::WIN_LOCK_BIT) != 0)
+        let raw = self.transport.ec_read(uwcc_ec_reg::WIN_LOCK)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok((raw & uwcc_ec_reg::WIN_LOCK_BIT) != 0)
     }
 
     fn set_win_lock(&self, enabled: bool) -> Result<(), PlatformError> {
@@ -3078,6 +3440,9 @@ impl PlatformBackend for UwccBackend {
             return Ok(());
         }
         let prev_trigger = self.transport.ec_read(uwcc_ec_reg::WIN_LOCK_TRIGGER)?;
+        if prev_trigger == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
         self.transport.ec_write(
             uwcc_ec_reg::WIN_LOCK_TRIGGER,
             prev_trigger | uwcc_ec_reg::WIN_LOCK_BIT,
@@ -3086,9 +3451,11 @@ impl PlatformBackend for UwccBackend {
 
     fn read_usb_sleep_charging(&self) -> Result<bool, PlatformError> {
         self.require_ec()?;
-        Ok((self.transport.ec_read(uwcc_ec_reg::USB_SLEEP_CHARGING)?
-            & uwcc_ec_reg::USB_SLEEP_CHARGING_BIT)
-            != 0)
+        let raw = self.transport.ec_read(uwcc_ec_reg::USB_SLEEP_CHARGING)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok((raw & uwcc_ec_reg::USB_SLEEP_CHARGING_BIT) != 0)
     }
 
     fn set_usb_sleep_charging(&self, enabled: bool) -> Result<(), PlatformError> {
@@ -3110,8 +3477,7 @@ impl PlatformBackend for UwccBackend {
 
     fn read_charge_thresholds(&self) -> Result<(u8, u8), PlatformError> {
         self.require_ec()?;
-        let raw_end =
-            self.transport.ec_read(uwcc_ec_reg::CHARGE_CTRL)? & uwcc_ec_reg::CHARGE_CTRL_MASK;
+        let raw_end = self.read_ec_ctrl(uwcc_ec_reg::CHARGE_CTRL)? & uwcc_ec_reg::CHARGE_CTRL_MASK;
         let end = if raw_end == 0 {
             MAX_CHARGE_THRESHOLD_PCT
         } else {
@@ -3122,16 +3488,23 @@ impl PlatformBackend for UwccBackend {
                 "EC reported invalid charge threshold",
             ));
         }
-        let raw_start = self.transport.ec_read(uwcc_ec_reg::CHARGE_LIMIT_DOWN)?;
-        let start = if (MIN_CHARGE_THRESHOLD_PCT..end).contains(&raw_start) {
-            raw_start
-        } else {
+        let fallback_start = || {
             let fallback = end.saturating_sub(5).max(MIN_CHARGE_THRESHOLD_PCT);
             if fallback >= end {
                 end.saturating_sub(1)
             } else {
                 fallback
             }
+        };
+        let start = if self.has_charge_start_reg {
+            let raw_start = self.read_ec_ctrl(uwcc_ec_reg::CHARGE_LIMIT_DOWN)?;
+            if (MIN_CHARGE_THRESHOLD_PCT..end).contains(&raw_start) {
+                raw_start
+            } else {
+                fallback_start()
+            }
+        } else {
+            fallback_start()
         };
         Ok((start, end))
     }
@@ -3148,13 +3521,19 @@ impl PlatformBackend for UwccBackend {
             ));
         }
         let _ec_guard = self.lock_ec_rmw();
-        let prev_start = self.transport.ec_read(uwcc_ec_reg::CHARGE_LIMIT_DOWN)?;
-        let prev_end = self.transport.ec_read(uwcc_ec_reg::CHARGE_CTRL)?;
+        let prev_end = self.read_ec_ctrl(uwcc_ec_reg::CHARGE_CTRL)?;
         // NEVER write back BIT(7) (CHARGE_CTRL_REACHED); write literal 100 (0x64) for 100%.
         // Skip unchanged writes to avoid wearing the external I2C EEPROM (0xA0:0xF3).
         let prev_end_masked = prev_end & uwcc_ec_reg::CHARGE_CTRL_MASK;
         let end_raw = end & uwcc_ec_reg::CHARGE_CTRL_MASK;
         let end_needs_write = prev_end_masked != end_raw;
+        if !self.has_charge_start_reg {
+            if end_needs_write {
+                self.transport.ec_write(uwcc_ec_reg::CHARGE_CTRL, end_raw)?;
+            }
+            return Ok(());
+        }
+        let prev_start = self.read_ec_ctrl(uwcc_ec_reg::CHARGE_LIMIT_DOWN)?;
         let current_end = match prev_end_masked {
             0 => MAX_CHARGE_THRESHOLD_PCT,
             other => other,
@@ -3205,7 +3584,7 @@ impl PlatformBackend for UwccBackend {
             .unwrap_or_else(|e| e.into_inner());
         self.ramfan
             .with_state_and_ec_lock(|ramfan_state, _ec_guard| {
-                let prev = self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE)?;
+                let prev = self.read_ec_ctrl(uwcc_ec_reg::FAN_MANUAL_MODE)?;
                 let next = if enabled {
                     prev | uwcc_ec_reg::FAN_MODE_BOOST_BIT
                 } else {
@@ -3293,8 +3672,7 @@ impl PlatformBackend for UwccBackend {
                     }
                     if self.is_chassis_0x1a() && !fan_manual_restored {
                         let oem6_disarmed = self
-                            .transport
-                            .ec_read(uwcc_ec_reg::AP_OEM_6)
+                            .read_ec_ctrl(uwcc_ec_reg::AP_OEM_6)
                             .map(|v| (v & uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT) == 0)
                             .unwrap_or(true);
                         if oem6_disarmed {
@@ -3387,6 +3765,16 @@ impl PlatformBackend for UwccBackend {
                 "ThermalCycleProof owner_generation mismatch (transferred/revoked)",
             ));
         }
+        if proof.cycle_seq() == u64::MAX {
+            return Err(PlatformError::InvalidArgument(
+                "ThermalCycleProof cycle_seq saturated at u64::MAX",
+            ));
+        }
+        if lease.last_proof_cycle_seq >= u64::MAX - 1 {
+            lease.claimed = false;
+            self.deadman_claimed.store(false, Ordering::Release);
+            return Err(PlatformError::Unavailable);
+        }
         if proof.cycle_seq() <= lease.last_proof_cycle_seq {
             return Err(PlatformError::InvalidArgument(
                 "ThermalCycleProof cycle_seq already consumed or stale",
@@ -3403,11 +3791,11 @@ impl PlatformBackend for UwccBackend {
         {
             Ok(()) => {
                 lease.last_proof_cycle_seq = proof.cycle_seq();
-                if let Some(next) = lease.next_seq.checked_add(1) {
-                    lease.next_seq = next;
-                } else {
+                if proof.cycle_seq() >= u64::MAX - 1 || lease.next_seq >= u64::MAX - 1 {
                     lease.claimed = false;
                     self.deadman_claimed.store(false, Ordering::Release);
+                } else {
+                    lease.next_seq += 1;
                 }
                 Ok(())
             }
@@ -3437,8 +3825,8 @@ impl PlatformBackend for UwccBackend {
             .send_fan_heartbeat(lease.next_seq, lease.owner_generation, 0)
         {
             Ok(()) => {
-                if let Some(next) = lease.next_seq.checked_add(1) {
-                    lease.next_seq = next;
+                if lease.next_seq < u64::MAX - 1 {
+                    lease.next_seq += 1;
                 } else {
                     lease.claimed = false;
                     self.deadman_claimed.store(false, Ordering::Release);
@@ -3793,9 +4181,15 @@ mod tests {
 
         let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
 
-        // (a) 100% manual fan sets FAN_MODE_BOOST_BIT implicitly; applying a RamFan curve
-        //     without explicit boost clears FAN_MODE_BOOST_BIT.
+        // (a) Both targets must request full speed for implicit boost.
+        // Applying a RamFan curve clears this implicit boost.
         backend.set_fan_speed_percent(0, 100).unwrap();
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
+                & uwcc_ec_reg::FAN_MODE_BOOST_BIT,
+            0
+        );
+        backend.set_fan_speed_percent(1, 100).unwrap();
         assert_ne!(
             transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
                 & uwcc_ec_reg::FAN_MODE_BOOST_BIT,
@@ -4131,15 +4525,85 @@ mod tests {
             uwcc_ec_reg::FAN_CTRL_CAPS,
             uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
         );
-        let ramfan_backend = UwccBackend::new(ramfan_transport as _, None, None);
+        let ramfan_backend = UwccBackend::new(Arc::clone(&ramfan_transport) as _, None, None);
         assert_eq!(ramfan_backend.capabilities().device.fans_min_speed, 0);
         assert!(ramfan_backend.capabilities().device.fans_off_available);
+
+        // 0% and 10% fan speed writes on 0x1A + RamFan 1.5 encode SAFE-HW-003 compliant curves.
+        ramfan_backend.set_fan_speed_percent(0, 0).unwrap();
+        assert_eq!(
+            ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_UP_BASE),
+            Some(79)
+        );
+        assert_eq!(
+            ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_UP_BASE + 1),
+            Some(80)
+        );
+        assert_eq!(
+            ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_DUTY_BASE),
+            Some(0)
+        );
+        assert_eq!(
+            ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_DUTY_BASE + 1),
+            Some(60)
+        );
+        ramfan_backend.set_fan_speed_percent(0, 10).unwrap();
+        assert_eq!(
+            ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_DUTY_BASE),
+            Some(0)
+        );
+        assert_eq!(
+            ramfan_transport.get_reg(crate::uwcc::ramfan::reg::CPU_DUTY_BASE + 1),
+            Some(20)
+        );
 
         let legacy_transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
         legacy_transport.set_reg(uwcc_ec_reg::FAN_CTRL_CAPS, 0x00);
         let legacy_backend = UwccBackend::new(legacy_transport as _, None, None);
         assert_eq!(legacy_backend.capabilities().device.fans_min_speed, 20);
         assert!(legacy_backend.capabilities().device.fans_off_available);
+
+        // Non-0x1A chassis with 0x078E BIT(6) set must still keep legacy 20% floor.
+        let non_0x1a_info = UwccInfo {
+            api_version: UWCC_API_VERSION,
+            project_id: 0x12,
+            flags: UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN_TOKEN,
+            ..UwccInfo::default()
+        };
+        let non_0x1a_transport = Arc::new(MockUwccTransport::new());
+        non_0x1a_transport.set_info(non_0x1a_info);
+        non_0x1a_transport.set_reg(
+            uwcc_ec_reg::FAN_CTRL_CAPS,
+            uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+        );
+        let non_0x1a_backend = UwccBackend::new(non_0x1a_transport as _, None, None);
+        assert_eq!(non_0x1a_backend.capabilities().device.fans_min_speed, 20);
+
+        // ThermalCycleProof must reject cycle_seq == u64::MAX and owner_generation == u64::MAX.
+        assert!(crate::platform::ThermalCycleProof::issue_verified(
+            crate::platform::ThermalCycleEvidence {
+                owner_generation: 1,
+                cycle_seq: u64::MAX,
+                sample_age_ms: 0,
+                max_sample_age_ms: 3000,
+                policy: crate::platform::ThermalPolicyVerdict::Normal,
+                actuator_readback_verified: true,
+                sensor_fresh: true,
+            }
+        )
+        .is_none());
+        assert!(crate::platform::ThermalCycleProof::issue_verified(
+            crate::platform::ThermalCycleEvidence {
+                owner_generation: u64::MAX,
+                cycle_seq: 1,
+                sample_age_ms: 0,
+                max_sample_age_ms: 3000,
+                policy: crate::platform::ThermalPolicyVerdict::Normal,
+                actuator_readback_verified: true,
+                sensor_fresh: true,
+            }
+        )
+        .is_none());
     }
 
     #[test]
@@ -4253,5 +4717,269 @@ mod tests {
         assert_eq!(mismatched.pack_voltage_mv, Some(12_000));
         assert_eq!(mismatched.cycle_count, None);
         assert_eq!(mismatched.temp_deci_k, None);
+    }
+
+    #[test]
+    fn rc033_power_adapter_and_bios_project_id_reject_0xff_sentinels() {
+        assert_eq!(decode_adapter_voltage_mv(u8::MAX), None);
+        assert_eq!(decode_bios_project_id(u8::MAX, 0x02, 0x00), 3);
+
+        let transport = Arc::new(MockUwccTransport::new());
+        transport.set_reg(uwcc_ec_reg::ADAPTER_STATUS_TYPE, u8::MAX);
+        transport.set_reg(uwcc_ec_reg::ADAPTER_VOLTAGE_DECI_V, u8::MAX);
+        transport.set_reg(uwcc_ec_reg::PD_PORT_STATUS, u8::MAX);
+        transport.set_reg(uwcc_ec_reg::POWER_SOURCE_STATUS, u8::MAX);
+        transport.set_reg(uwcc_ec_reg::PD_PORT1_WATTS, 100);
+        transport.set_reg(uwcc_ec_reg::PD_PORT2_WATTS, u8::MAX);
+        transport.set_reg(uwcc_ec_reg::PD_HIGH_POWER_EPR, u8::MAX);
+
+        let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+        let info = backend
+            .read_power_adapter_info()
+            .expect("read adapter info");
+        assert!(!info.dc_connected);
+        assert!(!info.usb_pd_connected);
+        assert_eq!(info.dc_watts, None);
+        assert_eq!(info.usb_pd_watts, None);
+        assert_eq!(info.voltage_mv, None);
+        assert!(!info.epr_active);
+        assert!(!info.turbo_supported);
+
+        // Valid USB-C PD on port 1 with unmapped 0xFF on port 2 must report 100 W, not 255 W.
+        transport.set_reg(uwcc_ec_reg::PD_PORT_STATUS, 0x02);
+        let info_pd = backend.read_power_adapter_info().expect("read pd info");
+        assert!(info_pd.usb_pd_connected);
+        assert_eq!(info_pd.usb_pd_watts, Some(100));
+        assert!(!info_pd.epr_active);
+
+        // RC-037: Upper-nibble USB-C PD bits (0x10/0x20/0x30) must NOT fall back to 0x0490
+        // and falsely report DC barrel connected; 0xFF fallback on 0x074C must return 0.
+        assert_eq!(decode_bios_project_id(0x00, u8::MAX, 0x00), 0);
+        assert_eq!(decode_bios_project_id(u8::MAX, u8::MAX, 0x01), 0);
+        assert_eq!(decode_bios_project_id(0x00, 0x12, u8::MAX), 3);
+        transport.set_reg(uwcc_ec_reg::POWER_SOURCE_STATUS, 0x01);
+        transport.set_reg(uwcc_ec_reg::ADAPTER_STATUS_TYPE, 0x20);
+        transport.set_reg(uwcc_ec_reg::PD_PORT_STATUS, 0x10);
+        let info_upper_pd = backend
+            .read_power_adapter_info()
+            .expect("read upper-nibble pd info");
+        assert!(info_upper_pd.usb_pd_connected);
+        assert!(!info_upper_pd.dc_connected);
+        assert_eq!(info_upper_pd.dc_watts, None);
+    }
+
+    #[test]
+    fn rc036_reset_ramfan_to_rom_table_enforces_gates_and_clears_manual_targets() {
+        // 1. Fail-closed when dead-man switch (fan_control) is unavailable.
+        let t_no_dm = Arc::new(MockUwccTransport::new());
+        let mut no_dm_info = t_no_dm.get_info().expect("mock info");
+        no_dm_info.flags = uapi::UWCC_FLAG_HAS_EC | uapi::UWCC_FLAG_HAS_WMI_EVENTS;
+        t_no_dm.set_info(no_dm_info);
+        t_no_dm.set_reg(
+            uwcc_ec_reg::FAN_CTRL_CAPS,
+            uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+        );
+        let b_no_dm = UwccBackend::new(Arc::clone(&t_no_dm) as _, None, None);
+        assert!(matches!(
+            b_no_dm.reset_ramfan_to_rom_table(2),
+            Err(PlatformError::Unsupported(_))
+        ));
+
+        // 2. Fail-closed when EC does not advertise RamFan 1.5 (0x078E BIT(6) == 0).
+        let t_no_rf = Arc::new(MockUwccTransport::new());
+        t_no_rf.set_reg(uwcc_ec_reg::FAN_CTRL_CAPS, 0x00);
+        let b_no_rf = UwccBackend::new(Arc::clone(&t_no_rf) as _, None, None);
+        assert!(matches!(
+            b_no_rf.reset_ramfan_to_rom_table(2),
+            Err(PlatformError::Unsupported(_))
+        ));
+
+        // 3. Invalid profile_id must reject BEFORE claiming dead-man lease; valid reset clears
+        //    cached manual_fan_targets.
+        let t_ok = Arc::new(MockUwccTransport::new());
+        t_ok.set_reg(
+            uwcc_ec_reg::FAN_CTRL_CAPS,
+            uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+        );
+        let b_ok = UwccBackend::new(Arc::clone(&t_ok) as _, None, None);
+        assert!(matches!(
+            b_ok.reset_ramfan_to_rom_table(0),
+            Err(PlatformError::InvalidArgument(_))
+        ));
+        assert!(
+            !b_ok
+                .deadman_lease
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .claimed,
+            "invalid profile_id must not spuriously claim dead-man lease"
+        );
+        *b_ok
+            .manual_fan_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = [Some(60), Some(70)];
+        // MockUwccTransport keeps written bytes unless overwritten, so inject a quick ack hook
+        // by verifying disarm + target clearing even on timeout (Unavailable).
+        let _ = b_ok.reset_ramfan_to_rom_table(2);
+        assert_eq!(
+            *b_ok
+                .manual_fan_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            [None, None],
+            "reset_ramfan_to_rom_table must clear stale manual_fan_targets after disarming 0x07C6"
+        );
+    }
+
+    #[test]
+    fn rc040_rc041_uwcc_rejects_0xff_bus_fault_sentinels_on_caps_logo_and_fan_readback() {
+        let t = Arc::new(MockUwccTransport::new());
+        t.set_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE, u8::MAX);
+        t.set_reg(uwcc_ec_reg::FAN_CTRL_CAPS, u8::MAX);
+        t.set_reg(uwcc_ec_reg::LOGO_BRIGHTNESS, u8::MAX);
+        t.set_reg(uwcc_ec_reg::CPU_FAN_DUTY_READ, u8::MAX);
+        t.set_reg(uwcc_ec_reg::GPU_FAN_DUTY_READ, 100);
+        let b = UwccBackend::new(Arc::clone(&t) as _, None, None);
+
+        assert!(
+            !b.pl4_doubled,
+            "0xFF on 0x0727 must not latch pl4_doubled = true"
+        );
+        assert!(
+            !b.ramfan_supported,
+            "0xFF on 0x078E must not latch ramfan_supported = true"
+        );
+        assert!(
+            !b.has_lid_logo_ec(),
+            "0xFF on 0x07AB must not report lid logo hardware present"
+        );
+        assert!(matches!(
+            b.read_lid_logo_ec(),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            b.set_lid_logo_ec(true, 255, 255, 255, 255),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            b.read_fan_speed_percent(0),
+            Err(PlatformError::Unavailable)
+        ));
+        assert_eq!(b.read_fan_speed_percent(1).unwrap(), 50);
+
+        // RC-044: remaining EC readers must fail closed on 0xFF sentinels.
+        t.set_reg(uwcc_ec_reg::PL1_WATTS, u8::MAX);
+        t.set_reg(uwcc_ec_reg::LC_STATUS, u8::MAX);
+        t.set_reg(uwcc_ec_reg::FN_LOCK, u8::MAX);
+        t.set_reg(uwcc_ec_reg::WIN_LOCK, u8::MAX);
+        t.set_reg(uwcc_ec_reg::USB_SLEEP_CHARGING, u8::MAX);
+        assert!(matches!(b.read_tdp(0), Err(PlatformError::Unavailable)));
+        assert!(matches!(
+            b.read_pmsc_mode(),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            b.read_pwup_level(),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(b.read_fn_lock(), Err(PlatformError::Unavailable)));
+        assert!(matches!(b.read_win_lock(), Err(PlatformError::Unavailable)));
+        assert!(matches!(
+            b.set_win_lock(true),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(matches!(
+            b.read_usb_sleep_charging(),
+            Err(PlatformError::Unavailable)
+        ));
+        // Lid logo RGB channel 0xFF must fail closed even when 0x07AB presence bit is valid.
+        t.set_reg(uwcc_ec_reg::LOGO_BRIGHTNESS, 0x81);
+        t.set_reg(uwcc_ec_reg::LOGO_R, u8::MAX);
+        t.set_reg(uwcc_ec_reg::LOGO_G, 25);
+        t.set_reg(uwcc_ec_reg::LOGO_B, 25);
+        assert!(matches!(
+            b.read_lid_logo_ec(),
+            Err(PlatformError::Unavailable)
+        ));
+        // CTGP/DB 0x0743 == 0xFF must NOT treat override as active; fall through to live telemetry.
+        t.set_reg(uwcc_ec_reg::CTGP_DB_CTRL, u8::MAX);
+        t.set_reg(uwcc_ec_reg::CTGP_WATTS, 0);
+        t.set_reg(uwcc_ec_reg::CTGP_LIVE_OFFSET, 15);
+        assert_eq!(b.read_ctgp_watts().unwrap(), b.smrw_limits.base_tgp_w + 15);
+        t.set_reg(uwcc_ec_reg::DYNAMIC_BOOST_WATTS, 0);
+        t.set_reg(uwcc_ec_reg::DB_LIVE_WATTS, 20);
+        assert_eq!(b.read_dynamic_boost_watts().unwrap(), 20);
+
+        // RC-047: non-vacuous WIN_LOCK_TRIGGER == 0xFF (WIN_LOCK valid 0x00) and
+        // FAN_MANUAL_MODE == 0xFF (CUSTOM_MODE_ENABLE valid 0x00).
+        t.set_reg(uwcc_ec_reg::WIN_LOCK, 0x00);
+        t.set_reg(uwcc_ec_reg::WIN_LOCK_TRIGGER, u8::MAX);
+        t.clear_journal();
+        assert!(matches!(
+            b.set_win_lock(true),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(
+            t.journal().is_empty(),
+            "0xFF on WIN_LOCK_TRIGGER must abort without writing"
+        );
+        t.set_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE, 0x00);
+        t.set_reg(uwcc_ec_reg::FAN_MANUAL_MODE, u8::MAX);
+        assert!(matches!(
+            b.read_pmsc_mode(),
+            Err(PlatformError::Unavailable)
+        ));
+
+        // RC-046: inline EC RMWs must fail closed on 0xFF without writing corrupted bytes.
+        t.clear_journal();
+        assert!(matches!(
+            b.set_fan_boost(false),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(
+            t.journal().is_empty(),
+            "set_fan_boost(false) on 0xFF must NOT write 0xBF"
+        );
+        t.set_reg(uwcc_ec_reg::CHARGE_CTRL, 80);
+        t.set_reg(uwcc_ec_reg::CHARGE_LIMIT_DOWN, u8::MAX);
+        assert!(matches!(
+            b.read_charge_thresholds(),
+            Err(PlatformError::Unavailable)
+        ));
+        t.clear_journal();
+        assert!(matches!(
+            b.set_charge_thresholds(70, 80),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(t.journal().is_empty());
+        t.set_reg(uwcc_ec_reg::CTGP_WATTS, 10);
+        t.set_reg(uwcc_ec_reg::CTGP_DB_CTRL, u8::MAX);
+        t.clear_journal();
+        assert!(matches!(
+            b.set_ctgp(b.smrw_limits.base_tgp_w + 15),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(t.journal().is_empty());
+
+        // DB_TPP_TARGET (0x0745) legitimately holds 0xFF when Dynamic Boost is active;
+        // disabling Dynamic Boost (watts = 0) must still succeed when other regs are valid.
+        t.set_reg(uwcc_ec_reg::DB_TPP_TARGET, u8::MAX);
+        t.set_reg(uwcc_ec_reg::DYNAMIC_BOOST_WATTS, 15);
+        t.set_reg(uwcc_ec_reg::CTGP_DB_CTRL, 0x03);
+        b.set_dynamic_boost(0)
+            .expect("DB_TPP_TARGET == 0xFF is valid active state and must not fail");
+        assert_eq!(t.get_reg(uwcc_ec_reg::DB_TPP_TARGET), Some(0x00));
+        assert_eq!(t.get_reg(uwcc_ec_reg::DYNAMIC_BOOST_WATTS), Some(0));
+
+        // 0x1A set_perf_profile must fail closed on 0xFF AP_OEM_6 without writing.
+        let t1a = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        t1a.set_reg(uwcc_ec_reg::AP_OEM_6, u8::MAX);
+        let b1a = UwccBackend::new(Arc::clone(&t1a) as _, None, None);
+        t1a.clear_journal();
+        assert!(matches!(
+            b1a.set_perf_profile(2),
+            Err(PlatformError::Unavailable)
+        ));
+        assert!(t1a.journal().is_empty());
     }
 }

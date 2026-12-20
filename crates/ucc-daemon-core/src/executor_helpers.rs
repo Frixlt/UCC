@@ -260,6 +260,7 @@ impl ActionExecutor {
         &self,
         deadline_awake_ns: Option<u64>,
         check_durability_unknown: bool,
+        read_only_preview_exempt: bool,
     ) -> Option<ActionOutcome> {
         if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
             return Some(ActionOutcome::Rejected(err));
@@ -267,6 +268,7 @@ impl ActionExecutor {
         if self
             .read_only_preview
             .load(std::sync::atomic::Ordering::Acquire)
+            && !read_only_preview_exempt
         {
             return Some(ActionOutcome::Rejected(ActionError::non_retryable(
                 ActionErrorCode::ReadOnlyPreview,
@@ -304,7 +306,7 @@ impl ActionExecutor {
     /// Must NOT be called while already holding a `DispatchInFlightGuard` or `dispatch_lock`.
     pub(crate) fn enter_non_cas_in_flight(&self) -> DispatchInFlightGuard<'_> {
         let mut in_flight = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-        while in_flight.active_cas_rev.is_some() {
+        while in_flight.active_cas_rev.is_some() || in_flight.pending_cas > 0 {
             in_flight.waiters = in_flight.waiters.saturating_add(1);
             let mut next_guard = self
                 .dispatch_cv
@@ -727,7 +729,7 @@ impl ActionExecutor {
             .fan_curves_io_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+        if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false, false) {
             return rej;
         }
 
@@ -758,9 +760,15 @@ impl ActionExecutor {
                 self.clear_applied_temp_fan_lease();
                 self.degraded_resources
                     .fetch_and(!DEGRADED_TEMP_FAN_CURVES, Ordering::AcqRel);
-                let post_snap = self.state_store.load();
+                let commit_ns = self.clock.awake_now().as_nanos();
+                let (rev, _) = self.state_store.commit_transition(|st| {
+                    st.desired.revisions.cooling_gen =
+                        st.desired.revisions.cooling_gen.saturating_add(1);
+                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(commit_ns);
+                });
                 ActionOutcome::Applied {
-                    generation: post_snap.published_revision,
+                    generation: rev,
                     data,
                 }
             }

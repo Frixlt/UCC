@@ -724,11 +724,10 @@ pub(crate) fn read_amd_igpu_cached(
     now: Instant,
 ) -> IGpuSnapshot {
     let (temp_c, power_w, core_freq_mhz) = cached.hwmon.read(sysfs);
-    let max_core_freq_mhz = sysfs
-        .read(&cached.pp_dpm_sclk_path)
-        .ok()
-        .as_deref()
-        .and_then(parse_max_amd_freq_mhz);
+    let mut max_core_freq_mhz = None;
+    let _ = sysfs.read_with_str(&cached.pp_dpm_sclk_path, &mut |raw| {
+        max_core_freq_mhz = parse_max_amd_freq_mhz(raw);
+    });
     IGpuSnapshot {
         vendor: GpuVendor::Amd,
         bdf: cached.bdf.clone(),

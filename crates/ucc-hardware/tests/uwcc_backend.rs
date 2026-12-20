@@ -238,8 +238,14 @@ fn uwcc_backend_tcc_offset_0x0786_0x0463_and_pwup() {
     // read_pwup_level decodes 0x07C7 BIT(4..2) (0..=7).
     transport.set_reg(uwcc_ec_reg::LC_STATUS, (5 << 2) | 0x02);
     assert_eq!(backend.read_pwup_level().unwrap(), 5);
-    transport.set_reg(uwcc_ec_reg::LC_STATUS, 0xFF);
+    transport.set_reg(uwcc_ec_reg::LC_STATUS, (7 << 2) | 0x63);
     assert_eq!(backend.read_pwup_level().unwrap(), 7);
+    // RC-044: 0xFF is an EC bus-fault / unmapped-register sentinel and must fail closed.
+    transport.set_reg(uwcc_ec_reg::LC_STATUS, 0xFF);
+    assert!(matches!(
+        backend.read_pwup_level(),
+        Err(PlatformError::Unavailable)
+    ));
 
     backend.set_pwup(true, 2).unwrap();
     backend.set_pwup(true, 5).unwrap();
@@ -381,6 +387,49 @@ fn ramfan_15_real_96byte_layout_protocol_and_drop_cleanup() {
     backend.set_fans_auto().unwrap();
     assert_eq!(transport.get_reg(ramfan_reg::AP_OEM_6), Some(0x40));
     assert_eq!(transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE), Some(0x00));
+}
+
+#[test]
+fn lightbar_switch_follows_board_not_shared_project_id() {
+    use ucc_hardware::{MockWmiEcTransport, WindowsWmiEcBackend, WmiPlatformLimits};
+
+    for (board, legacy) in [("YAOSHI Series-X6AR55xY", false), ("X6FR559Y", true)] {
+        let dmi = DmiInfo {
+            board_name: board.into(),
+            ..Default::default()
+        };
+        let uwcc = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        let wmi = Arc::new(MockWmiEcTransport::new(true));
+        let linux = UwccBackend::new(Arc::clone(&uwcc) as _, Some(&dmi), None);
+        let windows = WindowsWmiEcBackend::new(Arc::clone(&wmi) as _, WmiPlatformLimits::default())
+            .with_dmi(&dmi);
+        let reg = uwcc_ec_reg::LIGHTBAR_AC_CTRL;
+        uwcc.set_reg(reg, 0x81);
+        wmi.set_reg(reg, 0x81);
+        uwcc.clear_journal();
+        wmi.clear_ops();
+        for enabled in [false, true] {
+            for backend in [&linux as &dyn PlatformBackend, &windows] {
+                let result = backend.set_lightbar_power(enabled);
+                if legacy {
+                    result.unwrap();
+                } else {
+                    assert!(matches!(result, Err(PlatformError::Unsupported(_))));
+                }
+            }
+            let expected = if legacy && !enabled { 0x85 } else { 0x81 };
+            assert_eq!(uwcc.get_reg(reg), Some(expected));
+            assert_eq!(wmi.get_reg(reg), Some(expected));
+        }
+        if !legacy {
+            assert!(matches!(
+                windows.read_lightbar_power(),
+                Err(PlatformError::Unsupported(_))
+            ));
+            assert!(uwcc.journal().is_empty());
+            assert!(wmi.ops().is_empty());
+        }
+    }
 }
 
 #[test]
@@ -2578,7 +2627,7 @@ fn decode_inou0000_12byte_rejects_0xff_pl_sentinels() {
 }
 
 #[test]
-fn chassis_0x1a_ramfan_manual_speed_sets_independent_cpu_gpu_and_boost_on_max() {
+fn chassis_0x1a_ramfan_boost_requires_both_targets_or_explicit_request() {
     let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
     // Match live MECHREVO X6AR55xY EC: 0x078E = 0xFC (RamFan 1.5 BIT(6) set),
     // 0x0727 = 0xC0 (PL4D + CUME), 0x1804/0x1809 unmapped (0xFF).
@@ -2592,9 +2641,12 @@ fn chassis_0x1a_ramfan_manual_speed_sets_independent_cpu_gpu_and_boost_on_max() 
     {
         let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
 
-        // CPU at 100%, GPU at 55%: RamFan 1.5 must latch with CPU=200, GPU=110,
-        // and the cooler GPU MUST NOT clear FAN_MODE_BOOST (0x0751 BIT(6))!
+        // The temporary 100% fallback for an unset peer is not a request for shared boost.
         backend.set_fan_speed_percent(0, 100).unwrap();
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE),
+            Some(uwcc_ec_reg::FAN_MODE_USER_BIT)
+        );
         backend.set_fan_speed_percent(1, 55).unwrap();
 
         assert_eq!(
@@ -2622,11 +2674,32 @@ fn chassis_0x1a_ramfan_manual_speed_sets_independent_cpu_gpu_and_boost_on_max() 
         );
         assert_eq!(
             transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE),
-            Some(uwcc_ec_reg::FAN_MODE_USER_BIT | uwcc_ec_reg::FAN_MODE_BOOST_BIT),
-            "Cool GPU fan (55%) must NOT clear FAN_MODE_BOOST while CPU fan is at 100%"
+            Some(uwcc_ec_reg::FAN_MODE_USER_BIT),
+            "Global boost overrides the independent GPU table"
         );
 
-        // Drop CPU to 80% (max(80, 55) = 80 < 95): BOOST clears cleanly, RamFan holds 80%/55%.
+        let boosted = || {
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
+                & uwcc_ec_reg::FAN_MODE_BOOST_BIT
+                != 0
+        };
+        backend.set_fan_speed_percent(1, 98).unwrap();
+        assert!(boosted());
+        backend.set_fan_speed_percent(0, 95).unwrap();
+        assert!(boosted());
+        backend.set_fan_speed_percent(0, 94).unwrap();
+        assert!(!boosted());
+        backend.set_fan_speed_percent(0, 30).unwrap();
+        backend.set_fan_speed_percent(1, 100).unwrap();
+        assert!(!boosted());
+        assert_eq!(transport.get_reg(0x0F21), Some(60));
+        assert_eq!(transport.get_reg(0x0F51), Some(200));
+        backend.set_fan_speed_percent(0, 100).unwrap();
+        assert!(boosted());
+        backend.set_fan_speed_percent(1, 55).unwrap();
+        assert!(!boosted());
+
+        // Independent lower targets retain the programmed per-channel duties.
         backend.set_fan_speed_percent(0, 80).unwrap();
         assert_eq!(transport.get_reg(0x0F21), Some(160));
         assert_eq!(transport.get_reg(0x0F51), Some(110));
@@ -3739,8 +3812,10 @@ fn set_fan_speed_percent_and_apply_ramfan_curve_claim_deadman_inside_manual_targ
             .recv_timeout(Duration::from_secs(5))
             .expect("set_fans_auto must hold manual_fan_targets lock");
 
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let b_manual = Arc::clone(&backend);
         let manual_thread = std::thread::spawn(move || {
+            let _ = started_tx.send(());
             if test_curve {
                 let curve = RamFanCurve::balanced_default();
                 b_manual.apply_ramfan_curve(&curve).unwrap();
@@ -3749,7 +3824,10 @@ fn set_fan_speed_percent_and_apply_ramfan_curve_claim_deadman_inside_manual_targ
             }
         });
 
-        // Give the manual thread time to reach manual_fan_targets.lock(); it must NOT
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("manual_thread must start before negative claim_calls check");
+        // Give the started manual thread time to reach manual_fan_targets.lock(); it must NOT
         // claim the dead-man lease before acquiring that lock.
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(

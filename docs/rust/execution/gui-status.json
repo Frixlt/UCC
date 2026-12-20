@@ -1,5 +1,6 @@
 {
   "schema_version": 2,
+  "archived_phase": "m13",
   "total_sections": 10,
   "reference_gallery": {
     "total_images": 22,
@@ -13,8 +14,8 @@
       "subtitle": "Your system at a glance",
       "widget_class": "ucc::DashboardTab",
       "sidebar_row": 0,
-      "light_image": "artifacts/rust-migration/gallery-reference/light/overview.png",
-      "dark_image": "artifacts/rust-migration/gallery-reference/dark/overview.png",
+      "light_image": "screenshots/current/light/overview.png",
+      "dark_image": "screenshots/current/dark/overview.png",
       "controls": {
         "driverHealthBanner": {
           "tested_in_gui_audit": true,
@@ -39,8 +40,8 @@
       "subtitle": "Power, cooling and lighting in one profile",
       "widget_class": "ucc::ProfileManager",
       "sidebar_row": 1,
-      "light_image": "artifacts/rust-migration/gallery-reference/light/profiles.png",
-      "dark_image": "artifacts/rust-migration/gallery-reference/dark/profiles.png",
+      "light_image": "screenshots/current/light/profiles.png",
+      "dark_image": "screenshots/current/dark/profiles.png",
       "controls": {
         "profileNameCombo": {
           "tested_in_gui_audit": true,
@@ -73,8 +74,8 @@
       "subtitle": "Shape CPU and GPU cooling for your profile",
       "widget_class": "ucc::FanControlTab (page 0)",
       "sidebar_row": 2,
-      "light_image": "artifacts/rust-migration/gallery-reference/light/cooler-settings.png",
-      "dark_image": "artifacts/rust-migration/gallery-reference/dark/cooler-settings.png",
+      "light_image": "screenshots/current/light/cooler-settings.png",
+      "dark_image": "screenshots/current/dark/cooler-settings.png",
       "controls": {
         "cpuCurveEditor": {
           "tested_in_gui_audit": true,
@@ -95,8 +96,8 @@
       "subtitle": "Water cooling, pump and lighting controls",
       "widget_class": "ucc::FanControlTab (page 1) / LCTWaterCoolerController",
       "sidebar_row": 3,
-      "light_image": "artifacts/rust-migration/gallery-reference/light/watercool-settings.png",
-      "dark_image": "artifacts/rust-migration/gallery-reference/dark/watercool-settings.png",
+      "light_image": "screenshots/current/light/watercool-settings.png",
+      "dark_image": "screenshots/current/dark/watercool-settings.png",
       "controls": {
         "wcAutoControlToggle": {
           "tested_in_gui_audit": true,
@@ -121,8 +122,8 @@
       "subtitle": "Live system telemetry",
       "widget_class": "ucc::MonitorTab",
       "sidebar_row": 4,
-      "light_image": "artifacts/rust-migration/gallery-reference/light/monitor.png",
-      "dark_image": "artifacts/rust-migration/gallery-reference/dark/monitor.png",
+      "light_image": "screenshots/current/light/monitor.png",
+      "dark_image": "screenshots/current/dark/monitor.png",
       "controls": {
         "telemetryChart": {
           "tested_in_gui_audit": true,
@@ -143,8 +144,8 @@
       "subtitle": "Backlight and device controls",
       "widget_class": "ucc::KeyboardTab / KeyboardVisualizerWidget",
       "sidebar_row": 5,
-      "light_image": "artifacts/rust-migration/gallery-reference/light/keyboard-hardware.png",
-      "dark_image": "artifacts/rust-migration/gallery-reference/dark/keyboard-hardware.png",
+      "light_image": "screenshots/current/light/lighting.png",
+      "dark_image": "screenshots/current/dark/lighting.png",
       "controls": {
         "brightnessSlider": {
           "tested_in_gui_audit": true,
@@ -165,8 +166,8 @@
       "subtitle": "Build information, project origins and open-source acknowledgements",
       "widget_class": "ucc::AboutPage",
       "sidebar_row": 6,
-      "light_image": "artifacts/rust-migration/gallery-reference/light/about.png",
-      "dark_image": "artifacts/rust-migration/gallery-reference/dark/about.png",
+      "light_image": "screenshots/current/light/about.png",
+      "dark_image": "screenshots/current/dark/about.png",
       "controls": {
         "aboutNoticesBtn": {
           "tested_in_gui_audit": true,
@@ -187,8 +188,8 @@
       "subtitle": "CPU, modules and device policies for every power source",
       "widget_class": "ucc::PowerDevicesTab",
       "sidebar_row": 7,
-      "light_image": "artifacts/rust-migration/gallery-reference/light/power-devices.png",
-      "dark_image": "artifacts/rust-migration/gallery-reference/dark/power-devices.png",
+      "light_image": "screenshots/current/light/power-devices.png",
+      "dark_image": "screenshots/current/dark/power-devices.png",
       "controls": {
         "enabledCoresSelection": {
           "tested_in_gui_audit": true,
@@ -213,8 +214,8 @@
       "subtitle": "Front lighting and notification animations",
       "widget_class": "ucc::LightbarTab",
       "sidebar_row": 8,
-      "light_image": "artifacts/rust-migration/gallery-reference/light/lightbar.png",
-      "dark_image": "artifacts/rust-migration/gallery-reference/dark/lightbar.png",
+      "light_image": "screenshots/current/light/lighting.png",
+      "dark_image": "screenshots/current/dark/lighting.png",
       "controls": {
         "managedCheckbox": {
           "tested_in_gui_audit": false,
@@ -239,8 +240,8 @@
       "subtitle": "Battery power and your NVIDIA processes",
       "widget_class": "ucc::SessionProcessesWidget + BatterySettingsWidget",
       "sidebar_row": 9,
-      "light_image": "artifacts/rust-migration/gallery-reference/light/battery-processes.png",
-      "dark_image": "artifacts/rust-migration/gallery-reference/dark/battery-processes.png",
+      "light_image": "screenshots/current/light/battery-processes.png",
+      "dark_image": "screenshots/current/dark/battery-processes.png",
       "controls": {
         "chargingThresholdSlider": {
           "tested_in_gui_audit": false,

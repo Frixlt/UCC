@@ -24,6 +24,9 @@ pub const EC_CHARGE_START_MAX_PCT: u8 = 95;
 pub const EC_CHARGE_END_MIN_PCT: u8 = 20;
 /// Maximum battery charge end threshold (`0x07B9`, %).
 pub const EC_CHARGE_END_MAX_PCT: u8 = 100;
+/// Minimum required hysteresis gap between active `0x07D0` start and `0x07B9` end thresholds
+/// (`SAFE-HW-008`, matches `ucc_safety_contract::SafetyLimits::battery_min_hysteresis_pct`).
+pub const EC_CHARGE_MIN_HYSTERESIS_PCT: u8 = 5;
 /// Number of points per channel in a RamFan 1.5 curve table.
 pub const RAMFAN_TABLE_POINTS: usize = 16;
 /// Default temperature (°C) at which autonomous EC thermal override triggers.
@@ -154,8 +157,39 @@ impl Default for RamFanChannelTable {
 }
 
 impl RamFanChannelTable {
-    /// Validates duty bounds (`0..=200`), non-all-zero curve, and hysteresis (`down < up`)
-    /// on active steps.
+    /// Returns `true` when this table uses the shifted-by-1 Uniwill RamFan 1.5 hardware layout
+    /// (`up_temp_c[0..m]` paired with `down_temp_c[1..=m]`, `m <= 15`, `up_temp_c[15] == 0xFF`).
+    ///
+    /// Also detects shifted hardware tables when `down_temp_c[0]` is left untouched (e.g. EC
+    /// default `36 °C`), because production `write_fan_table` skips writing `DownT[0]`.
+    #[inline]
+    #[must_use]
+    const fn is_shifted_hardware_layout(&self) -> bool {
+        if self.down_temp_c[0] == 0xFF {
+            return true;
+        }
+        if self.up_temp_c[RAMFAN_TABLE_POINTS - 1] != 0xFF {
+            return false;
+        }
+        if self.up_temp_c[0] == 0xFF && self.down_temp_c[1] == 0xFF {
+            return true;
+        }
+        let mut i = 0;
+        while i + 1 < RAMFAN_TABLE_POINTS {
+            if self.up_temp_c[i] != 0xFF
+                && self.up_temp_c[i + 1] == 0xFF
+                && self.down_temp_c[i + 1] != 0xFF
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Validates duty bounds (`0..=200`), non-all-zero curve, hysteresis (`down < up`) on active
+    /// steps (supporting both shifted-by-1 hardware RamFan 1.5 layout and aligned table layout),
+    /// and `SAFE-HW-003` thermal safety floors (`> 0` at `>= 80 °C`, `>= 60` raw / `30%` at `>= 90 °C`).
     pub fn validate(&self) -> Result<(), EcModelError> {
         for &duty in &self.duty_raw {
             if duty > EC_FAN_DUTY_MAX_RAW {
@@ -165,66 +199,168 @@ impl RamFanChannelTable {
                 });
             }
         }
-        let mut sentinel_seen = false;
-        let mut active_end = 1usize; // Step 0 is always reachable.
-        let mut prev_up: Option<u8> = None;
-        let mut prev_down: Option<u8> = None;
 
-        for i in 1..RAMFAN_TABLE_POINTS {
-            let up = self.up_temp_c[i];
-            let down = self.down_temp_c[i];
-            let is_up_sentinel = up == 0xFF;
-            let is_down_sentinel = down == 0xFF;
-            if is_up_sentinel != is_down_sentinel {
+        let active_end = if self.is_shifted_hardware_layout() {
+            // Shifted-by-1 hardware layout (matches `ucc-hardware::uwcc::ramfan::encode_fan_table`):
+            // - `up_temp_c[0..m]` holds rising thresholds (`m <= 15`), `up_temp_c[15]` is `0xFF`;
+            // - `down_temp_c[0]` is unused (`0xFF`);
+            // - `down_temp_c[1..=m]` holds falling thresholds with `down[i] < up[i - 1]`.
+            if self.up_temp_c[RAMFAN_TABLE_POINTS - 1] != 0xFF {
                 return Err(EcModelError::InvalidRamFanHysteresis {
-                    step: i,
-                    up_temp_c: up,
-                    down_temp_c: down,
+                    step: RAMFAN_TABLE_POINTS - 1,
+                    up_temp_c: self.up_temp_c[RAMFAN_TABLE_POINTS - 1],
+                    down_temp_c: self.down_temp_c[RAMFAN_TABLE_POINTS - 1],
                 });
             }
-            if is_up_sentinel {
-                sentinel_seen = true;
-                continue;
+            let mut sentinel_seen = false;
+            let mut active = 0usize;
+            let mut prev_up: Option<u8> = None;
+            let mut prev_down: Option<u8> = None;
+            for i in 0..(RAMFAN_TABLE_POINTS - 1) {
+                let up = self.up_temp_c[i];
+                let down = self.down_temp_c[i + 1];
+                let is_up_sentinel = up == 0xFF;
+                let is_down_sentinel = down == 0xFF;
+                if is_up_sentinel != is_down_sentinel {
+                    return Err(EcModelError::InvalidRamFanHysteresis {
+                        step: i + 1,
+                        up_temp_c: up,
+                        down_temp_c: down,
+                    });
+                }
+                if is_up_sentinel {
+                    sentinel_seen = true;
+                    continue;
+                }
+                if sentinel_seen {
+                    return Err(EcModelError::InvalidRamFanHysteresis {
+                        step: i + 1,
+                        up_temp_c: up,
+                        down_temp_c: down,
+                    });
+                }
+                if down > up || (down == up && !(i == 0 && up == 0)) {
+                    return Err(EcModelError::InvalidRamFanHysteresis {
+                        step: i + 1,
+                        up_temp_c: up,
+                        down_temp_c: down,
+                    });
+                }
+                if let (Some(pu), Some(pd)) = (prev_up, prev_down) {
+                    if up < pu || down < pd {
+                        return Err(EcModelError::InvalidRamFanHysteresis {
+                            step: i + 1,
+                            up_temp_c: up,
+                            down_temp_c: down,
+                        });
+                    }
+                }
+                prev_up = Some(up);
+                prev_down = Some(down);
+                active = i + 1;
             }
-            if sentinel_seen {
-                return Err(EcModelError::InvalidRamFanHysteresis {
-                    step: i,
-                    up_temp_c: up,
-                    down_temp_c: down,
-                });
-            }
-            if down >= up {
-                return Err(EcModelError::InvalidRamFanHysteresis {
-                    step: i,
-                    up_temp_c: up,
-                    down_temp_c: down,
-                });
-            }
-            if let (Some(pu), Some(pd)) = (prev_up, prev_down) {
-                if up < pu || down < pd {
+            active.max(1)
+        } else {
+            let mut sentinel_seen = false;
+            let mut active = 1usize; // Step 0 is always reachable.
+            let mut prev_up: Option<u8> = None;
+            let mut prev_down: Option<u8> = None;
+
+            for i in 1..RAMFAN_TABLE_POINTS {
+                let up = self.up_temp_c[i];
+                let down = self.down_temp_c[i];
+                let is_up_sentinel = up == 0xFF;
+                let is_down_sentinel = down == 0xFF;
+                if is_up_sentinel != is_down_sentinel {
                     return Err(EcModelError::InvalidRamFanHysteresis {
                         step: i,
                         up_temp_c: up,
                         down_temp_c: down,
                     });
                 }
+                if is_up_sentinel {
+                    sentinel_seen = true;
+                    continue;
+                }
+                if sentinel_seen {
+                    return Err(EcModelError::InvalidRamFanHysteresis {
+                        step: i,
+                        up_temp_c: up,
+                        down_temp_c: down,
+                    });
+                }
+                if down >= up {
+                    return Err(EcModelError::InvalidRamFanHysteresis {
+                        step: i,
+                        up_temp_c: up,
+                        down_temp_c: down,
+                    });
+                }
+                if let (Some(pu), Some(pd)) = (prev_up, prev_down) {
+                    if up < pu || down < pd {
+                        return Err(EcModelError::InvalidRamFanHysteresis {
+                            step: i,
+                            up_temp_c: up,
+                            down_temp_c: down,
+                        });
+                    }
+                }
+                prev_up = Some(up);
+                prev_down = Some(down);
+                active = i + 1;
             }
-            prev_up = Some(up);
-            prev_down = Some(down);
-            active_end = i + 1;
-        }
+            active
+        };
+
         if self.duty_raw[..active_end].iter().all(|&d| d == 0) {
             return Err(EcModelError::AllZeroFanTable);
         }
-        for i in 1..active_end {
-            if self.up_temp_c[i] >= 90 && self.duty_raw[i] < 60 {
+
+        // SAFE-HW-003 per-step bounds:
+        // - never 0% at >= 80 °C;
+        // - never < 30% (< 60 raw) at >= 90 °C.
+        for i in 0..active_end {
+            let up = self.up_temp_c[i];
+            if up == 0xFF {
+                continue;
+            }
+            if up >= 90 && self.duty_raw[i] < 60 {
                 return Err(EcModelError::UnsafeHighTempFanDuty {
                     step: i,
-                    temp_c: self.up_temp_c[i],
+                    temp_c: up,
                     raw_duty: self.duty_raw[i],
                     min_duty: 60,
                 });
             }
+            if up >= 80 && self.duty_raw[i] == 0 {
+                return Err(EcModelError::UnsafeHighTempFanDuty {
+                    step: i,
+                    temp_c: up,
+                    raw_duty: self.duty_raw[i],
+                    min_duty: 2,
+                });
+            }
+        }
+
+        // Also check effective evaluated duty at 80 °C and 90 °C so tables whose highest
+        // breakpoint is < 80 °C or < 90 °C (or single-step curves) cannot bypass SAFE-HW-003.
+        let (step80, duty80) = self.evaluate(80, 0);
+        if duty80 == 0 {
+            return Err(EcModelError::UnsafeHighTempFanDuty {
+                step: step80,
+                temp_c: 80,
+                raw_duty: duty80,
+                min_duty: 2,
+            });
+        }
+        let (step90, duty90) = self.evaluate(90, 0);
+        if duty90 < 60 {
+            return Err(EcModelError::UnsafeHighTempFanDuty {
+                step: step90,
+                temp_c: 90,
+                raw_duty: duty90,
+                min_duty: 60,
+            });
         }
         Ok(())
     }
@@ -235,6 +371,40 @@ impl RamFanChannelTable {
     /// and never steps down on the same call that climbed up.
     #[must_use]
     pub fn evaluate(&self, temp_c: u8, prev_step: usize) -> (usize, u8) {
+        if self.is_shifted_hardware_layout() {
+            // Shifted-by-1 hardware layout: active steps are `0..active` where `up[i]` is the
+            // rising threshold of step `i` (`0..15`) and `down[i + 1]` is its falling threshold.
+            let mut active = 0usize;
+            while active + 1 < RAMFAN_TABLE_POINTS
+                && self.up_temp_c[active] != 0xFF
+                && self.down_temp_c[active + 1] != 0xFF
+            {
+                active += 1;
+            }
+            if active == 0 {
+                return (0, self.duty_raw[0].min(EC_FAN_DUTY_MAX_RAW));
+            }
+            let mut step = prev_step.min(active - 1);
+            let start_step = step;
+            while step + 1 < active {
+                let up = self.up_temp_c[step + 1];
+                if temp_c < up {
+                    break;
+                }
+                step += 1;
+            }
+            if step == start_step {
+                while step > 0 {
+                    let down = self.down_temp_c[step + 1];
+                    if temp_c > down {
+                        break;
+                    }
+                    step -= 1;
+                }
+            }
+            return (step, self.duty_raw[step].min(EC_FAN_DUTY_MAX_RAW));
+        }
+
         let mut step = prev_step.min(RAMFAN_TABLE_POINTS - 1);
         while step > 0 && (self.up_temp_c[step] == 0xFF || self.down_temp_c[step] == 0xFF) {
             step -= 1;
@@ -433,7 +603,7 @@ impl fmt::Display for EcModelError {
             Self::InvalidChargeStartThreshold { start_pct, end_pct } => {
                 write!(
                     f,
-                    "invalid 0x07D0 charge start threshold {start_pct}% for end threshold {end_pct}% (expected 0, or 20..=95 with active end > 0 and start < end)"
+                    "invalid 0x07D0 charge start threshold {start_pct}% for end threshold {end_pct}% (expected 0, or 20..=95 with active end > 0 and end >= start + 5)"
                 )
             }
             Self::InvalidChargeEndThreshold { pct } => {
@@ -500,7 +670,8 @@ impl fmt::Display for EcModelError {
 
 impl std::error::Error for EcModelError {}
 
-/// Validates a `0x07D0` charge start threshold (`0`, or `20..=95` with active `end_pct > 0` and `start_pct < end_pct`).
+/// Validates a `0x07D0` charge start threshold (`0`, or `20..=95` with active `end_pct > 0` and
+/// `end_pct >= start_pct + EC_CHARGE_MIN_HYSTERESIS_PCT`, matching `SAFE-HW-008`).
 pub const fn validate_charge_start_pct(start_pct: u8, end_pct: u8) -> Result<(), EcModelError> {
     if start_pct == 0 {
         return Ok(());
@@ -508,7 +679,7 @@ pub const fn validate_charge_start_pct(start_pct: u8, end_pct: u8) -> Result<(),
     if start_pct < EC_CHARGE_START_MIN_PCT || start_pct > EC_CHARGE_START_MAX_PCT {
         return Err(EcModelError::InvalidChargeStartThreshold { start_pct, end_pct });
     }
-    if end_pct == 0 || start_pct >= end_pct {
+    if end_pct == 0 || end_pct < start_pct.saturating_add(EC_CHARGE_MIN_HYSTERESIS_PCT) {
         return Err(EcModelError::InvalidChargeStartThreshold { start_pct, end_pct });
     }
     Ok(())
@@ -804,7 +975,7 @@ impl Tier0EcModel {
     }
 
     /// Sets battery charge start threshold (`0x07D0`, `0` or `20..=95` with active `end_threshold > 0`
-    /// and `start < end_threshold`), updating inhibit hysteresis state.
+    /// and `end_threshold >= start + 5` per `SAFE-HW-008`), updating inhibit hysteresis state.
     pub fn set_charge_start_threshold(&mut self, pct: u8) -> Result<(), EcModelError> {
         validate_charge_start_pct(pct, self.charging.end_threshold_pct)?;
         self.charging.start_threshold_pct = pct;
@@ -1196,16 +1367,24 @@ mod tests {
         assert!(ec.set_charge_start_threshold(96).is_err());
         assert!(ec.set_charge_start_threshold(100).is_err());
 
-        // Set end threshold to 80%, then validate start < end ordering.
+        // Orphaned non-zero start threshold while end_threshold == 0 must fail closed.
+        assert!(ec.set_charge_start_threshold(50).is_err());
+
+        // Set end threshold to 80%, then validate SAFE-HW-008 >= 5% hysteresis ordering.
         ec.set_charge_end_threshold(80).unwrap();
         assert!(ec.set_charge_start_threshold(80).is_err());
         assert!(ec.set_charge_start_threshold(85).is_err());
+        assert!(ec.set_charge_start_threshold(76).is_err());
+        ec.set_charge_start_threshold(75).unwrap();
+        assert_eq!(ec.observe().charging.start_threshold_pct, 75);
         ec.set_charge_start_threshold(60).unwrap();
         assert_eq!(ec.observe().charging.start_threshold_pct, 60);
 
-        // Lowering end threshold <= active start threshold must fail closed.
+        // Lowering end threshold below active start + 5% (or disabling end while start > 0) must fail closed.
+        assert!(ec.set_charge_end_threshold(64).is_err());
         assert!(ec.set_charge_end_threshold(60).is_err());
         assert!(ec.set_charge_end_threshold(50).is_err());
+        assert!(ec.set_charge_end_threshold(0).is_err());
 
         // Hysteresis behavior:
         // 1. Below end (55%) -> charging allowed (not inhibited).
@@ -1235,5 +1414,131 @@ mod tests {
         assert!(ec.observe().charging.limit_reached);
         ec.set_battery_soc(79);
         assert!(!ec.observe().charging.limit_reached);
+    }
+
+    #[test]
+    fn tier0_rc_a3_02_shifted_ramfan_layout_and_safe_hw_003_bounds() {
+        // 1. Shifted-by-1 Uniwill RamFan 1.5 hardware layout (matches ucc-hardware::ramfan::encode_fan_table):
+        //    up[0..4] = [40, 60, 80, 90], up[4..16] = 0xFF;
+        //    down[0] = 0xFF, down[1..=4] = [36, 56, 76, 86], down[5..16] = 0xFF.
+        let mut shifted = RamFanChannelTable {
+            up_temp_c: [
+                40, 60, 80, 90, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF,
+            ],
+            down_temp_c: [
+                0xFF, 36, 56, 76, 86, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF,
+            ],
+            duty_raw: [
+                0, 40, 100, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160,
+            ],
+        };
+        assert!(shifted.validate().is_ok());
+        assert_eq!(shifted.evaluate(35, 0), (0, 0));
+        assert_eq!(shifted.evaluate(60, 0), (1, 40));
+        assert_eq!(shifted.evaluate(80, 1), (2, 100));
+        assert_eq!(shifted.evaluate(92, 2), (3, 160));
+        // Hysteresis: stays on step 3 at 87 C (> down[4]=86), drops to step 2 at 86 C.
+        assert_eq!(shifted.evaluate(87, 3), (3, 160));
+        assert_eq!(shifted.evaluate(86, 3), (2, 100));
+
+        // 2. SAFE-HW-003: 0% duty at 80..89 C must be rejected.
+        shifted.duty_raw[2] = 0;
+        assert!(matches!(
+            shifted.validate(),
+            Err(EcModelError::UnsafeHighTempFanDuty { temp_c: 80, .. })
+        ));
+
+        // 3. SAFE-HW-003: table whose highest breakpoint is < 90 C with < 30% (< 60 raw) duty
+        //    must be rejected because effective duty at 90 C is < 60 raw.
+        let low_cap = RamFanChannelTable {
+            up_temp_c: [
+                40, 50, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF,
+            ],
+            down_temp_c: [
+                36, 46, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF,
+            ],
+            duty_raw: [
+                0, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+            ],
+        };
+        assert!(matches!(
+            low_cap.validate(),
+            Err(EcModelError::UnsafeHighTempFanDuty {
+                temp_c: 90,
+                raw_duty: 20,
+                min_duty: 60,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn tier0_rc_a3_09_shifted_ramfan_untouched_down0_and_zero_c_floor() {
+        // 1. 4-point shifted curve with untouched EC default down_temp_c[0] = 36.
+        let shifted_4 = RamFanChannelTable {
+            up_temp_c: [
+                40, 60, 80, 90, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF,
+            ],
+            down_temp_c: [
+                36, 36, 56, 76, 86, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF,
+            ],
+            duty_raw: [
+                0, 40, 100, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160, 160,
+            ],
+        };
+        assert!(shifted_4.validate().is_ok());
+        assert_eq!(shifted_4.evaluate(80, 0), (2, 100));
+        assert_eq!(shifted_4.evaluate(86, 3), (2, 100));
+
+        // 2. 1-point shifted curve with untouched down_temp_c[0] = 36.
+        let shifted_1 = RamFanChannelTable {
+            up_temp_c: [
+                50, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF,
+            ],
+            down_temp_c: [
+                36, 46, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF,
+            ],
+            duty_raw: [120; RAMFAN_TABLE_POINTS],
+        };
+        assert!(shifted_1.validate().is_ok());
+        assert_eq!(shifted_1.evaluate(90, 0), (0, 120));
+
+        // 3. 16-point shifted curve (m = 15 transitions, up[15] = 0xFF, down[15] != 0xFF)
+        //    with untouched down_temp_c[0] = 36 and 0 C floor point (up[0] = 0, down[1] = 0).
+        let mut shifted_16 = RamFanChannelTable {
+            up_temp_c: [0xFF; RAMFAN_TABLE_POINTS],
+            down_temp_c: [0xFF; RAMFAN_TABLE_POINTS],
+            duty_raw: [0; RAMFAN_TABLE_POINTS],
+        };
+        shifted_16.down_temp_c[0] = 36;
+        for i in 0..15 {
+            let up = if i == 0 { 0 } else { (i as u8) * 6 + 10 };
+            shifted_16.up_temp_c[i] = up;
+            shifted_16.down_temp_c[i + 1] = up.saturating_sub(4);
+            shifted_16.duty_raw[i] = ((i as u8) + 1) * 12;
+        }
+        shifted_16.duty_raw[15] = 180;
+        assert!(shifted_16.validate().is_ok());
+        assert_eq!(shifted_16.evaluate(95, 0), (14, 180));
+
+        // 4. Invalid 0 C floor with down[1] > 0 must still fail closed.
+        let mut bad_zero_floor = shifted_16;
+        bad_zero_floor.down_temp_c[1] = 1;
+        assert!(matches!(
+            bad_zero_floor.validate(),
+            Err(EcModelError::InvalidRamFanHysteresis {
+                step: 1,
+                up_temp_c: 0,
+                down_temp_c: 1,
+            })
+        ));
     }
 }

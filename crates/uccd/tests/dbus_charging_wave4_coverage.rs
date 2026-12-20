@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
@@ -255,11 +257,12 @@ fn exec_core_cmd(
 }
 
 type WriteHookFn = Box<dyn Fn(&str) -> Option<io::Error> + Send + Sync>;
+type SharedWriteHookFn = Arc<dyn Fn(&str) -> Option<io::Error> + Send + Sync>;
 
 struct HookSysfs {
     inner: Arc<MockSysfs>,
     fail_reads: Mutex<HashSet<PathBuf>>,
-    on_write: Mutex<HashMap<PathBuf, WriteHookFn>>,
+    on_write: Mutex<HashMap<PathBuf, SharedWriteHookFn>>,
 }
 
 impl HookSysfs {
@@ -283,7 +286,7 @@ impl HookSysfs {
     fn set_write_hook(&self, path: PathBuf, hook: Option<WriteHookFn>) {
         let mut guard = self.on_write.lock().unwrap();
         if let Some(h) = hook {
-            guard.insert(path, h);
+            guard.insert(path, Arc::from(h));
         } else {
             guard.remove(&path);
         }
@@ -302,10 +305,8 @@ impl Sysfs for HookSysfs {
     }
 
     fn write(&self, path: &Path, value: &str) -> io::Result<()> {
-        let err = {
-            let guard = self.on_write.lock().unwrap();
-            guard.get(path).and_then(|h| h(value))
-        };
+        let hook = self.on_write.lock().unwrap().get(path).cloned();
+        let err = hook.and_then(|h| h(value));
         if let Some(e) = err {
             return Err(e);
         }
@@ -550,6 +551,10 @@ fn charging_rollback_ec_poisoned_platform_profile_missing_end_and_start_ge_end()
         prof.charging.charging_priority = Some("performance".into());
         assert!(backend.save_custom_profile(&serde_json::to_string(&prof).unwrap()));
         assert!(!backend.set_active_profile(&prof.id));
+        assert_eq!(
+            backend.facade().state_store().snapshot().transition_status,
+            ucc_daemon_core::TransitionStatus::PartialDegraded
+        );
     }
 
     // 2. Battery directory lacks charge_control_end_threshold -> !has_end clears rb.end_op_seq (L565).
@@ -569,7 +574,7 @@ fn charging_rollback_ec_poisoned_platform_profile_missing_end_and_start_ge_end()
         );
         let platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
         seed_platform_defaults(&platform);
-        let backend = build_backend_with(tmp.path(), platform, sysfs, build_lighting());
+        let backend = build_backend_with(tmp.path(), platform, sysfs.clone(), build_lighting());
         backend.activate_hardware();
 
         let mut prof = default_office_profile();
@@ -578,6 +583,15 @@ fn charging_rollback_ec_poisoned_platform_profile_missing_end_and_start_ge_end()
         prof.charging.start_threshold = Some(50);
         assert!(backend.save_custom_profile(&serde_json::to_string(&prof).unwrap()));
         assert!(backend.set_active_profile(&prof.id));
+        assert_eq!(
+            sysfs
+                .read(
+                    &tmp.path()
+                        .join("sys/class/power_supply/BAT0/charge_control_start_threshold")
+                )
+                .unwrap(),
+            "50"
+        );
     }
 
     // 3. Global settings has charge_start_threshold=75 and profile sets end=70 (start >= end)
@@ -895,9 +909,9 @@ fn charging_apply_for_profile_rollback_and_unmanaged_baseline_restore() {
         prof_b.name = "Chg B".into();
         prof_b.charging.start_threshold = None;
         prof_b.charging.end_threshold = None;
+        prof_b.display.brightness = 75;
         assert!(backend.save_custom_profile(&serde_json::to_string(&prof_b).unwrap()));
 
-        assert!(backend.set_active_profile(&prof_a.id));
         assert!(backend.set_active_profile(&prof_b.id));
 
         let entered = Arc::new(Barrier::new(2));
@@ -919,44 +933,71 @@ fn charging_apply_for_profile_rollback_and_unmanaged_baseline_restore() {
             })),
         );
 
+        let t2_entered_p2 = Arc::new(AtomicBool::new(false));
+        let t2_entered_p2_c = Arc::clone(&t2_entered_p2);
+        let armed_for_t2 = Arc::new(AtomicBool::new(false));
+        let armed_for_t2_c = Arc::clone(&armed_for_t2);
+        hook_sysfs.set_write_hook(
+            tmp.path()
+                .join("sys/class/backlight/intel_backlight/brightness"),
+            Some(Box::new(move |_| {
+                if armed_for_t2_c.load(Ordering::SeqCst) {
+                    t2_entered_p2_c.store(true, Ordering::SeqCst);
+                }
+                None
+            })),
+        );
         let b1 = Arc::clone(&backend);
         let id_a = prof_a.id.clone();
         let t1 = std::thread::spawn(move || b1.set_active_profile(&id_a));
 
         entered.wait();
+        armed_for_t2.store(true, Ordering::SeqCst);
         let b2 = Arc::clone(&backend);
         let id_b = prof_b.id.clone();
         let t2 = std::thread::spawn(move || b2.set_active_profile(&id_b));
-        std::thread::sleep(Duration::from_millis(20));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !t2_entered_p2.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for superseding profile B to enter Phase 2 while profile A is paused"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let r2 = t2.join().unwrap();
         release.wait();
 
-        let r1 = t1.join().unwrap();
-        let r2 = t2.join().unwrap();
+        let _r1 = t1.join().unwrap();
         assert!(
             fired.load(Ordering::SeqCst),
             "write hook must have paused profile A so profile B could supersede it"
         );
         assert!(
-            r1 || r2,
-            "at least one concurrent set_active_profile call must succeed"
+            r2,
+            "superseding profile B set_active_profile call must succeed"
         );
         let final_profile: Value =
             serde_json::from_str(&backend.get_active_profile_json()).unwrap();
         let final_id = final_profile["id"].as_str().unwrap();
-        if r2 && !r1 {
-            assert_eq!(final_id, prof_b.id);
-        } else if r1 && !r2 {
-            assert_eq!(final_id, prof_a.id);
-        } else {
-            assert!(
-                final_id == prof_a.id || final_id == prof_b.id,
-                "unexpected final active profile id: {final_id}"
-            );
-        }
+        let cur_start = hook_sysfs
+            .read(
+                &tmp.path()
+                    .join("sys/class/power_supply/BAT0/charge_control_start_threshold"),
+            )
+            .unwrap();
+        let cur_end = hook_sysfs
+            .read(
+                &tmp.path()
+                    .join("sys/class/power_supply/BAT0/charge_control_end_threshold"),
+            )
+            .unwrap();
+        assert_eq!(final_id, prof_b.id);
+        assert_eq!((cur_start.as_str(), cur_end.as_str()), ("40", "80"));
     }
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn charging_direct_u8_write_fail_settings_fail_and_journal_block_under_lock() {
     // 1. write_charging_u8_checked fails -> L1477-1482 restores prev_hw.
     {
@@ -1054,8 +1095,17 @@ fn charging_direct_u8_write_fail_settings_fail_and_journal_block_under_lock() {
         entered.wait();
 
         let b2 = Arc::clone(&backend);
-        let t2 = std::thread::spawn(move || b2.set_charge_start_threshold(50));
-        std::thread::sleep(Duration::from_millis(25));
+        let t2_ready = Arc::new(Barrier::new(2));
+        let t2_ready_c = Arc::clone(&t2_ready);
+        let t2_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let t2_tid_c = Arc::clone(&t2_tid);
+        let t2 = std::thread::spawn(move || {
+            t2_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
+            t2_ready_c.wait();
+            b2.set_charge_start_threshold(50)
+        });
+        t2_ready.wait();
+        wait_tid_blocked(&t2_tid);
         release.wait();
 
         let _ = t1.join().unwrap();
@@ -1063,7 +1113,51 @@ fn charging_direct_u8_write_fail_settings_fail_and_journal_block_under_lock() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn wait_tid_blocked(tid: &std::sync::atomic::AtomicI32) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let raw_tid = loop {
+        let v = tid.load(Ordering::Acquire);
+        if v > 0 {
+            break v;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for thread tid"
+        );
+        std::thread::yield_now();
+    };
+    let stat_path = format!("/proc/self/task/{raw_tid}/stat");
+    while std::time::Instant::now() < deadline {
+        match std::fs::read_to_string(&stat_path) {
+            Ok(stat) => {
+                if let Some(rparen) = stat.rfind(") ") {
+                    if let Some(&state_byte) = stat.as_bytes().get(rparen + 2) {
+                        if state_byte == b'S' || state_byte == b'D' {
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                panic!(
+                    "thread {raw_tid} exited before entering blocked state ({stat_path}: {err})"
+                );
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(20));
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!(
+        "timed out after 2s waiting for thread {raw_tid} to enter blocked state (S/D) in {stat_path}"
+    );
+}
+
 #[test]
+#[cfg(target_os = "linux")]
 fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
     // 1. write_charging_token_checked fails -> L1608-1610 restores prev_hw.
     {
@@ -1135,8 +1229,17 @@ fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
         entered.wait();
 
         let b2 = Arc::clone(&backend);
-        let t2 = std::thread::spawn(move || b2.set_charge_type("Custom"));
-        std::thread::sleep(Duration::from_millis(25));
+        let t2_ready = Arc::new(Barrier::new(2));
+        let t2_ready_c = Arc::clone(&t2_ready);
+        let t2_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let t2_tid_c = Arc::clone(&t2_tid);
+        let t2 = std::thread::spawn(move || {
+            t2_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
+            t2_ready_c.wait();
+            b2.set_charge_type("Custom")
+        });
+        t2_ready.wait();
+        wait_tid_blocked(&t2_tid);
         release.wait();
 
         let _ = t1.join().unwrap();
@@ -1172,8 +1275,17 @@ fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
                 let n = writes_c.fetch_add(1, Ordering::SeqCst);
                 if n == 1 {
                     let b_sup = Arc::clone(&b_clone);
-                    let handle = std::thread::spawn(move || b_sup.set_charge_type("Fast"));
-                    std::thread::sleep(Duration::from_millis(15));
+                    let sup_ready = Arc::new(Barrier::new(2));
+                    let sup_ready_c = Arc::clone(&sup_ready);
+                    let sup_tid = Arc::new(AtomicI32::new(0));
+                    let sup_tid_c = Arc::clone(&sup_tid);
+                    let handle = std::thread::spawn(move || {
+                        sup_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::SeqCst);
+                        sup_ready_c.wait();
+                        b_sup.set_charge_type("Fast")
+                    });
+                    sup_ready.wait();
+                    wait_tid_blocked(&sup_tid);
                     b_clone.mark_suspending_immediate();
                     *sup_handle_c.lock().unwrap() = Some(handle);
                 }
@@ -1183,13 +1295,14 @@ fn charging_direct_token_write_fail_journal_block_and_reconcile_suspending() {
 
         assert!(!backend.set_charge_type("Custom"));
         if let Some(h) = sup_handle.lock().unwrap().take() {
-            let _ = h.join();
+            let _ = h.join().unwrap();
         }
         std::fs::remove_dir(&settings_path).unwrap();
     }
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn charging_platform_profile_journal_block_under_lock_and_reconcile_ec_poisoned() {
     // 1. Journal becomes blocked while waiting on hw_reconcile_lock -> L1789-1797.
     {
@@ -1234,8 +1347,17 @@ fn charging_platform_profile_journal_block_under_lock_and_reconcile_ec_poisoned(
         entered.wait();
 
         let b2 = Arc::clone(&backend);
-        let t2 = std::thread::spawn(move || b2.set_charging_profile("stationary"));
-        std::thread::sleep(Duration::from_millis(25));
+        let t2_ready = Arc::new(Barrier::new(2));
+        let t2_ready_c = Arc::clone(&t2_ready);
+        let t2_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let t2_tid_c = Arc::clone(&t2_tid);
+        let t2 = std::thread::spawn(move || {
+            t2_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
+            t2_ready_c.wait();
+            b2.set_charging_profile("stationary")
+        });
+        t2_ready.wait();
+        wait_tid_blocked(&t2_tid);
         release.wait();
 
         let _ = t1.join().unwrap();
@@ -1268,6 +1390,7 @@ fn charging_platform_profile_journal_block_under_lock_and_reconcile_ec_poisoned(
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
     // 1. Journal becomes blocked while waiting on hw_reconcile_lock -> L1970-1973.
     {
@@ -1298,7 +1421,13 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
         entered.wait();
 
         let b2 = Arc::clone(&backend);
+        let t2_ready = Arc::new(Barrier::new(2));
+        let t2_ready_c = Arc::clone(&t2_ready);
+        let t2_tid = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let t2_tid_c = Arc::clone(&t2_tid);
         let t2 = std::thread::spawn(move || {
+            t2_tid_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
+            t2_ready_c.wait();
             exec_core_cmd(
                 &b2,
                 CoreCommand::SetChargeThresholds {
@@ -1308,7 +1437,8 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
                 ":1.40",
             )
         });
-        std::thread::sleep(Duration::from_millis(25));
+        t2_ready.wait();
+        wait_tid_blocked(&t2_tid);
         release.wait();
 
         let _ = t1.join().unwrap();
@@ -1360,9 +1490,26 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
                     if !spawned_c.swap(true, Ordering::SeqCst) {
                         let b_s = Arc::clone(&b_sup);
                         let b_e = Arc::clone(&b_sup);
-                        let h1 = std::thread::spawn(move || b_s.set_charge_start_threshold(45));
-                        let h2 = std::thread::spawn(move || b_e.set_charge_end_threshold(85));
-                        std::thread::sleep(Duration::from_millis(25));
+                        let sup_ready = Arc::new(Barrier::new(3));
+                        let r1 = Arc::clone(&sup_ready);
+                        let r2 = Arc::clone(&sup_ready);
+                        let tid1 = Arc::new(AtomicI32::new(0));
+                        let tid1_c = Arc::clone(&tid1);
+                        let tid2 = Arc::new(AtomicI32::new(0));
+                        let tid2_c = Arc::clone(&tid2);
+                        let h1 = std::thread::spawn(move || {
+                            tid1_c.store(nix::unistd::gettid().as_raw(), Ordering::SeqCst);
+                            r1.wait();
+                            b_s.set_charge_start_threshold(45)
+                        });
+                        let h2 = std::thread::spawn(move || {
+                            tid2_c.store(nix::unistd::gettid().as_raw(), Ordering::SeqCst);
+                            r2.wait();
+                            b_e.set_charge_end_threshold(85)
+                        });
+                        sup_ready.wait();
+                        wait_tid_blocked(&tid1);
+                        wait_tid_blocked(&tid2);
                         sup_handles_c.lock().unwrap().push(h1);
                         sup_handles_c.lock().unwrap().push(h2);
                     }
@@ -1392,7 +1539,7 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
             ":1.41",
         );
         for h in sup_handles.lock().unwrap().drain(..) {
-            let _ = h.join();
+            let _ = h.join().unwrap();
         }
         assert!(
             matches!(
@@ -1412,7 +1559,8 @@ fn charging_pair_under_lock_gate_and_both_superseded_degraded_rollback() {
 
 #[test]
 fn dbus_arbited_reentry_mismatch_pmsc_blocked_and_fan_data_ec_blocked() {
-    // 1. Re-entrant run_arbited_write on a different domain returns None (dbus_impl.rs L52).
+    // 1. Re-entrant run_arbited_write on a different, poisoned domain fails closed via
+    //    that domain's health check without breaking or deadlocking the outer Ec write (W16-06).
     {
         let tmp = tempfile::tempdir().unwrap();
         let sysfs = Arc::new(MockSysfs::new());
@@ -1422,6 +1570,10 @@ fn dbus_arbited_reentry_mismatch_pmsc_blocked_and_fan_data_ec_blocked() {
         let hook_p = Arc::new(HookPlatformBackend::new(inner_p));
         let backend = build_backend_with(tmp.path(), hook_p.clone(), sysfs, build_lighting());
         backend.activate_hardware();
+        backend
+            .facade()
+            .arbiter()
+            .mark_domain_poisoned(HardwareDomain::SysfsDevice);
 
         let b_reenter = Arc::clone(&backend);
         let nested_ok = Arc::new(AtomicBool::new(true));
@@ -1434,7 +1586,7 @@ fn dbus_arbited_reentry_mismatch_pmsc_blocked_and_fan_data_ec_blocked() {
         assert!(backend.set_webcam(false));
         assert!(
             !nested_ok.load(Ordering::SeqCst),
-            "cross-domain re-entrant arbited write must be rejected"
+            "cross-domain re-entrant arbited write on a poisoned inner domain must fail closed"
         );
     }
 
@@ -1461,9 +1613,28 @@ fn dbus_arbited_reentry_mismatch_pmsc_blocked_and_fan_data_ec_blocked() {
         let f0 = backend.get_fan_data_cpu();
         let f1 = backend.get_fan_data_gpu1();
         let f2 = backend.get_fan_data_gpu2();
-        assert!(f0.contains_key("temp"));
-        assert!(f1.contains_key("temp"));
-        assert!(f2.contains_key("temp"));
+        let sample_data = |map: &HashMap<String, zbus::zvariant::OwnedValue>, key: &str| {
+            map.get(key)
+                .and_then(|v| v.try_clone().ok())
+                .and_then(|v| HashMap::<String, zbus::zvariant::OwnedValue>::try_from(v).ok())
+                .and_then(|inner| inner.get("data").and_then(|d| i32::try_from(d).ok()))
+        };
+        for (label, map) in [("cpu", &f0), ("gpu1", &f1), ("gpu2", &f2)] {
+            assert!(
+                sample_data(map, "temp").is_some_and(|t| t >= 0),
+                "{label} cached fan temp should be non-negative when EC is poisoned"
+            );
+            assert!(
+                sample_data(map, "speed").is_some_and(|s| s >= 0),
+                "{label} cached fan speed should be non-negative when EC is poisoned"
+            );
+            if map.contains_key("realRpm") {
+                assert!(
+                    sample_data(map, "realRpm").is_some_and(|r| r >= 0),
+                    "{label} cached fan realRpm should be non-negative"
+                );
+            }
+        }
 
         // read_pmsc_mode_label returns None when EC poisoned (L143).
         let cpu_pwr_json = backend.get_cpu_power_values_json();
@@ -1478,6 +1649,7 @@ fn dbus_arbited_reentry_mismatch_pmsc_blocked_and_fan_data_ec_blocked() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn dbus_webcam_brightness_lightbar_wc_under_lock_gates_and_rollback_errors() {
     // 1. Webcam UnderHwLock gate after read_webcam (L643).
     {
@@ -1577,10 +1749,27 @@ fn dbus_webcam_brightness_lightbar_wc_under_lock_gates_and_rollback_errors() {
         entered.wait();
 
         let b_disp = Arc::clone(&backend);
-        let t_disp = std::thread::spawn(move || b_disp.set_display_brightness(45));
         let b_wc = Arc::clone(&backend);
-        let t_wc = std::thread::spawn(move || b_wc.enable_water_cooler(false));
-        std::thread::sleep(Duration::from_millis(25));
+        let ready = Arc::new(Barrier::new(3));
+        let r_disp = Arc::clone(&ready);
+        let r_wc = Arc::clone(&ready);
+        let tid_disp = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let tid_disp_c = Arc::clone(&tid_disp);
+        let tid_wc = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let tid_wc_c = Arc::clone(&tid_wc);
+        let t_disp = std::thread::spawn(move || {
+            tid_disp_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
+            r_disp.wait();
+            b_disp.set_display_brightness(45)
+        });
+        let t_wc = std::thread::spawn(move || {
+            tid_wc_c.store(nix::unistd::gettid().as_raw(), Ordering::Release);
+            r_wc.wait();
+            b_wc.enable_water_cooler(false)
+        });
+        ready.wait();
+        wait_tid_blocked(&tid_disp);
+        wait_tid_blocked(&tid_wc);
         release.wait();
 
         let _ = t1.join().unwrap();
@@ -1766,17 +1955,16 @@ fn dbus_m16_deadline_blank_temp_clear_fail_disconnect_in_flight_and_core_cmd_gua
             "in-flight session call after disconnect must settle cleanly, got: {:?}",
             resp.outcome
         );
-        let leases_val: Value =
+        let active: ucc_contracts::GetActiveLeasesResponseDto =
             serde_json::from_str(&backend.get_active_leases_json(":1.99", Some(0))).unwrap();
-        let leases = leases_val
-            .as_array()
-            .or_else(|| leases_val.get("leases").and_then(|v| v.as_array()))
-            .expect("active leases JSON must contain an array");
         assert!(
-            !leases
-                .iter()
-                .any(|l| l.get("owner").and_then(|o| o.as_str()) == Some(":1.99")),
-            "disconnected sender :1.99 must not retain an active session lease: {leases_val}"
+            !active.leases.iter().any(|l| {
+                l.session
+                    .as_ref()
+                    .is_some_and(|s| s.connection_id == ":1.99")
+            }),
+            "disconnected sender :1.99 must not retain an active session lease: {:?}",
+            active.leases
         );
     }
 
@@ -1974,4 +2162,72 @@ fn dbus_diagnostics_unsupported_temp_profile_resume_fallback_aliases_and_power_r
         backend.mark_suspending_immediate();
         assert!(!backend.register_power_request_with_sender(":1.78", "req_susp", "reason", "ac"));
     }
+}
+
+#[test]
+fn charging_apply_for_profile_double_failure_marks_degraded_and_reapply_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_mgr = ConfigManager::with_custom_path(tmp.path().join("settings.json"));
+    let mut settings = ucc_config::create_default_settings();
+    settings.charge_start_threshold = Some(50);
+    settings.charge_end_threshold = Some(85);
+    cfg_mgr.save(&settings).unwrap();
+
+    let raw_sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &raw_sysfs);
+    let hook_sysfs = Arc::new(HookSysfs::new(raw_sysfs.clone()));
+    let platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+    seed_platform_defaults(&platform);
+    let backend = build_backend_with(tmp.path(), platform, hook_sysfs.clone(), build_lighting());
+    backend.activate_hardware();
+    assert!(backend.was_hardware_activated());
+
+    // Reset hardware thresholds so resume must re-apply end=85 then start=50,
+    // inject failure on start=50 AND on rollback restore of end=80.
+    raw_sysfs.set_file(
+        tmp.path()
+            .join("sys/class/power_supply/BAT0/charge_control_start_threshold"),
+        "40",
+    );
+    raw_sysfs.set_file(
+        tmp.path()
+            .join("sys/class/power_supply/BAT0/charge_control_end_threshold"),
+        "80",
+    );
+    hook_sysfs.set_write_hook(
+        tmp.path()
+            .join("sys/class/power_supply/BAT0/charge_control_start_threshold"),
+        Some(Box::new(|val| {
+            if val == "50" {
+                Some(io::Error::other("injected start write fail on resume"))
+            } else {
+                None
+            }
+        })),
+    );
+    hook_sysfs.set_write_hook(
+        tmp.path()
+            .join("sys/class/power_supply/BAT0/charge_control_end_threshold"),
+        Some(Box::new(|val| {
+            if val == "80" {
+                Some(io::Error::other("injected end rollback write fail"))
+            } else {
+                None
+            }
+        })),
+    );
+
+    backend.on_system_suspend();
+    backend.on_system_resume();
+
+    let snap = backend.facade().state_store().snapshot();
+    assert!(
+        snap.applied.mode_reapply_pending,
+        "double failure (apply + rollback) must set mode_reapply_pending"
+    );
+    assert_eq!(
+        snap.transition_status,
+        ucc_daemon_core::TransitionStatus::PartialDegraded,
+        "double failure (apply + rollback) must set TransitionStatus::PartialDegraded"
+    );
 }

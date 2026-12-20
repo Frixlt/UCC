@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! Integration tests for `ucc-desktop` launcher and process-termination behavior:
 //! - R09: Preview tray fallback must fail rather than launching production `ucc-gui`.
@@ -23,7 +24,10 @@ impl TempDirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("{prefix}_{}_{nanos}_{seq}", std::process::id()));
         fs::create_dir_all(&path).expect("failed to create temp dir");
         Self { path }
     }
@@ -104,20 +108,28 @@ async fn r09_preview_tray_fallback_must_not_launch_production_gui_and_reaps_chil
         }
     }
 
-    let mut dbus = std::process::Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn private dbus-daemon");
-    let mut addr = String::new();
-    std::io::BufRead::read_line(
-        &mut std::io::BufReader::new(dbus.stdout.take().unwrap()),
-        &mut addr,
+    let mut bus_guard = PrivateBusGuard(
+        std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn private dbus-daemon"),
+    );
+    let stdout = bus_guard.0.stdout.take().unwrap();
+    let addr = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let mut addr = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut addr)
+                .expect("read dbus address");
+            addr
+        }),
     )
-    .expect("read dbus address");
+    .await
+    .expect("timed out reading dbus address")
+    .expect("dbus address reader panicked");
     let addr = addr.trim().to_string();
-    let _bus_guard = PrivateBusGuard(dbus);
 
     let _read_only_env = EnvVarGuard::remove("UCC_READ_ONLY_PREVIEW");
     let _preview_bin_env = EnvVarGuard::remove("UCC_GUI_PREVIEW_BIN");

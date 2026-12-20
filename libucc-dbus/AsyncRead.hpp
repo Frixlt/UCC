@@ -13,6 +13,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QStringList>
+#include <QThread>
 #include <QVariantMap>
 #include <cstdint>
 #include <deque>
@@ -58,8 +59,6 @@ struct AsyncReadScheduler {
           ready(std::nullopt);
         },
         Qt::QueuedConnection);
-    } else {
-      req.ready(std::nullopt);
     }
   }
 
@@ -102,6 +101,11 @@ struct AsyncReadScheduler {
 
   void dispatch(PendingAsyncRead req)
   {
+    Q_ASSERT(!req.consumer || req.consumer->thread() == QThread::currentThread());
+    if (req.hasConsumer && !req.consumer) {
+      if (!QCoreApplication::closingDown()) pump();
+      return;
+    }
     const ResolvedDbusTarget target = resolveDbusTarget();
     auto message = QDBusMessage::createMethodCall(target.serviceName, dbusPath(),
                                                   dbusInterface(), req.method);
@@ -202,7 +206,15 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
     void launchNext(const std::shared_ptr<BatchState> &self)
     {
       if (hasConsumer && !guard) return;
-      if (detail::AsyncReadScheduler::instance().generation != generation) return;
+      if (detail::AsyncReadScheduler::instance().generation != generation) {
+        const qsizetype unlaunched = methods.size() - nextIndex;
+        nextIndex = methods.size();
+        remaining -= unlaunched;
+        if (remaining <= 0) {
+          if (auto cb = std::exchange(ready, {})) cb(values);
+        }
+        return;
+      }
       if (nextIndex >= methods.size()) return;
       const QString method = methods.at(nextIndex++);
       readUccdAsync(guard.data(), method, {}, [self, method](std::optional<QVariant> value) {
@@ -213,8 +225,8 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
           self->nextIndex = self->methods.size();
           self->remaining -= unlaunched;
         }
-        if (--self->remaining == 0) {
-          if (self->ready) self->ready(self->values);
+        if (--self->remaining <= 0) {
+          if (auto cb = std::exchange(self->ready, {})) cb(self->values);
           return;
         }
         self->launchNext(self);

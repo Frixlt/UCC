@@ -18,8 +18,6 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-#[cfg(unix)]
-use std::sync::OnceLock;
 
 /// Canonical `/dev/uwcc` character device path.
 pub const UWCC_DEVICE_PATH: &str = "/dev/uwcc";
@@ -36,6 +34,7 @@ pub const UWCC_API_VERSION: u32 = 1;
 
 /// Maximum SMRW byte length per ioctl (`UWCC_SMRW_MAX_LEN` in `uapi/uwcc.h`).
 pub const UWCC_SMRW_MAX_LEN: usize = 64;
+pub const UWCC_SMRW_TABLE_LIMIT: usize = 0x0100;
 
 /// Kernel WMI ring buffer capacity (`UWCC_WMI_RING_CAPACITY` in `uapi/uwcc.h`).
 pub const UWCC_WMI_RING_CAPACITY: usize = 64;
@@ -416,9 +415,9 @@ pub trait UwccTransport: Send + Sync {
                 "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token",
             ));
         }
-        if seq == u64::MAX {
+        if seq == 0 || seq == u64::MAX {
             return Err(PlatformError::InvalidArgument(
-                "Dead-man heartbeat seq must be < u64::MAX",
+                "Dead-man heartbeat seq must be in 1..u64::MAX",
             ));
         }
         if timeout_ms != 0 && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&timeout_ms) {
@@ -444,8 +443,6 @@ pub struct UwccDevice {
     #[cfg(unix)]
     file: File,
     path: PathBuf,
-    #[cfg(unix)]
-    cached_info: OnceLock<UwccInfo>,
 }
 
 impl UwccDevice {
@@ -488,7 +485,6 @@ impl UwccDevice {
             }
         }
         Ok(Self {
-            cached_info: OnceLock::new(),
             file,
             path: path_buf,
         })
@@ -553,13 +549,9 @@ impl UwccTransport for UwccDevice {
     }
 
     fn get_info(&self) -> Result<UwccInfo, PlatformError> {
-        if let Some(info) = self.cached_info.get() {
-            return Ok(*info);
-        }
         let mut info = UwccInfo::default();
         // SAFETY: `UWCC_IOC_GET_INFO` expects a valid `*mut UwccInfo` per `uapi/uwcc.h`.
         unsafe { self.ioctl_ptr(UWCC_IOC_GET_INFO, &mut info)? };
-        let _ = self.cached_info.set(info);
         Ok(info)
     }
 
@@ -585,6 +577,11 @@ impl UwccTransport for UwccDevice {
         if req.len == 0 || usize::from(req.len) > UWCC_SMRW_MAX_LEN {
             return Err(PlatformError::InvalidArgument(
                 "SMRW length must be 1..=64 bytes",
+            ));
+        }
+        if usize::from(req.offset).saturating_add(usize::from(req.len)) > UWCC_SMRW_TABLE_LIMIT {
+            return Err(PlatformError::InvalidArgument(
+                "SMRW offset + len exceeds 0x0100 table limit",
             ));
         }
         // SAFETY: `UWCC_IOC_SMRW` expects a valid `*mut UwccSmrw`.
@@ -772,6 +769,7 @@ pub struct MockUwccTransport {
     fail_writes: AtomicBool,
     fail_heartbeat_enotty: AtomicBool,
     deadman_generation: AtomicU64,
+    deadman_last_seq: AtomicU64,
     info: Mutex<UwccInfo>,
     regs: Mutex<BTreeMap<u16, u8>>,
     smrw_table: Mutex<BTreeMap<u16, [u8; UWCC_SMRW_MAX_LEN]>>,
@@ -794,6 +792,7 @@ impl MockUwccTransport {
             fail_writes: AtomicBool::new(false),
             fail_heartbeat_enotty: AtomicBool::new(false),
             deadman_generation: AtomicU64::new(0),
+            deadman_last_seq: AtomicU64::new(0),
             info: Mutex::new(UwccInfo {
                 api_version: UWCC_API_VERSION,
                 project_id: super::CHASSIS_PROJECT_0X1A,
@@ -962,6 +961,11 @@ impl UwccTransport for MockUwccTransport {
                 "SMRW length must be 1..=64 bytes",
             ));
         }
+        if usize::from(req.offset).saturating_add(usize::from(req.len)) > UWCC_SMRW_TABLE_LIMIT {
+            return Err(PlatformError::InvalidArgument(
+                "SMRW offset + len exceeds 0x0100 table limit",
+            ));
+        }
         if let Some(table) = self
             .smrw_table
             .lock()
@@ -1080,14 +1084,49 @@ impl UwccTransport for MockUwccTransport {
                 .ok_or(PlatformError::InvalidArgument(
                     "Dead-man kernel lease token exhausted",
                 ))?;
+            self.deadman_last_seq.store(0, Ordering::Release);
             req.owner_generation = issued;
-        } else if req.owner_generation == 0
-            || req.owner_generation == u64::MAX
-            || req.seq == u64::MAX
-        {
-            return Err(PlatformError::InvalidArgument(
-                "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token and seq < u64::MAX",
-            ));
+        } else {
+            if req.owner_generation == 0
+                || req.owner_generation == u64::MAX
+                || req.seq == 0
+                || req.seq == u64::MAX
+            {
+                return Err(PlatformError::InvalidArgument(
+                    "Dead-man heartbeat requires a non-zero kernel-issued owner_generation token and seq in 1..u64::MAX",
+                ));
+            }
+            let active_gen = self.deadman_generation.load(Ordering::Acquire);
+            if active_gen != 0 && req.owner_generation != active_gen {
+                #[cfg(unix)]
+                let source = std::io::Error::from_raw_os_error(libc::ESTALE);
+                #[cfg(not(unix))]
+                let source = std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "stale dead-man owner_generation",
+                );
+                return Err(PlatformError::Io {
+                    context: "MockUwccTransport::heartbeat",
+                    source,
+                });
+            }
+            let mut prev_seq = self.deadman_last_seq.load(Ordering::Acquire);
+            loop {
+                if req.seq <= prev_seq {
+                    return Err(PlatformError::InvalidArgument(
+                        "Dead-man heartbeat seq must strictly increase",
+                    ));
+                }
+                match self.deadman_last_seq.compare_exchange(
+                    prev_seq,
+                    req.seq,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => prev_seq = actual,
+                }
+            }
         }
         self.journal
             .lock()
@@ -1145,7 +1184,6 @@ mod tests {
             .open(&path_buf)
             .expect("open test file");
         UwccDevice {
-            cached_info: OnceLock::new(),
             file,
             path: path_buf,
         }

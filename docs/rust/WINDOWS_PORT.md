@@ -1,4 +1,4 @@
-# Windows Port Engineering Notes (`M15.1`–`M15.5`, `d21f5fa`)
+# Windows Port Engineering Notes (`M15.1`–`M15.5`, `v1.2.0-rc.2`)
 
 Reference architecture: [`ADR-06: Cross-Platform Linux-First & Windows Architecture`](./execution/decisions/ADR-06-windows-port-architecture.md).
 
@@ -11,13 +11,13 @@ Reference architecture: [`ADR-06: Cross-Platform Linux-First & Windows Architect
   - Unix: `/etc/ucc/settings.json`, `$XDG_CONFIG_HOME/ucc` (fallback `$HOME/.config/ucc`, then `/var/lib/ucc/user-config`), `/run/ucc/sleep-state.json`.
   - Windows: `%ProgramData%\ucc-rusted\settings.json`, `%APPDATA%\ucc-rusted` (fallback `%USERPROFILE%\AppData\Roaming\ucc-rusted`, then `%ProgramData%\ucc-rusted`), `%ProgramData%\ucc-rusted\run\sleep-state.json`.
 
-| Milestone | Scope | Primary Crates / Surfaces | Status (`d21f5fa`) |
+| Milestone | Scope | Primary Crates / Surfaces | Status (`v1.2.0-rc.2`) |
 |---|---|---|---|
 | `M15.1` | Named Pipe IPC, SDDL ACL/SID security boundary, Windows SCM service wrapper, platform paths | `ucc-dbus`, `ucc-config`, `uccd` | Implemented + CI tested (`ucc-config`, `ucc-dbus`); `uccd` contract-tested |
 | `M15.2` | Driverless ACPI WMI EC backend (`root\WMI` `AcpiTest_MULong`) & EV/WHQL boundary | `ucc-hardware` | Implemented + Linux contract-tested |
 | `M15.3` | `nvml.dll` resolution, Windows Power Management GUIDs, display refresh/brightness, lid events | `ucc-hardware`, `uccd` | Implemented + Linux contract-tested |
 | `M15.4` | WinRT BLE GATT cooler transport seam & Windows USB HID lighting transport | `ucc-hardware`, `ucc-lighting` | Seam + contract tests done; live WinRT async GATT methods return `E_NOTIMPL` |
-| `M15.5` | Windows tray (`Shell_NotifyIconW`), standalone `Qt6::Widgets` GUI build, CI & contract tests | `ucc-desktop`, `ucc-gui`, `.github/workflows/windows-check.yml` | CI active for 11 crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-hardware`, `ucc-lighting`, `uccd`, `ucc-cli`, `ucc-e6-registry`, `ucc-stand-ui`); tray/GUI pipe client post-RC1 |
+| `M15.5` | Windows tray (`Shell_NotifyIconW`), standalone `Qt6::Widgets` GUI build, CI & contract tests | `ucc-desktop`, `ucc-gui`, `.github/workflows/windows-check.yml` | CI active for 11 crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-hardware`, `ucc-lighting`, `uccd`, `ucc-cli`, `ucc-e6-registry`, `ucc-stand-ui`); tray/GUI pipe client post-v1.2.0-rc.2 |
 
 ## 2. `M15.1` — Named Pipe IPC & Windows Service Wrapper
 
@@ -120,8 +120,8 @@ Driverless WMI is the default Windows path; any feature requiring `SMRW`, `PWUP`
   - RX (notify): `6e400003-b5a3-f393-e0a9-e50e24dcca9e` (`NORDIC_UART_RX_CHAR_GUID`)
   - CCCD: `00002902-0000-1000-8000-00805f9b34fb`
 - **Protocol invariants:** 8-byte framed packets (`0xFE ... 0xEF`), `80 ms` minimum inter-write gap (`BLE_WRITE_GAP`), `10 s` keepalive (`KEEPALIVE_INTERVAL`).
-- **Pump code `1` (`V12`) prohibition:** Pump voltage code `1` is rejected across all layers (API, protocol encoder, and WinRT transport). Valid manual pump codes are `0` (`11V`), `2` (`7V`), `3` (`8V`), and `4` (`Off`).
-- **`LiveWinRtGattBridge` status (`d21f5fa`):** Uses direct `combase.dll` FFI (`RoGetActivationFactory` for `BluetoothLEDevice`, RAII `ComApartmentGuard` / `HStringGuard` / `ComUnknownGuard`, zero external crates) to validate WinRT activation factory availability; live async GATT operations (`scan_devices`, `connect`, `write_characteristic`) currently return `E_NOTIMPL` pending async WinRT dispatcher integration.
+- **Pump code `1` (`PumpVoltage::V12`) prohibition:** Pump voltage code `1` is rejected across all layers (API, protocol encoder, and WinRT transport). Valid manual pump codes are `0` (`11V`), `2` (`7V`), `3` (`8V`), and `4` (`Off`).
+- **`LiveWinRtGattBridge` status (`v1.2.0-rc.2`):** Uses direct `combase.dll` FFI (`RoGetActivationFactory` for `BluetoothLEDevice`, RAII `ComApartmentGuard` / `HStringGuard` / `ComUnknownGuard`, zero external crates) to validate WinRT activation factory availability; live async GATT operations (`scan_devices`, `connect`, `write_characteristic`) currently return `E_NOTIMPL` pending async WinRT dispatcher integration.
 
 ### Direct USB HID Lighting (`ucc-lighting::hid_transport`, `ucc-lighting::windows_hid`)
 
@@ -137,7 +137,7 @@ Driverless WMI is the default Windows path; any feature requiring `SMRW`, `PWUP`
 ### Tray & Standalone `Qt6::Widgets` GUI
 
 - **System tray (`ucc-desktop`):** Planned Windows native tray integration uses `Shell_NotifyIconW` with left-click window activation and right-click context menu for profile switching, power mode, and quit, replacing Linux `ksni` (StatusNotifierItem).
-- **Standalone `Qt6::Widgets` GUI (`ucc-gui`):** Per `ADR-01` and `ADR-03`, `ucc-gui` has zero `KF6`, `Plasma`, `QML`, or `Qt6Bluetooth` dependencies. Windows builds target `Qt6::{Core,Gui,Widgets,Charts}` with Named Pipe JSON-RPC transport replacing Linux `Qt6::DBus` (planned post-RC1):
+- **Standalone `Qt6::Widgets` GUI (`ucc-gui`):** Per `ADR-01` and `ADR-03`, `ucc-gui` has zero `KF6`, `Plasma`, `QML`, or `Qt6Bluetooth` dependencies. Windows builds target `Qt6::{Core,Gui,Widgets,Charts}` with Named Pipe JSON-RPC transport replacing Linux `Qt6::DBus` (planned post-v1.2.0-rc.2):
   - **MSVC (recommended for native Qt6 binaries):**
     ```powershell
     cmake -S . -B build-win-msvc -G Ninja `
@@ -191,4 +191,4 @@ Workflow definition: [`.github/workflows/windows-check.yml`](../../.github/workf
    cargo test --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --target x86_64-pc-windows-msvc --locked --no-fail-fast
    ```
 
-Note: `windows-gnu-cross-check` and `windows-msvc-check` cover all 11 Windows-supported crates (`ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-hardware`, `ucc-lighting`, `uccd`, `ucc-cli`, `ucc-e6-registry`, `ucc-stand-ui`). Only the Linux-only user-session binaries (`ucc-desktop`, `ucc-session-agent` — XDG/SNI/systemd) are intentionally excluded from Windows CI (tracked in `#46`).
+Note: `windows-gnu-cross-check` and `windows-msvc-check` in `.github/workflows/windows-check.yml` — and `windows-msvc-check` in `.github/workflows/release.yml` — cover the exact 11 Windows-supported crates (9 root: `ucc-core`, `ucc-config`, `ucc-dbus`, `ucc-contracts`, `ucc-daemon-core`, `ucc-hardware`, `ucc-lighting`, `uccd`, `ucc-cli`; 2 tools: `ucc-e6-registry`, `ucc-stand-ui`). Only the Linux-only user-session binaries (`ucc-desktop`, `ucc-session-agent` — XDG/SNI/systemd) are intentionally excluded from Windows CI (tracked in `#46`).

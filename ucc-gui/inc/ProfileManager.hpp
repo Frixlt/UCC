@@ -56,7 +56,8 @@ public:
   QString activeProfileId() const { return m_activeProfileId; }
   QString activeProfileName() const;
   QString activeKeyboardProfileId() const { return m_activeKeyboardProfileId; }
-  QString activeFanProfileId() const { return m_activeFanProfileId; }
+  QString resolveFanProfileId( const QString &reference ) const;
+  QString activeFanProfileId() const { return resolveFanProfileId( m_activeFanProfileId ); }
   std::optional< bool > activeAutoControlWC() const { return m_activeAutoControlWC; }
   int activeProfileIndex() const { return m_activeProfileIndex; }
   bool isConnected() const { return m_connected; }
@@ -105,7 +106,6 @@ public slots:
 
   // Keyboard profiles (by ID)
   QString getKeyboardProfile( const QString &keyboardProfileId );
-  QStringList customKeyboardProfiles() const { return m_customKeyboardProfiles; }
 
   QString resolveStateMapToProfileId( const QString &state );
 
@@ -122,9 +122,8 @@ signals:
 private:
   void applyActiveProfileState( bool hasActiveProfileJson,
                                 const QString &activeProfileJsonStr,
-                                bool allowActiveIdUpdate,
                                 bool allowStateMapFallback );
-  void updateProfiles( bool forceRefresh = false );
+  void updateProfiles();
   void onProfileChanged( const std::string &profileId,
                          const std::string &keyboardProfileId,
                          const std::string &fanProfileId );
@@ -147,9 +146,6 @@ private:
   // Profile names (for display) and parallel ID list
   QStringList m_allProfiles;
   QStringList m_allProfileIds;      ///< parallel to m_allProfiles
-
-  // Sub-profile names (for display)
-  QStringList m_customKeyboardProfiles;
 
   QString m_activeProfileId;
   QString m_activeProfileDisplayName;

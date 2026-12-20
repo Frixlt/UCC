@@ -371,6 +371,10 @@ impl HookLightingTransport {
         *self.fail_lightbar_after.lock().unwrap() = after;
     }
 
+    fn lightbar_calls(&self) -> usize {
+        self.lightbar_calls.load(Ordering::SeqCst)
+    }
+
     fn check_lightbar(&self) -> Result<(), LightingError> {
         let n = self.lightbar_calls.fetch_add(1, Ordering::SeqCst);
         if self
@@ -429,6 +433,19 @@ impl LightingTransport for HookLightingTransport {
     fn write_lightbar_zones(&self, zones: &[RgbColor]) -> Result<(), LightingError> {
         self.check_lightbar()?;
         self.inner.write_lightbar_zones(zones)
+    }
+
+    fn has_lid_logo(&self) -> Result<bool, LightingError> {
+        Ok(true)
+    }
+
+    fn write_lid_logo(
+        &self,
+        _enabled: bool,
+        _rgb: RgbColor,
+        _brightness: u8,
+    ) -> Result<(), LightingError> {
+        self.check_lightbar()
     }
 }
 
@@ -767,32 +784,92 @@ fn lighting_power_lid_ec_poisoned_transport_errors_and_rollback_paths() {
     assert!(!backend.scan_power_devices());
     backend.on_system_resume();
 
-    // Configure lightbar with lid_logo enabled so set_lid_closed issues real transport writes.
+    // Configure lightbar with lid_logo enabled so set_lid_closed issues real transport writes (`W7-06`).
     let mut lb_cfg: Value = serde_json::from_str(&backend.get_lightbar_settings_json()).unwrap();
-    lb_cfg["enabled"] = json!(true);
-    if let Some(logo) = lb_cfg.get_mut("lid_logo").and_then(Value::as_object_mut) {
-        logo.insert("enabled".into(), json!(true));
-        logo.insert("brightness".into(), json!(200));
-    }
+    lb_cfg["managed"] = json!(true);
+    lb_cfg["lid_logo"] = json!({
+        "enabled": true,
+        "brightness": 200,
+        "color": [255, 255, 255]
+    });
     assert!(backend.set_lightbar_settings_json(&lb_cfg.to_string()));
 
-    // Fail all lightbar writes -> seed_initial_lid_state, on_lid_state_changed(true/false) log warnings.
+    // Fail all lightbar writes -> seed_initial_lid_state(true), on_lid_state_changed(true/false) log warnings.
     hook_lighting.set_fail_lightbar_after(Some(0));
-    backend.seed_initial_lid_state(false);
-    assert!(backend.on_lid_state_changed(true));
+    backend.seed_initial_lid_state(true);
+    assert!(
+        hook_lighting.lightbar_calls() >= 1,
+        "seed_initial_lid_state(true) must attempt a real lid-logo/lightbar hardware write"
+    );
     assert!(backend.on_lid_state_changed(false));
+    let calls_before_close = hook_lighting.lightbar_calls();
+    assert!(backend.on_lid_state_changed(true));
+    assert!(
+        hook_lighting.lightbar_calls() > calls_before_close,
+        "on_lid_state_changed(true) must attempt a real hardware write"
+    );
+    // Let lid close succeed so LightbarController records lid_closed == true, then fault lid open.
+    hook_lighting.set_fail_lightbar_after(None);
+    backend.seed_initial_lid_state(true);
+    hook_lighting.set_fail_lightbar_after(Some(0));
+    assert!(backend.on_lid_state_changed(false));
+    assert!(
+        hook_lighting.lightbar_calls() >= 1,
+        "on_lid_state_changed(false) must attempt a real hardware write"
+    );
+    let lb_status: Value = serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        lb_status["ok"].as_bool(),
+        Some(false),
+        "injected lid-logo transport faults must record ok == false"
+    );
     hook_lighting.set_fail_lightbar_after(None);
 
-    // Persist failure + rollback hardware failure (initial configure succeeds, rollback fails).
+    // Persist failure + rollback hardware failure (initial configure succeeds, rollback fails) (`W5-02`/`W6-05`/`W7-08`).
+    let prev_lb_cfg = backend.get_lightbar_settings_json();
     poison_settings_path(tmp.path());
-    hook_lighting.set_fail_lightbar_after(Some(2));
+    hook_lighting.set_fail_lightbar_after(Some(3));
     let lb_update = json!({
-        "enabled": true,
-        "mode": "static",
-        "brightness": 150,
-        "color": [10, 20, 30]
+        "managed": true,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "mode": "Rainbow",
+                "brightness_val": 150,
+                "color_mode": [10, 20, 30]
+            }
+        }
     });
     assert!(!backend.set_lightbar_settings_json(&lb_update.to_string()));
+    assert_eq!(
+        backend.get_lightbar_settings_json(),
+        prev_lb_cfg,
+        "persistence failure must restore previous lightbar settings"
+    );
+    assert!(
+        !backend.is_lightbar_animating(),
+        "failed lightbar rollback must clear lightbar_animating"
+    );
+    assert!(
+        hook_lighting.lightbar_calls() >= 4,
+        "initial configure + failed rollback must invoke at least 4 lightbar/lid-logo writes (got {})",
+        hook_lighting.lightbar_calls()
+    );
+    let rb_status: Value = serde_json::from_str(&backend.get_lightbar_status_json()).unwrap();
+    assert_eq!(
+        rb_status["ok"].as_bool(),
+        Some(false),
+        "failed lightbar rollback must preserve ok == false"
+    );
+    assert!(
+        backend
+            .facade()
+            .state_store()
+            .load()
+            .applied
+            .mode_reapply_pending,
+        "failed lightbar rollback must mark state_store.applied.mode_reapply_pending == true"
+    );
     hook_lighting.set_fail_lightbar_after(None);
     restore_settings_path(tmp.path());
 
@@ -829,14 +906,25 @@ fn lighting_power_lid_ec_poisoned_transport_errors_and_rollback_paths() {
         None,
     );
     backend_p.activate_hardware();
+    let prev_lb_passive = backend_p.get_lightbar_settings_json();
     poison_settings_path(tmp_passive.path());
     let lb_passive = json!({
-        "enabled": true,
-        "mode": "static",
-        "brightness": 120,
-        "color": [1, 2, 3]
+        "managed": true,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "mode": "Pulse (stays on)",
+                "brightness_val": 120,
+                "color_mode": [1, 2, 3]
+            }
+        }
     });
     assert!(!backend_p.set_lightbar_settings_json(&lb_passive.to_string()));
+    assert_eq!(
+        backend_p.get_lightbar_settings_json(),
+        prev_lb_passive,
+        "passive persistence failure must restore previous lightbar settings"
+    );
     restore_settings_path(tmp_passive.path());
 }
 
@@ -1403,9 +1491,18 @@ fn backend_sync_fan_wmi_gates_activate_aborts_and_suspend_resume_paths() {
         }));
         backend.on_system_resume_epoch(epoch1);
         *hook_p.on_reset_deadman_lease.lock().unwrap() = None;
+        assert_ne!(
+            backend.facade().state_store().snapshot().observed.lifecycle,
+            ucc_contracts::LifecycleState::Running,
+            "superseded resume epoch1 must not transition lifecycle to Running"
+        );
 
         // Recover back to Running cleanly, then test superseding sleep_epoch inside sync_mode_button_ec_enable().
         backend.on_system_resume();
+        assert_eq!(
+            backend.facade().state_store().snapshot().observed.lifecycle,
+            ucc_contracts::LifecycleState::Running
+        );
         assert!(backend.set_mode_button_action("cycle_profiles".to_string()));
         backend.on_system_suspend();
         let epoch2 = backend.begin_sleep_epoch();
@@ -1420,6 +1517,15 @@ fn backend_sync_fan_wmi_gates_activate_aborts_and_suspend_resume_paths() {
         }));
         backend.on_system_resume_epoch(epoch2);
         *hook_p.on_set_mode_enable.lock().unwrap() = None;
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "hook must have fired on epoch2"
+        );
+        assert_eq!(
+            backend.begin_sleep_epoch(),
+            epoch2 + 2,
+            "superseded resume epoch2 hook must have incremented sleep_epoch"
+        );
     }
 
     // Case C: activate_hardware abort checkpoints + journal-blocked lightbar (line 2468).
@@ -1624,4 +1730,279 @@ fn backend_sync_fan_wmi_gates_activate_aborts_and_suspend_resume_paths() {
         assert!(backend.set_temp_profile(&default_high_performance_profile().name));
         backend.reconcile_expired_temp_profile_leases();
     }
+}
+
+/// Zone 1 P1/P2 regressions:
+/// 1. `set_lightbar_power_limit_percent` must route through `HardwareDomain::HidLighting` and
+///    skip HID hardware writes when `HidLighting` is poisoned or the daemon is suspending.
+/// 2. `nvml_cache` (`has_ctgp_controller`, `read_ctgp_baseline`) must not touch
+///    `platform.read_ctgp_limits()` when `HardwareDomain::Ec` is poisoned.
+#[test]
+fn zone1_lightbar_power_limit_and_nvml_ctgp_respect_domain_poison_and_suspend() {
+    struct CountingCtgpPlatform {
+        inner: Arc<MockPlatformBackend>,
+        ctgp_limit_reads: Arc<AtomicUsize>,
+    }
+    impl PlatformBackend for CountingCtgpPlatform {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
+            self.inner.read_fan_speed_percent(fan_idx)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn read_perf_profile(&self) -> Result<i32, PlatformError> {
+            self.inner.read_perf_profile()
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn read_ctgp_limits(&self) -> Option<(i32, i32)> {
+            self.ctgp_limit_reads.fetch_add(1, Ordering::SeqCst);
+            Some((115, 175))
+        }
+        fn read_ctgp_watts(&self) -> Result<i32, PlatformError> {
+            Ok(130)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &sysfs);
+    let inner_platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+    seed_platform_defaults(&inner_platform);
+    let ctgp_reads = Arc::new(AtomicUsize::new(0));
+    let platform: Arc<dyn PlatformBackend> = Arc::new(CountingCtgpPlatform {
+        inner: inner_platform,
+        ctgp_limit_reads: Arc::clone(&ctgp_reads),
+    });
+
+    let lighting = build_lighting();
+    let backend = build_backend_with(
+        tmp.path(),
+        tmp.path().to_path_buf(),
+        platform,
+        sysfs,
+        lighting.clone(),
+        None,
+    );
+    backend.activate_hardware();
+
+    // Enable managed lightbar with non-black color so set_lightbar_power_limit_percent issues real HID writes.
+    let mut lb_cfg: Value = serde_json::from_str(&backend.get_lightbar_settings_json()).unwrap();
+    lb_cfg["managed"] = json!(true);
+    lb_cfg["enabled"] = json!(true);
+    lb_cfg["brightness"] = json!(200);
+    lb_cfg["color"] = json!([255, 255, 255]);
+    assert!(backend.set_lightbar_settings_json(&lb_cfg.to_string()));
+
+    // Positive baseline: healthy HidLighting MUST perform HID writes on set_lightbar_power_limit_percent.
+    let baseline_ops = lighting.ops().len();
+    assert!(backend.set_lightbar_power_limit_percent(45));
+    assert!(
+        lighting.ops().len() > baseline_ops,
+        "healthy HidLighting must emit HID writes when managed lightbar power limit changes"
+    );
+
+    // 1. Poison HidLighting -> set_lightbar_power_limit_percent must not perform any HID write.
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(HardwareDomain::HidLighting);
+    let before_ops = lighting.ops().len();
+    assert!(!backend.set_lightbar_power_limit_percent(50));
+    assert_eq!(
+        lighting.ops().len(),
+        before_ops,
+        "poisoned HidLighting must block HID writes from set_lightbar_power_limit_percent"
+    );
+
+    // 2. Suspend -> set_lightbar_power_limit_percent must be rejected with 0 HID writes.
+    backend.on_system_suspend();
+    assert!(!backend.set_lightbar_power_limit_percent(60));
+    assert_eq!(lighting.ops().len(), before_ops);
+
+    // Resume before testing EC poison so cooler_suspending == false and EC poison guard is exercised directly.
+    backend.on_system_resume();
+
+    // 3. Poison EC -> NVML cTGP queries & write path must not call platform.read_ctgp_limits().
+    backend
+        .facade()
+        .arbiter()
+        .mark_domain_poisoned(HardwareDomain::Ec);
+    let reads_before = ctgp_reads.load(Ordering::SeqCst);
+    let _ = backend.get_nvidia_power_ctrl_available();
+    let _ = backend.get_nvidia_power_ctrl_default_power_limit();
+    let _ = backend.get_nvidia_power_ctrl_max_power_limit();
+    let _ = backend.set_nvidia_power_offset(10);
+    assert_eq!(
+        ctgp_reads.load(Ordering::SeqCst),
+        reads_before,
+        "poisoned EC must prevent nvml_cache from calling platform.read_ctgp_limits()"
+    );
+}
+
+#[test]
+fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    struct RecordingLimitTransport {
+        inner: Arc<MockLightingTransport>,
+        recorded_limits: Arc<Mutex<Vec<u8>>>,
+        first_call_entered: mpsc::Sender<()>,
+        release_first: Mutex<mpsc::Receiver<()>>,
+    }
+    impl LightingTransport for RecordingLimitTransport {
+        fn detect_keyboard(
+            &self,
+        ) -> Result<Option<ucc_lighting::KeyboardCapabilities>, LightingError> {
+            self.inner.detect_keyboard()
+        }
+        fn set_keyboard_buffer_input(&self, enabled: bool) -> Result<(), LightingError> {
+            self.inner.set_keyboard_buffer_input(enabled)
+        }
+        fn write_keyboard_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+            self.inner.write_keyboard_brightness(brightness)
+        }
+        fn write_keyboard_zones(
+            &self,
+            colors: &[ucc_lighting::RgbColor],
+        ) -> Result<(), LightingError> {
+            self.inner.write_keyboard_zones(colors)
+        }
+        fn read_keyboard_colors(&self) -> Result<Vec<ucc_lighting::RgbColor>, LightingError> {
+            self.inner.read_keyboard_colors()
+        }
+        fn detect_lightbar(
+            &self,
+        ) -> Result<Option<ucc_lighting::LightbarCapabilities>, LightingError> {
+            self.inner.detect_lightbar()
+        }
+        fn write_lightbar_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+            self.inner.write_lightbar_brightness(brightness)
+        }
+        fn write_lightbar_color(&self, color: ucc_lighting::RgbColor) -> Result<(), LightingError> {
+            self.inner.write_lightbar_color(color)
+        }
+        fn write_lightbar_zones(
+            &self,
+            colors: &[ucc_lighting::RgbColor],
+        ) -> Result<(), LightingError> {
+            self.inner.write_lightbar_zones(colors)
+        }
+        fn set_lightbar_power_limit_percent(&self, percent: u8) {
+            self.recorded_limits.lock().unwrap().push(percent);
+            if percent == 50 {
+                self.first_call_entered.send(()).unwrap();
+                self.release_first
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("release first lightbar write after publishing both updates");
+            }
+            self.inner.set_lightbar_power_limit_percent(percent);
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    seed_basic_sysfs(tmp.path(), &sysfs);
+    let inner_platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+    seed_platform_defaults(&inner_platform);
+    let recorded_limits = Arc::new(Mutex::new(Vec::new()));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let transport: Arc<dyn LightingTransport> = Arc::new(RecordingLimitTransport {
+        inner: build_lighting(),
+        recorded_limits: Arc::clone(&recorded_limits),
+        first_call_entered: entered_tx,
+        release_first: Mutex::new(release_rx),
+    });
+    let backend = Arc::new(build_backend_with(
+        tmp.path(),
+        tmp.path().to_path_buf(),
+        inner_platform,
+        sysfs,
+        transport,
+        None,
+    ));
+    backend.activate_hardware();
+    recorded_limits.lock().unwrap().clear();
+
+    // The arbiter only checks admission. The first call holds lightbar_ctrl
+    // during I/O, so subsequent settings can be published but cannot reach HID.
+    let spawn_write = |percent| {
+        let backend = Arc::clone(&backend);
+        std::thread::spawn(move || {
+            assert!(backend.set_lightbar_power_limit_percent(percent));
+        })
+    };
+    let t0 = spawn_write(50);
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first call must hold lightbar_ctrl");
+
+    // update_settings_with_commit_deferred publishes settings after saving.
+    // Wait for that observable state, independent of the arbiter queue depth.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let wait_for_limit = |expected| {
+        while backend.get_lightbar_power_limit_percent() != expected {
+            assert!(
+                Instant::now() < deadline,
+                "lightbar setting {expected} was not published"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let t1 = spawn_write(40);
+    wait_for_limit(40);
+    let t2 = spawn_write(90);
+    wait_for_limit(90);
+    assert_eq!(recorded_limits.lock().unwrap().as_slice(), &[50]);
+
+    release_tx.send(()).unwrap();
+    t0.join().unwrap();
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    let limits = recorded_limits.lock().unwrap();
+    assert!(
+        !limits.contains(&40),
+        "stale persisted value 40 must never be applied once 90 was persisted: {limits:?}"
+    );
+    assert_eq!(
+        limits.as_slice(),
+        &[50, 90, 90],
+        "both queued callers must converge to latest persisted setting 90: {limits:?}"
+    );
 }

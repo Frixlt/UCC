@@ -95,6 +95,20 @@ impl LeaseManager {
         (st.generation, st.leases.values().cloned().collect())
     }
 
+    /// Inspects a single active lease by `lease_id` after pruning expired leases without cloning
+    /// the full lease table.
+    pub(crate) fn inspect_active_lease_dual<R>(
+        &self,
+        lease_id: u64,
+        now_awake_ns: u64,
+        now_boot: BootTimestamp,
+        f: impl FnOnce(&LeaseHandle) -> R,
+    ) -> Option<R> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked_dual(&mut st, now_awake_ns, Some(now_boot));
+        st.leases.get(&lease_id).map(f)
+    }
+
     /// Returns the number of non-expired leases at `(now_awake_ns, now_boot)` without mutating state.
     #[must_use]
     pub fn active_count_dual(&self, now_awake_ns: u64, now_boot: BootTimestamp) -> usize {
@@ -194,16 +208,26 @@ impl LeaseManager {
         } else {
             OpDeadline::Awake(AwakeDeadline(AwakeInstant::from_nanos(new_awake_exp)))
         };
-        let updated = {
+        let (old_exp, updated) = {
             let entry = st
                 .leases
                 .get_mut(&lease_id)
                 .ok_or(LeaseError::NotFound { lease_id })?;
+            let old_exp = entry.expires_at_awake_ns;
             entry.expires_at_awake_ns = Some(new_awake_exp);
-            entry.clone()
+            (old_exp, entry.clone())
         };
         st.lease_deadlines.insert(lease_id, new_deadline);
-        st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(new_awake_exp);
+        if old_exp == Some(st.min_expiry_awake_ns) && new_awake_exp > st.min_expiry_awake_ns {
+            st.min_expiry_awake_ns = st
+                .leases
+                .values()
+                .filter_map(|l| l.expires_at_awake_ns)
+                .min()
+                .unwrap_or(u64::MAX);
+        } else {
+            st.min_expiry_awake_ns = st.min_expiry_awake_ns.min(new_awake_exp);
+        }
         st.generation = st.generation.saturating_add(1);
         Ok(updated)
     }

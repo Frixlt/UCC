@@ -13,9 +13,7 @@
 
 use serde_json::json;
 use std::collections::VecDeque;
-#[cfg(unix)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use ucc_contracts::{
@@ -148,6 +146,16 @@ struct ScriptedPipeConn {
     first_read_gate: Option<Gate>,
     after_first_read_gate: Option<Gate>,
     first_read_done: bool,
+    on_pre_read_caller: Option<Arc<AtomicBool>>,
+    on_drop: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for ScriptedPipeConn {
+    fn drop(&mut self) {
+        if let Some(ref flag) = self.on_drop {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl ScriptedPipeConn {
@@ -169,6 +177,8 @@ impl ScriptedPipeConn {
             first_read_gate: None,
             after_first_read_gate: None,
             first_read_done: false,
+            on_pre_read_caller: None,
+            on_drop: None,
         };
         (conn, outgoing)
     }
@@ -215,6 +225,9 @@ impl NamedPipeConnection for ScriptedPipeConn {
     }
 
     fn pre_read_caller_identity(&self) -> Option<CallerIdentity> {
+        if let Some(ref flag) = self.on_pre_read_caller {
+            flag.store(true, Ordering::SeqCst);
+        }
         if self.use_default_pre_methods {
             None
         } else {
@@ -265,6 +278,7 @@ struct ScriptedTransport<C: NamedPipeConnection> {
     policy: PipeAclPolicy,
     queue: Mutex<VecDeque<C>>,
     shutdown_signaled: AtomicBool,
+    accepted_count: Arc<AtomicUsize>,
 }
 
 impl<C: NamedPipeConnection> ScriptedTransport<C> {
@@ -273,7 +287,12 @@ impl<C: NamedPipeConnection> ScriptedTransport<C> {
             policy: PipeAclPolicy::default_policy(),
             queue: Mutex::new(VecDeque::from(conns)),
             shutdown_signaled: AtomicBool::new(false),
+            accepted_count: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    fn accepted_count(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.accepted_count)
     }
 }
 
@@ -289,7 +308,11 @@ impl<C: NamedPipeConnection + 'static> NamedPipeTransport for ScriptedTransport<
     }
 
     fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
-        Ok(self.queue.lock().unwrap().pop_front())
+        let next = self.queue.lock().unwrap().pop_front();
+        if next.is_some() {
+            self.accepted_count.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(next)
     }
 
     fn signal_shutdown(&self) {
@@ -486,14 +509,17 @@ fn named_pipe_worker_pool_saturation_drops_pre_identified_keyed_and_unidentified
     );
     c5.first_read_gate = Some(gate.clone());
 
-    let (c6, o6) = ScriptedPipeConn::new(
+    let (mut c6, o6) = ScriptedPipeConn::new(
         Some(CallerIdentity::privileged("SY")),
         None,
         CallerIdentity::privileged("SY"),
         vec![ping_frame(6)],
     );
+    let c6_dropped = Arc::new(AtomicBool::new(false));
+    c6.on_drop = Some(Arc::clone(&c6_dropped));
 
     let transport = ScriptedTransport::new(vec![c1, c2, c3, c4, c5, c6]);
+    let accepted = transport.accepted_count();
     let server = Arc::new(
         NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()))
             .with_worker_limits(2, Duration::from_millis(35), Duration::from_secs(5))
@@ -503,8 +529,16 @@ fn named_pipe_worker_pool_saturation_drops_pre_identified_keyed_and_unidentified
     let srv = Arc::clone(&server);
     let gate_release = gate.clone();
     let releaser = std::thread::spawn(move || {
-        // Wait enough for c2, c3, c4, c6 to time out (each <= 35ms), then release c1 & c5.
-        std::thread::sleep(Duration::from_millis(220));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (accepted.load(Ordering::SeqCst) < 6 || !c6_dropped.load(Ordering::SeqCst))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            c6_dropped.load(Ordering::SeqCst),
+            "c6 must hit its 35ms acquire timeout and be dropped before releasing gate"
+        );
         gate_release.release();
     });
 
@@ -536,14 +570,17 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
     );
     c1.first_read_gate = Some(gate.clone());
 
-    let (c2, o2) = ScriptedPipeConn::new(
+    let (mut c2, o2) = ScriptedPipeConn::new(
         None,
         Some("pid:9".to_string()),
         CallerIdentity::interactive("IU:sid:S-1-5-21-9"),
         vec![ping_frame(2)],
     );
+    let c2_dropped = Arc::new(AtomicBool::new(false));
+    c2.on_drop = Some(Arc::clone(&c2_dropped));
 
     let transport = ScriptedTransport::new(vec![c1, c2]);
+    let accepted = transport.accepted_count();
     let server = Arc::new(
         NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()))
             .with_worker_limits(3, Duration::ZERO, Duration::from_secs(5))
@@ -552,7 +589,16 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
 
     let g = gate.clone();
     let releaser = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(60));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (accepted.load(Ordering::SeqCst) < 2 || !c2_dropped.load(Ordering::SeqCst))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            c2_dropped.load(Ordering::SeqCst),
+            "c2 must be rejected and dropped before releasing c1"
+        );
         g.release();
     });
     let stats = server.run_until_shutdown().unwrap();
@@ -571,13 +617,16 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
         vec![ping_frame(1)],
     );
     s1.first_read_gate = Some(gate2.clone());
-    let (s2, so2) = ScriptedPipeConn::new(
+    let (mut s2, so2) = ScriptedPipeConn::new(
         Some(CallerIdentity::privileged("SY")),
         None,
         CallerIdentity::privileged("SY"),
         vec![ping_frame(2)],
     );
+    let s2_pre_read = Arc::new(AtomicBool::new(false));
+    s2.on_pre_read_caller = Some(Arc::clone(&s2_pre_read));
     let transport2 = ScriptedTransport::new(vec![s1, s2]);
+    let accepted2 = transport2.accepted_count();
     let server2 =
         Arc::new(
             NamedPipeServer::new(transport2, Arc::new(DefaultUccdBackend::new()))
@@ -585,14 +634,27 @@ fn named_pipe_zero_acquire_timeout_and_pre_read_key_saturation_and_shutdown_in_a
         );
     let srv2 = Arc::clone(&server2);
     let g2 = gate2.clone();
+    let acc2 = Arc::clone(&accepted2);
     let killer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(40));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (acc2.load(Ordering::SeqCst) < 2 || !s2_pre_read.load(Ordering::SeqCst))
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            acc2.load(Ordering::SeqCst) >= 2 && s2_pre_read.load(Ordering::SeqCst),
+            "s2 must be accepted and enter acquire_worker_permit before shutdown"
+        );
+        // Yield briefly so the accept loop blocks inside acquire_worker_permit condvar wait.
+        std::thread::sleep(Duration::from_millis(10));
         srv2.request_shutdown();
         g2.release();
     });
     let stats2 = server2.run_until_shutdown().unwrap();
     killer.join().unwrap();
-    assert!(stats2.connections_served <= 1);
+    assert_eq!(accepted2.load(Ordering::SeqCst), 2);
+    assert_eq!(stats2.connections_served, 1);
     assert!(so2.lock().unwrap().is_empty());
 }
 
@@ -925,10 +987,11 @@ fn ipc_validate_fan_profile_pump_table_and_required_access_level_edges() {
     let deep_err = ucc_dbus::ipc::validate_fan_profile_pump_table(&deep).unwrap_err();
     assert!(deep_err.contains("depth"), "got: {deep_err}");
 
-    // Malformed JSON hits line 390.
+    // Malformed JSON is rejected by check_json_depth before serde_json parsing.
     let bad_err = ucc_dbus::ipc::validate_fan_profile_pump_table("{not-valid").unwrap_err();
     assert!(
-        bad_err.contains("invalid fan profile JSON"),
+        bad_err.contains("invalid fan profile JSON")
+            || bad_err.contains("Unterminated string or bracket in JSON"),
         "got: {bad_err}"
     );
 
@@ -1064,56 +1127,52 @@ fn ipc_single_pass_fan_profiles_and_execute_action_json_edges() {
     );
     assert!(r_set_ok.ok);
 
-    // ExecuteActionJSON: missing param for IU vs BA
-    let missing_iu = dispatch_json_rpc_with_identity(
-        &backend,
-        &IpcRequest {
-            id: 10,
-            method: "ExecuteActionJSON".to_string(),
-            params: json!({}),
-        },
-        &iu,
-    );
-    assert!(!missing_iu.ok);
-    assert!(missing_iu.error.unwrap().contains("authorization denied"));
+    // ExecuteActionJSON: missing param returns structured DTO rejection for IU and BA
+    for (id, caller) in [(10, &iu), (11, &ba)] {
+        let missing = dispatch_json_rpc_with_identity(
+            &backend,
+            &IpcRequest {
+                id,
+                method: "ExecuteActionJSON".to_string(),
+                params: json!({}),
+            },
+            caller,
+        );
+        assert!(missing.ok);
+        let dto: ExecuteActionResponseDto =
+            serde_json::from_str(missing.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+        match dto.outcome {
+            ActionOutcome::Rejected(err) => {
+                assert_eq!(err.code, ActionErrorCode::ValidationError);
+                assert!(err.message.contains("missing string param"));
+            }
+            other => panic!("expected Rejected outcome, got {other:?}"),
+        }
+    }
 
-    let missing_ba = dispatch_json_rpc_with_identity(
-        &backend,
-        &IpcRequest {
-            id: 11,
-            method: "ExecuteActionJSON".to_string(),
-            params: json!({}),
-        },
-        &ba,
-    );
-    assert!(!missing_ba.ok);
-    assert!(missing_ba.error.unwrap().contains("missing string param"));
-
-    // ExecuteActionJSON: oversized payload for IU vs BA
+    // ExecuteActionJSON: oversized payload returns structured DTO rejection for IU and BA
     let huge = "a".repeat(MAX_IPC_FRAME_BYTES + 32);
-    let huge_iu = dispatch_json_rpc_with_identity(
-        &backend,
-        &IpcRequest {
-            id: 12,
-            method: "ExecuteActionJSON".to_string(),
-            params: json!({ "requestJson": huge }),
-        },
-        &iu,
-    );
-    assert!(!huge_iu.ok);
-    assert!(huge_iu.error.unwrap().contains("authorization denied"));
-
-    let huge_ba = dispatch_json_rpc_with_identity(
-        &backend,
-        &IpcRequest {
-            id: 13,
-            method: "ExecuteActionJSON".to_string(),
-            params: json!({ "requestJson": huge }),
-        },
-        &ba,
-    );
-    assert!(!huge_ba.ok);
-    assert!(huge_ba.error.unwrap().contains("exceeds max size"));
+    for (id, caller) in [(12, &iu), (13, &ba)] {
+        let oversized = dispatch_json_rpc_with_identity(
+            &backend,
+            &IpcRequest {
+                id,
+                method: "ExecuteActionJSON".to_string(),
+                params: json!({ "requestJson": huge }),
+            },
+            caller,
+        );
+        assert!(oversized.ok);
+        let dto: ExecuteActionResponseDto =
+            serde_json::from_str(oversized.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+        match dto.outcome {
+            ActionOutcome::Rejected(err) => {
+                assert_eq!(err.code, ActionErrorCode::ValidationError);
+                assert!(err.message.contains("exceeds payload limit"));
+            }
+            other => panic!("expected Rejected outcome, got {other:?}"),
+        }
+    }
 
     // ExecuteActionJSON: ManagePluginReserved -> UnsupportedInVersion DTO for both IU and BA
     let plugin_json = make_action_request_json(
@@ -1152,8 +1211,16 @@ fn ipc_single_pass_fan_profiles_and_execute_action_json_edges() {
         },
         &iu,
     );
-    assert!(!mal_iu.ok);
-    assert!(mal_iu.error.unwrap().contains("authorization denied"));
+    assert!(mal_iu.ok);
+    let dto_mal_iu: ExecuteActionResponseDto =
+        serde_json::from_str(mal_iu.result.unwrap().as_str().unwrap()).unwrap();
+    match dto_mal_iu.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::ValidationError);
+            assert!(err.message.len() <= 256);
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    }
 
     let mal_ba = dispatch_json_rpc_with_identity(
         &backend,
@@ -1188,8 +1255,16 @@ fn ipc_single_pass_fan_profiles_and_execute_action_json_edges() {
         },
         &iu,
     );
-    assert!(!esc_iu.ok);
-    assert!(esc_iu.error.unwrap().contains("authorization denied"));
+    assert!(esc_iu.ok);
+    let dto_esc_iu: ExecuteActionResponseDto =
+        serde_json::from_str(esc_iu.result.unwrap().as_str().unwrap()).unwrap();
+    match dto_esc_iu.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::AuthDenied);
+            assert!(err.message.contains("authorization denied"));
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    }
 
     let benign_profile_action = make_action_request_json(
         CoreCommand::SaveCustomProfile {
@@ -1358,22 +1433,36 @@ mod dbus_and_auth_tests {
     }
 
     impl PrivateDbusDaemon {
-        fn spawn() -> Self {
-            let mut child = Command::new("dbus-daemon")
+        async fn spawn() -> Self {
+            let child = Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()
                 .expect("dbus-daemon must be installed");
-            let stdout = child.stdout.take().expect("piped stdout");
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            reader
-                .read_line(&mut line)
-                .expect("read dbus-daemon address");
+            let mut daemon = Self {
+                child,
+                address: String::new(),
+            };
+            let stdout = daemon.child.stdout.take().expect("piped stdout");
+            let line = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(move || {
+                    let mut reader = BufReader::new(stdout);
+                    let mut line = String::new();
+                    reader
+                        .read_line(&mut line)
+                        .expect("read dbus-daemon address");
+                    line
+                }),
+            )
+            .await
+            .expect("timed out reading dbus-daemon address")
+            .expect("dbus-daemon address reader panicked");
             let address = line.trim().to_string();
             assert!(!address.is_empty());
-            Self { child, address }
+            daemon.address = address;
+            daemon
         }
     }
 
@@ -1459,7 +1548,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_invalid_and_unknown_sender_and_cancel_guard_on_drop() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let cancel_calls = Arc::new(AtomicUsize::new(0));
         let check_entered = Arc::new(tokio::sync::Notify::new());
 
@@ -1536,7 +1625,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_polkit_cancel_guard_handles_cancel_method_error_and_primary_timeout() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let cancel_calls = Arc::new(AtomicUsize::new(0));
         let check_entered = Arc::new(tokio::sync::Notify::new());
 
@@ -1599,7 +1688,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_polkit_fallback_timeout_cancels_legacy_check() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let cancel_calls = Arc::new(AtomicUsize::new(0));
         let check_entered = Arc::new(tokio::sync::Notify::new());
 
@@ -1823,10 +1912,11 @@ mod dbus_and_auth_tests {
         )
         .with_clock(clock);
 
+        let daemon = PrivateDbusDaemon::spawn().await;
         let backend = Arc::new(InterfaceCoverageBackend::new());
         let tracker = Arc::new(TrackingAuthorizer::new(true));
         let bus_name = unique_bus_name("direct");
-        let server = Builder::session()
+        let server = Builder::address(daemon.address.as_str())
             .unwrap()
             .name(bus_name.as_str())
             .unwrap()
@@ -1837,7 +1927,11 @@ mod dbus_and_auth_tests {
             .await
             .unwrap();
 
-        let client = zbus::Connection::session().await.unwrap();
+        let client = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
         let proxy = UccdProxy::builder(&client)
             .destination(bus_name.clone())
             .unwrap()
@@ -1867,7 +1961,7 @@ mod dbus_and_auth_tests {
 
         // Verify TriggerLightbarNotification denied path (interface.rs 1772).
         let denied_bus = unique_bus_name("denied");
-        let denied_server = Builder::session()
+        let denied_server = Builder::address(daemon.address.as_str())
             .unwrap()
             .name(denied_bus.as_str())
             .unwrap()
@@ -1897,9 +1991,10 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn interface_execute_action_all_lanes_validation_escalation_and_panic() {
+        let daemon = PrivateDbusDaemon::spawn().await;
         let backend = Arc::new(InterfaceCoverageBackend::new());
         let bus_name = unique_bus_name("lanes");
-        let server = Builder::session()
+        let server = Builder::address(daemon.address.as_str())
             .unwrap()
             .name(bus_name.as_str())
             .unwrap()
@@ -1910,7 +2005,11 @@ mod dbus_and_auth_tests {
             .await
             .unwrap();
 
-        let client = zbus::Connection::session().await.unwrap();
+        let client = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
         let proxy = UccdProxy::builder(&client)
             .destination(bus_name)
             .unwrap()
@@ -2015,7 +2114,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn interface_execute_action_deadline_expiration_and_auth_denial_paths() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let client_conn = Builder::address(daemon.address.as_str())
             .unwrap()
             .build()
@@ -2189,9 +2288,70 @@ mod dbus_and_auth_tests {
         drop(srv_d);
     }
 
+    async fn wait_name_unowned(conn: &zbus::Connection, unique: &str) {
+        let dbus_proxy = zbus::fdo::DBusProxy::new(conn).await.unwrap();
+        let bus_name = zbus::names::BusName::try_from(unique).unwrap();
+        let dl = Instant::now() + Duration::from_secs(2);
+        while dbus_proxy
+            .name_has_owner(bus_name.clone())
+            .await
+            .unwrap_or(true)
+            && Instant::now() < dl
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !dbus_proxy.name_has_owner(bus_name).await.unwrap_or(true),
+            "caller {unique} must be unowned on bus after disconnect"
+        );
+    }
+
+    struct CountingAuthorizer {
+        calls: Arc<AtomicUsize>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl CountingAuthorizer {
+        fn new() -> Self {
+            Self {
+                calls: Arc::new(AtomicUsize::new(0)),
+                notify: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+
+        async fn wait_calls(&self, target: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = self.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.calls.load(Ordering::SeqCst) >= target {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("CountingAuthorizer must reach target call count");
+        }
+    }
+
+    impl Authorizer for CountingAuthorizer {
+        fn check_auth<'a>(
+            &'a self,
+            _conn: &'a zbus::Connection,
+            _sender: Option<&'a str>,
+            _action: AuthAction,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.notify.notify_waiters();
+            Box::pin(async { true })
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn interface_lane_busy_queue_full_and_disconnect_revocation() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let backend = Arc::new(InterfaceCoverageBackend::new());
         backend.block_action.store(true, Ordering::SeqCst);
 
@@ -2298,16 +2458,16 @@ mod dbus_and_auth_tests {
         entered_fut.as_mut().enable();
         let h_reg = tokio::spawn(async move {
             let _ = eph1_proxy
-                .register_power_request("app1", "gaming", "performance")
+                .register_power_request("app1", "gaming", "ac")
                 .await;
         });
         tokio::time::timeout(Duration::from_secs(2), entered_fut)
             .await
             .expect("RegisterPowerRequest must enter blocking backend");
-        // Drop ephemeral1 connection while RegisterPowerRequest is blocked in backend!
+        // Close ephemeral1 connection and deterministically wait until unowned on bus.
         h_reg.abort();
-        drop(ephemeral1);
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = ephemeral1.close().await;
+        wait_name_unowned(&_server, &eph1_sender).await;
         backend.action_released.store(true, Ordering::SeqCst);
         backend.action_gate.notify_waiters();
 
@@ -2366,8 +2526,8 @@ mod dbus_and_auth_tests {
             .await
             .expect("SessionBound ExecuteActionJSON must enter blocking backend");
         h_lease.abort();
-        drop(ephemeral2);
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = ephemeral2.close().await;
+        wait_name_unowned(&_server, &eph2_sender).await;
         backend.action_released.store(true, Ordering::SeqCst);
         backend.action_gate.notify_waiters();
 
@@ -2467,7 +2627,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_polkit_cancel_guard_timeout_invalidates_proxy() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let check_entered = Arc::new(tokio::sync::Notify::new());
         let cancel_entered = Arc::new(tokio::sync::Notify::new());
         let check_calls = Arc::new(AtomicUsize::new(0));
@@ -2553,7 +2713,7 @@ mod dbus_and_auth_tests {
 
         // Allow the 2s cancel timeout to elapse and invalidate the cached Polkit proxy,
         // then verify a subsequent check rebuilds the proxy and succeeds.
-        tokio::time::sleep(Duration::from_millis(2_150)).await;
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
         allow_immediately.store(true, Ordering::SeqCst);
         let auth = PolkitAuthorizer::new();
         let recovered = tokio::time::timeout(
@@ -2575,7 +2735,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn interface_countdown_clock_sweeps_every_deadline_checkpoint() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
         let lease_req = make_action_request_json(
             CoreCommand::AcquireLease {
                 resource: LeaseResource::TempProfile,
@@ -2629,6 +2789,11 @@ mod dbus_and_auth_tests {
             let dto: ExecuteActionResponseDto = serde_json::from_str(&resp).unwrap();
             match dto.outcome {
                 ActionOutcome::CancelledBeforeExecution => cancelled_count += 1,
+                ActionOutcome::Rejected(ref err)
+                    if err.code == ActionErrorCode::DeadlineExceeded && !err.retryable =>
+                {
+                    cancelled_count += 1;
+                }
                 ActionOutcome::Applied { .. } => applied_count += 1,
                 other => panic!("unexpected outcome at expire_after={expire_after}: {other:?}"),
             }
@@ -2680,7 +2845,7 @@ mod dbus_and_auth_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn interface_queued_disconnect_and_pre_lease_disconnect_checks() {
-        let daemon = PrivateDbusDaemon::spawn();
+        let daemon = PrivateDbusDaemon::spawn().await;
 
         // Part 1: Caller disconnects during Control auth before SessionBound liveness check (interface.rs 4171-4174).
         let auth_entered = Arc::new(tokio::sync::Notify::new());
@@ -2715,7 +2880,7 @@ mod dbus_and_auth_tests {
             .unwrap();
         let eph_pre_sender = eph_pre.unique_name().unwrap().as_str().to_string();
         let proxy_pre = UccdProxy::builder(&eph_pre)
-            .destination(bus_pre)
+            .destination(bus_pre.clone())
             .unwrap()
             .path(DBUS_PATH)
             .unwrap()
@@ -2741,24 +2906,101 @@ mod dbus_and_auth_tests {
             .await
             .expect("GatedAuthorizer must enter Control auth for eph_pre");
         h_pre.abort();
-        drop(eph_pre);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = eph_pre.close().await;
+        wait_name_unowned(&_srv_pre, &eph_pre_sender).await;
         auth_released.store(true, Ordering::SeqCst);
         auth_gate.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Barrier RPC on the same service to ensure the post-auth disconnect check has completed.
+        let barrier_conn = Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let barrier_proxy = UccdProxy::builder(&barrier_conn)
+            .destination(bus_pre)
+            .unwrap()
+            .path(DBUS_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        // True Profile-lane FIFO barrier (1 permit) + brief drain ensures the post-auth
+        // disconnect check for `eph_pre` has completed before asserting on `executed_actions`.
+        let barrier_req = make_action_request_json(
+            CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                scope: LeaseScope::SessionBound,
+                ttl_ms: Some(1_000),
+                payload: json!({}),
+            },
+            None,
+        );
+        let barrier_sender = barrier_conn.unique_name().unwrap().as_str().to_string();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = barrier_proxy
+            .execute_action_json(&barrier_req)
+            .await
+            .expect("Profile-lane barrier RPC must succeed");
         {
             let executed_pre = backend_pre.executed_actions.lock().unwrap();
+            assert_eq!(
+                executed_pre.len(),
+                1,
+                "only the active barrier caller ({barrier_sender}) should reach backend, got {executed_pre:?}"
+            );
             assert!(
-                executed_pre.is_empty(),
+                !executed_pre.iter().any(|(c, _)| c == &eph_pre_sender),
                 "TempProfile SessionBound lease for disconnected caller {eph_pre_sender} must NOT reach backend, got {executed_pre:?}"
             );
         }
 
         // Part 2: Caller queues > 25ms behind saturated Display lane, disconnects, and lane releases ->
         // hits acquire_lane_permit liveness check with deadline (230-255) and without deadline (266-268).
+        struct QueuedWaitClock {
+            base: Instant,
+            offset_ms: std::sync::atomic::AtomicU64,
+            calls: AtomicUsize,
+            notify: tokio::sync::Notify,
+        }
+        impl QueuedWaitClock {
+            fn new() -> Self {
+                Self {
+                    base: Instant::now(),
+                    offset_ms: std::sync::atomic::AtomicU64::new(0),
+                    calls: AtomicUsize::new(0),
+                    notify: tokio::sync::Notify::new(),
+                }
+            }
+            async fn wait_calls(&self, target: usize) {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let notified = self.notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if self.calls.load(Ordering::SeqCst) >= target {
+                            break;
+                        }
+                        notified.await;
+                    }
+                })
+                .await
+                .expect("timed out waiting for QueuedWaitClock::now");
+            }
+        }
+        impl MonotonicClock for QueuedWaitClock {
+            fn now(&self) -> Instant {
+                let off = self.offset_ms.load(Ordering::SeqCst);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.notify.notify_waiters();
+                self.base + Duration::from_millis(off)
+            }
+        }
+
         for with_deadline in [Some(2_000u64), None] {
             let backend = Arc::new(InterfaceCoverageBackend::new());
             backend.block_action.store(true, Ordering::SeqCst);
+            let auth_q = Arc::new(CountingAuthorizer::new());
+            let clock_q = Arc::new(QueuedWaitClock::new());
             let bus_q = unique_bus_name(if with_deadline.is_some() { "qd" } else { "qn" });
             let _srv_q = Builder::address(daemon.address.as_str())
                 .unwrap()
@@ -2768,8 +3010,9 @@ mod dbus_and_auth_tests {
                     DBUS_PATH,
                     UccdInterface::new_with_backend_authorizer(
                         backend.clone(),
-                        Arc::new(AllowAllAuthorizer),
-                    ),
+                        Arc::clone(&auth_q) as Arc<dyn Authorizer>,
+                    )
+                    .with_clock(Arc::clone(&clock_q) as Arc<dyn MonotonicClock>),
                 )
                 .unwrap()
                 .build()
@@ -2792,19 +3035,25 @@ mod dbus_and_auth_tests {
 
             let disp_req =
                 make_action_request_json(CoreCommand::SetDisplayBrightness { percent: 50 }, None);
-            let action_entered_fut = backend.action_entered.notified();
-            tokio::pin!(action_entered_fut);
-            action_entered_fut.as_mut().enable();
             let mut blockers = Vec::new();
             for _ in 0..4 {
                 let p = holder_proxy.clone();
                 let r = disp_req.clone();
                 blockers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
             }
-            tokio::time::timeout(Duration::from_secs(2), action_entered_fut)
-                .await
-                .expect("Display lane blocker must enter backend");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = backend.action_entered.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if backend.action_entered_count.load(Ordering::SeqCst) >= 4 {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("all 4 Display lane blockers must enter backend");
 
             // Ephemeral caller queues on the saturated Display lane, waits > 35ms, then disconnects.
             let eph_q = Builder::address(daemon.address.as_str())
@@ -2825,13 +3074,21 @@ mod dbus_and_auth_tests {
                 CoreCommand::SetDisplayBrightness { percent: 60 },
                 with_deadline,
             );
+            let target_auth_calls = auth_q.calls.load(Ordering::SeqCst) + 2;
+            let base_clock_calls = clock_q.calls.load(Ordering::SeqCst);
             let h_q = tokio::spawn(async move {
                 let _ = eph_proxy.execute_action_json(&q_req).await;
             });
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            auth_q.wait_calls(target_auth_calls).await;
+            // Wait deterministically for h_q to sample wait_start after try_acquire_owned fails,
+            // then advance the injected clock by 60ms (> 25ms liveness threshold).
+            let expected_clock_calls =
+                base_clock_calls + if with_deadline.is_some() { 12 } else { 5 };
+            clock_q.wait_calls(expected_clock_calls).await;
+            clock_q.offset_ms.store(60, Ordering::SeqCst);
             h_q.abort();
-            drop(eph_q);
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = eph_q.close().await;
+            wait_name_unowned(&_srv_q, &eph_q_sender).await;
 
             // Release blockers so the queued call wakes up and runs sender_is_alive_with_timeout!
             backend.action_released.store(true, Ordering::SeqCst);
@@ -2843,13 +3100,45 @@ mod dbus_and_auth_tests {
                     .expect("active holder Display-lane RPC must succeed");
                 assert!(!res.is_empty());
             }
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            // Full 4-permit Display-lane saturation barrier: holding all 4 permits simultaneously
+            // proves any earlier queued waiter on the semaphore has completely drained.
+            backend.action_entered_count.store(0, Ordering::SeqCst);
+            backend.action_released.store(false, Ordering::SeqCst);
+            backend.block_action.store(true, Ordering::SeqCst);
+            let mut barriers = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let p = holder_proxy.clone();
+                let r = disp_req.clone();
+                barriers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = backend.action_entered.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if backend.action_entered_count.load(Ordering::SeqCst) >= 4 {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("all 4 Display-lane barrier RPCs must acquire permits");
+            backend.action_released.store(true, Ordering::SeqCst);
+            backend.action_gate.notify_waiters();
+            for h in barriers {
+                let res = h
+                    .await
+                    .expect("barrier task must not panic")
+                    .expect("Display-lane barrier RPC must succeed");
+                assert!(!res.is_empty());
+            }
             {
                 let executed = backend.executed_actions.lock().unwrap();
                 assert_eq!(
                     executed.len(),
-                    4,
-                    "only the 4 active holder requests should reach backend (with_deadline={with_deadline:?}), got {executed:?}"
+                    8,
+                    "only the 4 active holder requests + 4 barrier RPCs should reach backend (with_deadline={with_deadline:?}), got {executed:?}"
                 );
                 assert!(
                     !executed.iter().any(|(caller, req)| {

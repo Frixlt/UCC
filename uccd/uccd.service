@@ -59,6 +59,8 @@ DevicePolicy=closed
 DeviceAllow=char-misc rw
 DeviceAllow=char-hidraw rw
 DeviceAllow=char-drm r
+# NVIDIA registers the frontend major as nvidia on newer kernels/drivers.
+DeviceAllow=char-nvidia rw
 DeviceAllow=char-nvidia-frontend rw
 DeviceAllow=char-nvidia-caps rw
 RestrictNamespaces=yes

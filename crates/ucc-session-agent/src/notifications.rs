@@ -15,7 +15,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::watch;
-use tracing::warn;
+use tracing::{debug, warn};
 use zbus::export::futures_core::Stream;
 use zbus::zvariant::Value as ZValue;
 
@@ -242,7 +242,6 @@ async fn run_compositor_command(
     args: &[&str],
     capture_stdout: bool,
 ) -> std::io::Result<std::process::Output> {
-    use std::os::unix::process::ExitStatusExt;
     use tokio::io::AsyncReadExt;
 
     let mut cmd = Command::new(prog);
@@ -267,10 +266,13 @@ async fn run_compositor_command(
         let read_fut = async move {
             let mut buf = Vec::with_capacity(8192);
             if let Some(pipe) = stdout_pipe {
-                let _ = pipe
+                if let Err(err) = pipe
                     .take(MAX_COMPOSITOR_STDOUT_BYTES)
                     .read_to_end(&mut buf)
-                    .await;
+                    .await
+                {
+                    warn!(%err, "Failed to read compositor helper stdout");
+                }
             }
             buf
         };
@@ -313,11 +315,10 @@ async fn run_compositor_command(
                 "Compositor helper `{prog} {:?}` timed out after {:?} and was killed",
                 args, timeout
             );
-            Ok(std::process::Output {
-                status: std::process::ExitStatus::from_raw(9),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            })
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("Compositor helper `{prog}` timed out"),
+            ))
         }
     }
 }
@@ -328,13 +329,26 @@ pub async fn query_compositor_config(backend: RefreshBackend) -> Option<Value> {
         RefreshBackend::Kde => ("kscreen-doctor", &["-j"]),
         RefreshBackend::Unsupported => return None,
     };
-    let output = run_compositor_command(cmd, args, true).await.ok()?;
+    let output = match run_compositor_command(cmd, args, true).await {
+        Ok(output) => output,
+        Err(err) => {
+            debug!(cmd, error = %err, "Compositor config query failed to run");
+            return None;
+        }
+    };
     if !output.status.success() {
+        debug!(cmd, status = ?output.status.code(), "Compositor config query exited non-zero");
         return None;
     }
     match backend {
         RefreshBackend::Hyprland => hyprland_configuration(&output.stdout),
-        RefreshBackend::Kde => serde_json::from_slice::<Value>(&output.stdout).ok(),
+        RefreshBackend::Kde => match serde_json::from_slice::<Value>(&output.stdout) {
+            Ok(val) => Some(val),
+            Err(err) => {
+                debug!(cmd, error = %err, "Failed to parse KDE compositor config JSON");
+                None
+            }
+        },
         RefreshBackend::Unsupported => None,
     }
 }

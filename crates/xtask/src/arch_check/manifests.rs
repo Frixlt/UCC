@@ -10,10 +10,8 @@ pub fn load_workspace_inventory(manifest: &Path) -> Result<Value, String> {
     cmd.args("metadata --format-version 1 --no-deps --offline --manifest-path".split(' '));
     let out = cmd.arg(manifest).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err(format!(
-            "cargo metadata failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
+        let e = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("cargo metadata failed: {e}"));
     }
     let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("JSON: {e}"))?;
     let ws = v["workspace_root"]
@@ -24,10 +22,8 @@ pub fn load_workspace_inventory(manifest: &Path) -> Result<Value, String> {
         .map(|a| a.iter().filter_map(Value::as_str).collect());
     let (mut pkgs, mut targets, mut features) = (0, 0, 0);
     for p in v["packages"].as_array().ok_or("missing packages")? {
-        if members
-            .as_ref()
-            .is_some_and(|m| !m.contains(p["id"].as_str().unwrap_or("")))
-        {
+        let id = p["id"].as_str().unwrap_or("");
+        if members.as_ref().is_some_and(|m| !m.contains(id)) {
             continue;
         }
         pkgs += 1;
@@ -67,22 +63,19 @@ pub fn run_semantic_clippy_check(
     let out = cmd
         .env("CLIPPY_CONF_DIR", cdir)
         .env("CARGO_TARGET_DIR", td)
-        .output()
-        .map_err(|e| e.to_string())?;
-    out.status.success().then_some(()).ok_or_else(|| {
+        .output();
+    let out = out.map_err(|e| e.to_string())?;
+    let err = || {
         format!(
             "cargo clippy failed: {}",
             String::from_utf8_lossy(&out.stderr)
         )
-    })
+    };
+    out.status.success().then_some(()).ok_or_else(err)
 }
+#[rustfmt::skip]
 fn lock_gate(n: usize, v: Vec<Value>, err: Option<String>) -> Value {
-    gate_json(
-        "NO_SIM_DEPS_IN_PROD_LOCK",
-        Some(("packages_scanned", n)),
-        Value::Array(v),
-        err,
-    )
+    gate_json("NO_SIM_DEPS_IN_PROD_LOCK", Some(("packages_scanned", n)), Value::Array(v), err)
 }
 pub fn check_no_sim_deps_in_prod_lock(repo_root: &Path) -> Value {
     let mut bad: BTreeSet<String> = FORBIDDEN_SIM_CRATES.iter().map(|&s| s.into()).collect();
@@ -91,11 +84,19 @@ pub fn check_no_sim_deps_in_prod_lock(repo_root: &Path) -> Value {
             return lock_gate(0, vec![], Some("failed resolving tools members".into()));
         };
         for d in dirs {
-            if let Ok(doc) = crate::load_toml(&d.join("Cargo.toml")) {
-                if let Some(n) = doc["package"]["name"].as_str() {
-                    bad.insert(n.into());
-                }
-            }
+            let doc = match crate::load_toml(&d.join("Cargo.toml")) {
+                Ok(doc) => doc,
+                Err(e) => return lock_gate(0, vec![], Some(e)),
+            };
+            let name = doc
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(|n| n.as_str());
+            let Some(n) = name else {
+                let m = format!("{}/Cargo.toml: missing package.name", d.display());
+                return lock_gate(0, vec![], Some(m));
+            };
+            bad.insert(n.into());
         }
     }
     match crate::read_regular_to_string_nofollow(&repo_root.join("Cargo.lock")) {
@@ -116,11 +117,11 @@ fn check_lock(content: &str, forbidden: &BTreeSet<String>) -> Value {
     };
     let (mut n, mut v) = (0usize, Vec::new());
     for t in pkgs {
-        let Some(name) = t
+        let nm = t
             .get("name")
             .and_then(|x| x.as_str())
-            .filter(|s| !s.trim().is_empty())
-        else {
+            .filter(|s| !s.trim().is_empty());
+        let Some(name) = nm else {
             return lock_gate(n, v, Some("missing package name".into()));
         };
         n += 1;

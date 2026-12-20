@@ -2,15 +2,17 @@
 //! TempProfile and TempFanCurves cross-domain reconciliation helpers for `ActionExecutor`.
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
-use ucc_contracts::{ActionError, ActionErrorCode, LeaseResource};
+use ucc_contracts::{ActionError, ActionErrorCode, ActionOutcome, CoreCommand, LeaseResource};
 use ucc_core::clock::BootTimestamp;
 
 use crate::executor::ActionExecutor;
+use crate::executor_dispatch::DispatchContext;
 use crate::executor_helpers::{
     effective_temp_or_base, hardware_unavailable_error, journal_recovery_blocked_error,
-    lease_temp_profile_id, temp_fan_lease_key, FanReconcileOutcome, ReconcileProfileOutcome,
-    DEGRADED_TEMP_FAN_CURVES, DEGRADED_TEMP_PROFILE,
+    lease_temp_profile_id, temp_fan_lease_key, unbound_hw_error, FanReconcileOutcome,
+    ReconcileProfileOutcome, DEGRADED_TEMP_FAN_CURVES, DEGRADED_TEMP_PROFILE,
 };
 use crate::state::TransitionStatus;
 
@@ -430,5 +432,223 @@ impl ActionExecutor {
             self.event_bus.notify_stream(rev);
         }
         out
+    }
+
+    /// Clears the cached applied `TempFanCurves` lease key when external hardware paths
+    /// (suspend, profile switch, or legacy `RevertFanProfiles`) clear temporary fan curves directly.
+    pub fn clear_applied_temp_fan_lease(&self) {
+        let mut guard = self
+            .applied_temp_fan_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.0 = None;
+        guard.1 = guard.1.wrapping_add(1);
+    }
+
+    pub(crate) fn applied_temp_fan_snapshot(&self) -> (Option<(u64, u64)>, u64) {
+        *self
+            .applied_temp_fan_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns `true` when `TempFanCurves` hardware state differs from the currently effective
+    /// `TempFanCurves` lease (after pruning expired leases at the current dual clock).
+    #[must_use]
+    pub fn needs_temp_fan_curves_reconcile(&self) -> bool {
+        let now_ns = self.clock.awake_now().as_nanos();
+        let now_boot = self.clock.boot_now();
+        self.needs_temp_fan_reconcile(false, now_ns, now_boot)
+    }
+
+    /// Reconciles `TempFanCurves` hardware state against the currently effective lease without
+    /// touching `TempProfile` state (for callers like `uccd` that reconcile `TempProfile` through
+    /// a dedicated two-phase transaction path).
+    pub fn reconcile_temp_fan_curves_only(&self) -> Result<(), ActionError> {
+        let _in_flight = self.enter_non_cas_in_flight();
+        let start_degrade_epoch = self.state_store.partial_degraded_epoch();
+        let was_partial_degraded =
+            self.state_store.load().transition_status == TransitionStatus::PartialDegraded;
+        let (needs_fan, fan_was_degraded) = {
+            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ns = self.clock.awake_now().as_nanos();
+            let now_boot = self.clock.boot_now();
+            let fan_was_degraded =
+                (self.degraded_resources.load(Ordering::Acquire) & DEGRADED_TEMP_FAN_CURVES) != 0;
+            let needs_fan = self.needs_temp_fan_reconcile(false, now_ns, now_boot);
+            (needs_fan, fan_was_degraded)
+        };
+        if !needs_fan && !fan_was_degraded {
+            self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
+            return Ok(());
+        }
+        let _did_io = self.reconcile_temp_fan_curves_io_with_flag(true, fan_was_degraded)?;
+        self.try_clear_reconcile_partial_degraded(start_degrade_epoch, was_partial_degraded);
+        Ok(())
+    }
+
+    /// Reconciles `TempProfile` hardware + `StateStore` state under per-domain `profile_io_lock`
+    /// WITHOUT holding `dispatch_lock` across blocking hardware I/O (`F-11`, `R5-3`).
+    pub(crate) fn mark_reconcile_partial_degraded(&self) {
+        let (rev, _) = self.state_store.commit_transition(|st| {
+            st.mark_reconcile_partial_degraded();
+        });
+        self.event_bus.notify_stream(rev);
+    }
+
+    pub(crate) fn dispatch_domain_command(
+        &self,
+        ctx: DispatchContext,
+        cmd: CoreCommand,
+        deadline_awake_ns: Option<u64>,
+        now_ns: u64,
+    ) -> ActionOutcome {
+        let Some(port) = self.hardware_port.as_ref() else {
+            return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
+        };
+        let is_profile_cmd = matches!(
+            cmd,
+            CoreCommand::AddCustomProfile { .. }
+                | CoreCommand::SaveCustomProfile { .. }
+                | CoreCommand::UpdateCustomProfile { .. }
+                | CoreCommand::DeleteCustomProfile { .. }
+                | CoreCommand::SetStateMap { .. }
+                | CoreCommand::SetBatchStateMap { .. }
+        );
+        let is_display_cmd = matches!(cmd, CoreCommand::SetMuxBootMode { .. });
+        let _io_guard = if is_profile_cmd {
+            self.profile_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        } else if is_display_cmd {
+            self.display_io_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        } else {
+            self.misc_io_lock.lock().unwrap_or_else(|e| e.into_inner())
+        };
+        {
+            let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, is_profile_cmd, false)
+            {
+                return rej;
+            }
+        }
+        let prev_unknown = self.snapshot_unknown_cursor();
+        match port.execute_domain_command(
+            &cmd,
+            &ctx.auth,
+            ctx.session.as_ref(),
+            ctx.lease.as_ref(),
+            now_ns,
+        ) {
+            Ok(data) => {
+                let commit_ns = self.clock.awake_now().as_nanos();
+                let (rev, _) = self.state_store.commit_transition(|st| {
+                    match &cmd {
+                        CoreCommand::AddCustomProfile { .. }
+                        | CoreCommand::SaveCustomProfile { .. }
+                        | CoreCommand::UpdateCustomProfile { .. }
+                        | CoreCommand::DeleteCustomProfile { .. } => {
+                            st.desired.revisions.profile_gen =
+                                st.desired.revisions.profile_gen.saturating_add(1);
+                        }
+                        CoreCommand::SetManualPowerMode { .. }
+                        | CoreCommand::SetStateMap { .. }
+                        | CoreCommand::SetBatchStateMap { .. }
+                        | CoreCommand::SetPowerDeviceSettings { .. }
+                        | CoreCommand::RegisterPowerRequest { .. }
+                        | CoreCommand::UnregisterPowerRequest { .. } => {
+                            st.desired.revisions.power_devices_gen =
+                                st.desired.revisions.power_devices_gen.saturating_add(1);
+                        }
+                        CoreCommand::SetNvidiaPowerOffset { .. } => {
+                            st.desired.revisions.gpu_ctgp_gen =
+                                st.desired.revisions.gpu_ctgp_gen.saturating_add(1);
+                        }
+                        CoreCommand::SetMuxBootMode { .. } => {
+                            st.desired.revisions.display_gen =
+                                st.desired.revisions.display_gen.saturating_add(1);
+                        }
+                        CoreCommand::SetChargeThresholds { .. }
+                        | CoreCommand::SetChargeProfile { .. } => {
+                            st.desired.revisions.charging_gen =
+                                st.desired.revisions.charging_gen.saturating_add(1);
+                        }
+                        CoreCommand::SetKeyboardBacklightStates { .. }
+                        | CoreCommand::SetLightbarSettings { .. } => {
+                            st.desired.revisions.lighting_gen =
+                                st.desired.revisions.lighting_gen.saturating_add(1);
+                        }
+                        CoreCommand::SetWaterCoolerFanSpeed { .. }
+                        | CoreCommand::SetWaterCoolerPumpVoltage { .. }
+                        | CoreCommand::SetWaterCoolerAutoControl { .. }
+                        | CoreCommand::EnableWaterCooler { .. } => {
+                            st.desired.revisions.cooling_gen =
+                                st.desired.revisions.cooling_gen.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(commit_ns);
+                });
+                ActionOutcome::Applied {
+                    generation: rev,
+                    data,
+                }
+            }
+            Err(err) => {
+                if self.is_outcome_unknown(&err, prev_unknown) {
+                    ActionOutcome::OutcomeUnknown {
+                        correlation_id: ctx.correlation_id,
+                    }
+                } else {
+                    ActionOutcome::Rejected(err)
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct IdemGuard<'a> {
+    pub(crate) exec: &'a ActionExecutor,
+    pub(crate) principal: Arc<str>,
+    pub(crate) key: Arc<str>,
+    pub(crate) correlation_id: u64,
+    pub(crate) armed: bool,
+}
+
+impl Drop for IdemGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let (persist_err, notify) = {
+                let mut cache = self
+                    .exec
+                    .idempotency
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let res = cache.abort_in_flight(&self.principal, &self.key);
+                let is_err = res.is_err();
+                if is_err {
+                    cache.promote_in_flight_to_pinned_unknown(
+                        &self.principal,
+                        &self.key,
+                        self.correlation_id,
+                    );
+                }
+                (is_err, cache.has_waiters())
+            };
+            if persist_err {
+                let _dispatch_scope = crate::executor_helpers::ActionDispatchScope::enter();
+                let (rev, _) = self.exec.state_store.commit_transition(|st| {
+                    st.applied.durability_unknown = true;
+                    st.mark_unknown_outcome();
+                });
+                self.exec.event_bus.notify_stream(rev);
+            }
+            if notify {
+                self.exec.idempotency_cv.notify_all();
+            }
+        }
     }
 }

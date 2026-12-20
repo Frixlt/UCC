@@ -8,10 +8,12 @@
 //! - `lease.rs` and `lease_ops.rs`
 //! - `executor_dispatch.rs` and `idempotency.rs`
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::fs;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -91,26 +93,31 @@ fn poison_domain(arbiter: &Arc<HardwareArbiter>, domain: HardwareDomain) {
         )
         .expect("warmup");
     let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let release_guard = common::CondvarReleaseGuard(Arc::clone(&release));
     let r2 = Arc::clone(&release);
     let res = arbiter.execute_sync(
         domain,
         ArbiterPriority::P2Interactive,
         None,
-        Duration::from_millis(50),
+        Duration::from_millis(250),
         move |_| {
             let (lock, cv) = &*r2;
-            let mut released = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !*released {
-                released = cv.wait(released).unwrap();
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = cv
+                    .wait_timeout(released, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                released = next;
             }
         },
     );
     assert!(matches!(res, Err(ArbiterError::TimedOut { .. })));
-    {
-        let (lock, cv) = &*release;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
-    }
+    release_guard.release();
     assert_eq!(arbiter.domain_health(domain), HardwareHealth::Poisoned);
 }
 
@@ -126,7 +133,7 @@ struct ConfigurableP0Port {
     fans_err: Option<String>,
     fans_panic: bool,
     pwup_calls: AtomicUsize,
-    gate: Option<(Arc<Barrier>, Arc<Barrier>)>,
+    gate: Option<(std::sync::mpsc::Sender<()>, Arc<Barrier>)>,
 }
 
 impl Default for ConfigurableP0Port {
@@ -147,8 +154,8 @@ impl Default for ConfigurableP0Port {
 impl P0SafetyHardwarePort for ConfigurableP0Port {
     fn set_pwup(&self, _enable: bool, _level: u8) -> Result<(), String> {
         self.pwup_calls.fetch_add(1, Ordering::AcqRel);
-        if let Some((ref entered, ref release)) = self.gate {
-            entered.wait();
+        if let Some((ref entered_tx, ref release)) = self.gate {
+            let _ = entered_tx.send(());
             release.wait();
         }
         if self.pwup_panic {
@@ -238,10 +245,25 @@ fn lifecycle_resume_preconditions_and_safety_check_gates() {
 
     coord.begin_resume().expect("Suspended -> Resuming");
 
-    // 1. SafetyPending via set_resume_safety_check blocks mark_running
+    // 1. mark_running rejects Resuming directly (R4-P3-1); SafetyPending blocks mark_running_from_resume
     coord.set_resume_safety_check(ResumeSafetyCheck::SafetyPending);
     assert!(matches!(
         coord.mark_running(false),
+        Err(LifecycleError::InvalidTransition {
+            from: LifecycleState::Resuming,
+            to: LifecycleState::Running,
+        })
+    ));
+    assert!(matches!(
+        coord.mark_running_from_resume(
+            false,
+            ResumePreconditions {
+                safety_check: ResumeSafetyCheck::SafetyPending,
+                boot_leases_expired: true,
+                awake_now: AwakeInstant::from_nanos(1_500),
+                boot_now: boot_ts(7, 2_500),
+            }
+        ),
         Err(LifecycleError::ResumePreconditionFailed { .. })
     ));
 
@@ -283,6 +305,21 @@ fn lifecycle_resume_preconditions_and_safety_check_gates() {
     ));
     assert!(matches!(
         coord.mark_running(false),
+        Err(LifecycleError::InvalidTransition {
+            from: LifecycleState::Resuming,
+            to: LifecycleState::Running,
+        })
+    ));
+    assert!(matches!(
+        coord.mark_running_from_resume(
+            false,
+            ResumePreconditions {
+                safety_check: ResumeSafetyCheck::AutoVerified,
+                boot_leases_expired: true,
+                awake_now: AwakeInstant::from_nanos(1_500),
+                boot_now: boot_ts(7, 2_500),
+            }
+        ),
         Err(LifecycleError::ResumePreconditionFailed { reason }) if reason.contains("thermal_safety")
     ));
 
@@ -453,7 +490,17 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
 
         // Resume and stop workers before suspend to hit Err(WorkerStopped) in execute_p0_triad
         coord.begin_resume().expect("begin_resume");
-        coord.mark_running(false).expect("Running");
+        coord
+            .mark_running_from_resume(
+                false,
+                ResumePreconditions {
+                    safety_check: ResumeSafetyCheck::AutoVerified,
+                    boot_leases_expired: true,
+                    awake_now: AwakeInstant::from_nanos(1_500),
+                    boot_now: boot_ts(7, 2_500),
+                },
+            )
+            .expect("Running");
         arbiter.shutdown_workers();
         let rep2 = coord
             .suspend(Arc::new(ConfigurableP0Port::default()))
@@ -495,40 +542,88 @@ fn lifecycle_p0_triad_errors_panics_worker_stopped_and_concurrent_shutdown() {
 
     // Case D: concurrent shutdown waiters + idempotent shutdown after Stopped
     {
+        struct BarrierGuard(Option<Arc<Barrier>>);
+        impl BarrierGuard {
+            fn release(mut self) {
+                if let Some(b) = self.0.take() {
+                    b.wait();
+                }
+            }
+        }
+        impl Drop for BarrierGuard {
+            fn drop(&mut self) {
+                if let Some(b) = self.0.take() {
+                    b.release_best_effort();
+                }
+            }
+        }
+
         let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
         let store = Arc::new(StateStore::new(StateSnapshot::default()));
         let coord = Arc::new(LifecycleCoordinator::new(
             Arc::clone(&arbiter),
             Arc::clone(&store),
-            Duration::from_millis(200),
+            Duration::from_millis(250),
         ));
         coord.mark_running(false).expect("Running");
+        // Warm up the Ec worker before entering the 250 ms P0 window so cold-worker
+        // scheduling cannot time out set_pwup in TASK_PENDING under 2 vCPU / CI load.
+        arbiter
+            .execute_sync(
+                HardwareDomain::Ec,
+                ArbiterPriority::P2Interactive,
+                None,
+                Duration::from_secs(2),
+                |_| Ok::<_, ()>(()),
+            )
+            .expect("warmup Ec")
+            .expect("warmup ok");
 
-        let entered = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let release = Arc::new(Barrier::new(2));
+        let (start_t2_tx, start_t2_rx) = std::sync::mpsc::channel::<()>();
         let port = Arc::new(ConfigurableP0Port {
-            gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+            gate: Some((entered_tx, Arc::clone(&release))),
             ..Default::default()
+        });
+
+        // Pre-spawn t2 before entering the 250 ms P0 window so OS thread creation
+        // latency cannot trigger a spurious P0 timeout under 2 vCPU contention.
+        let c2 = Arc::clone(&coord);
+        let p2 = Arc::clone(&port);
+        let t2 = std::thread::spawn(move || {
+            if start_t2_rx.recv().is_err() {
+                return None;
+            }
+            Some(c2.shutdown(p2))
         });
 
         let c1 = Arc::clone(&coord);
         let p1 = Arc::clone(&port);
         let t1 = std::thread::spawn(move || c1.shutdown(p1));
 
-        // Wait until t1 is inside set_pwup (phase == ShuttingDown)
-        entered.wait();
+        // Wait (bounded) until t1 is inside set_pwup (phase == ShuttingDown)
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("t1 entered set_pwup");
+        let release_guard = BarrierGuard(Some(Arc::clone(&release)));
         assert_eq!(coord.phase(), LifecycleState::ShuttingDown);
 
-        let c2 = Arc::clone(&coord);
-        let p2 = Arc::clone(&port);
-        let t2 = std::thread::spawn(move || c2.shutdown(p2));
+        start_t2_tx.send(()).expect("signal t2");
 
-        // Brief yield so t2 enters the ShuttingDown wait loop, then release t1
-        std::thread::sleep(Duration::from_millis(15));
-        release.wait();
+        // Wait deterministically until t2 enters the ShuttingDown wait loop, then release t1
+        let wait_t2 = std::time::Instant::now();
+        while coord.shutdown_waiter_count() < 1 {
+            assert!(
+                wait_t2.elapsed() < Duration::from_secs(5),
+                "timed out waiting for t2 to enter ShuttingDown wait loop"
+            );
+            std::thread::yield_now();
+        }
+        release_guard.release();
 
         let rep1 = t1.join().expect("t1");
-        let rep2 = t2.join().expect("t2");
+        let rep2 = t2.join().expect("t2").expect("t2 ran");
         let rep3 = coord.shutdown(Arc::clone(&port));
         assert!(rep1.all_ok());
         assert_eq!(rep1, rep2);
@@ -607,24 +702,41 @@ fn lighting_controller_errors_poison_and_phase_superseding() {
     // HidLighting task acquire the shared EC/HID conflict lock ahead of call 2 on a busy host.
     {
         let mut superseded_observed = false;
+        struct LocalBarrierGuard(Option<Arc<Barrier>>);
+        impl LocalBarrierGuard {
+            fn release(&mut self) {
+                if let Some(b) = self.0.take() {
+                    b.wait();
+                }
+            }
+        }
+        impl Drop for LocalBarrierGuard {
+            fn drop(&mut self) {
+                if let Some(b) = self.0.take() {
+                    b.release_best_effort();
+                }
+            }
+        }
         for attempt in 0..20u64 {
-            let ec1_entered = Arc::new(Barrier::new(2));
+            let (ec1_entered_tx, ec1_entered_rx) = std::sync::mpsc::channel::<()>();
             let ec1_release = Arc::new(Barrier::new(2));
-            let ec1_e = Arc::clone(&ec1_entered);
             let ec1_r = Arc::clone(&ec1_release);
             let ctrl1 = Arc::clone(&ctrl);
             let t1 = std::thread::spawn(move || {
                 ctrl1.apply_lightbar(
                     400 + attempt * 2,
                     move || {
-                        ec1_e.wait();
+                        let _ = ec1_entered_tx.send(());
                         ec1_r.wait();
                         Ok(())
                     },
                     || Ok(()),
                 )
             });
-            ec1_entered.wait();
+            ec1_entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("timed out waiting for ec1 to enter");
+            let mut ec1_release_guard = LocalBarrierGuard(Some(Arc::clone(&ec1_release)));
             let ctrl2 = Arc::clone(&ctrl);
             let t2 = std::thread::spawn(move || {
                 ctrl2.apply_lightbar(401 + attempt * 2, || Err("bump-only".into()), || Ok(()))
@@ -638,7 +750,7 @@ fn lighting_controller_errors_poison_and_phase_superseding() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert!(ec2_queued, "t2 must be queued on Ec before releasing t1");
-            ec1_release.wait();
+            ec1_release_guard.release();
             let r1 = t1.join().expect("t1");
             let r2 = t2.join().expect("t2");
             assert_eq!(r2.unwrap_err(), "bump-only");
@@ -918,9 +1030,23 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
 
     // 7. QueueFull -> Backpressure (p2_limit == 1)
     {
-        let entered = Arc::new(Barrier::new(2));
+        struct LocalBarrierGuard(Option<Arc<Barrier>>);
+        impl LocalBarrierGuard {
+            fn release(&mut self) {
+                if let Some(b) = self.0.take() {
+                    b.wait();
+                }
+            }
+        }
+        impl Drop for LocalBarrierGuard {
+            fn drop(&mut self) {
+                if let Some(b) = self.0.take() {
+                    b.release_best_effort();
+                }
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let release = Arc::new(Barrier::new(2));
-        let e2 = Arc::clone(&entered);
         let r2 = Arc::clone(&release);
         let arb_b = Arc::clone(&arbiter);
         let t_block = std::thread::spawn(move || {
@@ -930,12 +1056,15 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
                 None,
                 Duration::from_secs(2),
                 move |_| {
-                    e2.wait();
+                    let _ = entered_tx.send(());
                     r2.wait();
                 },
             );
         });
-        entered.wait();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for SysfsDevice worker to enter");
+        let mut release_guard = LocalBarrierGuard(Some(Arc::clone(&release)));
 
         // Fill the single P2 queue slot using a generous timeout port so t_queued cannot spuriously time out.
         let bp_port = Arc::new(ArbiterCommandPort::new(
@@ -947,12 +1076,13 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
         let tok_q = tok.clone();
         let t_queued =
             std::thread::spawn(move || p_q.dispatch(make_cmd(50, OffloadLane::Misc), tok_q));
-        for _ in 0..2_000 {
-            if arbiter.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P2Interactive) >= 1
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        let wait_start = std::time::Instant::now();
+        while arbiter.queued_len(HardwareDomain::SysfsDevice, ArbiterPriority::P2Interactive) < 1 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for SysfsDevice P2 enqueue"
+            );
+            std::thread::yield_now();
         }
 
         // Third concurrent P2 dispatch hits QueueFull -> Backpressure
@@ -966,7 +1096,7 @@ fn arbiter_command_port_ownership_gates_errors_and_backpressure() {
                 limit: 1
             }
         ));
-        release.wait();
+        release_guard.release();
         t_block.join().expect("t_block");
         assert!(t_queued.join().expect("t_queued").is_ok());
     }
@@ -1246,7 +1376,7 @@ fn tx_engine_phase3_enospc_readback_and_finalize_paths() {
         let rep = eng.execute(make_tx_req(1, vec![Box::new(s0)]), || {
             PersistOutcome::Durable
         });
-        assert_eq!(rep.outcome, TxOutcome::Committed);
+        assert_eq!(rep.outcome, TxOutcome::Unknown);
         assert!(rep.durability_unknown);
     }
 
@@ -1326,13 +1456,10 @@ fn tx_engine_phase3_enospc_readback_and_finalize_paths() {
             j1.set_inject_enospc(true);
             PersistOutcome::Durable
         });
-        assert_eq!(rep.outcome, TxOutcome::Committed);
+        assert_eq!(rep.outcome, TxOutcome::Unknown);
         assert!(rep.durability_unknown);
         assert!(rep.mode_reapply_pending);
-        assert_eq!(
-            store.load().transition_status,
-            TransitionStatus::PartialDegraded
-        );
+        assert_eq!(store.load().transition_status, TransitionStatus::Unknown);
     }
 }
 
@@ -3219,10 +3346,9 @@ fn extra_edge_branches_tx_lease_dispatch_and_sidecar() {
         );
     }
 
-    // F. idempotency.rs:279 (sidecar persist fails in read-only dir -> durability_unknown)
-    #[cfg(unix)]
+    // F. idempotency.rs:279 (sidecar persist fails when parent dir is removed -> durability_unknown;
+    //    works deterministically even under root/CAP_DAC_OVERRIDE and across Unix + Windows)
     {
-        use std::os::unix::fs::PermissionsExt;
         let ro_dir = dir.path().join("ro_sidecar");
         fs::create_dir(&ro_dir).unwrap();
         let sidecar = ro_dir.join("idem.json");
@@ -3257,12 +3383,13 @@ fn extra_edge_branches_tx_lease_dispatch_and_sidecar() {
         );
         ss.commit_transition(|st| st.observed.lifecycle = LifecycleState::Running);
 
-        // Make parent dir read-only during dispatch (after UCC-09 pre-dispatch reserve_in_flight)
-        // so post-IO commit_completed sidecar temp file creation fails with PermissionDenied.
+        // Remove parent dir during dispatch (after UCC-09 pre-dispatch reserve_in_flight)
+        // so post-IO commit_completed sidecar temp file creation fails deterministically.
         let ss_cb = Arc::clone(&ss);
         let ro_dir_cb = ro_dir.clone();
         *port.on_domain.lock().unwrap() = Some(Box::new(move |_| {
-            fs::set_permissions(&ro_dir_cb, fs::Permissions::from_mode(0o500)).unwrap();
+            fs::remove_dir_all(&ro_dir_cb).unwrap();
+            fs::write(&ro_dir_cb, b"not-a-dir").unwrap();
             ss_cb.commit_transition(|st| st.mark_unknown_outcome());
             Err(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
@@ -3280,7 +3407,6 @@ fn extra_edge_branches_tx_lease_dispatch_and_sidecar() {
                 None,
             ))
             .outcome;
-        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(out, ActionOutcome::OutcomeUnknown { .. }));
         assert!(ss.load().applied.durability_unknown);
     }

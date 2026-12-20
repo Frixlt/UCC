@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! Wave 3 deterministic integration tests for `ucc-session-agent` covering remaining
 //! uncovered branches in `crates/ucc-session-agent/src/main.rs`:
@@ -33,7 +34,10 @@ impl TempDirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("{prefix}_{}_{nanos}_{seq}", std::process::id()));
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }
@@ -55,19 +59,34 @@ struct DbusDaemonGuard {
 }
 
 impl DbusDaemonGuard {
-    fn spawn() -> Self {
-        let mut child = std::process::Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("dbus-daemon required");
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut addr = String::new();
-        reader.read_line(&mut addr).unwrap();
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().unwrap();
+        let addr = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut addr = String::new();
+                reader.read_line(&mut addr).unwrap();
+                addr
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = addr.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 }
 
@@ -363,7 +382,7 @@ impl MockUPower {
 
 #[tokio::test]
 async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_timeout() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_sa_wave3_lb");
     let feed_path = tmp.path().join("dbus_monitor.feed");
     let _monitor_guard = create_fake_dbus_monitor(tmp.path(), &feed_path);
@@ -426,16 +445,26 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         .env("UCC_DBUS_TIMEOUT_MS", "400")
         .env("UCC_DBUS_WRITE_TIMEOUT_MS", "200")
         .env("UCC_HEALTH_POLL_MS", "500")
+        .env("RUST_LOG", "ucc_session_agent=debug")
         .env("PATH", &path_env)
         .env_remove("XDG_CURRENT_DESKTOP")
         .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
         .env_remove("KDE_SESSION_VERSION")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .expect("spawn ucc-session-agent");
+    let stdout = agent.stdout.take().expect("piped agent stdout");
+    let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        use tokio::io::AsyncBufReadExt;
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = log_tx.send(line);
+        }
+    });
 
     // Wait for initial seed to complete.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
@@ -448,7 +477,7 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         uccd_state.lock().unwrap().lightbar_settings_calls > 0,
         "timed out waiting for initial GetLightbarSettingsJSON seed call"
     );
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     // 1. Uncached path + DND inhibited (lines 2739-2740, 2743-2744).
     {
@@ -463,7 +492,11 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
     {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        uccd_state.lock().unwrap().lightbar_settings_calls > lb_calls_before,
+        "timed out waiting for uncached GetLightbarSettingsJSON call"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(
         uccd_state.lock().unwrap().lb_notify_calls,
         0,
@@ -489,7 +522,7 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         uccd_state.lock().unwrap().lightbar_settings_calls > lb_calls_before,
         "timed out waiting for failing GetLightbarSettingsJSON call"
     );
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
 
     // 3. Uncached path + UnknownMethod + legacy TriggerLightbarAnimation failure (line 2767).
     {
@@ -558,11 +591,29 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         .interface::<_, MockUccd>("/com/uniwill/uccd")
         .await
         .expect("uccd iface");
+    while log_rx.try_recv().is_ok() {}
     MockUccd::lightbar_settings_changed(iface.signal_emitter(), enabled_lb_json.to_string())
         .await
         .expect("emit LightbarSettingsChanged");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let sig_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut applied_signal = false;
+    while tokio::time::Instant::now() < sig_deadline {
+        let rem = sig_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, log_rx.recv()).await {
+            Ok(Some(line)) if line.contains("Applied LightbarSettingsChanged") => {
+                applied_signal = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert!(
+        applied_signal,
+        "timed out waiting for Applied LightbarSettingsChanged log"
+    );
 
+    let lb_calls_before_cached = uccd_state.lock().unwrap().lightbar_settings_calls;
     let anim_before = uccd_state.lock().unwrap().lb_anim_calls;
     append_external_notify_event(&feed_path, 106);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -572,6 +623,11 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(uccd_state.lock().unwrap().lb_anim_calls > anim_before);
+    assert_eq!(
+        uccd_state.lock().unwrap().lightbar_settings_calls,
+        lb_calls_before_cached,
+        "event 106 should use cached lightbar settings after LightbarSettingsChanged"
+    );
 
     let status = terminate_agent(&mut agent).await;
     assert!(status.success(), "agent should exit cleanly on SIGTERM");
@@ -579,7 +635,7 @@ async fn session_agent_uncached_and_cached_lightbar_notifications_and_write_time
 
 #[tokio::test]
 async fn session_agent_state_tick_errors_health_access_denied_and_requested_hz_changes() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_sa_wave3_state");
 
     // Start with refreshRate=144 (hits initial seed requested_hz change at lines 996-997),
@@ -690,8 +746,8 @@ async fn session_agent_state_tick_errors_health_access_denied_and_requested_hz_c
     let _ = MockUccd::power_device_status_changed(emitter, "{}".to_string()).await;
     let _ = MockUccd::lightbar_settings_changed(emitter, "{}".to_string()).await;
 
-    // Wait for state_tick (runs every ~1-2s) to poll the dirty endpoints while they return Err.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // Wait for state_tick (runs every 5s) to poll the dirty endpoints while they return Err.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
         let all_polled = {
             let st = uccd_state.lock().unwrap();
@@ -716,7 +772,7 @@ async fn session_agent_state_tick_errors_health_access_denied_and_requested_hz_c
 
 #[tokio::test]
 async fn session_agent_lid_login1_late_activation_and_upower_error_paths() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_sa_wave3_lid");
 
     // Start both login1 and UPower failing initial lid reads so login1_active=false and lid_seeded=false.
@@ -897,7 +953,7 @@ async fn session_agent_lid_login1_late_activation_and_upower_error_paths() {
 
 #[tokio::test]
 async fn session_agent_refresh_backend_queues_concurrent_checks_with_fake_compositor() {
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_sa_wave3_refresh");
 
     // Create a slow fake kscreen-doctor so a second schedule_refresh_check arrives while the

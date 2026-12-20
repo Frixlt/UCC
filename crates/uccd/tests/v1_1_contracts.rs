@@ -371,18 +371,18 @@ fn c04_compute_tx_outcome_never_returns_rolled_back_on_unknown_or_conflict() {
         TxOutcome::Committed
     );
 
-    // Clean rollback requires every entry to be NotStarted, ConfirmedNotApplied, Superseded, or Compensated.
+    // A superseding write prevents a clean rollback, even after compensation.
     let clean_rollback = [
         make_journal_entry(1, WriteState::Compensated),
         make_journal_entry(2, WriteState::ConfirmedNotApplied),
         make_journal_entry(3, WriteState::NotStarted),
-        make_journal_entry(4, WriteState::Superseded),
     ];
     assert_eq!(compute_tx_outcome(&clean_rollback), TxOutcome::RolledBack);
 
     // Core P0-01 / C04 safety invariant: OutcomeUnknown and CompensationConflict (and every
     // other unresolved/uncompensated state) MUST NEVER yield TxOutcome::RolledBack.
     let non_rollback_cases = [
+        (WriteState::Superseded, TxOutcome::PartiallyApplied),
         (WriteState::OutcomeUnknown, TxOutcome::Unknown),
         (WriteState::CompensationUnknown, TxOutcome::Unknown),
         (WriteState::Dispatched, TxOutcome::Unknown),
@@ -415,7 +415,6 @@ fn c04_compute_tx_outcome_never_returns_rolled_back_on_unknown_or_conflict() {
             make_journal_entry(1, WriteState::Compensated),
             make_journal_entry(2, state),
             make_journal_entry(3, WriteState::ConfirmedNotApplied),
-            make_journal_entry(4, WriteState::Superseded),
         ];
         let mixed_outcome = compute_tx_outcome(&mixed);
         assert_ne!(

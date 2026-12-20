@@ -166,9 +166,12 @@ impl ConflictLocks {
         }
     }
 
-    pub(super) fn lock_for(&self, domain: HardwareDomain) -> MutexGuard<'_, ()> {
+    pub(super) fn lock_for(&self, domain: HardwareDomain) -> Option<MutexGuard<'_, ()>> {
+        if PhysicalConflictSet::conflict_mask(domain).0.count_ones() <= 1 {
+            return None;
+        }
         let idx = PhysicalConflictSet::bus_for(domain) as usize;
-        self.buses[idx].lock().unwrap_or_else(|e| e.into_inner())
+        Some(self.buses[idx].lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -185,7 +188,9 @@ impl<'a> InFlightGuard<'a> {
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::SeqCst);
+        if self.flag.load(Ordering::Relaxed) {
+            self.flag.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -298,7 +303,9 @@ pub(super) fn enqueue_into_queue(
         ArbiterPriority::P3Periodic => q.p3.len() >= limits.p3_limit,
         ArbiterPriority::P4Telemetry => q.p4.len() >= limits.p4_limit,
     };
-    let aborted = if lane_at_limit || aborted_hint.swap(false, Ordering::AcqRel) {
+    let aborted = if lane_at_limit
+        || (aborted_hint.load(Ordering::Acquire) && aborted_hint.swap(false, Ordering::AcqRel))
+    {
         let (pruned_p0, aborted) = q.prune_aborted();
         if pruned_p0 > 0 {
             fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);

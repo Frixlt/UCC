@@ -32,10 +32,10 @@ use std::time::Instant;
 #[cfg(unix)]
 use tokio::sync::Notify;
 #[cfg(unix)]
-use ucc_contracts::{ActionErrorCode, LeaseScope};
+use ucc_contracts::LeaseScope;
 use ucc_contracts::{
-    ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand, ExecuteActionResponseDto,
-    LeaseSpec, PrivilegeLevel, CONTRACT_VERSION,
+    ActionErrorCode, ActionId, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
+    ExecuteActionResponseDto, LeaseSpec, PrivilegeLevel, CONTRACT_VERSION,
 };
 #[cfg(unix)]
 use ucc_dbus::auth::{AuthAction, Authorizer, PolkitAuthorizer};
@@ -44,7 +44,7 @@ use ucc_dbus::{
     DefaultUccdBackend, IpcRequest, UccdBackend, MAX_JSON_PAYLOAD_BYTES,
 };
 #[cfg(unix)]
-use ucc_dbus::{AllowAllAuthorizer, MonotonicClock, UccdInterface, UccdProxy, DBUS_PATH};
+use ucc_dbus::{MonotonicClock, UccdInterface, UccdProxy, DBUS_PATH};
 
 // ---------------------------------------------------------------------------
 // Shared test helpers
@@ -58,22 +58,36 @@ struct PrivateDbusDaemon {
 
 #[cfg(unix)]
 impl PrivateDbusDaemon {
-    fn spawn() -> Self {
-        let mut child = Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("dbus-daemon must be installed to run D-Bus integration tests");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("read dbus-daemon address");
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().expect("piped stdout");
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("read dbus-daemon address");
+                line
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = line.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 }
 
@@ -83,17 +97,24 @@ impl PrivateDbusDaemon {
         self.child.id()
     }
 
-    fn signal(&self, sig: &str) {
-        let _ = Command::new("/bin/kill")
+    fn signal_sync(&self, sig: &str) {
+        let _ = Command::new("kill")
             .args(["-s", sig, &self.pid().to_string()])
             .status();
+    }
+
+    async fn signal(&self, sig: &str) {
+        let _ = tokio::process::Command::new("kill")
+            .args(["-s", sig, &self.pid().to_string()])
+            .status()
+            .await;
     }
 }
 
 #[cfg(unix)]
 impl Drop for PrivateDbusDaemon {
     fn drop(&mut self) {
-        self.signal("CONT");
+        self.signal_sync("CONT");
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -106,6 +127,8 @@ struct ScriptedClock {
     base: Instant,
     offsets: Mutex<Vec<Duration>>,
     index: AtomicUsize,
+    total_calls: AtomicUsize,
+    notify: tokio::sync::Notify,
 }
 
 #[cfg(unix)]
@@ -116,7 +139,29 @@ impl ScriptedClock {
             base: Instant::now(),
             offsets: Mutex::new(offsets),
             index: AtomicUsize::new(0),
+            total_calls: AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
         }
+    }
+
+    fn call_count(&self) -> usize {
+        self.total_calls.load(Ordering::SeqCst)
+    }
+
+    async fn wait_calls(&self, target: usize) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.total_calls.load(Ordering::SeqCst) >= target {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for ScriptedClock::now calls");
     }
 
     fn set_offset(&self, offset: Duration) {
@@ -143,6 +188,8 @@ impl MonotonicClock for ScriptedClock {
             .get(idx)
             .copied()
             .unwrap_or_else(|| *guard.last().unwrap());
+        self.total_calls.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
         self.base + off
     }
 }
@@ -347,13 +394,18 @@ fn ipc_authorized_execute_action_validation_truncation_and_profile_escalation() 
     };
     let missing_resp = dispatch_json_rpc_authorized(&backend, &missing_req, true);
     assert!(
-        missing_resp
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("missing string param 'requestJson'"),
-        "unexpected response: {missing_resp:?}"
+        missing_resp.ok,
+        "ExecuteActionJSON returns DTO string on rejection"
     );
+    let missing_dto: ExecuteActionResponseDto =
+        serde_json::from_str(missing_resp.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+    match missing_dto.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::ValidationError);
+            assert!(err.message.contains("missing string param 'requestJson'"));
+        }
+        other => panic!("expected Rejected outcome, got {other:?}"),
+    }
 
     // Oversized requestJson parameter (> MAX_JSON_PAYLOAD_BYTES).
     let oversized = "x".repeat(MAX_JSON_PAYLOAD_BYTES + 16);
@@ -364,9 +416,18 @@ fn ipc_authorized_execute_action_validation_truncation_and_profile_escalation() 
     };
     let oversized_resp = dispatch_json_rpc_authorized(&backend, &oversized_req, true);
     assert!(
-        oversized_resp.error.is_some(),
-        "expected payload size error"
+        oversized_resp.ok,
+        "ExecuteActionJSON returns DTO string on rejection"
     );
+    let oversized_dto: ExecuteActionResponseDto =
+        serde_json::from_str(oversized_resp.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+    match oversized_dto.outcome {
+        ActionOutcome::Rejected(err) => {
+            assert_eq!(err.code, ActionErrorCode::ValidationError);
+            assert!(err.message.contains("exceeds payload limit"));
+        }
+        other => panic!("expected Rejected outcome, got {other:?}"),
+    }
 
     // Malformed requestJson whose parse error exceeds 256 bytes and crosses a UTF-8 char boundary.
     let long_utf8_id = "é".repeat(200);
@@ -476,13 +537,22 @@ fn ipc_authorized_execute_action_validation_truncation_and_profile_escalation() 
             &control_caller,
         );
         assert!(
-            denied
-                .error
-                .as_deref()
-                .unwrap_or("")
-                .contains("ManageHardware"),
-            "Control caller must be denied privileged/malformed profile action: {denied:?}"
+            denied.ok,
+            "ExecuteActionJSON returns DTO string on denial: {denied:?}"
         );
+        let denied_dto: ExecuteActionResponseDto =
+            serde_json::from_str(denied.result.as_ref().unwrap().as_str().unwrap()).unwrap();
+        match denied_dto.outcome {
+            ActionOutcome::Rejected(err) => {
+                assert!(
+                    (err.code == ActionErrorCode::AuthDenied
+                        && err.message.contains("ManageHardware"))
+                        || err.code == ActionErrorCode::ValidationError,
+                    "Control caller must be denied privileged/malformed profile action: {err:?}"
+                );
+            }
+            other => panic!("expected Rejected outcome, got {other:?}"),
+        }
 
         let allowed = dispatch_json_rpc_with_identity(
             &backend,
@@ -513,6 +583,7 @@ mod unix_dbus_tests {
         blocked_count: AtomicUsize,
         entered: Arc<Notify>,
         gate: Mutex<Option<Gate>>,
+        executed_senders: Mutex<Vec<String>>,
     }
 
     impl GatedDisplayBackend {
@@ -522,6 +593,7 @@ mod unix_dbus_tests {
                 blocked_count: AtomicUsize::new(0),
                 entered: Arc::new(Notify::new()),
                 gate: Mutex::new(None),
+                executed_senders: Mutex::new(Vec::new()),
             }
         }
 
@@ -554,11 +626,15 @@ mod unix_dbus_tests {
         fn execute_action_json(
             &self,
             _request_json: &str,
-            _caller: &str,
+            caller: &str,
             _uid: Option<u32>,
             _granted: PrivilegeLevel,
             _is_named_pipe: bool,
         ) -> String {
+            self.executed_senders
+                .lock()
+                .unwrap()
+                .push(caller.to_string());
             let should_block = {
                 let mut rem = self.remaining_to_block.lock().unwrap();
                 if *rem > 0 {
@@ -587,14 +663,58 @@ mod unix_dbus_tests {
         }
     }
 
+    struct CountingAuthorizer {
+        calls: Arc<AtomicUsize>,
+        notify: Arc<Notify>,
+    }
+
+    impl CountingAuthorizer {
+        fn new() -> Self {
+            Self {
+                calls: Arc::new(AtomicUsize::new(0)),
+                notify: Arc::new(Notify::new()),
+            }
+        }
+
+        async fn wait_calls(&self, target: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = self.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.calls.load(Ordering::SeqCst) >= target {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .expect("CountingAuthorizer must reach target call count");
+        }
+    }
+
+    impl Authorizer for CountingAuthorizer {
+        fn check_auth<'a>(
+            &'a self,
+            _conn: &'a zbus::Connection,
+            _sender: Option<&'a str>,
+            _action: AuthAction,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.notify.notify_waiters();
+            Box::pin(async { true })
+        }
+    }
+
     #[tokio::test]
     async fn dbus_offload_lane_zero_timeout_post_acquire_deadline_and_alive_liveness() {
-        let bus = PrivateDbusDaemon::spawn();
+        let bus = PrivateDbusDaemon::spawn().await;
         let backend = Arc::new(GatedDisplayBackend::new());
         let clock = Arc::new(ScriptedClock::new(vec![Duration::ZERO]));
+        let auth = Arc::new(CountingAuthorizer::new());
         let iface = UccdInterface::new_with_backend_authorizer(
             Arc::clone(&backend),
-            Arc::new(AllowAllAuthorizer),
+            Arc::clone(&auth) as Arc<dyn Authorizer>,
         )
         .with_clock(Arc::clone(&clock) as Arc<dyn MonotonicClock>);
 
@@ -703,12 +823,16 @@ mod unix_dbus_tests {
             }
             backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
+            let target_calls = auth.calls.load(Ordering::SeqCst) + 1;
+            let target_clock_calls = clock.call_count() + 2;
             let proxy_c2 = proxy.clone();
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
 
-            // Give h2 time to block inside semaphore.acquire_owned().
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Deterministically wait for h2 to pass auth, fail try_acquire_owned, and sample
+            // wait_start (2nd ScriptedClock::now() call) before mutating clock/releasing gate.
+            auth.wait_calls(target_calls).await;
+            clock.wait_calls(target_clock_calls).await;
             // Advance clock past dl=1000ms before releasing the blockers.
             clock.set_offset(Duration::from_millis(1_500));
             gate.release();
@@ -736,11 +860,14 @@ mod unix_dbus_tests {
             }
             backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
+            let target_calls = auth.calls.load(Ordering::SeqCst) + 1;
+            let target_clock_calls = clock.call_count() + 2;
             let proxy_c2 = proxy.clone();
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
 
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            auth.wait_calls(target_calls).await;
+            clock.wait_calls(target_clock_calls).await;
             // Advance clock by 50ms (> 25ms liveness threshold, < 1000ms deadline).
             clock.set_offset(Duration::from_millis(50));
             gate.release();
@@ -768,21 +895,26 @@ mod unix_dbus_tests {
             }
             backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
+            let target_calls = auth.calls.load(Ordering::SeqCst) + 1;
+            let target_clock_calls = clock.call_count() + 2;
             let proxy_c2 = proxy.clone();
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy_c2.execute_action_json(&req_c2).await });
 
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            auth.wait_calls(target_calls).await;
+            clock.wait_calls(target_clock_calls).await;
             // Set clock to 10ms before dl=1000ms so alive_timeout = 10ms, and pause private dbus-daemon
-            // for 40ms so NameHasOwner deterministically hits SenderLiveness::TimedOut.
+            // until after h2 wakes from acquire_owned (3rd clock call) and the 10ms timeout expires.
+            let post_acquire_clock_calls = clock.call_count() + 1;
             clock.set_sequence(vec![
                 Duration::from_millis(990),
                 Duration::from_millis(1_500),
             ]);
-            bus.signal("STOP");
+            bus.signal("STOP").await;
             gate.release();
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            bus.signal("CONT");
+            clock.wait_calls(post_acquire_clock_calls).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            bus.signal("CONT").await;
 
             for h in blockers {
                 let _ = h.await.unwrap().expect("blocker finished");
@@ -817,6 +949,7 @@ mod unix_dbus_tests {
                 .execute_action_json(&display_req_no_dl)
                 .await
                 .expect("warm client2");
+            backend.executed_senders.lock().unwrap().clear();
 
             let gate = backend.arm_n(DISPLAY_PERMITS);
             let mut blockers = Vec::with_capacity(DISPLAY_PERMITS);
@@ -827,9 +960,12 @@ mod unix_dbus_tests {
             }
             backend.wait_until_blocked(DISPLAY_PERMITS).await;
 
+            let target_calls = auth.calls.load(Ordering::SeqCst) + 1;
+            let target_clock_calls = clock.call_count() + 2;
             let req_c2 = display_req_1s.clone();
             let h2 = tokio::spawn(async move { proxy2.execute_action_json(&req_c2).await });
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            auth.wait_calls(target_calls).await;
+            clock.wait_calls(target_clock_calls).await;
 
             // Disconnect client2 while h2 is queued on the Display offload lane.
             let _ = client2.close().await;
@@ -848,7 +984,29 @@ mod unix_dbus_tests {
                 let _ = h.await.unwrap().expect("blocker finished");
             }
             let _ = h2.await;
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            // Full 4-permit Display-lane saturation barrier proves h2 has exited the Display lane.
+            let barrier_gate = backend.arm_n(DISPLAY_PERMITS);
+            let mut barriers = Vec::with_capacity(DISPLAY_PERMITS);
+            for _ in 0..DISPLAY_PERMITS {
+                let p = proxy.clone();
+                let r = display_req_no_dl.clone();
+                barriers.push(tokio::spawn(async move { p.execute_action_json(&r).await }));
+            }
+            backend.wait_until_blocked(DISPLAY_PERMITS).await;
+            barrier_gate.release();
+            for h in barriers {
+                let _ = h.await.unwrap().expect("Subcase E barrier RPC");
+            }
+            let executed = backend.executed_senders.lock().unwrap();
+            assert_eq!(
+                executed.len(),
+                DISPLAY_PERMITS * 2,
+                "Subcase E: only the {DISPLAY_PERMITS} active blockers + {DISPLAY_PERMITS} barrier RPCs should execute in backend, got {executed:?}"
+            );
+            assert!(
+                !executed.iter().any(|s| s == &client2_unique),
+                "Subcase E: disconnected client2 ({client2_unique}) must NOT execute in backend after deadline expiry"
+            );
         }
 
         drop(server_conn);
@@ -893,7 +1051,7 @@ mod unix_dbus_tests {
 
     #[tokio::test]
     async fn dbus_session_bound_liveness_disconnected_and_timeout_paths() {
-        let bus = PrivateDbusDaemon::spawn();
+        let bus = PrivateDbusDaemon::spawn().await;
         let backend = Arc::new(MinimalRecorderBackend::new());
         let auth = Arc::new(GatedAuthorizer::new());
         let clock = Arc::new(ScriptedClock::new(vec![Duration::ZERO]));
@@ -977,8 +1135,8 @@ mod unix_dbus_tests {
                 "disconnected SessionBound caller must not execute backend action"
             );
             assert!(
-                backend.disconnected_senders.lock().unwrap().is_empty(),
-                "disconnected_senders should remain empty when no session lease was acquired"
+                !backend.disconnected_senders.lock().unwrap().is_empty(),
+                "disconnected_senders should record pre-lease disconnect to fail closed against stale leases"
             );
         }
 
@@ -1023,16 +1181,16 @@ mod unix_dbus_tests {
             tokio::time::timeout(Duration::from_secs(2), entered)
                 .await
                 .expect("authorizer should be entered in Subcase B");
-            bus.signal("STOP");
+            bus.signal("STOP").await;
             auth.resume.notify_waiters();
             let resp_expired = match tokio::time::timeout(Duration::from_millis(300), &mut h).await
             {
                 Ok(res) => {
-                    bus.signal("CONT");
+                    bus.signal("CONT").await;
                     res.unwrap().expect("session liveness expired")
                 }
                 Err(_) => {
-                    bus.signal("CONT");
+                    bus.signal("CONT").await;
                     tokio::time::timeout(Duration::from_secs(5), h)
                         .await
                         .expect("session liveness expired rpc should finish after SIGCONT")
@@ -1068,15 +1226,15 @@ mod unix_dbus_tests {
             tokio::time::timeout(Duration::from_secs(2), entered)
                 .await
                 .expect("authorizer should be entered in Subcase C");
-            bus.signal("STOP");
+            bus.signal("STOP").await;
             auth.resume.notify_waiters();
             let resp_queue = match tokio::time::timeout(Duration::from_millis(300), &mut h).await {
                 Ok(res) => {
-                    bus.signal("CONT");
+                    bus.signal("CONT").await;
                     res.unwrap().expect("session liveness queue full")
                 }
                 Err(_) => {
-                    bus.signal("CONT");
+                    bus.signal("CONT").await;
                     tokio::time::timeout(Duration::from_secs(5), h)
                         .await
                         .expect("session liveness queue full rpc should finish after SIGCONT")
@@ -1103,7 +1261,7 @@ mod unix_dbus_tests {
 
     #[tokio::test]
     async fn auth_resolve_caller_unix_uid_lookup_timeout() {
-        let bus = PrivateDbusDaemon::spawn();
+        let bus = PrivateDbusDaemon::spawn().await;
         let backend = Arc::new(MinimalRecorderBackend::new());
         let auth = Arc::new(GatedAuthorizer::new());
         let req_1s = make_action_json(
@@ -1162,15 +1320,15 @@ mod unix_dbus_tests {
         tokio::time::timeout(Duration::from_secs(2), entered)
             .await
             .expect("authorizer should be entered in uid lookup timeout test");
-        bus.signal("STOP");
+        bus.signal("STOP").await;
         auth.resume.notify_waiters();
         let resp = match tokio::time::timeout(Duration::from_millis(300), &mut h).await {
             Ok(res) => {
-                bus.signal("CONT");
+                bus.signal("CONT").await;
                 res.unwrap().expect("rpc ok")
             }
             Err(_) => {
-                bus.signal("CONT");
+                bus.signal("CONT").await;
                 tokio::time::timeout(Duration::from_secs(5), h)
                     .await
                     .expect("uid lookup timeout rpc should finish after SIGCONT")
@@ -1303,7 +1461,7 @@ mod unix_dbus_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_polkit_cancel_on_drop_and_primary_fallback_paths() {
-        let bus = PrivateDbusDaemon::spawn();
+        let bus = PrivateDbusDaemon::spawn().await;
         let state = Arc::new(MockPolkitState {
             mode: Mutex::new(PolkitMode::SleepAndCancelOk),
             check_entered: Arc::new(Notify::new()),
@@ -1396,7 +1554,7 @@ mod unix_dbus_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn auth_polkit_primary_and_fallback_cancel_error_and_timeout() {
-        let bus = PrivateDbusDaemon::spawn();
+        let bus = PrivateDbusDaemon::spawn().await;
         let state = Arc::new(MockPolkitState {
             mode: Mutex::new(PolkitMode::PrimaryTimeoutAndCancelTimeout),
             check_entered: Arc::new(Notify::new()),

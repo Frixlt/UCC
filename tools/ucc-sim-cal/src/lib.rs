@@ -211,6 +211,7 @@ impl Default for CalibrationThresholds {
 
 /// Error metrics computed on a trajectory.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrajectoryMetrics {
     #[serde(
         serialize_with = "ucc_sim_runtime::math::serialize_canonical_f64",
@@ -324,7 +325,11 @@ where
             while let Some((k, v)) =
                 access.next_entry::<String, ucc_sim_runtime::math::CanonicalF64>()?
             {
-                out.insert(k, v.0);
+                if out.insert(k, v.0).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "duplicate key in canonical BTreeMap",
+                    ));
+                }
             }
             Ok(out)
         }
@@ -334,6 +339,7 @@ where
 
 /// Parametric identifiability report derived from finite-difference sensitivities.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IdentifiabilityReport {
     #[serde(
         serialize_with = "serialize_canonical_f64_map",
@@ -363,6 +369,7 @@ pub struct IdentifiabilityReport {
 
 /// Complete deterministic calibration & holdout verification report (`STAND.CAL`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CalibrationReport {
     pub calibrated_params: ThermalPlantParams,
     pub train_metrics: TrajectoryMetrics,
@@ -770,7 +777,9 @@ pub fn evaluate_trajectory(
     let mut preds = Vec::with_capacity(samples.len());
     let mut scratch = MetricsScratch::with_capacity(samples.len() - 1);
     let metrics = evaluate_trajectory_into(params, samples, Some(&mut preds), Some(&mut scratch))?
-        .expect("metrics requested");
+        .ok_or_else(|| {
+            CalibrationError::SolverFailure("trajectory metrics unavailable".to_owned())
+        })?;
     Ok((metrics, preds))
 }
 
@@ -1044,7 +1053,11 @@ fn calibrate_thermal_plant_validated(
     let mut scratch = MetricsScratch::with_capacity(train.len().max(holdout.len()));
     let mut best_train =
         evaluate_trajectory_into(&array_to_params(cur), train, None, Some(&mut scratch))?
-            .expect("metrics requested");
+            .ok_or_else(|| {
+                CalibrationError::SolverFailure("training metrics unavailable".to_owned())
+            })?;
+    let has_fan = train.iter().any(|s| s.fan_duty_pct > 0);
+    let has_pump = train.iter().any(|s| s.pump_duty_pct > 0);
     let mut step_frac = 0.20f64;
     let mut iterations = 0usize;
 
@@ -1052,6 +1065,9 @@ fn calibrate_thermal_plant_validated(
         iterations = iter + 1;
         let mut improved = false;
         for i in 0..8 {
+            if (i == 6 && !has_fan) || (i == 7 && !has_pump) {
+                continue;
+            }
             let span = max_arr[i] - min_arr[i];
             let delta = (cur[i].abs().max(span * 0.05) * step_frac).min(span);
             for dir in [-1.0f64, 1.0f64] {
@@ -1067,7 +1083,9 @@ fn calibrate_thermal_plant_validated(
                     None,
                     Some(&mut scratch),
                 )?
-                .expect("metrics requested");
+                .ok_or_else(|| {
+                    CalibrationError::SolverFailure("candidate metrics unavailable".to_owned())
+                })?;
                 if metrics.combined_rmse_c + 1e-9 < best_train.combined_rmse_c {
                     cur = cand;
                     best_train = metrics;
@@ -1087,7 +1105,9 @@ fn calibrate_thermal_plant_validated(
     let calibrated_params = array_to_params(cur);
     let holdout_metrics =
         evaluate_trajectory_into(&calibrated_params, holdout, None, Some(&mut scratch))?
-            .expect("metrics requested");
+            .ok_or_else(|| {
+                CalibrationError::SolverFailure("holdout metrics unavailable".to_owned())
+            })?;
     let identifiability = assess_identifiability_validated(
         &calibrated_params,
         &bounds,
@@ -2509,5 +2529,38 @@ train",
             ),
             Err(CalibrationError::InvalidProvenance(_))
         ));
+    }
+
+    #[test]
+    fn rc_a3_15_identifiability_report_rejects_duplicate_sensitivity_keys() {
+        struct DupMapAccess {
+            idx: usize,
+        }
+        impl<'de> serde::de::MapAccess<'de> for DupMapAccess {
+            type Error = serde::de::value::Error;
+            fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+            where
+                K: serde::de::DeserializeSeed<'de>,
+            {
+                if self.idx < 2 {
+                    seed.deserialize(serde::de::value::StrDeserializer::new("r_cpu_hs"))
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+            fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+            where
+                V: serde::de::DeserializeSeed<'de>,
+            {
+                let v = if self.idx == 0 { 0.0 } else { 1.5 };
+                self.idx += 1;
+                seed.deserialize(serde::de::value::F64Deserializer::new(v))
+            }
+        }
+        let de = serde::de::value::MapAccessDeserializer::new(DupMapAccess { idx: 0 });
+        let err = deserialize_canonical_f64_map(de)
+            .expect_err("duplicate sensitivities key must fail closed");
+        assert!(err.to_string().contains("duplicate key"));
     }
 }

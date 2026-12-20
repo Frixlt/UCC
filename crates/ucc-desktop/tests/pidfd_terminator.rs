@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! Behavioral tests for `ProcessTerminator`:
 //! - Blocks termination when `UCC_READ_ONLY_PREVIEW=1`.
@@ -73,30 +74,45 @@ struct ChildGuard {
 }
 
 impl ChildGuard {
-    fn spawn_ignoring_sigterm(fake_nvidia_device: &Path) -> Self {
-        let mut child = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "exec 3< \"$1\"; trap '' TERM; printf 'READY\\n'; read -r _",
-                "_",
-                fake_nvidia_device
-                    .to_str()
-                    .expect("temp path must be valid UTF-8"),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn /bin/sh child");
+    async fn spawn_ignoring_sigterm(fake_nvidia_device: &Path) -> Self {
+        let mut guard = Self {
+            child: Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "exec 3< \"$1\"; trap '' TERM; printf 'READY\\n'; read -r _",
+                    "_",
+                    fake_nvidia_device
+                        .to_str()
+                        .expect("temp path must be valid UTF-8"),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("failed to spawn /bin/sh child"),
+        };
 
-        let stdout = child.stdout.take().expect("child stdout must be piped");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("failed waiting for child READY signal");
+        let stdout = guard
+            .child
+            .stdout
+            .take()
+            .expect("child stdout must be piped");
+        let line = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                reader
+                    .read_line(&mut line)
+                    .expect("failed waiting for child READY signal");
+                line
+            }),
+        )
+        .await
+        .expect("timed out waiting for child READY signal")
+        .expect("child READY signal reader panicked");
         assert_eq!(line.trim(), "READY", "child did not reach READY state");
-        Self { child }
+        guard
     }
 
     fn pid(&self) -> i64 {
@@ -120,7 +136,7 @@ async fn blocks_termination_when_read_only_preview_enabled() {
     let fake_dev = tmp.path().join("fake_nvidia0");
     fs::write(&fake_dev, b"").expect("create fake nvidia device file");
 
-    let mut guard = ChildGuard::spawn_ignoring_sigterm(&fake_dev);
+    let mut guard = ChildGuard::spawn_ignoring_sigterm(&fake_dev).await;
     let pid = guard.pid();
 
     let paths = SessionPaths {
@@ -173,7 +189,7 @@ async fn escalates_sigterm_to_sigkill_for_child_ignoring_sigterm() {
     let fake_dev = tmp.path().join("fake_nvidia0");
     fs::write(&fake_dev, b"").expect("create fake nvidia device file");
 
-    let mut guard = ChildGuard::spawn_ignoring_sigterm(&fake_dev);
+    let mut guard = ChildGuard::spawn_ignoring_sigterm(&fake_dev).await;
     let pid = guard.pid();
 
     let paths = SessionPaths {
@@ -211,10 +227,33 @@ async fn escalates_sigterm_to_sigkill_for_child_ignoring_sigterm() {
         report.errors
     );
 
-    let status = guard.child.wait().expect("wait for killed child");
+    let status = wait_child_status_async(&mut guard.child, Duration::from_secs(10))
+        .await
+        .expect("wait for killed child");
     assert_eq!(
         status.signal(),
         Some(nix::libc::SIGKILL),
         "child ignoring SIGTERM must be terminated via SIGKILL escalation"
     );
+}
+
+async fn wait_child_status_async(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child wait timed out",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }

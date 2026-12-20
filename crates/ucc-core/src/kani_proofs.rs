@@ -69,12 +69,11 @@ fn verify_write_state_dag_and_outcome_unknown_never_rolled_back() {
     if !s1.allows_rolled_back_outcome() || !s2.allows_rolled_back_outcome() {
         assert_ne!(outcome, TxOutcome::RolledBack);
     }
-    if (s1 == WriteState::Superseded || s2 == WriteState::Superseded)
-        && s1 != WriteState::Compensated
-        && s2 != WriteState::Compensated
-    {
+    if s1 == WriteState::Superseded || s2 == WriteState::Superseded {
         assert_ne!(outcome, TxOutcome::RolledBack);
-        if s1.allows_rolled_back_outcome() && s2.allows_rolled_back_outcome() {
+        if (s1 == WriteState::Superseded || s1.allows_rolled_back_outcome())
+            && (s2 == WriteState::Superseded || s2.allows_rolled_back_outcome())
+        {
             assert_eq!(outcome, TxOutcome::PartiallyApplied);
         }
     }

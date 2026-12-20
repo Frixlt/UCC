@@ -139,6 +139,10 @@ pub(crate) const fn validate_ec_write(
 #[inline]
 pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), ValidationError> {
     match addr {
+        0x0744 if val == 0xFF => Err(ValidationError::InvalidArgument),
+        0x0746 if val > 100 => Err(ValidationError::InvalidArgument),
+        0x0783..=0x0785 if val == 0 || val == 0xFF => Err(ValidationError::InvalidArgument),
+        0x0786 if (val & 0x7F) > 40 => Err(ValidationError::InvalidArgument),
         0x07A6 if (val & 0x30) == 0x30 => Err(ValidationError::InvalidArgument),
         0x07B9 if (val & 0x7F) != 0 && ((val & 0x7F) < 20 || (val & 0x7F) > 100) => {
             Err(ValidationError::InvalidArgument)
@@ -271,10 +275,33 @@ pub(crate) const fn is_manual_fan_ec_addr(addr: u16) -> bool {
 #[allow(dead_code)]
 #[inline]
 pub(crate) const fn is_manual_fan_write(addr: u16, val: u8) -> bool {
+    is_manual_fan_write_for_project(addr, val, 0x1A)
+}
+
+/// Returns `true` if writing `val` to `addr` on chassis `project_id` enters manual fan control.
+///
+/// On `0x1A` chassis, only `0x0751 BIT(6)` (`0x40`) is gated (F-14). On non-`0x1A` legacy
+/// Uniwill chassis, `0x0751 BIT(7)` (`0x80`, `FAN_MODE_USER_BIT`) enables manual PWM fan
+/// control and must also require an active dead-man lease (`0xC0`).
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn is_manual_fan_write_for_project(addr: u16, val: u8, project_id: u8) -> bool {
     if addr == 0x0751 {
-        (val & 0x40) != 0
+        let mask = if project_id != 0x1A { 0xC0 } else { 0x40 };
+        (val & mask) != 0
     } else {
         is_manual_fan_ec_addr(addr)
+    }
+}
+
+/// Returns the `0x0751` RMW clear mask used by `uwcc_ec_restore_fan_auto_locked()`.
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn fan_auto_restore_0x0751_mask(project_id: u8, legacy_pwm_active: bool) -> u8 {
+    if project_id != 0x1A || legacy_pwm_active {
+        0xC0
+    } else {
+        0x40
     }
 }
 
@@ -1573,5 +1600,38 @@ mod tests {
         // Once restore finishes, explicit CLAIM issues monotonic token 2.
         st.on_restore_complete();
         assert_eq!(st.claim(owner, 0, 0, 5_000, 8_000_000_000), Ok((2, 5_000)));
+    }
+
+    #[test]
+    fn legacy_chassis_0x0751_bit7_requires_deadman_and_restore_clears_0xc0() {
+        // On non-0x1A legacy chassis, 0x0751 BIT(7) (0x80) is manual fan control.
+        assert!(is_manual_fan_write_for_project(0x0751, 0x80, 0x15));
+        assert!(is_manual_fan_write_for_project(0x0751, 0x40, 0x15));
+        assert!(!is_manual_fan_write_for_project(0x0751, 0x00, 0x15));
+        // On 0x1A chassis, BIT(7) stays outside manual-fan gate per F-14, while BIT(6) is gated.
+        assert!(!is_manual_fan_write_for_project(0x0751, 0x80, 0x1A));
+        assert!(is_manual_fan_write_for_project(0x0751, 0x40, 0x1A));
+
+        // Dead-man auto-fan restore mask clears BIT(7)|BIT(6) (0xC0) on legacy chassis
+        // or whenever legacy PWM (0x1804/0x1809) was written, and keeps 0x40 on pure 0x1A RamFan 1.5.
+        assert_eq!(fan_auto_restore_0x0751_mask(0x15, false), 0xC0);
+        assert_eq!(fan_auto_restore_0x0751_mask(0x15, true), 0xC0);
+        assert_eq!(fan_auto_restore_0x0751_mask(0x1A, true), 0xC0);
+        assert_eq!(fan_auto_restore_0x0751_mask(0x1A, false), 0x40);
+    }
+
+    #[test]
+    fn tcc_offset_0x0786_enforces_40c_cap() {
+        assert_eq!(validate_ec_write_value(0x0786, 0), Ok(()));
+        assert_eq!(validate_ec_write_value(0x0786, 40), Ok(()));
+        assert_eq!(validate_ec_write_value(0x0786, 0x80 | 40), Ok(()));
+        assert_eq!(
+            validate_ec_write_value(0x0786, 41),
+            Err(ValidationError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_ec_write_value(0x0786, 0x80 | 41),
+            Err(ValidationError::InvalidArgument)
+        );
     }
 }

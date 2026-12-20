@@ -16,4 +16,5 @@ trap 'rm -rf "$fixture_root"' EXIT
 mkdir -p "$fixture_root/tests" "$fixture_root/ucc-gnome"
 cp "$(dirname "$0")/test_gnome_async.js" "$fixture_root/tests/"
 cp "$(dirname "$0")/../ucc-gnome/uccdClient.js" "$fixture_root/ucc-gnome/"
+unset UCCD_DBUS_SERVICE UCCD_DBUS_SESSION
 "$GJS_BIN" -m "$fixture_root/tests/test_gnome_async.js"

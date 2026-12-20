@@ -26,8 +26,10 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}",
+            "{prefix}-{}-{}-{seq}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -110,26 +112,43 @@ fn cli_parses_profile_set_for_run_export_import_and_reset_safe() {
     ));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ucc_cli_run_executes_wrapped_command_and_propagates_exit_code() {
-    #[cfg(unix)]
-    {
-        let ok_code = run_cli(["ucc-cli", "run", "--", "sh", "-c", "exit 0"]).await;
-        assert_eq!(ok_code, 0);
+    let ok_code = run_cli(["ucc-cli", "run", "--", "sh", "-c", "exit 0"]).await;
+    assert_eq!(ok_code, 0);
 
-        let nonzero_code = run_cli(["ucc-cli", "run", "--", "sh", "-c", "exit 42"]).await;
-        assert_eq!(nonzero_code, 42);
+    let nonzero_code = run_cli(["ucc-cli", "run", "--", "sh", "-c", "exit 42"]).await;
+    assert_eq!(nonzero_code, 42);
 
-        // Missing executable must propagate exit code 127 (spawn failure).
-        let missing_code = run_cli([
-            "ucc-cli",
-            "run",
-            "--",
-            "/nonexistent-ucc-cli-test-binary-127",
-        ])
-        .await;
-        assert_eq!(missing_code, 127);
-    }
+    // Missing executable must propagate exit code 127 (spawn failure).
+    let missing_code = run_cli([
+        "ucc-cli",
+        "run",
+        "--",
+        "/nonexistent-ucc-cli-test-binary-127",
+    ])
+    .await;
+    assert_eq!(missing_code, 127);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn ucc_cli_run_executes_wrapped_command_and_propagates_exit_code_windows() {
+    let ok_code = run_cli(["ucc-cli", "run", "--", "cmd", "/C", "exit 0"]).await;
+    assert_eq!(ok_code, 0);
+
+    let nonzero_code = run_cli(["ucc-cli", "run", "--", "cmd", "/C", "exit 42"]).await;
+    assert_eq!(nonzero_code, 42);
+
+    let missing_code = run_cli([
+        "ucc-cli",
+        "run",
+        "--",
+        "nonexistent-ucc-cli-test-binary-127.exe",
+    ])
+    .await;
+    assert_eq!(missing_code, 127);
 }
 
 #[tokio::test]
@@ -581,7 +600,7 @@ impl UccdBackend for TempProfileMockBackend {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_map() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(TempProfileMockBackend::new("office"));
     let bus_name = unique_service_name("r10_1_temp_profile");
     let _conn = connect_on_bus(&daemon.address, &bus_name).await;
@@ -595,7 +614,8 @@ async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_m
         &bus_name,
         "10s",
         &["--json", "profile", "set", "performance", "--for", "100ms"],
-    );
+    )
+    .await;
     assert!(
         out.status.success(),
         "profile set --for must succeed: stderr={}",
@@ -624,7 +644,8 @@ async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_m
         &bus_name,
         "10s",
         &["--json", "profile", "set", "performance", "--for", "100ms"],
-    );
+    )
+    .await;
     assert!(
         out_unapplied.status.success(),
         "profile set --for must succeed when initial profile is 'unapplied': stderr={}",
@@ -656,7 +677,8 @@ async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_m
                 "-c",
                 "exit 0",
             ],
-        );
+        )
+        .await;
         assert_eq!(run_ok.status.code(), Some(0));
         assert!(
             backend.active_profile_calls.lock().unwrap().is_empty(),
@@ -681,7 +703,8 @@ async fn r10_1_profile_set_for_and_run_use_temp_profile_without_mutating_state_m
                 "-c",
                 "exit 42",
             ],
-        );
+        )
+        .await;
         assert_eq!(run_42.status.code(), Some(42));
         assert!(backend.active_profile_calls.lock().unwrap().is_empty());
         assert_eq!(
@@ -780,7 +803,7 @@ impl UccdBackend for M16LeaseMockBackend {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r6_2_profile_set_for_and_run_use_m16_session_bound_lease() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(M16LeaseMockBackend::new());
     let bus_name = unique_service_name("r6_2_m16_lease");
     let _conn = connect_on_bus(&daemon.address, &bus_name).await;
@@ -794,7 +817,8 @@ async fn r6_2_profile_set_for_and_run_use_m16_session_bound_lease() {
         &bus_name,
         "10s",
         &["--json", "profile", "set", "performance", "--for", "100ms"],
-    );
+    )
+    .await;
     assert!(
         out.status.success(),
         "profile set --for via M16 must succeed: stderr={}",
@@ -835,7 +859,8 @@ async fn r6_2_profile_set_for_and_run_use_m16_session_bound_lease() {
         &bus_name,
         "10s",
         &["--json", "profile", "set", "performance", "--for", "50ms"],
-    );
+    )
+    .await;
     assert!(
         out_expired.status.success(),
         "already-expired TTL lease must be tolerated: stderr={}",
@@ -862,7 +887,8 @@ async fn r6_2_profile_set_for_and_run_use_m16_session_bound_lease() {
                 "-c",
                 "exit 0",
             ],
-        );
+        )
+        .await;
         assert_eq!(run_ok.status.code(), Some(0));
         assert!(backend.legacy_temp_calls.lock().unwrap().is_empty());
         let actions = backend.actions.lock().unwrap();

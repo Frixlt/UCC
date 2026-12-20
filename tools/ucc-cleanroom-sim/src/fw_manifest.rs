@@ -492,7 +492,8 @@ pub fn sha256_file(path: &Path) -> Result<String, ManifestError> {
 }
 
 #[cfg(unix)]
-const fn unix_nofollow_nonblock_flags() -> i32 {
+#[doc(hidden)]
+pub const fn unix_nofollow_nonblock_flags() -> i32 {
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -571,7 +572,7 @@ const fn unix_nofollow_nonblock_flags() -> i32 {
         )
     )))]
     {
-        0
+        compile_error!("unsupported Unix target for O_NOFOLLOW | O_NONBLOCK flags")
     }
 }
 

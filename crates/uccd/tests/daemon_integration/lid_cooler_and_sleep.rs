@@ -6,11 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ucc_config::{create_default_settings, default_high_performance_profile, ConfigManager};
 use ucc_dbus::UccdBackend;
-#[cfg(unix)]
 use ucc_hardware::ScopedSysfs;
 use ucc_hardware::{CoolerPacketEncoder, PumpVoltage, RgbState, RgbTarget, BLE_WRITE_GAP, CMD_RGB};
 use uccd::LiveUccdBackend;
-#[cfg(unix)]
 use uccd::WakeupPolicy;
 
 #[tokio::test]
@@ -365,13 +363,10 @@ async fn full_27_01_sleep_state_survives_resume_until_daemon_consumes_it() {
     let root = tempfile::tempdir().unwrap();
     let run_ucc = root.path().join("run/ucc");
     std::fs::create_dir_all(&run_ucc).unwrap();
-    #[cfg(unix)]
     let uid = {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(root.path()).unwrap().uid()
     };
-    #[cfg(not(unix))]
-    let uid = 0;
     let state_path = run_ucc.join("sleep-state.json");
     let store = SleepStateStore::new(&state_path, uid);
 
@@ -420,7 +415,6 @@ async fn full_27_01_sleep_state_survives_resume_until_daemon_consumes_it() {
     assert_eq!(store.load().unwrap(), None);
 }
 
-#[cfg(unix)]
 #[test]
 fn apply_wakeup_policy_skips_symlink_loops_and_non_dirs() {
     let tmp = tempfile::tempdir().unwrap();

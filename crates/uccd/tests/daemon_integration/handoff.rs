@@ -374,7 +374,6 @@ async fn m8_handoff_odm_write_is_not_left_applied_when_tdp_fails_on_a_backend_wi
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn m8_handoff_nvidia_hardware_default_and_offset_survive_daemon_restart() {
     let root = tempfile::tempdir().unwrap();
@@ -397,12 +396,18 @@ async fn m8_handoff_nvidia_hardware_default_and_offset_survive_daemon_restart() 
     );
     assert!(source.contains("fprintf(f") && source.contains("fscanf(f"));
     std::fs::write(&c_source, format!("#include <stdio.h>\n{source}")).unwrap();
-    let result = std::process::Command::new("cc")
-        .args(["-shared", "-fPIC", "-o"])
-        .arg(root.path().join("fixture_nvml.so"))
-        .arg(c_source)
-        .output()
-        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(root.path().join("fixture_nvml.so"))
+            .arg(c_source)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("cc fixture_nvml.so timed out")
+    .unwrap();
     assert!(
         result.status.success(),
         "{}",

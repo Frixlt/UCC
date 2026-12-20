@@ -121,7 +121,7 @@ fn class1_setting_guid(setting: PowerGuid) -> Option<PowerGuid> {
     }
 }
 
-fn is_class1_absent_error(err: &WindowsPowerError) -> bool {
+fn is_setting_absent_error(err: &WindowsPowerError) -> bool {
     matches!(
         err,
         WindowsPowerError::Unsupported(_)
@@ -559,15 +559,18 @@ impl WindowsPowerController {
     ) -> Result<(), WindowsPowerError> {
         let class1 = class1_setting_guid(setting);
         self.transport.with_active_scheme(&mut |scheme| {
-            let prev = scheme
-                .read_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, setting)
-                .ok();
+            let prev =
+                match scheme.read_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, setting) {
+                    Ok(v) => Some(v),
+                    Err(err) if is_setting_absent_error(&err) => None,
+                    Err(err) => return Err(err),
+                };
             let prev_c1 = match class1 {
                 Some(c1_guid) => {
                     match scheme.read_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, c1_guid)
                     {
                         Ok(v) => Some(v),
-                        Err(err) if is_class1_absent_error(&err) => None,
+                        Err(err) if is_setting_absent_error(&err) => None,
                         Err(err) => return Err(err),
                     }
                 }
@@ -598,7 +601,7 @@ impl WindowsPowerController {
                         value,
                     ) {
                         Ok(()) => true,
-                        Err(err) if is_class1_absent_error(&err) => false,
+                        Err(err) if is_setting_absent_error(&err) => false,
                         Err(err) => {
                             if wrote_primary {
                                 if let Some(old) = prev {
@@ -723,27 +726,31 @@ impl WindowsPowerController {
         }
 
         self.transport.with_active_scheme(&mut |scheme| {
-            let prev_min = scheme
-                .read_value_index(
-                    source,
-                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                    GUID_PROCESSOR_THROTTLE_MINIMUM,
-                )
-                .ok();
-            let prev_max = scheme
-                .read_value_index(
-                    source,
-                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                    GUID_PROCESSOR_THROTTLE_MAXIMUM,
-                )
-                .ok();
+            let prev_min = match scheme.read_value_index(
+                source,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_THROTTLE_MINIMUM,
+            ) {
+                Ok(v) => Some(v),
+                Err(err) if is_setting_absent_error(&err) => None,
+                Err(err) => return Err(err),
+            };
+            let prev_max = match scheme.read_value_index(
+                source,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_THROTTLE_MAXIMUM,
+            ) {
+                Ok(v) => Some(v),
+                Err(err) if is_setting_absent_error(&err) => None,
+                Err(err) => return Err(err),
+            };
             let prev_min_c1 = match scheme.read_value_index(
                 source,
                 GUID_PROCESSOR_SETTINGS_SUBGROUP,
                 GUID_PROCESSOR_THROTTLE_MINIMUM1,
             ) {
                 Ok(v) => Some(v),
-                Err(err) if is_class1_absent_error(&err) => None,
+                Err(err) if is_setting_absent_error(&err) => None,
                 Err(err) => return Err(err),
             };
             let prev_max_c1 = match scheme.read_value_index(
@@ -752,7 +759,7 @@ impl WindowsPowerController {
                 GUID_PROCESSOR_THROTTLE_MAXIMUM1,
             ) {
                 Ok(v) => Some(v),
-                Err(err) if is_class1_absent_error(&err) => None,
+                Err(err) if is_setting_absent_error(&err) => None,
                 Err(err) => return Err(err),
             };
             if prev_min == Some(min_percent)
@@ -832,7 +839,7 @@ impl WindowsPowerController {
                             c1_val,
                         ) {
                             Ok(()) => wrote.push((c1_guid, old_c1)),
-                            Err(err) if is_class1_absent_error(&err) => {}
+                            Err(err) if is_setting_absent_error(&err) => {}
                             Err(err) => {
                                 rollback(&wrote);
                                 return Err(err);
@@ -1395,5 +1402,54 @@ mod tests {
             ),
             Some(0)
         );
+    }
+
+    #[test]
+    fn class0_read_access_denied_fails_closed_before_write() {
+        let transport = Arc::new(MockWindowsPowerTransport::new(true));
+        struct FailClass0Read {
+            inner: Arc<MockWindowsPowerTransport>,
+            writes: std::sync::atomic::AtomicUsize,
+        }
+        impl WindowsPowerTransport for FailClass0Read {
+            fn is_available(&self) -> bool {
+                self.inner.is_available()
+            }
+            fn read_value_index(
+                &self,
+                _source: WindowsPowerSource,
+                _subgroup: PowerGuid,
+                _setting: PowerGuid,
+            ) -> Result<u32, WindowsPowerError> {
+                Err(WindowsPowerError::Win32Error {
+                    api: "PowerReadACValueIndex",
+                    code: 5,
+                })
+            }
+            fn write_value_index(
+                &self,
+                _source: WindowsPowerSource,
+                _subgroup: PowerGuid,
+                _setting: PowerGuid,
+                _value: u32,
+            ) -> Result<(), WindowsPowerError> {
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            fn apply_active_scheme(&self) -> Result<(), WindowsPowerError> {
+                Ok(())
+            }
+        }
+        let fail = Arc::new(FailClass0Read {
+            inner: transport,
+            writes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let ctrl = WindowsPowerController::new(Arc::clone(&fail) as Arc<dyn WindowsPowerTransport>);
+        assert!(ctrl.set_epp_percent(WindowsPowerSource::Ac, 50).is_err());
+        assert!(ctrl
+            .set_throttle_bounds(WindowsPowerSource::Ac, 20, 80)
+            .is_err());
+        assert_eq!(fail.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

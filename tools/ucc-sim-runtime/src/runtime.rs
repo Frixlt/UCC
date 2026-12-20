@@ -503,7 +503,7 @@ impl SimRuntime {
     ) -> ucc_safety_contract::RunVerdictAssessment {
         self.oracle.audits_performed = self.oracle.audits_performed.saturating_add(1);
         let mut assessment =
-            ucc_safety_contract::FourWayOracle::default().evaluate_scoped(trace, spec);
+            ucc_safety_contract::FourWayOracle::shared_default().evaluate_scoped(trace, spec);
 
         let contract_reasons: Vec<String> = assessment
             .report
@@ -639,12 +639,12 @@ impl SimRuntime {
         let plant = snapshot
             .plant_state
             .as_ref()
-            .expect("validate_complete guarantees plant_state is Some")
+            .ok_or_else(|| "WorldSnapshot missing required plant_state".to_owned())?
             .canonicalized();
         let black_box = snapshot
             .replay_state
             .as_ref()
-            .expect("validate_complete guarantees replay_state is Some")
+            .ok_or_else(|| "WorldSnapshot missing required replay_state".to_owned())?
             .clone();
         let ports = SimExecutionPorts {
             hardware,

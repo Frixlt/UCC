@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Out-of-tree and DKMS Makefile for uwcc-rs (Linux 7.3+, CONFIG_RUST=y).
+# Out-of-tree and DKMS Makefile for uwcc-rs (x86_64 Linux, freestanding Rust).
 
 KVER       ?= $(shell uname -r)
 KVER       := $(KVER)
@@ -25,22 +25,18 @@ ifneq ($(filter dkms-install dkms-remove,$(MAKECMDGOALS)),)
 endif
 DKMS_SRC_DIR    = /usr/src/$(PACKAGE_NAME)-$(PACKAGE_VERSION)
 
-.PHONY: all modules clean install modules_install check-rust dkms-install dkms-remove
+.PHONY: all modules clean install modules_install check-kdir dkms-install dkms-remove
 
 all: modules
 
-check-rust:
+check-kdir:
 	@if [ ! -d "$(KDIR)" ]; then \
 		echo "ERROR: Kernel build directory not found: $(KDIR)" >&2; \
 		exit 1; \
 	fi
-	@if [ -n "$(KCONFIG)" ] && [ -f "$(KCONFIG)" ] && ! grep -q '^CONFIG_RUST=y' "$(KCONFIG)"; then \
-		echo "ERROR: Target kernel $(KDIR) does not have CONFIG_RUST=y enabled." >&2; \
-		exit 1; \
-	fi
 
 ifeq ($(HAS_SPACES),y)
-modules: check-rust
+modules: check-kdir
 	@set -eu; \
 	STAGE_BASE="$${TMPDIR:-/tmp}"; \
 	case "$$STAGE_BASE" in /*) ;; *) STAGE_BASE=/tmp ;; esac; \
@@ -63,7 +59,7 @@ modules: check-rust
 		fi; \
 	done
 
-modules_install: check-rust
+modules_install: check-kdir
 	@set -eu; \
 	STAGE_BASE="$${TMPDIR:-/tmp}"; \
 	case "$$STAGE_BASE" in /*) ;; *) STAGE_BASE=/tmp ;; esac; \
@@ -88,7 +84,7 @@ clean:
 		"$(SRC_DIR)"/*.o "$(SRC_DIR)"/*.mod* "$(SRC_DIR)"/.*.cmd "$(SRC_DIR)/.tmp_versions" \
 		"$(SRC_DIR)/src"/*.o "$(SRC_DIR)/src"/*.mod* "$(SRC_DIR)/src"/.*.cmd "$(SRC_DIR)/src"/*.rmeta "$(SRC_DIR)/src"/*.d
 else
-modules: check-rust
+modules: check-kdir
 	$(MAKE) -C "$(KDIR)" M="$(SRC_DIR)" modules
 
 modules_install: modules
@@ -107,6 +103,7 @@ dkms-install:
 	install -m 0644 "$(SRC_DIR)/Kbuild" "$(SRC_DIR)/Makefile" "$(SRC_DIR)/dkms.conf" "$(DKMS_SRC_DIR)/"
 	install -m 0644 "$(SRC_DIR)/include/uapi/uwcc.h" "$(DKMS_SRC_DIR)/include/uapi/"
 	install -m 0644 \
+		"$(SRC_DIR)/src/compile-core.sh" \
 		"$(SRC_DIR)/src/acpi_shim.c" \
 		"$(SRC_DIR)/src/acpi_shim.h" \
 		"$(SRC_DIR)/src/uwcc_rs.rs" \

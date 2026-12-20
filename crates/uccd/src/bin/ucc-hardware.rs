@@ -12,12 +12,7 @@
 use std::sync::Arc;
 use ucc_config::ConfigManager;
 use ucc_hardware::{DmiInfo, PlatformError, RealSysfs, Sysfs};
-use uccd::{select_platform_backend, ENV_PLATFORM_BACKEND};
-
-fn write_stderr_line(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
-}
+use uccd::{select_platform_backend, write_stderr_line, ENV_PLATFORM_BACKEND};
 
 fn write_stdout_line(line: &str) {
     use std::io::Write;

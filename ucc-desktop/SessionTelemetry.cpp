@@ -1,21 +1,73 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "SessionTelemetry.hpp"
 #include <QFile>
-#include <QFileInfo>
 #include <QDir>
 #include <QJsonArray>
 #include <QDateTime>
 #include <QRegularExpression>
 #include <optional>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <algorithm>
 #include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <string_view>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace ucc {
-QString SessionReader::read(const QString &path) {QFile file(path);return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.read(4096)).trimmed() : QString();}
+namespace {
+QString readFd(int fd) {
+  struct stat st{};
+  if(fstat(fd,&st)!=0 || !S_ISREG(st.st_mode)) return QString();
+  QByteArray data;
+  char buffer[4096];
+  int eagainRetries = 0;
+  while(data.size()<4096) {
+    const ssize_t n=::read(fd,buffer,static_cast<size_t>(4096-data.size()));
+    if(n>0) data.append(buffer,n);
+    else if(n==0) break;
+    else if(errno==EINTR) continue;
+    else if(errno==EAGAIN || errno==EWOULDBLOCK) {
+      if(eagainRetries++<3) {
+        struct pollfd pfd{fd,POLLIN,0};
+        ::poll(&pfd,1,10);
+        continue;
+      }
+      if(!data.isEmpty()) break;
+      return QString();
+    }
+    else return QString();
+  }
+  return QString::fromUtf8(data).trimmed();
+}
+QString readAt(int dirfd,const char *name) {
+  const int fd=openat(dirfd,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC|O_NOCTTY);
+  if(fd<0) return QString();
+  const QString result=readFd(fd);
+  close(fd);
+  return result;
+}
+int openOwnedProcDir(const QString &procRoot,qint64 pid,uid_t uid,pid_t self) {
+  if(uid==0 || pid<=1 || pid==self) return -1;
+  const QByteArray path=QFile::encodeName(procRoot+"/"+QString::number(pid));
+  const int dirfd=open(path.constData(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+  if(dirfd<0) return -1;
+  struct stat st{};
+  if(fstat(dirfd,&st)!=0 || st.st_uid!=uid) {close(dirfd);return -1;}
+  return dirfd;
+}
+}
+QString SessionReader::read(const QString &path) {
+  const QByteArray encoded=QFile::encodeName(path);
+  const int fd=open(encoded.constData(),O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC|O_NOCTTY);
+  if(fd<0) return QString();
+  const QString result=readFd(fd);
+  close(fd);
+  return result;
+}
 namespace {
 std::optional<double> number(const QString &path) {bool ok=false;const double value=SessionReader::read(path).toDouble(&ok);return ok && std::isfinite(value) ? std::optional(value) : std::nullopt;}
 QJsonValue value(std::optional<double> number) {return number ? QJsonValue(*number) : QJsonValue(QJsonValue::Null);}
@@ -38,32 +90,20 @@ std::optional<quint64> parseStatStartTime(const QString &stat) {
   }
   return std::nullopt;
 }
-std::optional<quint64> readStartTime(const QString &procRoot,qint64 pid,uid_t uid,pid_t self) {
-  if(uid==0 || pid<=1 || pid==self) return std::nullopt;
-  const auto path=procRoot+"/"+QString::number(pid);
-  if(QFileInfo(path).ownerId()!=uid) return std::nullopt;
-  return parseStatStartTime(SessionReader::read(path+"/stat"));
-}
-}
-QJsonObject SessionReader::processIdentity(qint64 pid) const {
-  const auto start=readStartTime(m_paths.proc,pid,getuid(),getpid());
-  if(!start) return {};
-  const auto name=read(m_paths.proc+"/"+QString::number(pid)+"/comm").left(256);
-  return {{"pid",pid},{"startTime",QString::number(*start)},{"name",name.isEmpty() ? QString("unknown") : name}};
-}
-bool SessionReader::holdsNvidiaDevice(qint64 pid) const {
-  const QByteArray dirPath=QFile::encodeName(m_paths.proc+"/"+QString::number(pid)+"/fd");
-  DIR *dir=opendir(dirPath.constData());
-  if(!dir) return false;
+bool holdsNvidiaDeviceFromDir(int procDirFd,const QString &nvidiaPrefix) {
+  const int rawFd=openat(procDirFd,"fd",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+  if(rawFd<0) return false;
+  DIR *dir=fdopendir(rawFd);
+  if(!dir) {close(rawFd);return false;}
   const int dfd=dirfd(dir);
-  const QByteArray prefixBytes=QFile::encodeName(m_paths.nvidiaPrefix);
+  const QByteArray prefixBytes=QFile::encodeName(nvidiaPrefix);
   const std::string_view prefix(prefixBytes.constData(),static_cast<size_t>(prefixBytes.size()));
   char buffer[4096];
   bool found=false;
   while(const dirent *entry=readdir(dir)) {
     if(entry->d_name[0]=='.' && (entry->d_name[1]=='\0' || (entry->d_name[1]=='.' && entry->d_name[2]=='\0'))) continue;
     const ssize_t size=readlinkat(dfd,entry->d_name,buffer,sizeof(buffer)-1);
-    if(size<=0) continue;
+    if(size<=0 || static_cast<size_t>(size)>=sizeof(buffer)-1) continue;
     const std::string_view target(buffer,static_cast<size_t>(size));
     if(!target.starts_with(prefix)) continue;
     const std::string_view suffix=target.substr(prefix.size());
@@ -74,6 +114,25 @@ bool SessionReader::holdsNvidiaDevice(qint64 pid) const {
     }
   }
   closedir(dir);
+  return found;
+}
+}
+QJsonObject SessionReader::processIdentity(qint64 pid) const {
+  if(getuid()==0 || geteuid()==0) return {};
+  const int dirfd=openOwnedProcDir(m_paths.proc,pid,getuid(),getpid());
+  if(dirfd<0) return {};
+  const auto start=parseStatStartTime(readAt(dirfd,"stat"));
+  if(!start) {close(dirfd);return {};}
+  const auto name=readAt(dirfd,"comm").left(256);
+  close(dirfd);
+  return {{"pid",pid},{"startTime",QString::number(*start)},{"name",name.isEmpty() ? QString("unknown") : name}};
+}
+bool SessionReader::holdsNvidiaDevice(qint64 pid) const {
+  if(getuid()==0 || geteuid()==0) return false;
+  const int procDirFd=openOwnedProcDir(m_paths.proc,pid,getuid(),getpid());
+  if(procDirFd<0) return false;
+  const bool found=holdsNvidiaDeviceFromDir(procDirFd,m_paths.nvidiaPrefix);
+  close(procDirFd);
   return found;
 }
 QJsonObject SessionReader::snapshot(bool includeProcesses) const {
@@ -98,27 +157,45 @@ QJsonObject SessionReader::snapshot(bool includeProcesses) const {
   }
   const QString state=cards.isEmpty() ? "unavailable" : anyActive ? "active" : anyUnknown ? "unknown" : "suspended";
   bool truncated=false;
+  bool processesSampled=includeProcesses;
   if(includeProcesses && (anyActive || anyUnknown)) {
-    const uid_t uid=getuid();const pid_t self=getpid();
+    const uid_t uid=getuid();const uid_t euid=geteuid();const pid_t self=getpid();
     const QByteArray procPath=QFile::encodeName(m_paths.proc);
-    if(DIR *dir=opendir(procPath.constData())) {
-      while(const dirent *entry=readdir(dir)) {
-        if(QThread::currentThread()->isInterruptionRequested()) break;
-        if(entry->d_name[0]<'0' || entry->d_name[0]>'9') continue;
-        char *end=nullptr;const qint64 pid=std::strtoll(entry->d_name,&end,10);
-        if(!end || *end!='\0') continue;
-        const auto beforeStart=readStartTime(m_paths.proc,pid,uid,self);
-        if(!beforeStart || !holdsNvidiaDevice(pid)) continue;
-        const auto after=processIdentity(pid);
-        if(after.isEmpty() || after["startTime"]!=QString::number(*beforeStart)) continue;
-        if(processes.size()>=512) {truncated=true;break;}
-        processes.append(after);
+    if(uid==0 || euid==0) {
+      processesSampled=false;
+    } else {
+      const int procFd=open(procPath.constData(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+      if(procFd<0) {
+        processesSampled=false;
+      } else if(DIR *dir=fdopendir(procFd)) {
+        while(const dirent *entry=readdir(dir)) {
+          if(QThread::currentThread()->isInterruptionRequested()) {processesSampled=false;break;}
+          if(entry->d_name[0]<'0' || entry->d_name[0]>'9') continue;
+          char *end=nullptr;const qint64 pid=std::strtoll(entry->d_name,&end,10);
+          if(!end || *end!='\0') continue;
+          const int pidDirFd=openOwnedProcDir(m_paths.proc,pid,uid,self);
+          if(pidDirFd<0) continue;
+          const bool heldBefore=holdsNvidiaDeviceFromDir(pidDirFd,m_paths.nvidiaPrefix);
+          if(!heldBefore) {close(pidDirFd);continue;}
+          const auto beforeStart=parseStatStartTime(readAt(pidDirFd,"stat"));
+          if(!beforeStart || !holdsNvidiaDeviceFromDir(pidDirFd,m_paths.nvidiaPrefix)) {close(pidDirFd);continue;}
+          const auto afterStart=parseStatStartTime(readAt(pidDirFd,"stat"));
+          if(!afterStart || *afterStart!=*beforeStart) {close(pidDirFd);continue;}
+          const auto name=readAt(pidDirFd,"comm").left(256);
+          close(pidDirFd);
+          const QJsonObject after{{"pid",pid},{"startTime",QString::number(*afterStart)},{"name",name.isEmpty() ? QString("unknown") : name}};
+          if(processes.size()>=512) {truncated=true;break;}
+          processes.append(after);
+        }
+        closedir(dir);
+      } else {
+        close(procFd);
+        processesSampled=false;
       }
-      closedir(dir);
     }
   }
   return {{"batteries",batteries},{"gpuCards",cards},{"gpuState",state},{"processes",processes},
-    {"processesSampled",includeProcesses},{"truncated",truncated},{"timestamp",QDateTime::currentMSecsSinceEpoch()}};
+    {"processesSampled",processesSampled},{"truncated",truncated},{"timestamp",QDateTime::currentMSecsSinceEpoch()}};
 }
 DesktopMonitor::DesktopMonitor(bool idlePolling,SessionPaths paths,QObject *parent)
   :QObject(parent),m_idlePolling(idlePolling) {

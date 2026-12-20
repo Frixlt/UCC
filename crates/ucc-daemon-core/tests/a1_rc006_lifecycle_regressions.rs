@@ -10,8 +10,10 @@
 //! - F-05: `OpDeadline::{Awake, Boot}` and `BootTimestamp` expiration across S3 sleep and reboot
 //!   in both `LeaseManager` and `TelemetryStore`.
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -620,7 +622,7 @@ fn f11_dispatch_lock_released_before_blocking_hardware_io() {
     assert!(matches!(r_ble.outcome, ActionOutcome::Applied { .. }));
     assert_eq!(port.brightness_done.load(Ordering::SeqCst), 1);
     assert!(
-        elapsed < Duration::from_millis(500),
+        elapsed < Duration::from_secs(1),
         "independent commands took {elapsed:?} while BLE I/O was blocked"
     );
 }
@@ -1278,7 +1280,7 @@ fn r5_3_profile_io_lock_serializes_profiles_without_blocking_other_domains_and_p
         None,
     ));
     assert!(matches!(r_bright.outcome, ActionOutcome::Applied { .. }));
-    assert!(t0.elapsed() < Duration::from_millis(500));
+    assert!(t0.elapsed() < Duration::from_secs(1));
 
     // Concurrent Safety TempProfile waits on profile_io_lock so SetActiveProfile cannot clobber it!
     let exec_t2 = Arc::clone(&exec);
@@ -1299,7 +1301,14 @@ fn r5_3_profile_io_lock_serializes_profiles_without_blocking_other_domains_and_p
         exec_t2.execute(env)
     });
 
-    std::thread::sleep(Duration::from_millis(15));
+    let wait_t2 = std::time::Instant::now();
+    while exec.active_non_cas_count() < 2 {
+        assert!(
+            wait_t2.elapsed() < Duration::from_secs(5),
+            "timed out waiting for t2 to pass dispatch admission"
+        );
+        std::thread::yield_now();
+    }
     release_active.wait();
 
     let r1 = t1.join().expect("join t1");
@@ -2283,7 +2292,14 @@ fn w2_03_reconcile_and_set_base_profile_respect_cas_barrier_and_no_self_deadlock
         base_flag.store(true, Ordering::SeqCst);
     });
 
-    std::thread::sleep(Duration::from_millis(50));
+    let wait_cas = std::time::Instant::now();
+    while exec.dispatch_waiter_count() < 2 {
+        assert!(
+            wait_cas.elapsed() < Duration::from_secs(5),
+            "timed out waiting for reconcile and set_base_profile_id to block on dispatch_cv"
+        );
+        std::thread::yield_now();
+    }
 
     assert!(
         !reconcile_done.load(Ordering::SeqCst),

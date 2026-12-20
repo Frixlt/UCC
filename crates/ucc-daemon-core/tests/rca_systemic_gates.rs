@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Wave RCA Systemic Gates (`A1-RC-001`, `A1-RC-002`).
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ucc_core::execution::{JournalEntry, OpId, ResourceKey, ResourceValue, WriteState};
@@ -20,7 +22,7 @@ struct ReleaseOnDrop(Option<Arc<Barrier>>);
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
         if let Some(b) = self.0.take() {
-            b.wait();
+            b.release_best_effort();
         }
     }
 }
@@ -314,4 +316,86 @@ fn w1_20_journal_transaction_guard_finish_rejects_non_terminal_states() {
 
     let rep = journal.replay_and_recover().unwrap();
     assert_eq!(rep.unresolved_tx_ids, vec![101, 102]);
+}
+
+/// Zone 4 P3 regression: zero direct `Instant::now(` or `SystemTime::now(` in production
+/// `crates/ucc-daemon-core/src/*.rs` (before `#[cfg(test)]`), and deterministic timeout in
+/// `HardwareArbiter::wait_quiescent_until_with_clock`.
+#[test]
+fn clock_hygiene_zero_wall_clock_calls_and_deterministic_quiescence() {
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for entry in std::fs::read_dir(&src_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let prod = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        assert!(
+            !prod.contains("Instant::now("),
+            "production file {} must not call Instant::now()",
+            path.display()
+        );
+        assert!(
+            !prod.contains("SystemTime::now("),
+            "production file {} must not call SystemTime::now()",
+            path.display()
+        );
+    }
+
+    let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    arbiter.claim_ownership().expect("claim ownership");
+    let clock = ucc_core::clock::MockDeterministicClock::default();
+    let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let entered_c = Arc::clone(&entered);
+    let release_c = Arc::clone(&release);
+    let arbiter_bg = Arc::clone(&arbiter);
+    let bg = std::thread::spawn(move || {
+        arbiter_bg.execute_sync(
+            HardwareDomain::SysfsDevice,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_secs(5),
+            move |_tok| {
+                {
+                    let mut e = entered_c.0.lock().unwrap();
+                    *e = true;
+                    entered_c.1.notify_all();
+                }
+                let mut r = release_c.0.lock().unwrap();
+                while !*r {
+                    r = release_c.1.wait(r).unwrap();
+                }
+            },
+        )
+    });
+    {
+        let mut e = entered.0.lock().unwrap();
+        while !*e {
+            e = entered.1.wait(e).unwrap();
+        }
+    }
+
+    let mut ticks = 0u32;
+    let quiescent =
+        arbiter.wait_quiescent_until_with_clock(Duration::from_secs(60), &clock, || {
+            ticks += 1;
+            if ticks >= 2 {
+                clock.advance_awake(Duration::from_secs(60));
+            }
+            false
+        });
+    assert!(
+        !quiescent,
+        "wait_quiescent_until_with_clock must return false immediately once MockDeterministicClock reaches deadline"
+    );
+
+    {
+        let mut r = release.0.lock().unwrap();
+        *r = true;
+        release.1.notify_all();
+    }
+    let _ = bg.join().unwrap();
+    assert!(arbiter.wait_quiescent_until_with_clock(Duration::from_secs(5), &clock, || false));
 }

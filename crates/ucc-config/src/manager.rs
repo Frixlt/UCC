@@ -16,9 +16,6 @@ use std::path::{Path, PathBuf};
 /// Standard system-wide settings path.
 pub const SYSTEM_CONFIG_PATH: &str = "/etc/ucc/settings";
 
-/// Alternate system-wide settings path (with .json extension).
-pub const SYSTEM_CONFIG_JSON_PATH: &str = "/etc/ucc/settings.json";
-
 /// Relative path under user config directory.
 pub const USER_CONFIG_REL_PATH: &str = "ucc/settings";
 
@@ -105,25 +102,43 @@ fn entry_exists(p: &Path) -> bool {
 fn entry_present_or_denied(p: &Path) -> bool {
     match std::fs::symlink_metadata(p) {
         Ok(_) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return true;
+            }
+            #[cfg(unix)]
+            if matches!(
+                e.raw_os_error(),
+                Some(nix::libc::ELOOP) | Some(nix::libc::ENOTDIR)
+            ) {
+                return true;
+            }
+            false
+        }
     }
 }
 
-/// Returns `true` if `p`'s immediate parent directory is itself a symlink/reparse point
-/// (including a dangling symlink, which causes `symlink_metadata(p)` to return `ENOENT`).
+/// Returns `true` if any existing ancestor directory of `p` is itself a symlink/reparse point
+/// or non-directory (including a dangling symlink >=2 levels up, which causes
+/// `symlink_metadata(p)` to return `ENOENT`).
 fn parent_is_symlink(p: &Path) -> bool {
     p.parent()
-        .and_then(|parent| std::fs::symlink_metadata(parent).ok())
-        .is_some_and(|meta| is_reparse_point(&meta))
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .is_some_and(|parent| {
+            matches!(
+                crate::persistence::verify_ancestors_no_reparse(parent),
+                Err(ConfigError::PermissionDenied(_))
+            )
+        })
 }
 
 #[cfg(not(windows))]
-fn resolve_user_config_in_base(base: &Path) -> PathBuf {
-    let path = base.join(USER_CONFIG_REL_PATH);
+fn resolve_user_config_in_dir(ucc_dir: &Path) -> PathBuf {
+    let path = ucc_dir.join("settings");
     if entry_exists(&path) {
         return path;
     }
-    let json_path = base.join(USER_CONFIG_JSON_REL_PATH);
+    let json_path = ucc_dir.join("settings.json");
     if entry_exists(&json_path) {
         return json_path;
     }
@@ -177,22 +192,8 @@ pub fn user_config_path() -> Option<PathBuf> {
 
     #[cfg(not(windows))]
     {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            let trimmed = xdg.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
-                return Some(resolve_user_config_in_base(Path::new(trimmed)));
-            }
-        }
-
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
-                let base = PathBuf::from(trimmed).join(".config");
-                return Some(resolve_user_config_in_base(&base));
-            }
-        }
-
-        None
+        let user_dir = crate::platform_paths::unix_user_config_dir_from_env()?;
+        Some(resolve_user_config_in_dir(&user_dir))
     }
 }
 
@@ -247,6 +248,78 @@ fn validate_charging_thresholds(
     Ok(())
 }
 
+pub(crate) fn validate_custom_fan_profile_value_recursive(
+    fan_id: &str,
+    raw: &serde_json::Value,
+    depth: usize,
+) -> Result<(), ConfigError> {
+    if depth > crate::legacy::MAX_LEGACY_PUMP_VALIDATION_DEPTH {
+        return Err(ConfigError::Validation(format!(
+            "customFanProfiles.{fan_id} JSON nesting exceeds {}",
+            crate::legacy::MAX_LEGACY_PUMP_VALIDATION_DEPTH
+        )));
+    }
+    match raw {
+        serde_json::Value::Object(map) => {
+            ConfigManager::validate_custom_fan_profile_obj(fan_id, map, depth)
+        }
+        serde_json::Value::String(s) => {
+            let parsed = serde_json::from_str::<serde_json::Value>(s).map_err(|e| {
+                ConfigError::Validation(format!(
+                    "Invalid customFanProfiles.{fan_id}.json string: {e}"
+                ))
+            })?;
+            if depth == 0 && !parsed.is_object() {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid customFanProfiles.{fan_id}.json: expected JSON object"
+                )));
+            }
+            validate_custom_fan_profile_value_recursive(fan_id, &parsed, depth + 1)
+        }
+        serde_json::Value::Array(arr) => {
+            if depth == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid customFanProfiles.{fan_id}.json: expected JSON object"
+                )));
+            }
+            for item in arr {
+                if item.is_object() || item.is_array() {
+                    validate_custom_fan_profile_value_recursive(fan_id, item, depth + 1)?;
+                } else if let Some(s) = item.as_str() {
+                    let trimmed = s.trim_start();
+                    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                            validate_custom_fan_profile_value_recursive(
+                                fan_id,
+                                &parsed,
+                                depth + 1,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            if depth == 0 {
+                Err(ConfigError::Validation(format!(
+                    "Invalid customFanProfiles.{fan_id}.json: expected JSON object"
+                )))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_curve_coord(v: &serde_json::Value) -> Option<i64> {
+    v.as_i64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && (0.0..=120.0).contains(f))
+            .map(|f| f.round() as i64)
+    })
+}
+
 impl ConfigManager {
     /// Creates a new ConfigManager using standard path resolution.
     pub fn new() -> Self {
@@ -260,9 +333,10 @@ impl ConfigManager {
         }
     }
 
-    /// Returns candidate backup paths for a given config path in order of preference (.bak, .backup).
-    pub fn backup_paths(path: &Path) -> [PathBuf; 2] {
-        [append_suffix(path, ".bak"), append_suffix(path, ".backup")]
+    /// Returns candidate backup paths for a given config path in order of preference
+    /// (`<path>.bak`, `<path>.backup`).
+    pub fn backup_paths(path: &Path) -> Vec<PathBuf> {
+        vec![append_suffix(path, ".bak"), append_suffix(path, ".backup")]
     }
 
     /// Resolves the active system-wide write path given the canonical extensionless path
@@ -281,7 +355,7 @@ impl ConfigManager {
         if Self::backup_paths(sys_json).iter().any(|b| entry_exists(b)) {
             return sys_json.to_path_buf();
         }
-        sys_path.to_path_buf()
+        sys_json.to_path_buf()
     }
 
     /// Determines the active file path to read from:
@@ -394,7 +468,11 @@ impl ConfigManager {
     }
 
     fn validate_profile_map_key(section: &str, key: &str) -> Result<(), ConfigError> {
-        if key.trim().is_empty() || key.len() > 256 || key.chars().any(char::is_control) {
+        if key.trim().is_empty()
+            || key.trim() != key
+            || key.len() > 256
+            || key.chars().any(char::is_control)
+        {
             return Err(ConfigError::Validation(format!(
                 "Invalid {section} key: {key:?}"
             )));
@@ -508,10 +586,13 @@ impl ConfigManager {
             })?;
         }
         if let Some(ref backend) = settings.platform_backend {
-            if !matches!(
-                backend.trim().to_ascii_lowercase().as_str(),
-                "auto" | "uwcc" | "tuxedo_io" | "tuxedo-io" | "tuxedoio"
-            ) {
+            let trimmed = backend.trim();
+            if !(trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("uwcc")
+                || trimmed.eq_ignore_ascii_case("tuxedo_io")
+                || trimmed.eq_ignore_ascii_case("tuxedo-io")
+                || trimmed.eq_ignore_ascii_case("tuxedoio"))
+            {
                 return Err(ConfigError::Validation(format!(
                     "Invalid platformBackend: {backend:?} (expected one of: auto, uwcc, tuxedo_io)"
                 )));
@@ -607,6 +688,7 @@ impl ConfigManager {
                 )));
             }
             if profile_id.trim().is_empty()
+                || profile_id.trim() != profile_id
                 || profile_id.len() > 256
                 || profile_id.chars().any(char::is_control)
             {
@@ -641,31 +723,18 @@ impl ConfigManager {
         Ok(())
     }
 
-    fn validate_custom_fan_profile_value(
+    pub(crate) fn validate_custom_fan_profile_value(
         fan_id: &str,
         raw: &serde_json::Value,
     ) -> Result<(), ConfigError> {
-        let owned_parsed;
-        let obj = match raw {
-            serde_json::Value::Object(map) => map,
-            serde_json::Value::String(s) => {
-                owned_parsed = serde_json::from_str::<serde_json::Value>(s).map_err(|e| {
-                    ConfigError::Validation(format!(
-                        "Invalid customFanProfiles.{fan_id}.json string: {e}"
-                    ))
-                })?;
-                owned_parsed.as_object().ok_or_else(|| {
-                    ConfigError::Validation(format!(
-                        "Invalid customFanProfiles.{fan_id}.json: expected JSON object"
-                    ))
-                })?
-            }
-            _ => {
-                return Err(ConfigError::Validation(format!(
-                    "Invalid customFanProfiles.{fan_id}.json: expected JSON object"
-                )));
-            }
-        };
+        validate_custom_fan_profile_value_recursive(fan_id, raw, 0)
+    }
+
+    fn validate_custom_fan_profile_obj(
+        fan_id: &str,
+        obj: &serde_json::Map<String, serde_json::Value>,
+        depth: usize,
+    ) -> Result<(), ConfigError> {
         if let Some(v) = obj.get("manualPumpVoltage").filter(|v| !v.is_null()) {
             let code = v.as_i64().ok_or_else(|| {
                 ConfigError::Validation(format!(
@@ -690,13 +759,7 @@ impl ConfigManager {
                 )));
             }
         }
-        fn parse_curve_coord(v: &serde_json::Value) -> Option<i64> {
-            v.as_i64().or_else(|| {
-                v.as_f64()
-                    .filter(|f| f.is_finite() && (0.0..=120.0).contains(f))
-                    .map(|f| f.round() as i64)
-            })
-        }
+
         for pump_key in ["tablePump", "pump"] {
             if let Some(v) = obj.get(pump_key).filter(|v| !v.is_null()) {
                 let arr = v.as_array().ok_or_else(|| {
@@ -818,6 +881,44 @@ impl ConfigManager {
                 }
             }
         }
+        if let Some(serde_json::Value::String(nested_json)) = obj.get("json") {
+            let parsed_nested: serde_json::Value =
+                serde_json::from_str(nested_json).map_err(|e| {
+                    ConfigError::Validation(format!(
+                        "Invalid customFanProfiles.{fan_id}.json string: {e}"
+                    ))
+                })?;
+            validate_custom_fan_profile_value_recursive(fan_id, &parsed_nested, depth + 1)?;
+        }
+        for (k, v) in obj {
+            if (k == "json" && v.is_string())
+                || matches!(
+                    k.as_str(),
+                    "manualPumpVoltage"
+                        | "manualFanSpeed"
+                        | "tablePump"
+                        | "pump"
+                        | "tableCPU"
+                        | "cpu"
+                        | "tableGPU"
+                        | "gpu"
+                        | "tableWaterCoolerFan"
+                        | "waterCoolerFan"
+                )
+            {
+                continue;
+            }
+            if v.is_object() || v.is_array() {
+                validate_custom_fan_profile_value_recursive(fan_id, v, depth + 1)?;
+            } else if let Some(s) = v.as_str() {
+                let trimmed = s.trim_start();
+                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                        validate_custom_fan_profile_value_recursive(fan_id, &parsed, depth + 1)?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -886,14 +987,7 @@ impl ConfigManager {
         }
 
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                if pmeta.file_type().is_symlink() || is_reparse_point(&pmeta) {
-                    return Err(ConfigError::PermissionDenied(format!(
-                        "Refusing to restore backup inside symlink/reparse-point parent directory {}",
-                        parent.display()
-                    )));
-                }
-            }
+            crate::persistence::verify_ancestors_no_reparse(parent)?;
         }
         if let Ok(meta) = fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() || is_reparse_point(&meta) {
@@ -906,10 +1000,24 @@ impl ConfigManager {
 
         let mut permission_err: Option<ConfigError> = None;
         for bak_path in Self::backup_paths(path) {
-            match Self::load_from_path_with_mode(&bak_path) {
-                Ok((settings, fallback_mode)) => {
-                    let json = settings.to_json_pretty()?;
-                    write_atomic_restore(path, json.as_bytes(), fallback_mode)?;
+            let load_res = (|| -> Result<(Vec<u8>, UccSettings, Option<u32>), ConfigError> {
+                let (raw_bytes, mode) = crate::persistence::read_bounded_nofollow(&bak_path)?;
+                let content = String::from_utf8(raw_bytes.clone()).map_err(|e| {
+                    ConfigError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                })?;
+                let mut settings = UccSettings::from_json(&content)?;
+                let pre_count = settings.profiles.len();
+                Self::validate_or_quarantine_settings(&mut settings)?;
+                let bytes_to_write = if settings.profiles.len() != pre_count {
+                    settings.to_json()?.into_bytes()
+                } else {
+                    raw_bytes
+                };
+                Ok((bytes_to_write, settings, mode))
+            })();
+            match load_res {
+                Ok((raw_bytes, settings, fallback_mode)) => {
+                    write_atomic_restore(path, &raw_bytes, fallback_mode)?;
                     return Ok(settings);
                 }
                 Err(err @ ConfigError::PermissionDenied(_)) => {
@@ -999,10 +1107,10 @@ mod tests {
         let sys_path = dir.path().join("settings");
         let sys_json = dir.path().join("settings.json");
 
-        // Neither exists -> defaults to extensionless /etc/ucc/settings.
+        // Neither exists -> defaults to /etc/ucc/settings.json.
         assert_eq!(
             ConfigManager::resolve_system_write_path(&sys_path, &sys_json),
-            sys_path
+            sys_json
         );
 
         // Only settings.json exists -> writes back to settings.json (no split).
@@ -1156,6 +1264,32 @@ mod tests {
         assert!(
             matches!(mgr.save(&settings), Err(ConfigError::PermissionDenied(_))),
             "ConfigManager::save must reject in-directory symlink symmetrically with load"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_is_symlink_walks_ancestors_without_false_positive_for_missing_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_normal = dir.path().join("missing/nested/settings.json");
+        assert!(
+            !parent_is_symlink(&missing_normal),
+            "non-existent normal directory under valid ancestor must not trigger"
+        );
+
+        let dangling_link = dir.path().join("dangling");
+        symlink(dir.path().join("does-not-exist"), &dangling_link).unwrap();
+        let nested_under_dangling = dangling_link.join("sub/settings.json");
+        assert!(
+            parent_is_symlink(&nested_under_dangling),
+            "dangling symlink >=2 levels up must be detected"
+        );
+        let mgr = ConfigManager::with_custom_path(&nested_under_dangling);
+        assert!(
+            matches!(mgr.load(), Err(ConfigError::PermissionDenied(_))),
+            "load must surface PermissionDenied for dangling ancestor symlink"
         );
     }
 

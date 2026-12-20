@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fan control orchestrator operating strictly against [`PlatformBackend`].
 
-use crate::platform::{PlatformBackend, PlatformError};
+use crate::platform::{PlatformBackend, PlatformError, ThermalPolicyVerdict};
 use crate::RealClock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -44,6 +44,7 @@ pub struct FanController {
     write_failsafe_retry_after_ms: Option<i64>,
     thermal_cycle_seq: u64,
     last_deadman_owner_gen: Option<u64>,
+    thermal_handoff: bool,
     write_failsafe_backoff_level: u32,
 }
 
@@ -101,6 +102,7 @@ impl FanController {
             write_failsafe_retry_after_ms: None,
             thermal_cycle_seq: 0,
             last_deadman_owner_gen: None,
+            thermal_handoff: false,
             write_failsafe_backoff_level: 0,
         }
     }
@@ -226,7 +228,7 @@ impl FanController {
             timestamp_ms,
             0,
             crate::platform::DEFAULT_THERMAL_SAMPLE_MAX_AGE_MS,
-            crate::platform::ThermalPolicyVerdict::Normal,
+            ThermalPolicyVerdict::Normal,
             is_cancelled,
         )
     }
@@ -238,7 +240,8 @@ impl FanController {
     /// - all active fan writes succeed,
     /// - all active fan actuator readbacks succeed (never substituting the commanded target),
     /// - `sample_age_ms <= max_sample_age_ms` and sensors are fresh,
-    /// - `policy == ThermalPolicyVerdict::Normal`.
+    /// - the external policy is Normal,
+    /// - each hot channel meets its required duty floor and has a live tachometer.
     #[allow(clippy::too_many_arguments)]
     pub fn tick_cancellable_verified(
         &mut self,
@@ -247,9 +250,10 @@ impl FanController {
         timestamp_ms: i64,
         sample_age_ms: u64,
         max_sample_age_ms: u64,
-        policy: crate::platform::ThermalPolicyVerdict,
+        policy: ThermalPolicyVerdict,
         is_cancelled: impl Fn() -> bool,
     ) -> FanTickSnapshot {
+        let cycle_started = RealClock::monotonic_now();
         let count = self.fan_logics.len();
         if count == 0 {
             return FanTickSnapshot {
@@ -300,6 +304,8 @@ impl FanController {
             if self.was_control_enabled && !is_cancelled() && backend.set_fans_auto().is_ok() {
                 self.was_control_enabled = false;
                 self.in_failsafe_auto = false;
+                self.last_deadman_owner_gen = None;
+                self.thermal_handoff = false;
             }
             let mut speeds_percent = Vec::with_capacity(count);
             for (i, temp) in temps_c.iter().enumerate() {
@@ -364,6 +370,59 @@ impl FanController {
             }
         }
 
+        // A hot reading requires verified cooling. It does not by itself mean
+        // the active controller failed. A revoked lease still requires cooldown.
+        let hot = temps_c
+            .iter()
+            .zip(&self.fan_logics)
+            .any(|(temp, logic)| temp.is_some_and(|t| t >= logic.safety_policy().critical_temp_c));
+        let requires_cooldown = hot || policy != ThermalPolicyVerdict::Normal;
+
+        // Once the kernel has revoked manual control during sustained heat, a new
+        // CLAIM on every timeout would fight the firmware. Keep sampling the EC
+        // until all monitored channels clear their normal hysteresis bands.
+        if self.last_deadman_owner_gen.is_some()
+            && backend.deadman_owner_generation().is_none()
+            && requires_cooldown
+            && !self.thermal_handoff
+        {
+            tracing::warn!(
+                ?temps_c,
+                "Fan lease lost during thermal warning, waiting for cooldown"
+            );
+            self.thermal_handoff = true;
+        }
+        if self.thermal_handoff {
+            let cooled = !requires_cooldown
+                && sample_age_ms <= max_sample_age_ms
+                && temps_c.iter().zip(&self.fan_logics).all(|(temp, logic)| {
+                    let sp = logic.safety_policy();
+                    temp.is_none_or(|t| t < sp.critical_temp_c.saturating_sub(sp.hysteresis_deg))
+                });
+            if !cooled {
+                let speeds_percent = temps_c
+                    .iter()
+                    .enumerate()
+                    .map(|(i, temp)| {
+                        if temp.is_some() && !is_cancelled() {
+                            backend.read_fan_speed_percent(i).ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                return FanTickSnapshot {
+                    timestamp_ms,
+                    temps_c,
+                    speeds_percent,
+                    calculated_speeds,
+                    fallback_auto: true,
+                };
+            }
+            self.thermal_handoff = false;
+            tracing::info!(?temps_c, "Fan channels cooled, resuming profile control");
+        }
+
         let probing_recovery = if self.write_failsafe_active {
             let recovery_due = self.write_failsafe_retry_after_ms.is_some_and(|retry_at| {
                 timestamp_ms >= retry_at
@@ -411,14 +470,26 @@ impl FanController {
                     Ok(measured) => {
                         speeds_percent.push(temps_c[i].map(|_| measured));
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            fan = i,
+                            target,
+                            "fan speed readback failed; blocking deadman renewal for this cycle"
+                        );
                         // UCC-02: Never substitute commanded `target` when actuator readback fails;
                         // report `None` and block dead-man renewal for this unverified cycle.
                         speeds_percent.push(None);
                         any_readback_failed = true;
                     }
                 },
-                Err(_) => {
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        fan = i,
+                        target,
+                        "fan speed write failed"
+                    );
                     speeds_percent.push(None);
                     any_write_failed = true;
                     if i == 0 {
@@ -453,7 +524,7 @@ impl FanController {
                     .zip(calculated_speeds.iter())
                     .all(|(measured, calc)| calc.is_none() || measured.is_some());
             let sensor_fresh = !has_failed_sensor && temps_c.iter().any(Option::is_some);
-            if !is_cancelled() && actuator_readback_verified {
+            if actuator_readback_verified && !is_cancelled() {
                 if let Some(owner_gen) = backend.deadman_owner_generation() {
                     if self.last_deadman_owner_gen != Some(owner_gen) {
                         self.thermal_cycle_seq = 0;
@@ -462,11 +533,29 @@ impl FanController {
                     let base_seq = self
                         .thermal_cycle_seq
                         .max(backend.deadman_last_proof_cycle_seq());
-                    if let Some(next_seq) = base_seq.checked_add(1) {
+                    let cooling_verified = !hot
+                        || (policy == ThermalPolicyVerdict::Normal
+                            && self.hot_channels_verified(
+                                backend,
+                                &temps_c,
+                                &calculated_speeds,
+                                &speeds_percent,
+                                &is_cancelled,
+                            ));
+                    // Include time spent in EC writes and tachometer reads. A
+                    // stalled transaction must not renew using an old sample.
+                    let elapsed =
+                        RealClock::monotonic_now().saturating_duration_since(cycle_started);
+                    let age = Duration::from_millis(sample_age_ms).saturating_add(elapsed);
+                    if let Some(next_seq) = base_seq.checked_add(1).filter(|_| {
+                        cooling_verified
+                            && age <= Duration::from_millis(max_sample_age_ms)
+                            && !is_cancelled()
+                    }) {
                         let evidence = crate::platform::ThermalCycleEvidence {
                             owner_generation: owner_gen,
                             cycle_seq: next_seq,
-                            sample_age_ms,
+                            sample_age_ms: age.as_millis() as u64,
                             max_sample_age_ms,
                             policy,
                             actuator_readback_verified,
@@ -475,8 +564,19 @@ impl FanController {
                         if let Some(proof) =
                             crate::platform::ThermalCycleProof::issue_verified(evidence)
                         {
-                            self.thermal_cycle_seq = next_seq;
-                            let _ = backend.heartbeat_deadman_with_proof(proof);
+                            match backend.heartbeat_deadman_with_proof(proof) {
+                                Ok(()) => {
+                                    self.thermal_cycle_seq = next_seq;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        %err,
+                                        owner_gen,
+                                        cycle_seq = next_seq,
+                                        "deadman heartbeat failed; keeping prior thermal_cycle_seq"
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -490,6 +590,33 @@ impl FanController {
             calculated_speeds,
             fallback_auto: false,
         }
+    }
+
+    fn hot_channels_verified(
+        &self,
+        backend: &dyn PlatformBackend,
+        temps: &[Option<i32>],
+        targets: &[Option<u8>],
+        measured: &[Option<u8>],
+        is_cancelled: &impl Fn() -> bool,
+    ) -> bool {
+        self.fan_logics.iter().enumerate().all(|(i, logic)| {
+            let Some(temp) = temps[i] else {
+                // Skip unpopulated secondary channels (never reported a valid sensor),
+                // matching `has_failed_sensor` above.
+                return i > 0 && !self.seen_valid_sensor.get(i).copied().unwrap_or(false);
+            };
+            // Use the same raw-temperature floor as the speed controller.
+            // At 90 °C the default policy requires full duty, even if EWMA lags.
+            let Some(floor) = logic.safety_policy().evaluate_raw_emergency_floor(temp) else {
+                return true;
+            };
+            let allowed = floor..=100;
+            targets[i].is_some_and(|target| allowed.contains(&target))
+                && measured[i].is_some_and(|actual| allowed.contains(&actual))
+                && !is_cancelled()
+                && backend.read_fan_rpm(i).is_ok_and(|rpm| rpm > 0)
+        })
     }
 
     fn sync_profiles(&mut self) {
@@ -963,6 +1090,113 @@ mod tests {
         assert!(
             backend.writes.lock().unwrap().is_empty(),
             "must not write manual PWM to fan 0 when probed fan 1 sensor fails on first tick"
+        );
+    }
+
+    struct DeadmanFailingBackend {
+        inner: ScriptedFanBackend,
+        fail_heartbeat: std::sync::atomic::AtomicBool,
+        heartbeat_calls: AtomicUsize,
+        heartbeat_proofs: Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl DeadmanFailingBackend {
+        fn new(temps: [Option<i32>; 2]) -> Self {
+            Self {
+                inner: ScriptedFanBackend::new(temps, false),
+                fail_heartbeat: std::sync::atomic::AtomicBool::new(true),
+                heartbeat_calls: AtomicUsize::new(0),
+                heartbeat_proofs: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl PlatformBackend for DeadmanFailingBackend {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, _fan_idx: usize) -> Result<u8, PlatformError> {
+            Ok(50)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn deadman_owner_generation(&self) -> Option<u64> {
+            Some(7)
+        }
+        fn heartbeat_deadman_with_proof(
+            &self,
+            proof: crate::platform::ThermalCycleProof,
+        ) -> Result<(), PlatformError> {
+            self.heartbeat_calls.fetch_add(1, Ordering::SeqCst);
+            self.heartbeat_proofs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((proof.owner_generation(), proof.cycle_seq()));
+            if self.fail_heartbeat.load(Ordering::SeqCst) {
+                Err(PlatformError::Unavailable)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn wave11_deadman_heartbeat_failure_does_not_advance_thermal_cycle_seq() {
+        let backend = DeadmanFailingBackend::new([Some(50), Some(50)]);
+        let mut controller = FanController::new(&backend, test_profile(), false);
+
+        let _ = controller.tick(&backend, true, 1_000);
+        assert_eq!(backend.heartbeat_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            controller.thermal_cycle_seq, 0,
+            "thermal_cycle_seq must not advance when heartbeat_deadman_with_proof returns Err"
+        );
+
+        backend.fail_heartbeat.store(false, Ordering::SeqCst);
+        let _ = controller.tick(&backend, true, 2_000);
+        assert_eq!(backend.heartbeat_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            controller.thermal_cycle_seq, 1,
+            "thermal_cycle_seq must advance to 1 only after heartbeat_deadman_with_proof returns Ok"
+        );
+        assert_eq!(
+            *backend
+                .heartbeat_proofs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            vec![(7, 1), (7, 1)],
+            "retry after failed heartbeat must reuse cycle_seq=1 under owner_generation=7"
         );
     }
 }

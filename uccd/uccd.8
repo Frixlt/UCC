@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH UCCD 8 "2026-12-08" "ucc-rusted 1.2.0" "System Administration Manual"
+.TH UCCD 8 "2026-12-19" "ucc-rusted 1.2.0-rc.2" "System Administration Manual"
 .SH NAME
 uccd \- Uniwill Control Center system control daemon
 .SH SYNOPSIS
@@ -13,13 +13,38 @@ uccd \- Uniwill Control Center system control daemon
 .B uccd
 is the privileged system daemon of
 .B ucc-rusted
-for Uniwill, Clevo, Mechrevo, and TUXEDO laptops.
-It manages fan curves, power and TDP profiles, CPU/GPU telemetry,
-charging thresholds, keyboard and lightbar illumination, display refresh
-rate coordination, and Bluetooth water cooler control, exposing the
+(12 root crates and 9
+.I tools/
+crates) for Uniwill, Clevo, Mechrevo, and TUXEDO laptops.
+It manages fan curves (including 16-point hardware
+.B RamFan 1.5
+curves), dead-man watchdog heartbeats
+.RB ( UWCC_IOC_HEARTBEAT " / "
+.IR is_deadman_lease_claimed ),
+power and TDP profiles, CPU/GPU telemetry, charging thresholds,
+.B OemMagicVariable
+EFI Display MUX switching
+.RI ( offset\~0x62 ),
+keyboard and front lightbar illumination (including the
+.B 048D:7001
+power limiter, 10\(en100%, default 39%), display refresh rate
+coordination, and Bluetooth water cooler control (rejecting
+.B PumpVoltage::V12
+[value\~1]).
+Profile orchestration uses the M16 transactional layer
+.RB ( UccdFacade ", " ProfileTxEngine ", " HardwareArbiter ).
+The daemon exposes the
 .B com.uniwill.uccd
 interface on the system D-Bus at object path
-.IR /com/uniwill/uccd .
+.I /com/uniwill/uccd
+with 137 methods (130 legacy, 4 M16,
+.BR TriggerLightbarNotification ", "
+.BR GetLightbarPowerLimitPercent ", and "
+.BR SetLightbarPowerLimitPercent ),
+7 signals, and a 256\~KiB IPC payload limit.
+Release verification metadata tracks E6 PQC signing
+.RB ( "ML-DSA-87 + Ed25519" ", "
+40/47 verified, 7/47 open).
 .SH OPTIONS
 .TP
 .B \-\-start
@@ -55,8 +80,15 @@ after wake-up to save and restore active hardware lighting and cooling state.
 .SH FILES
 .TP
 .I /etc/ucc/settings
-Persistent configuration and custom profile store managed by
-.BR uccd .
+Primary persistent configuration and custom profile store managed by
+.B uccd
+(with automatic fallback to
+.IR /etc/ucc/settings.json ).
+.TP
+.I /usr/share/ucc/installed_version
+Package-installed daemon version marker used by
+.B GetDriverHealthJSON
+to detect stale running daemons after upgrades.
 .TP
 .I /run/ucc/uccd.pid
 Runtime PID file for the active system daemon instance.
@@ -70,10 +102,24 @@ Durable profile transaction journal for crash-safe rollback and recovery.
 .TP
 .I /usr/share/dbus-1/system.d/com.uniwill.uccd.conf
 System D-Bus policy configuration for
-.BR com.uniwill.uccd .
+.B com.uniwill.uccd
+(and transparent legacy alias
+.BR de.uniwill.uccd ).
 .TP
 .I /usr/share/polkit-1/actions/com.uniwill.uccd.policy
-Polkit action definitions authorizing desktop read/control operations.
+Polkit action definitions providing three authorization tiers:
+.BR ManageHardware ", " Control ", and " Read .
+.TP
+.I /dev/uwcc
+Primary clean-room kernel driver device node provided by
+.B uwcc-rs
+(supports
+.B UWCC_IOC_HEARTBEAT
+dead-man fan safety watchdog).
+.TP
+.I /dev/tuxedo_io
+Legacy fallback kernel driver device node provided by
+.BR tuxedo-drivers-dkms .
 .SH SEE ALSO
 .BR ucc-cli (1),
 .BR systemctl (1),

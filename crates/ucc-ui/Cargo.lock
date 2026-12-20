@@ -4535,7 +4535,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-config"
-version = "1.2.0"
+version = "1.2.0-rc.3"
 dependencies = [
  "nix 0.32.0",
  "serde",
@@ -4547,7 +4547,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-contracts"
-version = "1.2.0"
+version = "1.2.0-rc.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4556,7 +4556,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-core"
-version = "1.2.0"
+version = "1.2.0-rc.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4565,7 +4565,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-dbus"
-version = "1.2.0"
+version = "1.2.0-rc.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4579,7 +4579,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-desktop"
-version = "1.2.0"
+version = "1.2.0-rc.3"
 dependencies = [
  "ksni",
  "nix 0.32.0",

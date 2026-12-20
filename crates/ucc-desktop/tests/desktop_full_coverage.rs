@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -29,7 +30,9 @@ impl TempDirGuard {
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf))
             .unwrap_or_else(std::env::temp_dir);
-        let path = base.join(format!("{prefix}_{}_{nanos}", std::process::id()));
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = base.join(format!("{prefix}_{}_{nanos}_{seq}", std::process::id()));
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }
@@ -79,19 +82,34 @@ struct DbusDaemonGuard {
 }
 
 impl DbusDaemonGuard {
-    fn spawn() -> Self {
-        let mut child = std::process::Command::new("dbus-daemon")
+    async fn spawn() -> Self {
+        let child = std::process::Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("dbus-daemon required");
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
-        let mut addr = String::new();
-        reader.read_line(&mut addr).unwrap();
+        let mut daemon = Self {
+            child,
+            address: String::new(),
+        };
+        let stdout = daemon.child.stdout.take().unwrap();
+        let addr = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut addr = String::new();
+                reader.read_line(&mut addr).unwrap();
+                addr
+            }),
+        )
+        .await
+        .expect("timed out reading dbus-daemon address")
+        .expect("dbus-daemon address reader panicked");
         let address = addr.trim().to_string();
         assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
+        daemon.address = address;
+        daemon
     }
 }
 
@@ -325,7 +343,7 @@ async fn click_menu_item(conn: &zbus::Connection, sni_name: &str, id: i32) {
 async fn launcher_tokio_paths_launch_normal_and_preview_gui_binaries() {
     let _env_lock = ENV_LOCK.lock().await;
     let tmp = TempDirGuard::new("ucc_launcher_cov");
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
 
     let normal_marker = tmp.path().join("normal_gui.out");
     let normal_bin = tmp.path().join("fake-ucc-gui");
@@ -453,7 +471,7 @@ async fn tray_handles_sigint_and_sighup_cleanly() {
         nix::sys::signal::Signal::SIGINT,
         nix::sys::signal::Signal::SIGHUP,
     ] {
-        let dbus = DbusDaemonGuard::spawn();
+        let dbus = DbusDaemonGuard::spawn().await;
         let state = Arc::new(StdMutex::new(MockUccdState {
             active_id: "office".to_string(),
             ..Default::default()
@@ -514,7 +532,7 @@ async fn tray_handles_sigint_and_sighup_cleanly() {
 #[tokio::test]
 async fn tray_end_to_end_menu_actions_and_open_gui_lifecycle() {
     let _env_lock = ENV_LOCK.lock().await;
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let tmp = TempDirGuard::new("ucc_tray_e2e");
     let fake_gui = tmp.path().join("fake-gui");
     let gui_marker = tmp.path().join("gui_invoked");
@@ -731,7 +749,7 @@ async fn tray_end_to_end_menu_actions_and_open_gui_lifecycle() {
 #[tokio::test]
 async fn tray_reconnects_on_late_uccd_appearance_and_handles_disconnect_error() {
     let _env_lock = ENV_LOCK.lock().await;
-    let dbus = DbusDaemonGuard::spawn();
+    let dbus = DbusDaemonGuard::spawn().await;
     let svc = "org.test.uccd.tray.late";
 
     let client = zbus::connection::Builder::address(dbus.address.as_str())

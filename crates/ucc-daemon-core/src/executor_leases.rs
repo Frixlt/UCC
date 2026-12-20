@@ -226,7 +226,7 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner());
         let (handle, prev_snapshot, base_to_preserve, effective, effective_id, profile_changed) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true, false) {
                 return rej;
             }
             let snap = self.state_store.load();
@@ -314,7 +314,7 @@ impl ActionExecutor {
             .unwrap_or_else(|e| e.into_inner());
         let (now_ns, now_boot, revoked) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true) {
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, true, false) {
                 return rej;
             }
 
@@ -446,7 +446,8 @@ impl ActionExecutor {
             cur_base_profile,
         ) = {
             let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, is_temp_profile) {
+            if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, is_temp_profile, false)
+            {
                 return rej;
             }
             let snap = self.state_store.load();
@@ -611,23 +612,30 @@ impl ActionExecutor {
         let (now_ns, now_boot, lease_snap) = loop {
             let missing_lock = {
                 let _dispatch = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false) {
+                if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, false, false) {
                     return rej;
                 }
                 let durability_unknown = self.state_store.load().applied.durability_unknown;
                 let now_ns = self.clock.awake_now().as_nanos();
                 let now_boot = self.clock.boot_now();
-                let (_, active) = self.lease_manager.active_leases_dual(now_ns, now_boot);
-                if let Some(h) = active.iter().find(|h| h.lease_id == lease_id) {
-                    if h.resource == LeaseResource::TempProfile && _profile_io.is_none() {
+                let lease_meta =
+                    self.lease_manager
+                        .inspect_active_lease_dual(lease_id, now_ns, now_boot, |h| {
+                            (
+                                h.resource.clone(),
+                                h.priority,
+                                h.principal == ctx.auth.principal.quota_key,
+                            )
+                        });
+                if let Some((resource, priority, is_owner)) = lease_meta {
+                    if resource == LeaseResource::TempProfile && _profile_io.is_none() {
                         Some(LeaseResource::TempProfile)
-                    } else if h.resource == LeaseResource::TempFanCurves && _fan_io.is_none() {
+                    } else if resource == LeaseResource::TempFanCurves && _fan_io.is_none() {
                         Some(LeaseResource::TempFanCurves)
                     } else {
-                        if durability_unknown && h.resource == LeaseResource::TempProfile {
-                            let safety_denied = h.priority == LeasePriority::Safety
+                        if durability_unknown && resource == LeaseResource::TempProfile {
+                            let safety_denied = priority == LeasePriority::Safety
                                 && ctx.auth.trust_zone != TrustZone::Zone1Core;
-                            let is_owner = h.principal == ctx.auth.principal.quota_key;
                             let is_admin = ctx.auth.trust_zone == TrustZone::Zone1Core
                                 || ctx.auth.principal.is_privileged_admin();
                             if safety_denied || (!is_owner && !is_admin) {

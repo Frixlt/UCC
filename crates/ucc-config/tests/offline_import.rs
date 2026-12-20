@@ -176,7 +176,14 @@ fn tcc_exported_ucc_profile_and_cooler_settings_are_preserved() {
         &presets,
     )
     .unwrap();
-    assert_eq!(merged["profiles"]["user"], exported["profiles"]["user"]);
+    assert_eq!(
+        merged["profiles"]["user"],
+        json!({
+            "id": "user",
+            "name": "user",
+            "fan": { "autoControlWC": true, "manualPumpVoltage": 4 }
+        })
+    );
     assert_eq!(merged["stateMap"], exported["stateMap"]);
     assert_eq!(merged["keyboardBacklightControlSupported"], json!(false));
 }
@@ -1151,6 +1158,32 @@ fn r5_3_merge_tcc_validates_charging_thresholds_and_gpu_bounds() {
         assert!(
             merge_tcc(&settings, &json!({}), &json!([]), &presets).is_err(),
             "merge_tcc must reject explicit profile {bad_explicit_prof}"
+        );
+    }
+}
+
+#[test]
+fn wave11_no_turbo_rejects_non_binary_values() {
+    let base = sample_base();
+    let caps = sample_caps();
+
+    for (val, expected) in [("0", false), ("1", true)] {
+        let mut data = sample_data();
+        data.config["devices"][0]["bat_val"] = json!(val);
+        let out = convert_offline_import(&data, &base, &caps, None)
+            .unwrap_or_else(|e| panic!("valid noTurbo '{val}' must pass: {e}"));
+        assert_eq!(
+            out.settings["profiles"]["frixit-bat"]["cpu"]["noTurbo"],
+            json!(expected)
+        );
+    }
+
+    for invalid_val in [json!(0), json!(1), json!(true), json!("2"), json!("yes")] {
+        let mut data = sample_data();
+        data.config["devices"][0]["bat_val"] = invalid_val.clone();
+        assert!(
+            convert_offline_import(&data, &base, &caps, None).is_err(),
+            "convert_offline_import must reject invalid noTurbo value {invalid_val}"
         );
     }
 }

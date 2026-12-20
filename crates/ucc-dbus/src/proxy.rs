@@ -37,7 +37,7 @@ pub mod primary {
         #[zbus(signal)]
         fn water_cooler_status_changed(&self, status: String) -> zbus::Result<()>;
 
-        // Methods (135)
+        // Methods (137)
         #[zbus(name = "GetDeviceName")]
         fn get_device_name(&self) -> zbus::Result<String>;
 
@@ -449,6 +449,12 @@ pub mod primary {
 
         #[zbus(name = "SetHotkeyAction")]
         fn set_hotkey_action(&self, key: &str, action: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetLightbarPowerLimitPercent")]
+        fn get_lightbar_power_limit_percent(&self) -> zbus::Result<i32>;
+
+        #[zbus(name = "SetLightbarPowerLimitPercent")]
+        fn set_lightbar_power_limit_percent(&self, percent: i32) -> zbus::Result<bool>;
 
         #[zbus(name = "GetCapabilitiesJSON")]
         fn get_capabilities_json(&self) -> zbus::Result<String>;
@@ -500,7 +506,7 @@ pub mod legacy {
         #[zbus(signal)]
         fn water_cooler_status_changed(&self, status: String) -> zbus::Result<()>;
 
-        // Methods (135)
+        // Methods (137)
         #[zbus(name = "GetDeviceName")]
         fn get_device_name(&self) -> zbus::Result<String>;
 
@@ -912,6 +918,12 @@ pub mod legacy {
 
         #[zbus(name = "SetHotkeyAction")]
         fn set_hotkey_action(&self, key: &str, action: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetLightbarPowerLimitPercent")]
+        fn get_lightbar_power_limit_percent(&self) -> zbus::Result<i32>;
+
+        #[zbus(name = "SetLightbarPowerLimitPercent")]
+        fn set_lightbar_power_limit_percent(&self, percent: i32) -> zbus::Result<bool>;
 
         #[zbus(name = "GetCapabilitiesJSON")]
         fn get_capabilities_json(&self) -> zbus::Result<String>;

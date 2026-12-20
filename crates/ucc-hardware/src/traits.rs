@@ -1737,6 +1737,10 @@ impl RealClock {
         Instant::now()
     }
 
+    pub fn system_time_now() -> SystemTime {
+        SystemTime::now()
+    }
+
     /// Reads monotonic awake time in nanoseconds (`CLOCK_MONOTONIC` on Linux,
     /// with a monotonic process-epoch fallback on other platforms).
     pub fn awake_now_ns() -> u64 {
@@ -1793,9 +1797,98 @@ impl RealClock {
             {
                 return id;
             }
+            #[cfg(windows)]
+            if let Some(id) = windows_boot_id() {
+                return id;
+            }
             fallback_incarnation_id()
         })
     }
+}
+
+/// Derives a stable 16-byte boot identifier on Windows from the OS kernel boot timestamp
+/// so daemon restarts within the same Windows boot share the same `boot_id`.
+#[cfg(windows)]
+fn windows_boot_id() -> Option<[u8; 16]> {
+    const SYSTEM_TIME_OF_DAY_INFORMATION: i32 = 3;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SystemTimeOfDayInfo {
+        boot_time: i64,
+        current_time: i64,
+        time_zone_bias: i64,
+        time_zone_id: u32,
+        reserved: u32,
+        boot_time_bias: u64,
+        sleep_time_bias: u64,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(
+            system_information_class: i32,
+            system_information: *mut std::ffi::c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+
+    let boot_key: u64 = {
+        let mut info = SystemTimeOfDayInfo {
+            boot_time: 0,
+            current_time: 0,
+            time_zone_bias: 0,
+            time_zone_id: 0,
+            reserved: 0,
+            boot_time_bias: 0,
+            sleep_time_bias: 0,
+        };
+        let mut ret_len: u32 = 0;
+        // SAFETY: `info` is properly sized and aligned for `SystemTimeOfDayInformation`.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_TIME_OF_DAY_INFORMATION,
+                (&mut info as *mut SystemTimeOfDayInfo).cast(),
+                std::mem::size_of::<SystemTimeOfDayInfo>() as u32,
+                &mut ret_len,
+            )
+        };
+        if status >= 0 && info.boot_time > 0 {
+            info.boot_time as u64
+        } else {
+            // Fallback: approximate Unix-epoch boot second from `SystemTime - GetTickCount64`.
+            let now_ms = RealClock::system_time_now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()?
+                .as_millis() as u64;
+            // SAFETY: `GetTickCount64` takes no arguments and always succeeds on Windows Vista+.
+            let uptime_ms = unsafe { GetTickCount64() };
+            now_ms.saturating_sub(uptime_ms) / 1000
+        }
+    };
+
+    // Deterministic SplitMix64 expansion into a non-zero 16-byte ID.
+    let mix = |mut x: u64| -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    let lo = mix(boot_key);
+    let hi = mix(lo ^ boot_key.rotate_left(19));
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&lo.to_le_bytes());
+    id[8..].copy_from_slice(&hi.to_le_bytes());
+    if id == [0u8; 16] {
+        id[0] = 1;
+    }
+    Some(id)
 }
 
 fn fallback_incarnation_id() -> [u8; 16] {
@@ -1803,7 +1896,7 @@ fn fallback_incarnation_id() -> [u8; 16] {
     use std::hash::{BuildHasher, Hasher};
 
     let pid = u64::from(std::process::id());
-    let now_ns = SystemTime::now()
+    let now_ns = RealClock::system_time_now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
@@ -1833,7 +1926,7 @@ impl Clock for RealClock {
     }
 
     fn system_time(&self) -> SystemTime {
-        SystemTime::now()
+        Self::system_time_now()
     }
 
     fn awake_now(&self) -> u64 {
@@ -1875,7 +1968,7 @@ impl MockClock {
         Self {
             state: Mutex::new(MockClockState {
                 now: RealClock::monotonic_now(),
-                system_time: SystemTime::now(),
+                system_time: RealClock::system_time_now(),
                 awake_ns: 0,
                 boot_time_ns: 0,
                 boot_id: [1u8; 16],
@@ -2129,15 +2222,23 @@ mod tests {
         {
             assert!(bt1 > 0, "CLOCK_BOOTTIME should be non-zero on Linux");
             assert!(bt2 > bt1, "CLOCK_BOOTTIME should advance after sleep");
-            let id1 = RealClock::boot_id();
-            let id2 = clock.boot_id();
-            assert_ne!(
-                id1, [0u8; 16],
-                "/proc/sys/kernel/random/boot_id should parse to a non-zero UUID on Linux"
-            );
+            let parsed =
+                ucc_core::clock::parse_boot_id_uuid("01234567-89ab-cdef-0123-456789abcdef\n")
+                    .expect("valid boot_id UUID must parse");
             assert_eq!(
-                id1, id2,
-                "boot_id must remain constant within a single boot"
+                parsed,
+                [
+                    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89,
+                    0xab, 0xcd, 0xef
+                ]
+            );
+            assert!(
+                ucc_core::clock::parse_boot_id_uuid("01234567").is_none(),
+                "truncated boot_id must be rejected"
+            );
+            assert!(
+                ucc_core::clock::parse_boot_id_uuid("not-a-uuid").is_none(),
+                "malformed boot_id must be rejected"
             );
         }
     }
@@ -2219,16 +2320,20 @@ mod tests {
         use std::io::Read;
         use std::os::unix::process::CommandExt;
 
+        // Grandchild inherits piped stderr while redirecting stdout to /dev/null so leader
+        // stdout hits EOF as soon as the leader exits, and stderr hits EOF immediately when
+        // the grandchild dies (even if PID 1 delays reaping zombies — zero /proc reads).
         let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!"])
+            .args(["-c", "sleep 30 >/dev/null & echo $!"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .process_group(0)
             .spawn()
             .expect("spawn process group leader");
 
         let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
         let mut pid_buf = String::new();
         // Wait for the leader to exit while grandchild stays alive in the same process group.
         let status = child.wait().expect("reap leader");
@@ -2251,24 +2356,30 @@ mod tests {
 
         cleanup_child_tree_for_status(&mut child, true);
 
+        // Poll stderr pipe in non-blocking mode until kernel closes grandchild's write end (EOF).
+        let stderr_fd = std::os::unix::io::AsRawFd::as_raw_fd(&stderr);
+        let flags = unsafe { libc::fcntl(stderr_fd, libc::F_GETFL) };
+        assert!(flags >= 0, "fcntl(F_GETFL) must succeed");
+        assert_eq!(
+            unsafe { libc::fcntl(stderr_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0,
+            "fcntl(F_SETFL, O_NONBLOCK) must succeed"
+        );
+
         let deadline = RealClock::monotonic_now() + Duration::from_secs(2);
+        let mut drain_buf = [0u8; 64];
         let terminated = loop {
-            match nix::sys::signal::kill(gc, None) {
-                Err(nix::errno::Errno::ESRCH) => break true,
-                _ => {
-                    #[cfg(target_os = "linux")]
-                    if let Ok(stat) =
-                        std::fs::read_to_string(format!("/proc/{grandchild_pid}/stat"))
-                    {
-                        if stat
-                            .rsplit_once(')')
-                            .and_then(|(_, rest)| rest.split_whitespace().next())
-                            == Some("Z")
-                        {
-                            break true;
-                        }
-                    }
-                }
+            match stderr.read(&mut drain_buf) {
+                Ok(0) => break true,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => break true,
+            }
+            if matches!(
+                nix::sys::signal::kill(gc, None),
+                Err(nix::errno::Errno::ESRCH)
+            ) {
+                break true;
             }
             if RealClock::monotonic_now() >= deadline {
                 break false;
@@ -2435,18 +2546,25 @@ mod tests {
             Path::new("/proc/uptime"),
             "ScopedSysfs over symlink to '/' must preserve leading '/' on /proc"
         );
-        if let Err(err) = symlink_root.read_dir(Path::new("/sys")) {
-            assert_ne!(
-                err.kind(),
-                std::io::ErrorKind::PermissionDenied,
-                "ScopedSysfs over symlink to '/' must not reject /sys with UnsafePath/PermissionDenied: {err}"
-            );
-        }
-        if Path::new("/sys").exists() {
-            assert!(
-                symlink_root.exists(Path::new("/sys")),
-                "ScopedSysfs over symlink to '/' must resolve /sys"
-            );
-        }
+        assert!(
+            !symlink_root.exists(Path::new("/etc/passwd")),
+            "ScopedSysfs over symlink to '/' must reject host paths outside /sys and /proc"
+        );
+
+        let fake_sys = tmp.path().join("fake_root");
+        std::fs::create_dir_all(fake_sys.join("sys/class")).expect("create fake sys/class");
+        let scoped_custom = ScopedSysfs::new(crate::sysfs::SysfsRoot::custom(&fake_sys));
+        assert!(!scoped_custom.is_host_sysfs());
+        assert!(
+            scoped_custom.exists(Path::new("/sys/class")),
+            "ScopedSysfs over custom TempDir must resolve /sys/class"
+        );
+        let entries = scoped_custom
+            .read_dir(Path::new("/sys"))
+            .expect("custom TempDir read_dir(/sys) must succeed");
+        assert!(
+            entries.iter().any(|p| p.ends_with("class")),
+            "custom TempDir read_dir(/sys) must list class entry"
+        );
     }
 }

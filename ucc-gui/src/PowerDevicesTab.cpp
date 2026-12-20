@@ -18,10 +18,6 @@
 
 namespace ucc {
 namespace {
-const QStringList &modeKeys() {
-  static const QStringList keys = {QStringLiteral("ac"), QStringLiteral("type_c"), QStringLiteral("bat")};
-  return keys;
-}
 const QStringList &modeLabels() {
   static const QStringList labels = {QStringLiteral("AC"), QStringLiteral("Type-C"), QStringLiteral("Battery")};
   return labels;
@@ -177,7 +173,7 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
   m_devices->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
   for(int column=1;column<5;++column) m_devices->horizontalHeader()->setSectionResizeMode(column,QHeaderView::ResizeToContents);
   layout->addWidget(m_devices,1);
-  m_status=new QLabel;m_status->setObjectName("powerDevicesStatus");m_status->setWordWrap(true);layout->addWidget(m_status);
+  m_status=new QLabel;m_status->setObjectName("powerDevicesStatus");m_status->setTextFormat(Qt::PlainText);m_status->setWordWrap(true);layout->addWidget(m_status);
 
   setControlsEnabled(false);
 
@@ -338,7 +334,7 @@ void PowerDevicesTab::applySettingsDocument(const QJsonDocument &document) {
     m_rowByPath.insert(path,row);
 
     auto *label=new QTableWidgetItem(displayName);
-    label->setToolTip(type.toUpper()+QStringLiteral(" · ")+path);
+    label->setToolTip((type.toUpper()+QStringLiteral(" · ")+path).toHtmlEscaped());
     m_devices->setItem(row,0,label);
     const bool isPciUsb=(type==QLatin1String("pci") || type==QLatin1String("usb"));
     const bool isWifi=(type==QLatin1String("wifi"));
@@ -496,7 +492,7 @@ void PowerDevicesTab::applyStatusObject(const QJsonObject &status) {
     for(auto it=m_rowByPath.constBegin();it!=m_rowByPath.constEnd();++it) {
       if(auto *item=m_devices->item(it.value(),4)) {
         if(item->text()!=QStringLiteral("—")) item->setText(QStringLiteral("—"));
-        if(item->toolTip()!=it.key()) item->setToolTip(it.key());
+        if(const QString esc=it.key().toHtmlEscaped(); item->toolTip()!=esc) item->setToolTip(esc);
       }
     }
     return;
@@ -529,13 +525,13 @@ void PowerDevicesTab::applyStatusObject(const QJsonObject &status) {
     const QString tip=result[QStringLiteral("guarded")].toBool()
       ? QStringLiteral("NVIDIA D0 workaround overrides auto")
       : path;
-    if(item->toolTip()!=tip) item->setToolTip(tip);
+    if(const QString esc=tip.toHtmlEscaped(); item->toolTip()!=esc) item->setToolTip(esc);
   }
   for(auto it=m_rowByPath.constBegin();it!=m_rowByPath.constEnd();++it) {
     if(seenPaths.contains(it.key())) continue;
     if(auto *item=m_devices->item(it.value(),4)) {
       if(item->text()!=QStringLiteral("—")) item->setText(QStringLiteral("—"));
-      if(item->toolTip()!=it.key()) item->setToolTip(it.key());
+      if(const QString esc=it.key().toHtmlEscaped(); item->toolTip()!=esc) item->setToolTip(esc);
     }
   }
 }

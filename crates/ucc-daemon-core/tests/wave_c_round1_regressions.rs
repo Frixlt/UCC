@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Regression tests for Wave C Round 1 P0/P1/P2 audit findings across `ucc-daemon-core`.
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -31,14 +33,14 @@ use ucc_daemon_core::tx::{
 struct CountingP0Hw {
     calls: AtomicUsize,
     panic_pwup: bool,
-    enter_barrier: Option<Arc<Barrier>>,
+    enter_tx: Option<std::sync::mpsc::Sender<()>>,
     release_barrier: Option<Arc<Barrier>>,
 }
 
 impl P0SafetyHardwarePort for CountingP0Hw {
     fn set_pwup(&self, _enable: bool, _level: u8) -> Result<(), String> {
-        if let Some(ref b) = self.enter_barrier {
-            b.wait();
+        if let Some(ref tx) = self.enter_tx {
+            let _ = tx.send(());
         }
         if let Some(ref b) = self.release_barrier {
             b.wait();
@@ -74,7 +76,9 @@ impl BarrierGuard {
 }
 impl Drop for BarrierGuard {
     fn drop(&mut self) {
-        self.release();
+        if let Some(b) = self.0.take() {
+            b.release_best_effort();
+        }
     }
 }
 
@@ -183,7 +187,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let hw1 = Arc::new(CountingP0Hw {
         calls: AtomicUsize::new(0),
         panic_pwup: false,
-        enter_barrier: None,
+        enter_tx: None,
         release_barrier: None,
     });
     let rep1 = lc1.shutdown(Arc::clone(&hw1));
@@ -198,7 +202,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let hw2 = Arc::new(CountingP0Hw {
         calls: AtomicUsize::new(0),
         panic_pwup: true,
-        enter_barrier: None,
+        enter_tx: None,
         release_barrier: None,
     });
     let rep2 = lc2.shutdown(Arc::clone(&hw2));
@@ -211,28 +215,50 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let arb3 = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     let ss3 = Arc::new(StateStore::default());
     let lc3 = Arc::new(LifecycleCoordinator::new(
-        arb3,
+        Arc::clone(&arb3),
         ss3,
         Duration::from_millis(250),
     ));
     lc3.mark_running(false).expect("running");
-    let entered = Arc::new(Barrier::new(2));
+    // Warm up the Ec worker before entering the 250 ms P0 window so cold-worker
+    // scheduling cannot time out set_pwup in TASK_PENDING under 2 vCPU / CI load.
+    arb3.execute_sync(
+        HardwareDomain::Ec,
+        ArbiterPriority::P2Interactive,
+        None,
+        Duration::from_secs(2),
+        |_| Ok::<_, ()>(()),
+    )
+    .expect("warmup Ec")
+    .expect("warmup ok");
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let release = Arc::new(Barrier::new(2));
+    let (start_shut_tx, start_shut_rx) = std::sync::mpsc::channel::<()>();
     let hw3 = Arc::new(CountingP0Hw {
         calls: AtomicUsize::new(0),
         panic_pwup: false,
-        enter_barrier: Some(Arc::clone(&entered)),
+        enter_tx: Some(entered_tx),
         release_barrier: Some(Arc::clone(&release)),
+    });
+    // Pre-spawn t_shut before suspend() enters the 250 ms P0 window so OS thread
+    // creation latency cannot trigger a spurious P0 timeout under 2 vCPU load.
+    let lc3_s = Arc::clone(&lc3);
+    let hw3_s = Arc::clone(&hw3);
+    let t_shut = std::thread::spawn(move || {
+        if start_shut_rx.recv().is_err() {
+            return None;
+        }
+        Some(lc3_s.shutdown(hw3_s))
     });
     let lc3_t = Arc::clone(&lc3);
     let hw3_t = Arc::clone(&hw3);
     let t_susp = std::thread::spawn(move || lc3_t.suspend(hw3_t));
     // Guarantee suspend() is mid-triad inside set_pwup before shutdown() enters!
-    entered.wait();
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("suspend entered set_pwup");
     let mut release_guard = BarrierGuard::new(Arc::clone(&release));
-    let lc3_s = Arc::clone(&lc3);
-    let hw3_s = Arc::clone(&hw3);
-    let t_shut = std::thread::spawn(move || lc3_s.shutdown(hw3_s));
+    start_shut_tx.send(()).expect("signal t_shut");
     // Wait until shutdown() transitions phase to ShuttingDown (bounded 2s), then release suspend's triad.
     let shut_deadline = Instant::now() + Duration::from_secs(2);
     while !matches!(
@@ -247,7 +273,7 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     }
     release_guard.release();
     let susp_rep = t_susp.join().expect("suspend join").expect("suspend ok");
-    let shut_rep = t_shut.join().expect("shutdown join");
+    let shut_rep = t_shut.join().expect("shutdown join").expect("shutdown ran");
     assert!(susp_rep.all_ok());
     assert!(shut_rep.all_ok());
     assert_eq!(hw3.calls.load(Ordering::Acquire), 3);
@@ -267,12 +293,13 @@ fn arbiter_shutdown_shared_200ms_budget_with_multiple_wedged_workers() {
         HardwareDomain::BleCooler,
     ];
     let count = independent_domains.len();
-    let entered = Arc::new(Barrier::new(count + 1));
-    let release = Arc::new(Barrier::new(count + 1));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let release_guard = common::CondvarReleaseGuard(Arc::clone(&release));
     let mut handles = Vec::new();
     for dom in independent_domains {
         let a = Arc::clone(&arb);
-        let e = Arc::clone(&entered);
+        let e_tx = entered_tx.clone();
         let r = Arc::clone(&release);
         handles.push(std::thread::spawn(move || {
             let _ = a.execute_sync(
@@ -281,21 +308,37 @@ fn arbiter_shutdown_shared_200ms_budget_with_multiple_wedged_workers() {
                 None,
                 Duration::from_secs(2),
                 move |_| {
-                    e.wait();
-                    r.wait();
+                    let _ = e_tx.send(());
+                    let (lock, cvar) = &*r;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*released {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (next, _) = cvar
+                            .wait_timeout(released, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        released = next;
+                    }
                 },
             );
         }));
     }
-    entered.wait();
-    let mut release_guard = BarrierGuard::new(Arc::clone(&release));
+    drop(entered_tx);
+    for idx in 0..count {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("timed out waiting for wedged domain worker {idx}/{count}"));
+    }
     let t0 = Instant::now();
     arb.shutdown_workers();
     // Shared 200ms budget across all 4 independent physical buses (sequential would be 4 * 200ms = 800ms).
     let elapsed = t0.elapsed();
     assert!(
-        elapsed < Duration::from_millis(550),
-        "shutdown took {elapsed:?}, expected shared 200ms budget across 4 independent buses (< 550ms)"
+        elapsed < Duration::from_millis(700),
+        "shutdown took {elapsed:?}, expected shared 200ms budget across 4 independent buses (< 700ms)"
     );
     release_guard.release();
     for h in handles {

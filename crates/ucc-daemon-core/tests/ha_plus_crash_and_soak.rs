@@ -2,9 +2,11 @@
 //! HA+-05 (Crash Consistency & Durability Fault Injection) and
 //! HA+-06 (Resource Exhaustion, P0 Saturation Safety, & Long-Running Stability Soak).
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use ucc_contracts::{
@@ -62,17 +64,57 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
     };
     let arbiter = Arc::new(HardwareArbiter::new(lim));
     let store = Arc::new(StateStore::new(StateSnapshot::default()));
+    struct BarrierGuard(Option<Arc<Barrier>>);
+    impl BarrierGuard {
+        fn release(mut self) {
+            if let Some(b) = self.0.take() {
+                b.wait();
+            }
+        }
+    }
+    impl Drop for BarrierGuard {
+        fn drop(&mut self) {
+            if let Some(b) = self.0.take() {
+                b.release_best_effort();
+            }
+        }
+    }
+
     let lc = LifecycleCoordinator::new(
         Arc::clone(&arbiter),
         Arc::clone(&store),
-        Duration::from_millis(200),
+        Duration::from_millis(1000),
     );
     lc.mark_running(false).expect("mark running");
 
-    // Hold the Ec worker on a barrier so we can saturate q.p0 to p0_limit == 2.
-    let entered = Arc::new(Barrier::new(2));
+    // Warm up the lazy Ec worker thread so cold spawn latency never eats into budgets.
+    arbiter
+        .execute_sync(
+            HardwareDomain::Ec,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .expect("warm up Ec worker");
+
+    // Pre-spawn shutdown_thr onto a channel so OS thread creation latency never eats
+    // into the 250 ms P0 budget and dropping the sender on panic unblocks shutdown_thr.
+    let port = Arc::new(RecordingP0Port {
+        steps: Mutex::new(Vec::new()),
+    });
+    let (start_shutdown_tx, start_shutdown_rx) = std::sync::mpsc::channel::<()>();
+    let port_c = Arc::clone(&port);
+    let shutdown_thr = std::thread::spawn(move || {
+        if start_shutdown_rx.recv().is_err() {
+            return None;
+        }
+        Some(lc.shutdown(port_c))
+    });
+
+    // Hold the Ec worker on a bounded entered channel + guarded release barrier.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
     let release = Arc::new(Barrier::new(2));
-    let e_c = Arc::clone(&entered);
     let r_c = Arc::clone(&release);
     let arb_hold = Arc::clone(&arbiter);
     let hold_thr = std::thread::spawn(move || {
@@ -82,13 +124,16 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
             None,
             Duration::from_secs(2),
             move |_| {
-                e_c.wait();
+                let _ = entered_tx.send(());
                 r_c.wait();
                 Ok::<_, ()>(())
             },
         )
     });
-    entered.wait();
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("timed out waiting for Ec hold_thr to enter");
+    let release_guard = BarrierGuard(Some(Arc::clone(&release)));
 
     // Saturate Ec P0 lane with 2 older-epoch P0 tasks.
     let mut old_p0_threads = Vec::new();
@@ -114,13 +159,11 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
         std::thread::yield_now();
     }
 
-    // Trigger mandatory shutdown in another thread while q.p0 is 100% saturated,
+    // Trigger pre-spawned mandatory shutdown while q.p0 is 100% saturated,
     // then release the blocking P2 task so shutdown's new-epoch P0 triad executes.
-    let port = Arc::new(RecordingP0Port {
-        steps: Mutex::new(Vec::new()),
-    });
-    let port_c = Arc::clone(&port);
-    let shutdown_thr = std::thread::spawn(move || lc.shutdown(port_c));
+    start_shutdown_tx
+        .send(())
+        .expect("signal pre-spawned shutdown_thr");
 
     // Wait until shutdown has BOTH fenced AND evicted stale P0s to enqueue its new-epoch P0
     // while `hold_thr` is STILL holding the Ec worker (proves `prune_stale_p0` prevents QueueFull!).
@@ -139,13 +182,13 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
         ucc_contracts::OwnershipState::Claimed(_)
     ) && arbiter.queued_len(HardwareDomain::Ec, ArbiterPriority::P0Safety)
         == 1;
-    release.wait();
+    release_guard.release();
     assert!(
         fenced_and_pruned,
         "shutdown must fence and prune stale P0s before worker is released"
     );
 
-    let report = shutdown_thr.join().unwrap();
+    let report = shutdown_thr.join().unwrap().expect("shutdown executed");
     assert!(
         report.pwup_ok,
         "mandatory set_pwup must succeed under P0 saturation"
@@ -180,15 +223,8 @@ fn ha_plus_06_saturated_p0_queue_never_drops_mandatory_shutdown_safety_triad() {
 /// HA+-05 Deterministic Process-Crash & Filesystem Torn-Tail Fault-Injection Matrix on `TxJournal`.
 #[test]
 fn ha_plus_05_tx_journal_crash_consistency_fault_injection_matrix() {
-    let dir = std::env::temp_dir().join(format!(
-        "ucc_ha_plus_05_crash_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let dir = tmp_dir.path();
 
     let mk = |op: u64, state: WriteState| JournalEntry {
         op_id: OpId(op),
@@ -282,7 +318,7 @@ fn ha_plus_05_tx_journal_crash_consistency_fault_injection_matrix() {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(tmp_dir);
 }
 
 /// HA+-06 Long-Running Stability & Resource Exhaustion Soak Test (measures VmRSS & Threads

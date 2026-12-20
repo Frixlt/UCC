@@ -608,7 +608,7 @@ impl CpuController {
         scaling_min = scaling_min.min(core_max);
 
         let mut freq = match target_max {
-            None => core_max,
+            None | Some(-2) => core_max,
             Some(-1) => {
                 if acpi_fallback {
                     core_max
@@ -803,7 +803,7 @@ impl CpuController {
                         .and_then(|v| v.iter().copied().max())
                         .unwrap_or(max_frequency);
                     match set_max_frequency {
-                        None => true,
+                        None | Some(-2) => true,
                         Some(req) => req > maximum_available as i64,
                     }
                 } else {
@@ -817,7 +817,14 @@ impl CpuController {
                     if err.kind() != std::io::ErrorKind::NotFound {
                         for (prev_core, prev_val) in applied.into_iter().rev() {
                             if let Some(val) = prev_val {
-                                let _ = prev_core.write_scaling_max_freq(val);
+                                if let Err(rb_err) = prev_core.write_scaling_max_freq(val) {
+                                    tracing::warn!(
+                                        core = prev_core.core_index,
+                                        val,
+                                        %rb_err,
+                                        "cpufreq: failed to roll back scaling_max_freq"
+                                    );
+                                }
                             }
                         }
                         return Err(err);
@@ -869,7 +876,14 @@ impl CpuController {
                 if let Err(err) = core.write_scaling_min_freq(effective) {
                     for (prev_core, prev_val) in applied.into_iter().rev() {
                         if let Some(val) = prev_val {
-                            let _ = prev_core.write_scaling_min_freq(val);
+                            if let Err(rb_err) = prev_core.write_scaling_min_freq(val) {
+                                tracing::warn!(
+                                    core = prev_core.core_index,
+                                    val,
+                                    %rb_err,
+                                    "cpufreq: failed to roll back scaling_min_freq"
+                                );
+                            }
                         }
                     }
                     return Err(err);
@@ -908,7 +922,14 @@ impl CpuController {
                 if let Err(err) = core.write_scaling_governor(gov) {
                     for (prev_core, prev_gov) in applied.into_iter().rev() {
                         if let Some(ref g) = prev_gov {
-                            let _ = prev_core.write_scaling_governor(g);
+                            if let Err(rb_err) = prev_core.write_scaling_governor(g) {
+                                tracing::warn!(
+                                    core = prev_core.core_index,
+                                    governor = %g,
+                                    %rb_err,
+                                    "cpufreq: failed to roll back scaling_governor"
+                                );
+                            }
                         }
                     }
                     return Err(err);
@@ -946,7 +967,15 @@ impl CpuController {
                 if let Err(err) = core.write_energy_performance_preference(pref) {
                     for (prev_core, prev_epp) in applied.into_iter().rev() {
                         if let Some(ref epp) = prev_epp {
-                            let _ = prev_core.write_energy_performance_preference(epp);
+                            if let Err(rb_err) = prev_core.write_energy_performance_preference(epp)
+                            {
+                                tracing::warn!(
+                                    core = prev_core.core_index,
+                                    epp = %epp,
+                                    %rb_err,
+                                    "cpufreq: failed to roll back energy_performance_preference"
+                                );
+                            }
                         }
                     }
                     return Err(err);
@@ -1002,10 +1031,13 @@ impl CpuController {
 
     pub fn read_boost(&self) -> Option<bool> {
         self.sysfs
-            .read_with(&self.boost_path, |content| {
-                matches!(content.trim(), "1" | "true")
+            .read_with(&self.boost_path, |content| match content.trim() {
+                "1" | "true" => Some(true),
+                "0" | "false" => Some(false),
+                _ => None,
             })
             .ok()
+            .flatten()
     }
 
     pub fn write_boost(&self, val: bool) -> Result<(), std::io::Error> {

@@ -276,6 +276,7 @@ impl KeyboardBacklightController {
         } else {
             None
         };
+        let prev_colors = self.read_prev_colors(max_red);
         let buffer_guard = BufferInputGuard::acquire(Arc::clone(&self.transport))?;
         let write_res = (|| -> Result<(), LightingError> {
             if let Some(brightness) = snapshot.brightness {
@@ -298,6 +299,9 @@ impl KeyboardBacklightController {
                                 .write_keyboard_brightness(prev_b.min(max_brightness));
                         }
                     }
+                    if let Some(ref prev_z) = prev_colors {
+                        let _ = self.transport.write_keyboard_zones(prev_z);
+                    }
                     return Err(err);
                 }
             }
@@ -307,8 +311,46 @@ impl KeyboardBacklightController {
         write_res?;
         release_res?;
 
-        self.current_states = snapshot.states.clone();
+        if !snapshot.states.is_empty() || snapshot.colors.is_empty() {
+            self.current_states = snapshot.states.clone();
+        } else {
+            let brightness = snapshot
+                .brightness
+                .or(prev_brightness)
+                .unwrap_or(max_brightness)
+                .min(max_brightness)
+                .min(u8::MAX as u32) as u8;
+            self.current_states = snapshot
+                .colors
+                .iter()
+                .map(|c| KeyboardBacklightState {
+                    brightness,
+                    red: c.r,
+                    green: c.g,
+                    blue: c.b,
+                })
+                .collect();
+        }
         Ok(())
+    }
+
+    fn read_prev_colors(&self, max_red: u8) -> Option<Vec<RgbColor>> {
+        if max_red == 0 {
+            return None;
+        }
+        self.transport
+            .read_keyboard_colors()
+            .ok()
+            .filter(|c| !c.is_empty())
+            .or_else(|| {
+                if !self.current_states.is_empty() {
+                    self.capabilities
+                        .as_ref()
+                        .map(|caps| map_states_by_led_id(caps, &self.current_states))
+                } else {
+                    None
+                }
+            })
     }
 
     pub fn capabilities(&self) -> Option<&KeyboardCapabilities> {
@@ -403,6 +445,8 @@ impl KeyboardBacklightController {
             })
             .collect();
 
+        let prev_colors = self.read_prev_colors(caps.max_red);
+
         let write_res = (|| -> Result<(), LightingError> {
             self.transport
                 .write_keyboard_brightness(target_brightness)?;
@@ -414,6 +458,9 @@ impl KeyboardBacklightController {
                         let _ = self
                             .transport
                             .write_keyboard_brightness(prev_b.min(caps.max_brightness));
+                    }
+                    if let Some(ref prev_z) = prev_colors {
+                        let _ = self.transport.write_keyboard_zones(prev_z);
                     }
                     return Err(err);
                 }

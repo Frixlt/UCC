@@ -434,7 +434,9 @@ impl ThermalCycleProof {
     #[must_use]
     pub const fn issue_verified(ev: ThermalCycleEvidence) -> Option<Self> {
         if ev.owner_generation == 0
+            || ev.owner_generation == u64::MAX
             || ev.cycle_seq == 0
+            || ev.cycle_seq == u64::MAX
             || !ev.sensor_fresh
             || !ev.actuator_readback_verified
             || ev.max_sample_age_ms == 0
@@ -819,6 +821,9 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                     }
                 };
                 let info = self.hw.read_i32(req).map_err(map_ioctl_err)?;
+                if info < 0 {
+                    return Err(PlatformError::SensorUnavailable(fan_idx));
+                }
                 let temp = ((info >> 16) & 0xff) as i8 as i32;
                 if temp <= 1 {
                     return Err(PlatformError::SensorUnavailable(fan_idx));
@@ -1830,6 +1835,10 @@ impl PlatformBackend for MockPlatformBackend {
         }
         let mut prev = self.last_proof_cycle_seq.load(Ordering::SeqCst);
         loop {
+            if prev >= u64::MAX - 1 {
+                self.deadman_lease_claimed.store(false, Ordering::SeqCst);
+                return Err(PlatformError::Unavailable);
+            }
             if seq <= prev {
                 return Err(PlatformError::InvalidArgument(
                     "ThermalCycleProof cycle_seq replay or out-of-order",
@@ -1846,6 +1855,9 @@ impl PlatformBackend for MockPlatformBackend {
             }
         }
         self.heartbeat_count.fetch_add(1, Ordering::SeqCst);
+        if seq >= u64::MAX - 1 {
+            self.deadman_lease_claimed.store(false, Ordering::SeqCst);
+        }
         Ok(())
     }
 

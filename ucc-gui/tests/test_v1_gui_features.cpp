@@ -54,6 +54,28 @@ class TestV1GuiFeatures : public QObject
   Q_OBJECT
 
 private slots:
+  void testFanProfileReferences()
+  {
+    ucc::ProfileManager profiles( nullptr, nullptr, true );
+    profiles.m_activeFanProfileId = "max perfomance";
+    profiles.m_builtinFanProfilesData = QJsonDocument::fromJson( R"([
+      {"id":"fan-silent", "name":"Silent [Built-in]"},
+      {"id":"fan-balanced", "name":"Balanced [Built-in]"}
+    ])" ).array();
+    profiles.m_customFanProfilesData = QJsonDocument::fromJson( R"([
+      {"id":"fan-1", "name":"max perfomance"},
+      {"id":"fan-2", "name":"fan-1"}
+    ])" ).array();
+    QCOMPARE( profiles.activeFanProfileId(), QStringLiteral( "fan-1" ) );
+    QCOMPARE( profiles.resolveFanProfileId( "  MAX Perfomance " ), QStringLiteral( "fan-1" ) );
+    QCOMPARE( profiles.resolveFanProfileId( "fan-1" ), QStringLiteral( "fan-1" ) );
+    QCOMPARE( profiles.resolveFanProfileId( "balanced" ), QStringLiteral( "fan-balanced" ) );
+    QCOMPARE( profiles.resolveFanProfileId( "Silent [Built-in]" ), QStringLiteral( "fan-silent" ) );
+    QCOMPARE( profiles.resolveFanProfileId( "missing" ), QStringLiteral( "missing" ) );
+    profiles.m_customFanProfilesData.append( QJsonObject{{"id", "fan-3"}, {"name", "max perfomance"}} );
+    QCOMPARE( profiles.activeFanProfileId(), QStringLiteral( "max perfomance" ) );
+  }
+
   void testSystemMonitorParsesCpuLimits()
   {
     ucc::UccdClient client;

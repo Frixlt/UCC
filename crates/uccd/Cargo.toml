@@ -7,6 +7,11 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "ucc-hardware"
+path = "src/bin/ucc-hardware.rs"
+doc = false
+
 [dependencies]
 ucc-core = { workspace = true }
 ucc-contracts = { workspace = true }

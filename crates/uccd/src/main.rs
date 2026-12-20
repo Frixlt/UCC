@@ -24,18 +24,25 @@ use nix::unistd::{access, geteuid, AccessFlags, Pid};
 use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(any(unix, windows))]
 use std::sync::Arc;
+#[cfg(any(unix, windows))]
 use std::time::Duration;
-use tracing::{error, info, warn};
+use tracing::info;
+#[cfg(any(unix, windows))]
+use tracing::{error, warn};
 use tracing_subscriber::EnvFilter;
 #[cfg(unix)]
 use ucc_dbus::PolkitAuthorizer;
 #[cfg(unix)]
 use ucc_hardware::traits::Clock;
+#[cfg(any(unix, windows))]
 use uccd::LiveUccdBackend;
 #[cfg(unix)]
 use uccd::{DaemonRuntime, PidLock};
@@ -65,7 +72,7 @@ fn resolve_pid_file() -> PathBuf {
     PathBuf::from(format!("/run/user/{}/uccd.pid", geteuid().as_raw()))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn parse_proc_state_and_starttime(stat_contents: &str) -> Option<(&str, u64)> {
     // `/proc/<pid>/stat` format: `<pid> (<comm>) <state> <ppid> ...` where `<comm>` may contain
     // spaces or parentheses, so anchor after the final `')'`. Field 3 (`state`) is index 0 and
@@ -77,12 +84,12 @@ fn parse_proc_state_and_starttime(stat_contents: &str) -> Option<(&str, u64)> {
     Some((state, starttime))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn parse_proc_starttime(stat_contents: &str) -> Option<u64> {
     parse_proc_state_and_starttime(stat_contents).map(|(_, st)| st)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn parse_proc_status_uids(status_contents: &str) -> Option<(u32, u32)> {
     for line in status_contents.lines() {
         if let Some(rest) = line.strip_prefix("Uid:") {
@@ -95,10 +102,10 @@ fn parse_proc_status_uids(status_contents: &str) -> Option<(u32, u32)> {
     None
 }
 
-/// Verifies process identity (UID via `/proc/<pid>` metadata + `/proc/<pid>/status`, exact `comm`,
-/// and monotonic `starttime` from `/proc/<pid>/stat`) to prevent signaling another user's process
-/// or a recycled PID.
-#[cfg(unix)]
+/// Verifies process identity (UID via Linux `/proc/<pid>` metadata + `/proc/<pid>/status`,
+/// exact `comm`, and monotonic `starttime` from `/proc/<pid>/stat`) to prevent signaling another
+/// user's process or a recycled PID.
+#[cfg(target_os = "linux")]
 fn verify_daemon_process(
     pid: i32,
     expected_uid: u32,
@@ -149,6 +156,19 @@ fn verify_daemon_process(
         }
     }
     Ok(starttime)
+}
+
+/// Fail-closed fallback on non-Linux Unix targets where Linux `/proc/<pid>` identity verification
+/// is unavailable.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn verify_daemon_process(
+    pid: i32,
+    _expected_uid: u32,
+    _expected_starttime: Option<u64>,
+) -> Result<u64, String> {
+    Err(format!(
+        "PID {pid} identity cannot be verified without Linux /proc; refusing to signal."
+    ))
 }
 
 #[cfg(unix)]
@@ -392,6 +412,20 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     }
     let pid = Pid::from_raw(pid_raw);
 
+    // Confirm a live daemon actually holds the exclusive `flock` on the PID file before opening
+    // a pidfd, verifying, or signalling the PID, so a stale unlocked PID file whose PID was
+    // recycled to any unrelated process (including one where `pidfd_open` fails with
+    // `EPERM`/`EINVAL`/`EMFILE`) is cleaned up cleanly instead of failing or signalling the wrong
+    // process.
+    if is_pid_file_unlocked(file) {
+        write_stderr_line(&format!(
+            "PID file {} is not locked by a running daemon (stale PID {pid_raw}); removing.",
+            pid_path.display()
+        ));
+        remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
+        return 0;
+    }
+
     // Pin the target process instance via `pidfd_open` BEFORE verifying `/proc/<pid>/*`
     // so PID reuse between verification and signal delivery cannot hit an unrelated process.
     #[cfg(target_os = "linux")]
@@ -419,19 +453,6 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     // Check if running when pidfd is unavailable.
     if check_alive_via_kill && matches!(kill(pid, None), Err(Errno::ESRCH)) {
         write_stderr_line(&format!("Daemon process (PID {pid_raw}) is not running."));
-        remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
-        return 0;
-    }
-
-    // Confirm a live daemon actually holds the exclusive `flock` on the PID file before verifying
-    // or signalling the PID, so a stale unlocked PID file whose PID was recycled to any unrelated
-    // process (or another `uccd` CLI invocation) is cleaned up cleanly instead of failing or
-    // signalling the wrong process.
-    if is_pid_file_unlocked(file) {
-        write_stderr_line(&format!(
-            "PID file {} is not locked by a running daemon (stale PID {pid_raw}); removing.",
-            pid_path.display()
-        ));
         remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
         return 0;
     }
@@ -471,6 +492,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     }
 
     // Wait up to 8 seconds (giving the daemon's 5s graceful shutdown budget headroom).
+    #[cfg(target_os = "linux")]
     let proc_stat_path = format!("/proc/{pid_raw}/stat");
     let deadline = ucc_hardware::traits::RealClock.now() + Duration::from_secs(8);
     const BACKOFF_MS: [u64; 4] = [10, 25, 50, 100];
@@ -481,6 +503,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
             remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
             return 0;
         }
+        #[cfg(target_os = "linux")]
         let same_instance = fs::read_to_string(&proc_stat_path)
             .ok()
             .and_then(|stat| {
@@ -488,6 +511,11 @@ fn stop_daemon(pid_path: &Path) -> i32 {
                 (!matches!(state, "Z" | "X")).then_some(st)
             })
             .is_some_and(|st| st == initial_starttime);
+        #[cfg(not(target_os = "linux"))]
+        let same_instance = {
+            let _ = initial_starttime;
+            false
+        };
         if !same_instance {
             write_stdout_line(&format!("uccd daemon stopped (PID {pid_raw} exited)."));
             remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
@@ -542,10 +570,7 @@ fn write_stdout_line(line: &str) {
     let _ = write_stdout_lines(&[line]);
 }
 
-fn write_stderr_line(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
-}
+use uccd::write_stderr_line;
 
 fn print_usage(prog: &str) -> i32 {
     let header = format!("Usage: {prog} [OPTIONS]");
@@ -725,13 +750,16 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Register SIGINT/SIGTERM BEFORE startup initialization so early termination during slow
-    // hardware activation still performs bounded hardware cleanup and fan-auto restoration (`TA-03`).
+    // Register SIGINT/SIGTERM/SIGHUP BEFORE startup initialization. `LiveUccdBackend::new_production()`
+    // runs strictly read-only on a detached thread so early signals exit immediately without hanging;
+    // bounded hardware cleanup and fan-auto restoration (`TA-03`) begins once
+    // `start_on_connection_cancellable` starts.
     let (early_stop_tx, early_stop_rx) = tokio::sync::watch::channel(false);
     let signal_watcher = {
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
         tokio::spawn(async move {
             tokio::select! {
                 _ = sigint.recv() => {
@@ -739,6 +767,9 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ = sigterm.recv() => {
                     info!("Received SIGTERM, initiating bounded shutdown");
+                }
+                _ = sighup.recv() => {
+                    info!("Received SIGHUP, initiating bounded shutdown");
                 }
             }
             let _ = early_stop_tx.send(true);
@@ -754,6 +785,7 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
     let backend = tokio::select! {
         biased;
         _ = init_stop_rx.wait_for(|&stopped| stopped) => {
+            signal_watcher.abort();
             info!("uccd daemon stopped during backend initialization");
             return Ok(());
         }
@@ -767,7 +799,7 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
     let conn_watch = connection.clone();
     let runtime = match DaemonRuntime::start_on_connection_cancellable(
         connection,
-        "com.uniwill.uccd",
+        ucc_dbus::DBUS_SERVICE,
         backend,
         authorizer,
         true,
@@ -779,6 +811,7 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
     {
         Some(rt) => rt,
         None => {
+            signal_watcher.abort();
             info!("uccd daemon stopped during startup initialization");
             return Ok(());
         }
@@ -790,37 +823,69 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
     let mut run_stop_rx = early_stop_rx;
     let dbus_lost = async {
         use zbus::export::futures_core::Stream;
-        let dbus_proxy = match zbus::fdo::DBusProxy::new(&conn_watch).await {
-            Ok(proxy) => proxy,
-            Err(err) => {
+        const DBUS_WATCH_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let dbus_proxy = match tokio::time::timeout(
+            DBUS_WATCH_SETUP_TIMEOUT,
+            zbus::fdo::DBusProxy::new(&conn_watch),
+        )
+        .await
+        {
+            Ok(Ok(proxy)) => proxy,
+            Ok(Err(err)) => {
                 warn!(error = %err, "Failed to create D-Bus proxy for NameLost watch; initiating shutdown");
                 return;
             }
+            Err(_) => {
+                warn!("Timed out creating D-Bus proxy for NameLost watch after 5s; initiating shutdown");
+                return;
+            }
         };
-        let lost_stream = match dbus_proxy.receive_name_lost().await {
-            Ok(stream) => stream,
-            Err(err) => {
+        let lost_stream = match tokio::time::timeout(
+            DBUS_WATCH_SETUP_TIMEOUT,
+            dbus_proxy.receive_name_lost(),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
                 warn!(error = %err, "Failed to subscribe to D-Bus NameLost signal; initiating shutdown");
+                return;
+            }
+            Err(_) => {
+                warn!(
+                    "Timed out subscribing to D-Bus NameLost signal after 5s; initiating shutdown"
+                );
                 return;
             }
         };
         let mut lost_stream = std::pin::pin!(lost_stream);
-        if let Ok(bus_name) = zbus::names::BusName::try_from("com.uniwill.uccd") {
-            let still_owned = match dbus_proxy.get_name_owner(bus_name).await {
-                Ok(owner) => conn_watch
+        if let Ok(bus_name) = zbus::names::BusName::try_from(ucc_dbus::DBUS_SERVICE) {
+            let still_owned = match tokio::time::timeout(
+                DBUS_WATCH_SETUP_TIMEOUT,
+                dbus_proxy.get_name_owner(bus_name),
+            )
+            .await
+            {
+                Ok(Ok(owner)) => conn_watch
                     .unique_name()
                     .is_some_and(|u| u.as_str() == owner.as_str()),
-                Err(_) => false,
+                Ok(Err(_)) | Err(_) => false,
             };
             if !still_owned {
-                warn!("No longer own D-Bus name com.uniwill.uccd after NameLost subscribe; initiating shutdown");
+                warn!(
+                    service = ucc_dbus::DBUS_SERVICE,
+                    "No longer own D-Bus name after NameLost subscribe (or check timed out); initiating shutdown"
+                );
                 return;
             }
         }
         while let Some(sig) = std::future::poll_fn(|cx| lost_stream.as_mut().poll_next(cx)).await {
             if let Ok(args) = sig.args() {
-                if args.name.as_str() == "com.uniwill.uccd" {
-                    warn!("Lost D-Bus name com.uniwill.uccd; initiating shutdown");
+                if args.name.as_str() == ucc_dbus::DBUS_SERVICE {
+                    warn!(
+                        service = ucc_dbus::DBUS_SERVICE,
+                        "Lost D-Bus name; initiating shutdown"
+                    );
                     return;
                 }
             }
@@ -830,17 +895,30 @@ async fn run_daemon_unix() -> Result<(), Box<dyn std::error::Error>> {
     let mut lost_bus = false;
     tokio::select! {
         _ = run_stop_rx.wait_for(|&stopped| stopped) => {
-            let _ = signal_watcher.await;
+            if let Err(err) = signal_watcher.await {
+                if err.is_panic() {
+                    tracing::error!(error = %err, "Signal watcher task panicked");
+                }
+            }
         }
         _ = dbus_lost => {
             lost_bus = true;
             signal_watcher.abort();
+            if let Err(err) = signal_watcher.await {
+                if err.is_panic() {
+                    tracing::error!(error = %err, "Signal watcher task panicked");
+                }
+            }
         }
     }
 
     runtime.shutdown(Duration::from_secs(5)).await;
     if lost_bus {
-        return Err("Lost D-Bus connection or com.uniwill.uccd bus name".into());
+        return Err(format!(
+            "Lost D-Bus connection or {} bus name",
+            ucc_dbus::DBUS_SERVICE
+        )
+        .into());
     }
     info!("uccd daemon stopped");
     Ok(())

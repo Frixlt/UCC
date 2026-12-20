@@ -233,9 +233,17 @@ LEAK_GUARD_MAX_BINARY_BYTES = 64 * 1024  # 64 KiB
 LEAK_GUARD_ALLOWED_BINARY_DIRS: tuple[str, ...] = (
     "screenshots/",
     "docs/screenshots/",
+    "docs/design/",
     "packaging/",
     "assets/",
     "icons/",
+)
+# Explicit narrow allowlist for Phase A/B1 UI design artifacts (still scanned for ACPI/ASL).
+LEAK_GUARD_ALLOWED_DESIGN_ASSETS: frozenset[str] = frozenset(
+    {
+        "docs/design/UCC-Phase-A.zip",
+        "docs/design/v2-phase-b1/threads.mp4",
+    }
 )
 LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".ico", ".icns"}
@@ -844,6 +852,31 @@ def _open_file_nofollow(
                 cur = cur / part
                 if cur.is_symlink():
                     raise OSError(errno.ELOOP, "refusing symlink", str(cur))
+    elif disallow_symlink and path.parts:
+        base = Path(path.anchor) if path.is_absolute() else Path(".")
+        walk_parts = path.parts[1:] if path.is_absolute() else path.parts
+        if ".." in walk_parts:
+            raise OSError(
+                errno.EXDEV,
+                f"path {path} contains parent traversal without root",
+                str(path),
+            )
+        if walk_parts:
+            if can_dir_fd:
+                cur_fd = os.open(str(base), os.O_RDONLY | o_dir)
+                try:
+                    for part in walk_parts[:-1]:
+                        next_fd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+                        os.close(cur_fd)
+                        cur_fd = next_fd
+                    return os.open(walk_parts[-1], flags, dir_fd=cur_fd)
+                finally:
+                    os.close(cur_fd)
+            cur = base
+            for part in walk_parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise OSError(errno.ELOOP, "refusing symlink", str(cur))
     return os.open(str(path), flags)
 
 
@@ -943,7 +976,7 @@ def canonical_evidence_payload(record: dict) -> bytes:
 
 
 def _is_executable_file(path: Path) -> bool:
-    return path.is_file() and (os.name == "nt" or os.access(path, os.X_OK))
+    return not path.is_symlink() and path.is_file() and (os.name == "nt" or os.access(path, os.X_OK))
 
 
 def _resolve_pqc_verifier_cmd(repo_root: Path | None, pqc_verifier_bin: Path | None) -> list[str] | None:
@@ -1095,25 +1128,24 @@ def _resolve_external_trust_floor(
             floor_files.append(env_path)
 
     for eff_file in floor_files:
-        if not eff_file.is_file():
-            errs.append(f"external trust floor file not found: `{eff_file}`.")
-        else:
-            try:
-                raw_text = _read_text_bounded(eff_file).strip()
-                if raw_text.startswith("{"):
-                    obj = _loads_strict_json(raw_text)
-                    val = obj.get("trust_floor_epoch") if isinstance(obj, dict) else None
-                else:
-                    val = int(raw_text, 10)
-            except Exception as exc:
-                errs.append(f"invalid external trust floor file `{eff_file}`: {exc}.")
+        try:
+            raw_text = _read_text_bounded(eff_file, disallow_symlink=True).strip()
+            if raw_text.startswith("{"):
+                obj = _loads_strict_json(raw_text)
+                val = obj.get("trust_floor_epoch") if isinstance(obj, dict) else None
             else:
-                if type(val) is not int or val < 1:
-                    errs.append(
-                        f"external trust floor file `{eff_file}` missing valid integer `trust_floor_epoch` >= 1 (got `{val}`)."
-                    )
-                else:
-                    resolved_epochs.append(val)
+                val = int(raw_text, 10)
+        except FileNotFoundError:
+            errs.append(f"external trust floor file not found: `{eff_file}`.")
+        except Exception as exc:
+            errs.append(f"invalid external trust floor file `{eff_file}`: {exc}.")
+        else:
+            if type(val) is not int or val < 1:
+                errs.append(
+                    f"external trust floor file `{eff_file}` missing valid integer `trust_floor_epoch` >= 1 (got `{val}`)."
+                )
+            else:
+                resolved_epochs.append(val)
 
     if errs:
         return None, errs
@@ -1979,7 +2011,10 @@ def check_release_evidence_gate(
                 anchors_errors = floor_errs
             elif trust_anchors_path is not None:
                 anchors, anchors_errors = _load_trust_anchors(
-                    trust_anchors_path, min_trust_floor_epoch=ext_floor
+                    trust_anchors_path,
+                    min_trust_floor_epoch=ext_floor,
+                    disallow_symlink=True,
+                    root=trust_anchors_path.parent.resolve(),
                 )
             else:
                 resolved_ta = _resolve_in_repo_trust_anchors(repo_root)
@@ -2324,7 +2359,9 @@ def _load_suite_policy(
         if not suite_policy_path.is_file():
             return None, [f"suite policy file not found: `{suite_policy_path}`."]
         try:
-            raw = _loads_strict_json(_read_text_bounded(suite_policy_path))
+            raw = _loads_strict_json(
+                _read_text_bounded(suite_policy_path, disallow_symlink=True)
+            )
         except Exception as exc:
             return None, [f"invalid suite policy JSON `{suite_policy_path}`: {exc}."]
         if not isinstance(raw, dict):
@@ -2356,10 +2393,16 @@ def check_candidate_manifest(
     require_payload_coverage: bool = False,
 ) -> list[str]:
     """Fail-closed validation of an immutable release candidate manifest (A4-RC-001)."""
-    if not manifest_path.is_file():
+    if manifest_path.is_symlink() or not manifest_path.is_file():
         return [f"candidate manifest not found: `{manifest_path}`."]
     try:
-        manifest = _loads_strict_json(_read_text_bounded(manifest_path))
+        manifest = _loads_strict_json(
+            _read_text_bounded(
+                manifest_path,
+                disallow_symlink=True,
+                root=manifest_path.parent.resolve(),
+            )
+        )
     except Exception as exc:
         return [f"invalid candidate manifest JSON `{manifest_path}`: {exc}."]
     if not isinstance(manifest, dict):
@@ -2906,7 +2949,10 @@ def check_candidate_manifest(
         elif needs_trust_anchors or ext_floor is not None or require_external_trust_floor:
             if trust_anchors_path is not None:
                 anchors, anchor_errs = _load_trust_anchors(
-                    trust_anchors_path, min_trust_floor_epoch=ext_floor
+                    trust_anchors_path,
+                    min_trust_floor_epoch=ext_floor,
+                    disallow_symlink=True,
+                    root=trust_anchors_path.parent.resolve(),
                 )
             else:
                 resolved_ta = _resolve_in_repo_trust_anchors(repo_root)
@@ -4215,6 +4261,8 @@ def _list_tracked_files(repo_root: Path) -> list[str]:
         "build/",
         "target/",
         "tools/target/",
+        "crates/ucc-ui/target/",
+        "crates/ucc-i18n/target/",
         "dist/",
         "vendor/",
         "ci-interop/",
@@ -4240,8 +4288,7 @@ def _list_tracked_files(repo_root: Path) -> list[str]:
             full = os.path.join(dirpath, fname)
             if os.path.isfile(full):
                 rel = f"{rel_dir_prefix}{fname}"
-                if not rel.startswith("build-"):
-                    rels.append(rel)
+                rels.append(rel)
     return rels
 
 
@@ -4277,7 +4324,10 @@ def check_firmware_leak_guard(
         base_name = posixpath.basename(rel_posix)
         suffix = os.path.splitext(base_name)[1].lower()
         forbidden_ext = suffix or (base_name.lower() if base_name.startswith(".") else "")
-        if forbidden_ext in LEAK_GUARD_FORBIDDEN_EXTENSIONS:
+        if (
+            forbidden_ext in LEAK_GUARD_FORBIDDEN_EXTENSIONS
+            and rel_posix not in LEAK_GUARD_ALLOWED_DESIGN_ASSETS
+        ):
             errors.append(
                 f"Leak-Guard (B5): forbidden firmware/AML extension `{forbidden_ext}` in tracked file `{rel_posix}`."
             )
@@ -4354,7 +4404,11 @@ def check_firmware_leak_guard(
                 )
         outer_meta_budget = [0]
         validated_png_offsets: set[int] = set()
-        if is_binary and len(data) >= LEAK_GUARD_MAX_BINARY_BYTES:
+        if (
+            is_binary
+            and len(data) >= LEAK_GUARD_MAX_BINARY_BYTES
+            and rel_posix not in LEAK_GUARD_ALLOWED_DESIGN_ASSETS
+        ):
             if not rel_posix.startswith(LEAK_GUARD_ALLOWED_BINARY_DIRS):
                 errors.append(
                     f"Leak-Guard (B5): binary blob >= 64 KiB ({len(data)} bytes) outside allowed directories: `{rel_posix}`."
@@ -4616,8 +4670,8 @@ def check_repo_consistency(
                 design_anchors, design_anchor_errs = _load_trust_anchors(
                     resolved_ta,
                     min_trust_floor_epoch=branch_ext_floor,
-                    disallow_symlink=(trust_anchors_path is None),
-                    root=(repo_root if trust_anchors_path is None else None),
+                    disallow_symlink=True,
+                    root=(repo_root if trust_anchors_path is None else resolved_ta.parent.resolve()),
                 )
                 if design_anchor_errs:
                     errors.extend(f"Design evidence check: {e}" for e in design_anchor_errs)
@@ -4663,6 +4717,10 @@ def check_repo_consistency(
                                             f"Design evidence check `{req_id}` (`{raw_ev}`): evidence path must end with `.evidence.json` and resolve inside repo root."
                                         )
                                     continue
+                                rc_has_verifier = mode == "rc-gate" and (
+                                    pqc_verifier_bin is not None
+                                    or bool(os.environ.get("UCC_E6_VERIFY_BIN", "").strip())
+                                )
                                 errors.extend(
                                     _verify_signed_evidence_record(
                                         req_id=req_id,
@@ -4676,9 +4734,14 @@ def check_repo_consistency(
                                         has_git=False,
                                         git_cache={},
                                         artifact_sha_cache=design_sha_cache,
+                                        pqc_verifier_bin=pqc_verifier_bin,
                                         verify_revision=False,
-                                        verify_signature=False,
-                                        prefix_label="Design evidence check",
+                                        verify_signature=rc_has_verifier,
+                                        prefix_label=(
+                                            "RC-gate evidence check"
+                                            if rc_has_verifier
+                                            else "Design evidence check"
+                                        ),
                                         evidence_dir=evidence_dir,
                                     )
                                 )
@@ -4877,7 +4940,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Verify architecture docs consistency (K-1 design check) or real release evidence gate."
     )
-    parser.add_argument("--repo-root", default=".")
+    parser.add_argument("--repo-root", default=str(SCRIPT_DIR.parent))
     parser.add_argument(
         "--mode",
         choices=("design", "rc-gate", "release-gate", "auto"),
@@ -4986,6 +5049,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.mode == "rc-gate":
         if args.release_version is not None:
             parser.error("--release-version is only valid with --mode auto")
+        if args.target_release and not args.candidate_manifest:
+            parser.error("--target-release with --mode rc-gate requires --candidate-manifest")
         effective_mode = "rc-gate"
         effective_target = args.target_release
         is_prerelease = True
@@ -5031,9 +5096,39 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--expected-revision must be a 40-character lowercase hex Git commit SHA")
 
     repo_root_resolved = Path(args.repo_root).resolve()
-    ta_resolved = Path(args.trust_anchors).resolve() if args.trust_anchors is not None else None
-    pqc_resolved = Path(args.pqc_verifier).resolve() if args.pqc_verifier is not None else None
-    cm_resolved = Path(args.candidate_manifest).resolve() if args.candidate_manifest is not None else None
+    if args.trust_anchors is not None:
+        raw_ta = Path(args.trust_anchors)
+        if raw_ta.is_symlink() or not raw_ta.is_file():
+            print(
+                f"error: --trust-anchors must be an existing non-symlink file: {args.trust_anchors}",
+                file=sys.stderr,
+            )
+            return 1
+        ta_resolved = raw_ta.resolve()
+    else:
+        ta_resolved = None
+    if args.pqc_verifier is not None:
+        raw_pqc = Path(args.pqc_verifier)
+        if raw_pqc.is_symlink() or not raw_pqc.is_file():
+            print(
+                f"error: --pqc-verifier must be an existing non-symlink file: {args.pqc_verifier}",
+                file=sys.stderr,
+            )
+            return 1
+        pqc_resolved = raw_pqc.resolve()
+    else:
+        pqc_resolved = None
+    if args.candidate_manifest is not None:
+        raw_cm = Path(args.candidate_manifest)
+        if raw_cm.is_symlink() or not raw_cm.is_file():
+            print(
+                f"error: --candidate-manifest must be an existing non-symlink file: {args.candidate_manifest}",
+                file=sys.stderr,
+            )
+            return 1
+        cm_resolved = raw_cm.resolve()
+    else:
+        cm_resolved = None
     if args.artifacts_dir is not None:
         raw_art_dir = Path(args.artifacts_dir)
         if raw_art_dir.is_symlink() or not raw_art_dir.is_dir():
@@ -5056,8 +5151,8 @@ def main(argv: list[str] | None = None) -> int:
         ev_dir_resolved = raw_ev_dir.resolve()
     else:
         ev_dir_resolved = None
-    tf_file_resolved = Path(args.trust_floor_file).resolve() if args.trust_floor_file is not None else None
-    sp_file_resolved = Path(args.suite_policy).resolve() if args.suite_policy is not None else None
+    tf_file_resolved = Path(args.trust_floor_file) if args.trust_floor_file is not None else None
+    sp_file_resolved = Path(args.suite_policy) if args.suite_policy is not None else None
     norm_release_version = (
         args.release_version.strip().lstrip("v") if args.release_version is not None else None
     )

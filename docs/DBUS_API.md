@@ -4,7 +4,7 @@
 
 ## 1. Адресация на шине и регистрация
 
-На Linux демон `uccd` работает на системной шине D-Bus (`system` bus). При заданной переменной `UCC_ALLOW_SESSION_BUS=1` и запуске от непривилегированного пользователя (`geteuid() != 0`) допускается fallback на сессионную шину (`session` bus). На Windows аналогичная поверхность из 135 методов экспортируется через Windows Named Pipe `\\.\pipe\ucc-rusted` (см. раздел 6).
+На Linux демон `uccd` работает на системной шине D-Bus (`system` bus). При заданной переменной `UCC_ALLOW_SESSION_BUS=1` и запуске от непривилегированного пользователя (`geteuid() != 0`) допускается fallback на сессионную шину (`session` bus). На Windows аналогичная поверхность из 137 методов экспортируется через Windows Named Pipe `\\.\pipe\ucc-rusted` (см. раздел 6).
 
 | Параметр | Основное значение (primary) | Устаревший псевдоним (legacy alias) |
 |---|---|---|
@@ -29,7 +29,7 @@
 
 ## 2. Модель авторизации Polkit и ограничения нагрузки
 
-Авторизация всех 135 методов выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`). Классификация `Read` / `Control` / `ManageHardware` унифицирована 1-в-1 между D-Bus (`crates/ucc-dbus/src/interface.rs`) и JSON-RPC IPC (`crates/ucc-dbus/src/ipc.rs`).
+Авторизация всех 137 методов (`130` legacy + `4` M16 + `TriggerLightbarNotification` + `GetLightbarPowerLimitPercent` + `SetLightbarPowerLimitPercent`) выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`). Классификация `Read` / `Control` / `ManageHardware` унифицирована 1-в-1 между D-Bus (`crates/ucc-dbus/src/interface.rs`) и JSON-RPC IPC (`crates/ucc-dbus/src/ipc.rs`, `method_privilege`): `83` статических `Read`, `27` статических `Control`, `13` статических `ManageHardware` и `14` payload-зависимых методов (fail-closed в `ManageHardware` без валидированного payload).
 
 ### Действия Polkit (`AuthAction`)
 
@@ -49,14 +49,20 @@
    - **Профили (`ApplyProfile`, `AddCustomProfile`, `SaveCustomProfile`, `UpdateCustomProfile`)** (`validate_and_classify_profile_json`): невалидный, слишком глубоко вложенный или превышающий 256 KiB JSON (как и запрещённый код напряжения помпы `1 = 12V` или не-объектные секции `fan`/`charging`/`cpu`/`nvidiaPowerCTRLProfile`) отклоняется **до Polkit** с возвратом `false` (без эскалации в `manage-hardware`). Валидные профили эскалируются до `com.uniwill.uccd.manage-hardware`, если заданы: непустой `odmPowerLimits` (`tdpValues`), `fan.useControl == false`, небулевый `fan.enableWaterCooler`, `fan.manualFanSpeed == 0` (или нецелое значение), непустой `fan.tablePump`, нулевая скорость (`<= 0`) в `fan.tableWaterCoolerFan`, `fan.tableCPU` или `fan.tableGPU` (безусловно требует `ManageHardware`, `F-07`), активные поля зарядки (`chargingProfile`, `chargingPriority`, `chargeStartThreshold`, `chargeEndThreshold`, `chargeType` или `charging.*`), ненулевой/не-`null` NVIDIA cTGP offset (`nvidiaPowerCTRLProfile.cTGPOffset`, `ctgpOffset`, `nvidiaCTGPOffset`), ручное напряжение помпы (`fan.manualPumpVoltage != -1`), `nvidiaDynamicBoostW` или `cpu.maxTempC`.
    - **Кривые и профили вентиляторов (`SetFanProfile`, `ApplyFanProfiles`, `SaveCustomFanProfile`, `SetFanProfileCPU`, `SetFanProfileDGPU`)** (`validate_and_classify_fan_profile_json`, `fan_points_require_manage_hardware`): JSON свыше 256 KiB отклоняется **до Polkit** (`false`) во всех пяти методах; в `SetFanProfile`, `ApplyFanProfiles` и `SaveCustomFanProfile` невалидный/слишком глубоко вложенный JSON и запрещённые параметры помпы также отклоняются **до Polkit** (`false`), не эскалируясь в `manage-hardware` (в `SetFanProfileCPU` / `SetFanProfileDGPU` некорректный JSON массива точек fail-closed эскалируется в `ManageHardware`). Валидные кривые эскалируются до `ManageHardware` при наличии непустого `tablePump`/`pump` либо любой точки со скоростью `<= 0` в `tableWaterCoolerFan`/`waterCoolerFan`, `tableCPU`/`cpu` или `tableGPU`/`gpu` (безусловно требует `ManageHardware`, `F-07`).
    - **СЖО (`EnableWaterCooler`, `SetWaterCoolerFanSpeed`, `SetWaterCoolerAutoControl`)**: `EnableWaterCooler(true)`, `SetWaterCoolerFanSpeed(1..=100)` и `SetWaterCoolerAutoControl(true)` требуют `Control`; отключение (`EnableWaterCooler(false)`, `SetWaterCoolerAutoControl(false)`) и нулевая скорость (`SetWaterCoolerFanSpeed(0)`) эскалируются до `ManageHardware`.
+   - **Устройства питания (`SetPowerDeviceSettingsJSON`)** (`validate_and_classify_power_device_settings_json`): синтаксически невалидный, превышающий 256 KiB / лимит глубины или содержащий неверные типы полей JSON отклоняется **до Polkit** (`false`). Валидный JSON эскалируется до `ManageHardware` (симметрично в D-Bus и Named Pipe IPC), если содержит не-`null` `keepNvidiaAwake`, `devices` с `type` в `{"sys", "service", "pci", "wifi"}` / `*wakeup*`, `lid` с `wakeup`/`poweroff`/`hibernate`/`suspend` либо `cpu.*` с непустым `aspm` или `noTurbo`; обычные USB/governor/EPP настройки требуют `Control`.
 6. **Лимиты размера полезной нагрузки и идентификаторов**:
-   - `MAX_DBUS_JSON_PAYLOAD_BYTES = 262144` байт (256 KiB, отметка `[256KB]` в таблицах) — проверяется на строковых и JSON-параметрах (`payload_within_limit`, а также `validate_and_classify_profile_json`).
-   - `MAX_DBUS_IDENTIFIER_BYTES = 64` байта (отметка `[64B]` в таблицах) — проверяется на коротких идентификаторах (`SetDisplayRefreshRate`, `SetModeButtonAction`, `SetHotkeyAction`).
+   - `MAX_JSON_PAYLOAD_BYTES = 262144` байт (256 KiB, `ucc_contracts::MAX_ACTION_REQUEST_BYTES`; алиасы `MAX_DBUS_JSON_PAYLOAD_BYTES` и `MAX_IPC_FRAME_BYTES`, отметка `[256KB]` в таблицах) — проверяется на строковых и JSON-параметрах (`payload_within_limit`, `validate_and_classify_profile_json`).
+   - `MAX_DBUS_IDENTIFIER_BYTES = 64` байта (отметка `[64B]` в таблицах) — проверяется на коротких идентификаторах (`SetDisplayRefreshRate`, `SetMuxBootMode`, `SetManualPowerMode`, `RegisterPowerRequest`, `UnregisterPowerRequest`, `SetStateMap(state)`, `SetChargingProfile`, `SetChargingPriority`, `SetChargeType`, `SetModeButtonAction`, `SetHotkeyAction`).
+   - `MAX_PROFILE_LABEL_BYTES = 128` байт (отметка `[128B]` в таблицах) — проверяется симметрично на всех идентификаторах и именах профилей (`SetActiveProfile`, `SetTempProfile`, `DeleteCustomProfile`, `SetStateMap(profile_id)`, `GetFanProfile`, `SetFanProfile`, а также при создании/удалении пользовательских профилей).
    - Запрет напряжения помпы `1 = 12V` (`FORBIDDEN_PUMP_VOLTAGE_CODE = 1` / `PumpVoltage::V12`): отклоняется на всех границах (в `SetWaterCoolerPumpVoltage`, в `fan.manualPumpVoltage` внутри профилей и в Named Pipe IPC); допустимые ручные коды — строго `0` (`11V`), `2` (`7V`), `3` (`8V`), `4` (`Off`) (плюс сентинел `-1` / `null` в профиле).
 7. **Ограничения конкурентности Polkit**:
    - Глобальный семафор чтения: `MAX_CONCURRENT_READ_POLKIT = 32` (ожидание пермита до 2 с).
    - Глобальные интерактивные семафоры: отдельные семафоры по `4` слота для `Control` и `4` слота для `ManageHardware` (ожидание пермита до 5 с для каждого).
    - Квоты на `sender` и UID: интерактивные квоты (`Control`, `ManageHardware`) привязаны к Unix UID (`MAX_PER_SENDER_INTERACTIVE_AUTH = 2` одновременных запроса на UID на каждое действие); чтение ограничено одновременно на `sender` (`MAX_PER_SENDER_READ_AUTH = 8` активных / `MAX_PER_SENDER_READ_QUEUED = 64` в очереди, таймаут ожидания 100 мс) и на UID (`MAX_PER_UID_READ_AUTH = 16` / `MAX_PER_UID_READ_QUEUED = 128`) в изолированных таблицах (`MAX_TRACKED_AUTH_SENDERS = 1024`).
+8. **Отзыв `SessionBound` аренд (`NameOwnerChanged` / EOF)**:
+   - На Linux демон подписывается на `org.freedesktop.DBus.NameOwnerChanged` **до** экспорта D-Bus объектов и захвата имени шины (`crates/uccd/src/orchestrator.rs`). При отключении клиента или потере владельца имени все привязанные `SessionBound` аренды (включая `RegisterPowerRequest` и `ExecuteActionJSON` с `LeaseScope::SessionBound`) немедленно отзываются.
+   - При EOF потока `NameOwnerChanged` демон переходит в деградированный режим и пытается переподписаться; при неудаче переподписки все D-Bus `SessionBound` аренды отзываются fail-closed. Дополнительно в `ExecuteActionJSON` (`crates/ucc-dbus/src/interface.rs`) живость вызывающего (`sender_is_alive_with_timeout`) проверяется до, во время ошибок очереди и после выполнения `SessionBound` запроса с мгновенным вызовом `revoke_disconnected_client_fast` при отключении.
+   - На Windows отзыв `SessionBound` аренд и `RegisterPowerRequest` выполняется при EOF/закрытии Named Pipe соединения через `backend.on_client_disconnected`.
 
 ### Изоляция очередей выполнения (`OffloadLane`)
 
@@ -71,21 +77,21 @@
 | `PowerGpu` | 4 | Политика питания, устройства питания, GPU MUX, NVIDIA cTGP/D0, кривые вентиляторов CPU/dGPU |
 | `Cooler` | 4 | Внешняя СЖО (LCT): подключение, вентилятор, помпа, LED, автоконтроль |
 | `Display` | 4 | Яркость дисплея, частота обновления, программный переключатель веб-камеры |
-| `Misc` | 8 | Fn-Lock, сбор телеметрии, `SetMonitorHistoryHorizon`, `ConsumeModeReapplyPending`, `SetModeButtonAction`, `SetHotkeyAction` |
+| `Misc` | 8 | Fn-Lock, сбор телеметрии, `SetMonitorHistoryHorizon`, `ConsumeModeReapplyPending`, `SetModeButtonAction`, `SetLightbarPowerLimitPercent`, `SetHotkeyAction` |
 
-- Таймаут ожидания слота в очереди (`UCC_OFFLOAD_QUEUE_TIMEOUT_MS`): по умолчанию `500` мс (минимум `10` мс).
+- Таймаут ожидания слота в очереди (`UCC_OFFLOAD_QUEUE_TIMEOUT_MS`): по умолчанию `500` мс (минимум `100` мс).
 - Если ожидание в очереди превысило `25` мс, проверяется живость клиента через `org.freedesktop.DBus.NameHasOwner` (таймаут `4 с`, подключено в `offload_or_checked`, `offload_try` / `offload_try_with_deadline` и `offload_fdo_result`); при отключении клиента задача отменяется.
-- Большинство методов при отказе Polkit или ошибке очереди возвращают безопасное значение по умолчанию (`false`, `""`, `"{}"`, `[]`, `-1`, `0`). Методы с возвращаемым типом `zbus::fdo::Result<()>` (`SetFnLockStatus`, `SetSensorDataCollectionStatus`, `SetDGpuD0Metrics`, `SetMonitorHistoryHorizon`) и `zbus::fdo::Result<String>` (`GetCapabilitiesJSON`, `GetActiveLeasesJSON`, `GetDiagnosticsJSON`) возвращают D-Bus ошибку `org.freedesktop.DBus.Error.AccessDenied`, `InvalidArgs` или `Failed`.
+- Большинство методов при отказе Polkit или ошибке очереди возвращают безопасное значение по умолчанию (`false`, `""`, `"{}"`, `[]`, `-1`, `0`). Методы с возвращаемым типом `zbus::fdo::Result<()>` (`SetFnLockStatus`, `SetSensorDataCollectionStatus`, `SetDGpuD0Metrics`, `SetMonitorHistoryHorizon`), `zbus::fdo::Result<bool>` (`IsDeviceSupported`) и `zbus::fdo::Result<String>` (`GetCapabilitiesJSON`, `GetActiveLeasesJSON`, `GetDiagnosticsJSON`) возвращают D-Bus ошибку `org.freedesktop.DBus.Error.AccessDenied`, `InvalidArgs` или `Failed`.
 
 ---
 
-## 3. Методы D-Bus (всего 135)
+## 3. Методы D-Bus (всего 137)
 
 Обозначения в столбце **Polkit**:
 - `Read` = `com.uniwill.uccd.read`
 - `Control` = `com.uniwill.uccd.control`
 - `ManageHardware` = `com.uniwill.uccd.manage-hardware`
-- `Control | ManageHardware*` = динамическая эскалация с `Control` до `ManageHardware` по правилам раздела 2 (профили с привилегированными параметрами, кривые вентиляторов с помпой или нулевой скоростью (CPU/GPU/WC), `EnableWaterCooler(false)`, `SetWaterCoolerFanSpeed(0)`, `SetWaterCoolerAutoControl(false)`).
+- `Control | ManageHardware*` = динамическая эскалация с `Control` до `ManageHardware` по правилам раздела 2 (профили с привилегированными параметрами, кривые вентиляторов с помпой или нулевой скоростью (CPU/GPU/WC), `SetPowerDeviceSettingsJSON` с `keepNvidiaAwake`/`pci`/`wifi`/`sys`/`service`/`*wakeup*`/`aspm`/`noTurbo`/`lid` wakeup или `poweroff`/`hibernate`/`suspend`, `EnableWaterCooler(false)`, `SetWaterCoolerFanSpeed(0)`, `SetWaterCoolerAutoControl(false)`).
 
 ### 3.1. Система, информация об устройстве и диагностика (10 методов)
 
@@ -130,7 +136,7 @@
 | 27 | `GetCpuPowerValuesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON энергопотребления CPU (`powerDraw`, опционально `maxPowerLimit`, `pl1W`, `pl2W`, `pl4W`, `tccLimitC`, `pmscMode`). |
 | 28 | `GetPrimeState` | `() -> (s)` | `() -> String` | `Read` | `Read` | Текущий режим NVIDIA PRIME / гибридной графики. |
 | 29 | `GetMuxStateJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON состояния GPU MUX switch (`available`, `activeGpu`, `bootMode`, `pendingBootMode`, `coldRebootRequired`, `supportedModes`, `supportsDds`, `writable`); восстанавливает `pendingBootMode` из `OemMagicVariable` после перезапуска `uccd`. |
-| 30 | `SetMuxBootMode` | `(s) -> (b)` | `(mode: &str) -> bool` | `ManageHardware` | `PowerGpu` `[256KB]` | Задаёт режим GPU MUX на следующую загрузку: в приоритете через Uniwill `OemMagicVariable` (`9f33f85c-13ca-4fd1-9c4a-96217722c593`, смещение payload `0x62` -> `OemDisplayModeDxe`, `outb(0x0E, 0xCF9)` при обычной перезагрузке, `coldRebootRequired: false`, требует `CAP_LINUX_IMMUTABLE`), с fail-closed fallback на `UWCC_IOC_MUX_SET` (`MXDM` / DSDT `TPNV` `SMI 0xB8` -> `TpvDxe`, `coldRebootRequired: true`) при отсутствии или несовпадении схемы `OemMagicVariable` (включая `coreboot`). Требует `manage-hardware`. |
+| 30 | `SetMuxBootMode` | `(s) -> (b)` | `(mode: &str) -> bool` | `ManageHardware` | `PowerGpu` `[64B]` | Задаёт режим GPU MUX на следующую загрузку: в приоритете через Uniwill `OemMagicVariable` (`9f33f85c-13ca-4fd1-9c4a-96217722c593`, смещение payload `0x62` -> `OemDisplayModeDxe`, `outb(0x0E, 0xCF9)` при обычной перезагрузке, `coldRebootRequired: false`, требует `CAP_LINUX_IMMUTABLE`), с fail-closed fallback на `UWCC_IOC_MUX_SET` (`MXDM` / DSDT `TPNV` `SMI 0xB8` -> `TpvDxe`, `coldRebootRequired: true`) при отсутствии или несовпадении схемы `OemMagicVariable` (включая `coreboot`). Требует `manage-hardware`. |
 | 31 | `GetCpuFrequencyLimitsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON пределов частоты CPU (`min`, `max` в кГц). |
 | 32 | `GetAvailableGovernors` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив доступных scaling governors ядра. |
 | 33 | `GetAvailableEPPs` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив доступных значений Energy Performance Preference (EPP). |
@@ -157,15 +163,15 @@
 | 49 | `GetDefaultProfilesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив встроенных профилей. |
 | 50 | `GetCustomProfilesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив пользовательских профилей. |
 | 51 | `GetDefaultValuesProfileJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON шаблонного профиля со значениями по умолчанию для текущей платформы. |
-| 52 | `SetActiveProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Profile` `[256KB]` | Активирует профиль по его `id` (с обновлением конфигурации и аппаратного состояния). |
-| 53 | `SetTempProfile` | `(s) -> (b)` | `(profile_name: &str) -> bool` | `Control` | `Profile` `[256KB]` | Временно активирует профиль по имени/ID без изменения постоянной привязки. |
+| 52 | `SetActiveProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Profile` `[128B]` | Активирует профиль по его `id` (с обновлением конфигурации и аппаратного состояния). |
+| 53 | `SetTempProfile` | `(s) -> (b)` | `(profile_name: &str) -> bool` | `Control` | `Profile` `[128B]` | Временно активирует профиль по имени/ID без изменения постоянной привязки. |
 | 54 | `ApplyProfile` | `(s) -> (b)` | `(profile_json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[256KB]` | Валидирует (включая запрет `manualPumpVoltage == 1`) и применяет переданный JSON-профиль к оборудованию. |
 | 55 | `AddCustomProfile` | `(s) -> (b)` | `(profile_json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[256KB]` | Валидирует и добавляет новый пользовательский профиль в хранилище настроек. |
 | 56 | `SaveCustomProfile` | `(s) -> (b)` | `(profile_json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[256KB]` | Валидирует и создаёт/перезаписывает пользовательский профиль по `id`. |
 | 57 | `UpdateCustomProfile` | `(s) -> (b)` | `(profile_json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[256KB]` | Валидирует и обновляет существующий пользовательский профиль. |
-| 58 | `DeleteCustomProfile` | `(s) -> (b)` | `(profile_id: &str) -> bool` | `Control` | `Profile` `[256KB]` | Удаляет пользовательский профиль по `profile_id`. |
+| 58 | `DeleteCustomProfile` | `(s) -> (b)` | `(profile_id: &str) -> bool` | `Control` | `Profile` `[128B]` | Удаляет пользовательский профиль по `profile_id`. |
 | 59 | `GetSettingsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON глобальных настроек (`stateMap`, `cpuSettingsEnabled`, `fanControlEnabled`, `fahrenheit`, `chargingProfile`, и др.). |
-| 60 | `SetStateMap` | `(ss) -> (b)` | `(state: &str, profile_id: &str) -> bool` | `Control` | `Profile` `[256KB]` | Привязывает состояние питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`) к `profile_id`. |
+| 60 | `SetStateMap` | `(ss) -> (b)` | `(state: &str, profile_id: &str) -> bool` | `Control` | `Profile` `[64B/128B]` | Привязывает состояние питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`) к `profile_id`. |
 | 61 | `SetBatchStateMap` | `(s) -> (b)` | `(state_map_json: &str) -> bool` | `Control` | `Profile` `[256KB]` | Атомарно обновляет несколько привязок `stateMap` из JSON-объекта (внутренний лимит бэкенда `uccd` — `64 KiB`, `MAX_STATE_MAP_JSON_BYTES`). |
 | 62 | `ODMProfilesAvailable` | `() -> (as)` | `() -> Vec<String>` | `Read` | `Read` | Список имён аппаратных ODM-профилей (например, `quiet`, `balanced`, `enthusiast`). |
 | 63 | `ODMPowerLimitsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON текущих и допустимых ODM-лимитов мощности (PL1, PL2, PL4). |
@@ -177,12 +183,12 @@
 |---|---|---|---|---|---|---|
 | 65 | `GetPowerState` | `() -> (s)` | `() -> String` | `Read` | `Read` | Текущее состояние питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`). |
 | 66 | `GetPowerPolicyJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON текущего решения политики питания (`real_power_source`, `current_mode`, `manual_mode`, `profile_state`, `registered_apps`, `revision`). |
-| 67 | `SetManualPowerMode` | `(s) -> (b)` | `(mode_val: &str) -> bool` | `Control` | `PowerGpu` `[256KB]` | Устанавливает ручной режим питания (`auto`, `ac`, `type_c`, `bat`). |
-| 68 | `RegisterPowerRequest` | `(sss) -> (b)` | `(name: &str, reason: &str, mode_val: &str) -> bool` | `Control` | `PowerGpu` `[256KB]` | Регистрирует запрос приложения на удержание режима питания (привязан к `sender`, автоматически снимается при отключении клиента). |
-| 69 | `UnregisterPowerRequest` | `(s) -> (b)` | `(name: &str) -> bool` | `Control` | `PowerGpu` `[256KB]` | Снимает ранее зарегистрированный запрос питания приложения по `name`. |
+| 67 | `SetManualPowerMode` | `(s) -> (b)` | `(mode_val: &str) -> bool` | `Control` | `PowerGpu` `[64B]` | Устанавливает ручной режим питания (`auto`, `ac`, `type_c`, `bat`). |
+| 68 | `RegisterPowerRequest` | `(sss) -> (b)` | `(name: &str, reason: &str, mode_val: &str) -> bool` | `Control` | `PowerGpu` `[64B]` | Регистрирует запрос приложения на удержание режима питания (привязан к `sender`, автоматически снимается при отключении клиента). |
+| 69 | `UnregisterPowerRequest` | `(s) -> (b)` | `(name: &str) -> bool` | `Control` | `PowerGpu` `[64B]` | Снимает ранее зарегистрированный запрос питания приложения по `name`. |
 | 70 | `GetPowerDeviceSettingsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON настроек управления питанием периферийных устройств (PCI/USB/крышка/NVIDIA wake). |
 | 71 | `GetPowerDeviceStatusJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON актуального статуса обнаруженных и управляемых устройств питания. |
-| 72 | `SetPowerDeviceSettingsJSON` | `(s) -> (b)` | `(json: &str) -> bool` | `Control` | `PowerGpu` `[256KB]` | Валидирует, сохраняет и применяет настройки `powerDevices`. |
+| 72 | `SetPowerDeviceSettingsJSON` | `(s) -> (b)` | `(json: &str) -> bool` | `Control \| ManageHardware*` | `PowerGpu` `[256KB]` | Валидирует, сохраняет и применяет настройки `powerDevices` (`keepNvidiaAwake`/`pci`/`wifi`/`sys`/`service`/`*wakeup*`/`aspm`/`noTurbo` → `ManageHardware`). |
 | 73 | `ScanPowerDevices` | `() -> (b)` | `() -> bool` | `Control` | `PowerGpu` | Запускает повторное сканирование sysfs-устройств питания и обновляет статус. |
 
 ### 3.6. Профили и кривые вентиляторов (13 методов)
@@ -190,16 +196,16 @@
 | # | Метод | Сигнатура D-Bus | Rust-аргументы -> возврат | Polkit | Lane | Описание |
 |---|---|---|---|---|---|---|
 | 74 | `GetFanProfileNames` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив встроенных профилей вентиляторов. |
-| 75 | `GetFanProfile` | `(s) -> (s)` | `(name: &str) -> String` | `Read` | `Read` `[256KB]` | JSON таблиц кривых (`tableCPU`, `tableGPU`, `tablePump`, `tableWaterCoolerFan`) для указанного профиля вентиляторов. |
-| 76 | `SetFanProfile` | `(ss) -> (b)` | `(name: &str, json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[256KB]` | Устанавливает/обновляет профиль вентиляторов по имени. |
+| 75 | `GetFanProfile` | `(s) -> (s)` | `(name: &str) -> String` | `Read` | `Read` `[128B]` | JSON таблиц кривых (`tableCPU`, `tableGPU`, `tablePump`, `tableWaterCoolerFan`) для указанного профиля вентиляторов. |
+| 76 | `SetFanProfile` | `(ss) -> (b)` | `(name: &str, json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[128B+256KB]` | Устанавливает/обновляет профиль вентиляторов по имени. |
 | 77 | `SetFanProfileCPU` | `(s) -> (b)` | `(points_json: &str) -> bool` | `Control \| ManageHardware*` | `PowerGpu` `[256KB]` | Задаёт временную кривую вентилятора CPU (JSON-массив точек `{temp, speed}`). |
 | 78 | `SetFanProfileDGPU` | `(s) -> (b)` | `(points_json: &str) -> bool` | `Control \| ManageHardware*` | `PowerGpu` `[256KB]` | Задаёт временную кривую вентилятора dGPU (JSON-массив точек `{temp, speed}`). |
 | 79 | `ApplyFanProfiles` | `(s) -> (b)` | `(fan_profiles_json: &str) -> bool` | `Control \| ManageHardware*` | `PowerGpu` `[256KB]` | Применяет временный набор кривых (`cpu`, `gpu`, `pump`, `waterCoolerFan`) к контроллеру вентиляторов. |
 | 80 | `RevertFanProfiles` | `() -> (b)` | `() -> bool` | `Control` | `PowerGpu` | Возвращает кривые вентиляторов к настройкам активного профиля / автоматическому управлению. |
 | 81 | `HasTemporaryFanCurves` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Возвращает `true`, если активны временные кривые вентиляторов (до `RevertFanProfiles` или смены профиля). Доступен на `com.uniwill.uccd`, `de.uniwill.uccd` и Windows Named Pipe IPC. |
 | 82 | `GetCustomFanProfilesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив пользовательских профилей вентиляторов. |
-| 83 | `SaveCustomFanProfile` | `(sss) -> (b)` | `(id: &str, name: &str, json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[256KB]` | Сохраняет пользовательский профиль вентиляторов. |
-| 84 | `DeleteCustomFanProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Profile` `[256KB]` | Удаляет пользовательский профиль вентиляторов по `id`. |
+| 83 | `SaveCustomFanProfile` | `(sss) -> (b)` | `(id: &str, name: &str, json: &str) -> bool` | `Control \| ManageHardware*` | `Profile` `[128B+256KB]` | Сохраняет пользовательский профиль вентиляторов. |
+| 84 | `DeleteCustomFanProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Profile` `[128B]` | Удаляет пользовательский профиль вентиляторов по `id`. |
 | 85 | `GetFansMinSpeed` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Минимально допустимая скорость вентиляторов (в процентах). |
 | 86 | `GetFansOffAvailable` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Поддерживается ли полная остановка вентиляторов (0%). |
 
@@ -212,8 +218,8 @@
 | 89 | `GetKeyboardBacklightStatesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив текущих состояний зон подсветки (`[{brightness, red, green, blue}, ...]`). |
 | 90 | `SetKeyboardBacklightStatesJSON` | `(s) -> (b)` | `(keyboard_backlight_states_json: &str) -> bool` | `Control` | `Lighting` `[256KB]` | Применяет состояние подсветки клавиатуры по зонам (поддерживает массив зон или объект `{brightness, states}`). |
 | 91 | `GetCustomKeyboardProfilesJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив пользовательских профилей подсветки клавиатуры. |
-| 92 | `SaveCustomKeyboardProfile` | `(sss) -> (b)` | `(id: &str, name: &str, json: &str) -> bool` | `Control` | `Lighting` `[256KB]` | Сохраняет пользовательский профиль подсветки клавиатуры. |
-| 93 | `DeleteCustomKeyboardProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Lighting` `[256KB]` | Удаляет пользовательский профиль подсветки клавиатуры по `id`. |
+| 92 | `SaveCustomKeyboardProfile` | `(sss) -> (b)` | `(id: &str, name: &str, json: &str) -> bool` | `Control` | `Lighting` `[128B+256KB]` | Сохраняет пользовательский профиль подсветки клавиатуры. |
+| 93 | `DeleteCustomKeyboardProfile` | `(s) -> (b)` | `(id: &str) -> bool` | `Control` | `Lighting` `[128B]` | Удаляет пользовательский профиль подсветки клавиатуры по `id`. |
 | 94 | `GetLightbarSettingsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON конфигурации передней полосы Lightbar (`managed`, `silent_mode`, `welcome_anim`, `power_settings`). |
 | 95 | `GetLightbarStatusJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON текущего состояния Lightbar (доступность, активная анимация, базовый цвет). |
 | 96 | `SetLightbarSettingsJSON` | `(s) -> (b)` | `(json: &str) -> bool` | `Control` | `Lighting` `[256KB]` | Нормализует, сохраняет и применяет настройки Lightbar; эмитит `LightbarSettingsChanged`. |
@@ -225,10 +231,10 @@
 |---|---|---|---|---|---|---|
 | 98 | `GetChargingProfilesAvailable` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив доступных профилей зарядки (например, `["high_capacity", "balanced", "stationary"]`). |
 | 99 | `GetCurrentChargingProfile` | `() -> (s)` | `() -> String` | `Read` | `Read` | Дескриптор активного профиля зарядки. |
-| 100 | `SetChargingProfile` | `(s) -> (b)` | `(profile_descriptor: &str) -> bool` | `ManageHardware` | `Charging` `[256KB]` | Устанавливает профиль зарядки АКБ. Требует `manage-hardware`. |
+| 100 | `SetChargingProfile` | `(s) -> (b)` | `(profile_descriptor: &str) -> bool` | `ManageHardware` | `Charging` `[64B]` | Устанавливает профиль зарядки АКБ. Требует `manage-hardware`. |
 | 101 | `GetChargingPrioritiesAvailable` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив доступных приоритетов зарядки. |
 | 102 | `GetCurrentChargingPriority` | `() -> (s)` | `() -> String` | `Read` | `Read` | Дескриптор текущего приоритета зарядки. |
-| 103 | `SetChargingPriority` | `(s) -> (b)` | `(priority_descriptor: &str) -> bool` | `ManageHardware` | `Charging` `[256KB]` | Устанавливает приоритет зарядки АКБ. Требует `manage-hardware`. |
+| 103 | `SetChargingPriority` | `(s) -> (b)` | `(priority_descriptor: &str) -> bool` | `ManageHardware` | `Charging` `[64B]` | Устанавливает приоритет зарядки АКБ. Требует `manage-hardware`. |
 | 104 | `GetChargeStartAvailableThresholds` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив допустимых порогов начала зарядки (%). |
 | 105 | `GetChargeEndAvailableThresholds` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-массив допустимых порогов окончания зарядки (%). |
 | 106 | `GetChargeStartThreshold` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Текущий порог начала зарядки (%, `-1` если недоступно). |
@@ -236,7 +242,7 @@
 | 108 | `SetChargeStartThreshold` | `(i) -> (b)` | `(value: i32) -> bool` | `ManageHardware` | `Charging` | Устанавливает порог начала зарядки (%). Требует `manage-hardware`. |
 | 109 | `SetChargeEndThreshold` | `(i) -> (b)` | `(value: i32) -> bool` | `ManageHardware` | `Charging` | Устанавливает порог окончания зарядки (%). Требует `manage-hardware`. |
 | 110 | `GetChargeType` | `() -> (s)` | `() -> String` | `Read` | `Read` | Текущий sysfs `charge_type` аккумулятора. |
-| 111 | `SetChargeType` | `(s) -> (b)` | `(type_val: &str) -> bool` | `ManageHardware` | `Charging` `[256KB]` | Устанавливает sysfs `charge_type`. Требует `manage-hardware`. |
+| 111 | `SetChargeType` | `(s) -> (b)` | `(type_val: &str) -> bool` | `ManageHardware` | `Charging` `[64B]` | Устанавливает sysfs `charge_type`. Требует `manage-hardware`. |
 
 ### 3.9. Система жидкостного охлаждения / Water Cooler LCT (15 методов)
 
@@ -267,7 +273,7 @@
 | 129 | `GetHotkeyActionsJSON` | `() -> (s)` | `() -> String` | `Read` | `Read` | JSON-карта назначений WMI-горячих клавиш. |
 | 130 | `SetHotkeyAction` | `(ss) -> (b)` | `(key: &str, action: &str) -> bool` | `ManageHardware` | `Misc` `[64B]` | Назначает действие для WMI-клавиши (`VALID_HOTKEY_IDS` / `VALID_HOTKEY_ACTIONS`). Требует `manage-hardware`. |
 
-### 3.11. Аддитивные M16-методы и DND-уведомления (5 методов)
+### 3.11. Аддитивные M16-методы, DND-уведомления и лимит мощности Lightbar (7 методов)
 
 | # | Метод | Сигнатура D-Bus | Rust-аргументы -> возврат | Polkit | Lane | Описание |
 |---|---|---|---|---|---|---|
@@ -276,6 +282,8 @@
 | 133 | `GetActiveLeasesJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | Возвращает список активных аренд `LeaseManager` (TempProfile, PowerInhibit и др.). |
 | 134 | `GetDiagnosticsJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | Возвращает диагностический снимок состояния доменов, владения EC и dead-man lease. |
 | 135 | `TriggerLightbarNotification` | `(b) -> (b)` | `(dnd_active: bool) -> bool` | `Control` | `Lighting` | Запускает анимацию уведомления на фронтальной панели и/или логотипе крышки с учётом статуса DND. |
+| 136 | `GetLightbarPowerLimitPercent` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Возвращает текущий программный лимит мощности передней полосы Lightbar (`10..=100`, по умолчанию `39`; sentinel `0` при отказе Polkit или ошибке чтения offload-пула). |
+| 137 | `SetLightbarPowerLimitPercent` | `(i) -> (b)` | `(percent: i32) -> bool` | `ManageHardware` | `Misc` | Задаёт программный лимит мощности передней полосы Lightbar (`MIN_LIGHTBAR_POWER_LIMIT_PERCENT..=MAX_LIGHTBAR_POWER_LIMIT_PERCENT`) с немедленным пересчётом HID-яркости. |
 
 ---
 
@@ -283,15 +291,15 @@
 
 Все сигналы публикуются на обоих интерфейсах (`com.uniwill.uccd` и `de.uniwill.uccd`) и на обоих путях (`/com/uniwill/uccd` и `/de/uniwill/uccd`).
 
-| # | Сигнал | Сигнатура D-Bus | Аргументы | Условие генерации |
+| # | Сигнал (D-Bus / Rust `#[zbus(signal)]`) | Сигнатура D-Bus | Аргументы | Условие генерации |
 |---|---|---|---|---|
-| 1 | `ProfileChanged` | `(sss)` | `profile_id: &str`, `keyboard_profile_id: &str`, `fan_profile_id: &str` | Смена активного профиля (`SetActiveProfile`, `ApplyProfile`, смена источника питания по `stateMap`), а также обновление связанного профиля вентиляторов или подсветки клавиатуры. |
-| 2 | `ModeReapplyPendingChanged` | `(b)` | `pending: bool` | Изменение флага отложенного повторного применения режима (`true` при обнаружении рассинхронизации, `false` после вызова `ConsumeModeReapplyPending`). |
-| 3 | `PowerStateChanged` | `(s)` | `state: &str` | Изменение активного состояния питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`). |
-| 4 | `PowerPolicyChanged` | `(s)` | `json: &str` | Изменение решения политики питания (смена источника питания, `SetManualPowerMode`, `RegisterPowerRequest`/`UnregisterPowerRequest`, подключение/отключение СЖО). Payload совпадает с `GetPowerPolicyJSON`. |
-| 5 | `PowerDeviceStatusChanged` | `(s)` | `json: &str` | Обновление статуса периферийных устройств питания после сканирования (`ScanPowerDevices`), смены настроек (`SetPowerDeviceSettingsJSON`) или смены режима питания. Payload совпадает с `GetPowerDeviceStatusJSON`. |
-| 6 | `LightbarSettingsChanged` | `(s)` | `json: &str` | Сохранение новых настроек Lightbar через `SetLightbarSettingsJSON`. Payload совпадает с `GetLightbarSettingsJSON`. |
-| 7 | `WaterCoolerStatusChanged` | `(s)` | `status: &str` | Изменение состояния подключения, питания, вентилятора, помпы или автоконтроля СЖО LCT. |
+| 1 | `ProfileChanged` (`profile_changed`) | `(sss)` | `profile_id: &str`, `keyboard_profile_id: &str`, `fan_profile_id: &str` | Смена активного профиля (`SetActiveProfile`, `ApplyProfile`, смена источника питания по `stateMap`), а также обновление связанного профиля вентиляторов или подсветки клавиатуры. |
+| 2 | `ModeReapplyPendingChanged` (`mode_reapply_pending_changed`) | `(b)` | `pending: bool` | Изменение флага отложенного повторного применения режима (`true` при обнаружении рассинхронизации, `false` после вызова `ConsumeModeReapplyPending`). |
+| 3 | `PowerStateChanged` (`power_state_changed`) | `(s)` | `state: &str` | Изменение активного состояния питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`). |
+| 4 | `PowerPolicyChanged` (`power_policy_changed`) | `(s)` | `json: &str` | Изменение решения политики питания (смена источника питания, `SetManualPowerMode`, `RegisterPowerRequest`/`UnregisterPowerRequest`, подключение/отключение СЖО). Payload совпадает с `GetPowerPolicyJSON`. |
+| 5 | `PowerDeviceStatusChanged` (`power_device_status_changed`) | `(s)` | `json: &str` | Обновление статуса периферийных устройств питания после сканирования (`ScanPowerDevices`), смены настроек (`SetPowerDeviceSettingsJSON`) или смены режима питания. Payload совпадает с `GetPowerDeviceStatusJSON`. |
+| 6 | `LightbarSettingsChanged` (`lightbar_settings_changed`) | `(s)` | `json: &str` | Сохранение новых настроек Lightbar через `SetLightbarSettingsJSON`. Payload совпадает с `GetLightbarSettingsJSON`. |
+| 7 | `WaterCoolerStatusChanged` (`water_cooler_status_changed`) | `(s)` | `status: &str` | Изменение состояния подключения, питания, вентилятора, помпы или автоконтроля СЖО LCT. |
 
 ---
 
@@ -347,6 +355,10 @@
 ```
 
 Примечание: `odmPowerLimits` при десериализации принимает как объект `{"tdpValues": [PL1, PL2, PL4]}`, так и плоский массив `[PL1, PL2, PL4]`.
+
+В `fan.fanProfile` рекомендуется передавать ID кривой, например `fan-balanced`. Клиент Qt также принимает старые имена встроенных кривых (`Balanced` в примере) и однозначные имена пользовательских кривых без учёта регистра. При сохранении выбранной кривой клиент записывает её ID. Если ссылка не разрешается однозначно и пользователь не выбрал другую кривую, клиент сохраняет старую ссылку и вложенные таблицы.
+
+При `fan.sameSpeed = true` оба вентилятора получают большую из двух рассчитанных скоростей. При `false` контроллер рассчитывает каналы раздельно. [Температурная защита и общий Fan Boost](HARDWARE_MATRIX.md#ramfan-control) действуют в обоих режимах.
 
 ### 5.2. `PowerPolicy` (`GetPowerPolicyJSON`, `PowerPolicyChanged`)
 
@@ -528,16 +540,16 @@
 
 ### 5.9. Бинарный формат `GetMonitorDataSince`
 
-Метод `GetMonitorDataSince(since_timestamp_ms: i64) -> Vec<u8>` возвращает последовательность блоков в **native-endian** порядке байт (`crates/ucc-hardware/src/telemetry/history.rs`). Пустые серии опускаются.
+Метод `GetMonitorDataSince(since_timestamp_ms: i64) -> Vec<u8>` возвращает последовательность блоков в **little-endian** порядке байт (`crates/ucc-hardware/src/telemetry/history.rs`). Пустые серии опускаются.
 
 Структура одного блока серии:
 
 | Смещение | Размер | Тип | Поле |
 |---|---|---|---|
 | `0` | 1 байт | `u8` | `metric_id` (`0..=9`) |
-| `1` | 4 байта | `u32` (native-endian) | `count` (число точек в серии) |
-| `5 + k*16` | 8 байт | `i64` (native-endian) | `timestamp_ms` (Unix timestamp в миллисекундах) |
-| `13 + k*16` | 8 байт | `f64` (native-endian) | `value` (значение метрики) |
+| `1` | 4 байта | `u32` (little-endian) | `count` (число точек в серии) |
+| `5 + k*16` | 8 байт | `i64` (little-endian) | `timestamp_ms` (Unix timestamp в миллисекундах) |
+| `13 + k*16` | 8 байт | `f64` (little-endian) | `value` (значение метрики) |
 
 Таблица идентификаторов `MetricId`:
 
@@ -562,14 +574,14 @@
 
 ## 6. Windows Named Pipe IPC (`crates/ucc-dbus/src/ipc.rs`, `named_pipe.rs`)
 
-На Windows демон обслуживает идентичный набор из 135 методов `UccdBackend` (включая `HasTemporaryFanCurves`) поверх именованного канала `\\.\pipe\ucc-rusted` (`WINDOWS_NAMED_PIPE_PATH`).
+На Windows демон обслуживает идентичный набор из 137 методов `UccdBackend` (включая `HasTemporaryFanCurves` и `Get/SetLightbarPowerLimitPercent`) поверх именованного канала `\\.\pipe\ucc-rusted` (`WINDOWS_NAMED_PIPE_PATH`).
 
 ### Фрейминг и ограничения размера
 
 - Протокол: построчные UTF-8 JSON-RPC фреймы (`\n`-delimited):
   - Запрос: `IpcRequest { "id": u64, "method": String, "params": Value }`
   - Ответ: `IpcResponse { "id": u64, "ok": bool, "result"?: Value, "error"?: String }`
-- Ограничения размера фреймов: запросы клиента ограничены `MAX_IPC_FRAME_BYTES = 262144` байт (256 KiB, совпадает с `MAX_DBUS_JSON_PAYLOAD_BYTES`), а ответы сервера клиенту — `MAX_IPC_RESPONSE_BYTES = 16777216` байт (16 MiB, декодируются через `decode_response_frame` для крупных ответов вроде `GetMonitorDataSince`, `GetProfilesJSON` и `GetDiagnosticsJSON`). Декодер `decode_frame_bounded` работает fail-closed: пустые и невалидные JSON-фреймы отклоняются с возвратом ответа об ошибке (сессия остаётся открытой), а превышающие лимит фреймы (`NamedPipeError::FrameTooLarge`) и ошибки транспорта/UTF-8 немедленно завершают соединение.
+- Ограничения размера фреймов: запросы клиента ограничены `MAX_IPC_FRAME_BYTES = 262144` байт (256 KiB, алиас `MAX_JSON_PAYLOAD_BYTES` / `ucc_contracts::MAX_ACTION_REQUEST_BYTES`), а ответы сервера клиенту — `MAX_IPC_RESPONSE_BYTES = 16777216` байт (16 MiB, декодируются через `decode_response_frame` для крупных ответов вроде `GetMonitorDataSince`, `GetProfilesJSON` и `GetDiagnosticsJSON`). Декодер `decode_frame_bounded` работает fail-closed: пустые и невалидные JSON-фреймы отклоняются с возвратом ответа об ошибке (сессия остаётся открытой), а превышающие лимит фреймы (`NamedPipeError::FrameTooLarge`) и ошибки транспорта/UTF-8 немедленно завершают соединение.
 - Ограничение коротких идентификаторов: `MAX_IPC_IDENTIFIER_BYTES = 64` байта.
 - Классификация доступа (`required_access_level` -> `IpcAccessLevel::{Read, Control, ManageHardware}`) полностью зеркалирует `AuthAction` из D-Bus, включая динамическую эскалацию и строгий запрет `FORBIDDEN_PUMP_VOLTAGE_CODE = 1` (`V12`). Неизвестные имена методов возвращают `None` и отклоняются.
 
@@ -585,8 +597,8 @@
   - Явно запрещены/исключены `WD` (Everyone), `AN` (Anonymous), `NU` (Network), `AU` (Authenticated Users) и `BG` (Built-in Guests).
 - Усиление Win32-транспорта (`Win32NamedPipeTransport`, `NamedPipeServer`):
   - Создание канала с `FILE_FLAG_FIRST_PIPE_INSTANCE` (для первого экземпляра) и `PIPE_REJECT_REMOTE_CLIENTS`; клиент открывает канал с `PIPE_CLIENT_ACCESS = 0x0012019b` и `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION_FLAG`.
-  - Fail-closed идентификация клиента через `ImpersonateNamedPipeClient` (`validate_windows_client_security_context`) с проверкой уровня имперсонации `>= SECURITY_IDENTIFICATION` (`1`) и уровня целостности токена (`TokenIntegrityLevel`): для всех клиентов требуется `>= Medium`, для `SY`/`BA` строго требуется `>= High` (неповышенный токен `BA` уровня `Medium` отклоняется, а повышенные `SY`/`BA` получают `is_privileged = true`: `Read`/`Control`/`ManageHardware`), для `IU` дополнительно проверяется совпадение с активной консольной сессией (`TokenSessionId == WTSGetActiveConsoleSessionId()` и `!= 0xFFFFFFFF`, неконсольные/RDP/фоновые `IU`-сессии отклоняются, консольные получают `is_privileged = false`: `Read`/`Control`, отказ на `ManageHardware`), удалённые клиенты (`is_local = false`) всегда отклоняются.
-  - Перекрывающийся (overlapped) I/O с отменой через `CancelIoEx`, ограниченный пул воркеров (`DEFAULT_MAX_PIPE_WORKERS = 16`, ожидание слота `DEFAULT_WORKER_ACQUIRE_TIMEOUT = 5 с`), отдельный таймаут ожидания первого валидного фрейма `FIRST_FRAME_IO_TIMEOUT_MS = 5 с`, таймаут простоя (idle) соединения `DEFAULT_CONNECTION_TIMEOUT = 300 с` (обновляется при каждом валидном запросе и пересчитывается перед чтением и записью каждого фрейма) и гарантированный вызов `backend.on_client_disconnected` при закрытии соединения (предотвращает утечку `RegisterPowerRequest`).
+  - Fail-closed идентификация клиента через `ImpersonateNamedPipeClient` (`validate_windows_client_security_context`) с проверкой уровня имперсонации `>= SECURITY_IDENTIFICATION` (`1`) и уровня целостности токена (`TokenIntegrityLevel`): для всех клиентов требуется `>= Medium`, для `SY`/`BA` строго требуется `>= High` (неповышенный токен `BA` уровня `Medium` отклоняется, а повышенные `SY`/`BA` получают `is_privileged = true`: `Read`/`Control`/`ManageHardware`), для `IU` дополнительно проверяется совпадение с активной консольной сессией (`TokenSessionId == WTSGetActiveConsoleSessionId()` и `!= 0xFFFFFFFF`, неконсольные/RDP/фоновые `IU`-сессии отклоняются, консольные получают `is_privileged = false`: `Read`/`Control`, отказ на `ManageHardware`), удалённые клиенты (`is_local = false`) всегда отклоняются. Захваченные атрибуты токена привязываются к `CallerIdentity` через структуру `WindowsTransportAuthority { session_id: u32, integrity_rid: u32, logon_id: u64 }` (`CallerIdentity::with_windows_authority`).
+  - Перекрывающийся (overlapped) I/O с отменой через `CancelIoEx`, ограниченный пул воркеров (`DEFAULT_MAX_PIPE_WORKERS = 16`, ожидание слота `DEFAULT_WORKER_ACQUIRE_TIMEOUT = 5 с`), отдельный таймаут ожидания первого валидного фрейма `FIRST_FRAME_IO_TIMEOUT_MS = 5 с`, таймаут простоя (idle) соединения `DEFAULT_CONNECTION_TIMEOUT = 300 с` (обновляется при каждом валидном запросе и пересчитывается перед чтением и записью каждого фрейма) и гарантированный вызов `backend.on_client_disconnected` при EOF/закрытии соединения (отзыв `SessionBound` аренд и `RegisterPowerRequest`).
 
 ---
 
@@ -659,7 +671,7 @@ gdbus monitor --system \
   - `experimental.hotkeyActions`: map from `VALID_HOTKEY_IDS` (`fn_f2`, `fn_f4`, `fn_f6`, `fn_f7`, `camera`, `fan_boost`, `mode_button`) to `VALID_HOTKEY_ACTIONS` (`default`, `firmware`, `disabled`, `lock_screen`, `cycle_profiles`, `toggle_custom_max`, `toggle_webcam`, `toggle_win_lock`, `emit_key_f13`..`emit_key_f20`).
 
 ### D-Bus / IPC Extensions (`com.uniwill.uccd`, `de.uniwill.uccd`, `\\.\pipe\ucc-rusted`)
-- `HasTemporaryFanCurves() -> b` (`AuthAction::Read` / `OffloadLane::Read`): additive read-only getter exposing live temporary fan-curve override state (135 methods / 7 signals total, 1:1 parity across canonical, legacy, and Windows Named Pipe IPC).
+- `HasTemporaryFanCurves() -> b` (`AuthAction::Read` / `OffloadLane::Read`): additive read-only getter exposing live temporary fan-curve override state (137 methods / 7 signals total including `Get/SetLightbarPowerLimitPercent`, 1:1 parity across canonical, legacy, and Windows Named Pipe IPC).
 - `GetCpuPowerValuesJSON() -> s`: optional `"pl1W"`, `"pl2W"`, `"pl4W"`, `"tccLimitC"`, `"pmscMode"` (`"office"|"gaming"|"turbo"|"custom"`).
 - `GetDGpuInfoValuesJSON() -> s`: optional `"ctgpW"`, `"dynamicBoostW"`.
 - `GetSystemInfoJSON() -> s` может возвращать `dynamicBoostRangeW` в виде пары `[min, max]` в ваттах. Редактор ограничивает аппаратный диапазон пределами схемы профиля 0–25 Вт. Отсутствие поля исключает редактирование Dynamic Boost.

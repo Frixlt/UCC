@@ -236,3 +236,9 @@ mod pid_lock_unix {
 
 #[cfg(unix)]
 pub use pid_lock_unix::PidLock;
+
+/// Writes a single line to stderr, ignoring broken-pipe or I/O errors.
+pub fn write_stderr_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}

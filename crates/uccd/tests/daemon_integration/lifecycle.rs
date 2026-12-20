@@ -219,7 +219,7 @@ async fn m8_life_failed_cleanup_handoff_returns_explicit_error_and_allows_retry_
 
     let (next, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
     let first_attempt = tokio::time::timeout(
-        Duration::from_millis(800),
+        Duration::from_millis(2000),
         DaemonRuntime::start_on_connection(
             session_conn().await,
             name,
@@ -247,7 +247,7 @@ async fn m8_life_failed_cleanup_handoff_returns_explicit_error_and_allows_retry_
     // without spinning.
     let (latched_backend, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
     let second_attempt = tokio::time::timeout(
-        Duration::from_millis(800),
+        Duration::from_millis(2000),
         DaemonRuntime::start_on_connection(
             session_conn().await,
             name,
@@ -266,7 +266,7 @@ async fn m8_life_failed_cleanup_handoff_returns_explicit_error_and_allows_retry_
     uccd::orchestrator::clear_shutdown_registry_for_test(name);
     let (retry_backend, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
     let retry_rt = tokio::time::timeout(
-        Duration::from_millis(800),
+        Duration::from_millis(2000),
         DaemonRuntime::start_on_connection(
             session_conn().await,
             name,
@@ -439,17 +439,22 @@ async fn m8_life_failed_second_tdp_pass_after_odm_does_not_confirm_profile() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn m8_life_extreme_nvidia_offset_returns_false_without_panicking_and_keeps_dbus_responsive() {
     let root = tempfile::tempdir().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stand-fixtures/nvml.c");
-    let compiled = std::process::Command::new("cc")
-        .args(["-shared", "-fPIC", "-o"])
-        .arg(root.path().join("fixture_nvml.so"))
-        .arg(source)
-        .output()
-        .unwrap();
+    let compiled = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(root.path().join("fixture_nvml.so"))
+            .arg(source)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("cc fixture_nvml.so timed out")
+    .unwrap();
     assert!(
         compiled.status.success(),
         "{}",

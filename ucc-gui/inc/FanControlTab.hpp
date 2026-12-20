@@ -65,7 +65,6 @@ public:
   PumpCurveEditorWidget *pumpEditor() const { return m_pumpCurveEditor; }
 
   QPushButton *applyButton()  const { return m_applyFanProfilesButton; }
-  QPushButton *saveButton()   const { return m_saveFanProfilesButton; }
   QPushButton *copyButton()   const { return m_copyFanProfileButton; }
   QPushButton *removeButton() const { return m_removeFanProfileButton; }
 
@@ -82,9 +81,6 @@ public:
 
   /** Start/stop water cooler polling based on enable state. */
   void updateWaterCoolerPolling();
-
-  QString currentFanProfile() const { return m_currentFanProfile; }
-  void setCurrentFanProfile( const QString &name ) { m_currentFanProfile = name; }
 
   /** Reload combo items from daemon + custom store. */
   void reloadFanProfiles();
@@ -112,9 +108,6 @@ signals:
   void fanProfileChanged( const QString &fanProfileId );
   void fanProfileRenamed( const QString &oldName, const QString &newName );
   void renameBusyChanged( bool busy );
-  void cpuPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
-  void gpuPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
-  void wcFanPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
   void pumpPointsChanged( const QVector<PumpCurveEditorWidget::Point> &points );
   void waterCoolerEnableChanged( bool enabled );
   void waterCoolerEnableBusyChanged( bool busy );
@@ -153,7 +146,6 @@ private:
   QPushButton *m_copyFanProfileButton = nullptr;
   QPushButton *m_removeFanProfileButton = nullptr;
   QStringList m_builtinFanProfiles;
-  QString m_currentFanProfile;
 
   // Fan curve editors
   FanCurveEditorWidget *m_cpuFanCurveEditor = nullptr;

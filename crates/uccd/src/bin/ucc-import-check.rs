@@ -15,32 +15,22 @@ use ucc_lighting::LightbarSettings;
 
 const MAX_IMPORT_BYTES: u64 = ucc_config::MAX_CONFIG_FILE_BYTES as u64;
 
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
 fn read_json(path: &str) -> Result<Value, String> {
     let target = Path::new(path);
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt as _;
         if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ucc_config::verify_ancestors_no_reparse(parent)
+                .map_err(|_| format!("Input is not a regular file: {path}"))?;
             let pmeta = std::fs::symlink_metadata(parent)
                 .map_err(|_| format!("Cannot open input: {path}"))?;
-            if pmeta.file_type().is_symlink()
-                || (pmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                || !pmeta.is_dir()
-            {
+            if ucc_config::is_reparse_point_or_symlink(&pmeta) || !pmeta.is_dir() {
                 return Err(format!("Input is not a regular file: {path}"));
             }
         }
         let lmeta =
             std::fs::symlink_metadata(target).map_err(|_| format!("Cannot open input: {path}"))?;
-        if lmeta.file_type().is_symlink()
-            || (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || !lmeta.file_type().is_file()
-        {
+        if ucc_config::is_reparse_point_or_symlink(&lmeta) || !lmeta.file_type().is_file() {
             return Err(format!("Input is not a regular file: {path}"));
         }
     }
@@ -59,7 +49,7 @@ fn read_json(path: &str) -> Result<Value, String> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        opts.custom_flags(ucc_config::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts
         .open(target)
@@ -69,10 +59,7 @@ fn read_json(path: &str) -> Result<Value, String> {
         .map_err(|_| format!("Cannot open input: {path}"))?;
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt as _;
-        if meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        {
+        if ucc_config::is_reparse_point_or_symlink(&meta) {
             return Err(format!("Input is not a regular file: {path}"));
         }
     }
@@ -254,19 +241,62 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
             "waterCoolerFan",
             "tablePump",
             "pump",
+            "manualPumpVoltage",
+            "manualFanSpeed",
         ];
         for (id, fan_entry) in custom_fans {
             if id.trim().is_empty() {
                 return Err("Invalid customFanProfiles entry: id must not be empty".to_string());
             }
-            let obj = fan_entry.json.as_object().ok_or_else(|| {
-                format!("Invalid customFanProfiles.{id}.json (expected JSON object)")
-            })?;
+            let owned_parsed;
+            let obj = match &fan_entry.json {
+                Value::Object(map) => map,
+                Value::String(raw_str) => {
+                    owned_parsed = serde_json::from_str::<Value>(raw_str)
+                        .map_err(|e| format!("Invalid customFanProfiles.{id}.json string: {e}"))?;
+                    owned_parsed.as_object().ok_or_else(|| {
+                        format!("Invalid customFanProfiles.{id}.json (expected JSON object)")
+                    })?
+                }
+                _ => {
+                    return Err(format!(
+                        "Invalid customFanProfiles.{id}.json (expected JSON object)"
+                    ));
+                }
+            };
             for key in obj.keys() {
                 if !ALLOWED_FAN_KEYS.contains(&key.as_str()) {
                     return Err(format!(
                         "Unknown key '{key}' in customFanProfiles.{id}.json"
                     ));
+                }
+            }
+            if let Some(raw_voltage) = obj.get("manualPumpVoltage") {
+                if !raw_voltage.is_null() {
+                    let Some(voltage) = raw_voltage.as_i64() else {
+                        return Err(format!(
+                            "Invalid manualPumpVoltage (expected integer) in customFanProfiles.{id}.json"
+                        ));
+                    };
+                    if !matches!(voltage, -1 | 0 | 2 | 3 | 4) {
+                        return Err(format!(
+                            "Invalid manualPumpVoltage {voltage} in customFanProfiles.{id}.json (allowed: -1, 0, 2, 3, 4; V12/1 is forbidden)"
+                        ));
+                    }
+                }
+            }
+            if let Some(raw_speed) = obj.get("manualFanSpeed") {
+                if !raw_speed.is_null() {
+                    let Some(speed) = raw_speed.as_i64() else {
+                        return Err(format!(
+                            "Invalid manualFanSpeed (expected integer) in customFanProfiles.{id}.json"
+                        ));
+                    };
+                    if speed != -1 && !(0..=100).contains(&speed) {
+                        return Err(format!(
+                            "Invalid manualFanSpeed {speed} in customFanProfiles.{id}.json (allowed: -1 or 0..=100)"
+                        ));
+                    }
                 }
             }
             for (curve_key, max_speed) in [
@@ -392,10 +422,7 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
     }))
 }
 
-fn write_stderr_line(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
-}
+use uccd::write_stderr_line;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

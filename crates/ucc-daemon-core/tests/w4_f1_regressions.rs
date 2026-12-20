@@ -162,12 +162,12 @@ fn w4_03_silent_prune_before_reconcile_still_reverts_temp_fan_curves() {
         LeaseScope::ExplicitOrProfileBound,
         Some(5_000),
         None,
-        r#"[{"name":"boost"}]"#,
+        r#"{"name":"boost"}"#,
     ));
     assert!(matches!(resp.outcome, ActionOutcome::Applied { .. }));
     assert_eq!(
         port.take_ops(),
-        vec![FanOp::Apply(r#"[{"name":"boost"}]"#.to_string())]
+        vec![FanOp::Apply(r#"{"name":"boost"}"#.to_string())]
     );
 
     // Advance clock past TTL (5s -> 10s).
@@ -212,12 +212,12 @@ fn w4_03_transient_revert_error_retries_on_next_reconcile() {
         LeaseScope::ExplicitOrProfileBound,
         Some(5_000),
         None,
-        r#"[{"name":"quiet"}]"#,
+        r#"{"name":"quiet"}"#,
     ));
     assert!(matches!(resp.outcome, ActionOutcome::Applied { .. }));
     assert_eq!(
         port.take_ops(),
-        vec![FanOp::Apply(r#"[{"name":"quiet"}]"#.to_string())]
+        vec![FanOp::Apply(r#"{"name":"quiet"}"#.to_string())]
     );
 
     // Expire lease and inject a single transient RevertFanProfiles error.
@@ -261,7 +261,7 @@ fn w4_03_silent_prune_reconciles_on_power_state_and_session_disconnect() {
         LeaseScope::ExplicitOrProfileBound,
         Some(2_000),
         None,
-        r#"[{"name":"ac"}]"#,
+        r#"{"name":"ac"}"#,
     ));
     assert!(matches!(r1.outcome, ActionOutcome::Applied { .. }));
     let _ = port.take_ops();
@@ -284,7 +284,7 @@ fn w4_03_silent_prune_reconciles_on_power_state_and_session_disconnect() {
         LeaseScope::ExplicitOrProfileBound,
         Some(2_000),
         None,
-        r#"[{"name":"sess"}]"#,
+        r#"{"name":"sess"}"#,
     ));
     assert!(matches!(r2.outcome, ActionOutcome::Applied { .. }));
     let _ = port.take_ops();
@@ -319,12 +319,12 @@ fn w4_03_silent_prune_of_higher_priority_lease_reapplies_fallback_curve() {
         LeaseScope::ExplicitOrProfileBound,
         Some(30_000),
         None,
-        r#"[{"name":"user_curve"}]"#,
+        r#"{"name":"user_curve"}"#,
     ));
     assert!(matches!(r_low.outcome, ActionOutcome::Applied { .. }));
     assert_eq!(
         port.take_ops(),
-        vec![FanOp::Apply(r#"[{"name":"user_curve"}]"#.to_string())]
+        vec![FanOp::Apply(r#"{"name":"user_curve"}"#.to_string())]
     );
 
     // Higher-priority safety lease (shorter TTL).
@@ -335,12 +335,12 @@ fn w4_03_silent_prune_of_higher_priority_lease_reapplies_fallback_curve() {
         LeaseScope::ExplicitOrProfileBound,
         Some(5_000),
         None,
-        r#"[{"name":"safety_curve"}]"#,
+        r#"{"name":"safety_curve"}"#,
     ));
     assert!(matches!(r_high.outcome, ActionOutcome::Applied { .. }));
     assert_eq!(
         port.take_ops(),
-        vec![FanOp::Apply(r#"[{"name":"safety_curve"}]"#.to_string())]
+        vec![FanOp::Apply(r#"{"name":"safety_curve"}"#.to_string())]
     );
 
     // Expire safety lease and silently prune via read.
@@ -354,7 +354,7 @@ fn w4_03_silent_prune_of_higher_priority_lease_reapplies_fallback_curve() {
         .expect("reconcile fallback curve");
     assert_eq!(
         port.take_ops(),
-        vec![FanOp::Apply(r#"[{"name":"user_curve"}]"#.to_string())]
+        vec![FanOp::Apply(r#"{"name":"user_curve"}"#.to_string())]
     );
 
     arbiter.shutdown_workers();

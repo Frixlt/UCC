@@ -141,6 +141,7 @@ pub struct SchedulerState {
     pub solver: BackwardEulerSolver,
     pub causal_frontier: Option<EventKey>,
     pub queue: Vec<SimEvent>,
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub source_seqs: BTreeMap<u32, u64>,
     pub same_time_count: u32,
     pub max_same_time_microsteps: u32,

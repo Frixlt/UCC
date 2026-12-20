@@ -4,7 +4,9 @@
 
 use ksni::Tray;
 use tokio::sync::mpsc;
-use ucc_desktop::{find_gui_binary, ProcessTerminator, SessionPaths, SessionReader, UccTray};
+#[cfg(unix)]
+use ucc_desktop::{find_gui_binary, ProcessTerminator};
+use ucc_desktop::{SessionPaths, SessionReader, UccTray};
 
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -37,10 +39,10 @@ fn t_desk_02_session_reader_d3cold_safe_snapshot() {
     let proc_dir = root.join("proc");
     let gpu_power_dir = pci_dir.join("0000:01:00.0").join("power");
 
+    let _dir_guard = TempDirGuard(root);
     std::fs::create_dir_all(&supplies_dir).expect("create fake power_supply dir");
     std::fs::create_dir_all(&gpu_power_dir).expect("create fake PCI GPU power dir");
     std::fs::create_dir_all(&proc_dir).expect("create fake proc dir");
-    let _dir_guard = TempDirGuard(root);
 
     let gpu_dir = pci_dir.join("0000:01:00.0");
     std::fs::write(gpu_dir.join("vendor"), "0x10de\n").expect("write fake NVIDIA vendor");
@@ -61,6 +63,7 @@ fn t_desk_02_session_reader_d3cold_safe_snapshot() {
     assert!(snap.processes.is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn t_desk_03_pidfd_terminator_and_launcher_handle_edge_cases() {
     use std::ffi::OsString;
@@ -115,10 +118,10 @@ async fn t_desk_03_pidfd_terminator_and_launcher_handle_edge_cases() {
     let rel_bin_dir = base_dir.join("relative-fake-bin");
     let non_exec_dir = base_dir.join("non-exec-bin");
     let valid_exec_dir = base_dir.join("valid-exec-bin");
+    let _dir_guard = TempDirGuard(base_dir.clone());
     std::fs::create_dir_all(&rel_bin_dir).expect("create relative fake bin dir");
     std::fs::create_dir_all(&non_exec_dir).expect("create non-exec fake bin dir");
     std::fs::create_dir_all(&valid_exec_dir).expect("create valid exec fake bin dir");
-    let _dir_guard = TempDirGuard(base_dir.clone());
 
     let rel_exec = rel_bin_dir.join("ucc-gui");
     std::fs::write(&rel_exec, b"#!/bin/sh\nexit 0\n").expect("write relative fake binary");

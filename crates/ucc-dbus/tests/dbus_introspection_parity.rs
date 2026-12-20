@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(unix)]
+
+mod common;
+
 use std::sync::Arc;
 use ucc_contracts::{ActionPayload, ActionRequest, CoreCommand, CONTRACT_VERSION};
 use ucc_dbus::{
@@ -37,8 +40,9 @@ fn extract_names(block: &str, tag: &str) -> std::collections::BTreeSet<String> {
 
 #[tokio::test]
 async fn export_introspection() {
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let name = format!("com.uniwill.uccd.v4_audit_{}", std::process::id());
-    let conn = Builder::session()
+    let conn = Builder::address(daemon.address.as_str())
         .unwrap()
         .name(name.as_str())
         .unwrap()
@@ -52,7 +56,7 @@ async fn export_introspection() {
     )
     .await
     .unwrap();
-    let client = Builder::session().unwrap().build().await.unwrap();
+    let client = daemon.connect().await;
     let mut xmls = Vec::new();
     for path in ["/com/uniwill/uccd", "/de/uniwill/uccd"] {
         let proxy = IntrospectableProxy::builder(&client)
@@ -72,8 +76,8 @@ async fn export_introspection() {
         let legacy_signals = extract_names(legacy_block, "signal");
         assert_eq!(
             primary_methods.len(),
-            135,
-            "{path} com.uniwill.uccd must expose 130 legacy + 4 additive M16 + 1 notification DND methods (135 total)"
+            137,
+            "{path} com.uniwill.uccd must expose 130 legacy + 4 additive M16 + 1 notification DND + 2 lightbar power limit methods (137 total)"
         );
         for additive in [
             "GetCapabilitiesJSON",
@@ -81,6 +85,8 @@ async fn export_introspection() {
             "GetActiveLeasesJSON",
             "GetDiagnosticsJSON",
             "TriggerLightbarNotification",
+            "GetLightbarPowerLimitPercent",
+            "SetLightbarPowerLimitPercent",
         ] {
             assert!(
                 primary_methods.contains(additive),
@@ -129,8 +135,9 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
     );
 
     // 2. Introspect live UccdInterface and verify every D-Bus method is covered in method_privilege.
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let name = format!("com.uniwill.uccd.rca_parity_{}", std::process::id());
-    let conn = Builder::session()
+    let conn = Builder::address(daemon.address.as_str())
         .unwrap()
         .name(name.as_str())
         .unwrap()
@@ -144,7 +151,7 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
     )
     .await
     .unwrap();
-    let client = Builder::session().unwrap().build().await.unwrap();
+    let client = daemon.connect().await;
     let proxy = IntrospectableProxy::builder(&client)
         .destination(name.as_str())
         .unwrap()
@@ -156,7 +163,7 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
     let xml = proxy.introspect().await.unwrap();
     let primary_block = extract_iface(&xml, "com.uniwill.uccd");
     let primary_methods = extract_names(primary_block, "method");
-    assert_eq!(primary_methods.len(), 135);
+    assert_eq!(primary_methods.len(), 137);
 
     for method in &primary_methods {
         let priv_level = method_privilege(method).unwrap_or_else(|| {
@@ -211,6 +218,7 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
         "SetWaterCoolerAutoControl",
         "EnableWaterCooler",
         "SetWaterCoolerFanSpeed",
+        "SetPowerDeviceSettingsJSON",
         "ExecuteActionJSON",
     ];
     for method in manage_hw_methods {
@@ -226,6 +234,46 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
         );
         assert_ne!(level, Some(PrivilegeLevel::Read));
     }
+
+    // Verify dynamic IPC escalation/narrowing for SetPowerDeviceSettingsJSON.
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 390,
+            method: "SetPowerDeviceSettingsJSON".to_string(),
+            params: serde_json::json!({
+                "json": r#"{"enabled":true,"devices":[{"type":"usb","path":"/sys/bus/usb/devices/1-1/power/control","name":"USB","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
+            }),
+        }),
+        Some(IpcAccessLevel::Control)
+    );
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 3901,
+            method: "SetPowerDeviceSettingsJSON".to_string(),
+            params: serde_json::json!({
+                "json": r#"{"enabled":true,"devices":[{"type":"pci","path":"/sys/bus/pci/devices/0000:00:00.0/power/control","name":"PCI","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
+            }),
+        }),
+        Some(IpcAccessLevel::ManageHardware)
+    );
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 391,
+            method: "SetPowerDeviceSettingsJSON".to_string(),
+            params: serde_json::json!({
+                "json": r#"{"enabled":true,"devices":[{"type":"sys","path":"/proc/sys/kernel/nmi_watchdog","name":"NMI","ac_val":"0","type_c_val":"0","bat_val":"0"}]}"#
+            }),
+        }),
+        Some(IpcAccessLevel::ManageHardware)
+    );
+    assert_eq!(
+        required_access_level(&IpcRequest {
+            id: 392,
+            method: "SetPowerDeviceSettingsJSON".to_string(),
+            params: serde_json::json!({ "json": "{bad" }),
+        }),
+        Some(IpcAccessLevel::ManageHardware)
+    );
 
     // 4. Verify key Control methods remain Control and never degrade to Read.
     let control_methods = [
@@ -247,7 +295,6 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
         "SetLightbarSettingsJSON",
         "TriggerLightbarAnimation",
         "TriggerLightbarNotification",
-        "SetPowerDeviceSettingsJSON",
         "ScanPowerDevices",
         "RegisterPowerRequest",
         "UnregisterPowerRequest",

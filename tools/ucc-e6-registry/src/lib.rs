@@ -714,8 +714,35 @@ impl RegistryBundle {
         }
     }
 
+    fn canonical_signing_payload_len(&self) -> usize {
+        let mut len = 8
+            + BUNDLE_SIGNING_DOMAIN.len()
+            + 8
+            + self.signature_algorithm.as_str().len()
+            + 4
+            + 8
+            + 8
+            + self.bundle_signer_key_id.len()
+            + 8
+            + 8;
+        for (map_key, key_rec) in &self.keys {
+            len += 8 + map_key.len() + key_record_canonical_len(key_rec);
+        }
+        for (map_key, rec) in &self.records {
+            len += 8
+                + map_key.len()
+                + 8
+                + rec.canonical_signing_payload_len()
+                + 8
+                + rec.signature.ed25519_signature_hex.len()
+                + 8
+                + rec.signature.ml_dsa_87_signature_hex.len();
+        }
+        len
+    }
+
     pub fn canonical_signing_payload(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.canonical_signing_payload_len());
         push_lp_str(&mut out, BUNDLE_SIGNING_DOMAIN);
         push_lp_str(&mut out, self.signature_algorithm.as_str());
         out.extend_from_slice(&self.schema_version.to_be_bytes());
@@ -737,6 +764,41 @@ impl RegistryBundle {
             push_lp_str(&mut out, &rec.signature.ml_dsa_87_signature_hex);
         }
         out
+    }
+}
+
+fn key_record_canonical_len(key_rec: &SigningKeyRecord) -> usize {
+    let mut len = 8
+        + key_rec.key_id.len()
+        + 8
+        + key_rec.ed25519_public_key_hex.len()
+        + 8
+        + key_rec.ml_dsa_87_public_key_hex.len()
+        + 8
+        + key_rec.key_fingerprint_sha256.len()
+        + 8
+        + key_rec.owner_role.len()
+        + key_status_canonical_len(key_rec.status)
+        + 8
+        + match key_rec.expires_at_epoch {
+            None => 1,
+            Some(_) => 9,
+        }
+        + 8;
+    for prefix in &key_rec.allowed_capability_prefixes {
+        len += 8 + prefix.len();
+    }
+    len += match &key_rec.revocation_reason {
+        None => 1,
+        Some(reason) => 1 + 8 + reason.len(),
+    };
+    len
+}
+
+fn key_status_canonical_len(status: KeyStatus) -> usize {
+    match status {
+        KeyStatus::Active => 1,
+        KeyStatus::RotatedOut { .. } | KeyStatus::Revoked { .. } => 9,
     }
 }
 
@@ -872,7 +934,23 @@ impl DurableTrustFloor {
                     ),
                 });
             }
-            Ok(_) => {}
+            Ok(meta) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return Err(RegistryError::IoError {
+                            reason: format!(
+                                "refusing to follow reparse point trust floor file {}",
+                                path.display()
+                            ),
+                        });
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = meta;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(RegistryError::IoError {
@@ -887,6 +965,12 @@ impl DurableTrustFloor {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(unix_nofollow_nonblock_flags());
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let file = match opts.open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -899,6 +983,19 @@ impl DurableTrustFloor {
         let meta = file.metadata().map_err(|e| RegistryError::IoError {
             reason: e.to_string(),
         })?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(RegistryError::IoError {
+                    reason: format!(
+                        "refusing to follow reparse point trust floor file {}",
+                        path.display()
+                    ),
+                });
+            }
+        }
         if !meta.is_file() {
             return Err(RegistryError::IoError {
                 reason: format!("trust floor path {} is not a regular file", path.display()),
@@ -1031,6 +1128,19 @@ impl DurableTrustFloor {
                     ),
                 });
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(RegistryError::IoError {
+                        reason: format!(
+                            "refusing to follow reparse point lock file {}",
+                            lock_path.display()
+                        ),
+                    });
+                }
+            }
         }
         let mut lock_opts = OpenOptions::new();
         lock_opts
@@ -1043,18 +1153,34 @@ impl DurableTrustFloor {
             use std::os::unix::fs::OpenOptionsExt;
             lock_opts.custom_flags(unix_nofollow_nonblock_flags());
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            lock_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let lock_file = lock_opts
             .open(&lock_path)
             .map_err(|e| RegistryError::IoError {
                 reason: format!("failed to open lock file {}: {e}", lock_path.display()),
             })?;
-        if !lock_file
-            .metadata()
-            .map_err(|e| RegistryError::IoError {
-                reason: format!("failed to stat lock file {}: {e}", lock_path.display()),
-            })?
-            .is_file()
+        let lock_meta = lock_file.metadata().map_err(|e| RegistryError::IoError {
+            reason: format!("failed to stat lock file {}: {e}", lock_path.display()),
+        })?;
+        #[cfg(windows)]
         {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if lock_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(RegistryError::IoError {
+                    reason: format!(
+                        "refusing to follow reparse point lock file {}",
+                        lock_path.display()
+                    ),
+                });
+            }
+        }
+        if !lock_meta.is_file() {
             return Err(RegistryError::IoError {
                 reason: format!("lock path {} is not a regular file", lock_path.display()),
             });
@@ -2342,17 +2468,20 @@ impl TrustedE6Registry {
                     public_key_hex: key_rec.ml_dsa_87_public_key_hex.clone(),
                 });
             }
-            validate_key_record(key_rec, bundle.registry_epoch)?;
+            validate_key_record_metadata(key_rec, bundle.registry_epoch)?;
             if let Some(existing) = self.keys.get(map_key) {
                 validate_key_transition(existing, key_rec, self.registry_epoch)?;
-            } else if key_rec.created_at_epoch <= self.registry_epoch {
-                return Err(RegistryError::IllegalKeyTransition {
-                    key_id: key_rec.key_id.clone(),
-                    reason: format!(
-                        "new key created_at_epoch {} must exceed current registry epoch {}",
-                        key_rec.created_at_epoch, self.registry_epoch
-                    ),
-                });
+            } else {
+                key_rec.validate_public_key_material()?;
+                if key_rec.created_at_epoch <= self.registry_epoch {
+                    return Err(RegistryError::IllegalKeyTransition {
+                        key_id: key_rec.key_id.clone(),
+                        reason: format!(
+                            "new key created_at_epoch {} must exceed current registry epoch {}",
+                            key_rec.created_at_epoch, self.registry_epoch
+                        ),
+                    });
+                }
             }
         }
         if let Some(signer_in_bundle) = bundle.keys.get(&bundle.bundle_signer_key_id) {
@@ -2651,6 +2780,14 @@ fn verify_record_against_keys_cached<'a>(
 }
 
 fn validate_key_record(key: &SigningKeyRecord, bundle_epoch: u64) -> Result<(), RegistryError> {
+    validate_key_record_metadata(key, bundle_epoch)?;
+    key.validate_public_key_material()
+}
+
+fn validate_key_record_metadata(
+    key: &SigningKeyRecord,
+    bundle_epoch: u64,
+) -> Result<(), RegistryError> {
     validate_identifier_field("key_id", &key.key_id)?;
     validate_identifier_field("owner_role", &key.owner_role)?;
     for prefix in &key.allowed_capability_prefixes {
@@ -2732,7 +2869,7 @@ fn validate_key_record(key: &SigningKeyRecord, bundle_epoch: u64) -> Result<(), 
             }
         }
     }
-    key.validate_public_key_material()
+    Ok(())
 }
 
 fn validate_key_transition(

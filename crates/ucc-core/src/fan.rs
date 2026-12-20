@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FanPoint {
     /// Temperature in degrees Celsius
-    #[serde(deserialize_with = "deserialize_rounded_temp")]
+    #[serde(deserialize_with = "deserialize_bounded_temp")]
     pub temp: i32,
     /// Fan speed percentage (0..=100)
     #[serde(deserialize_with = "deserialize_fan_speed")]
@@ -433,6 +433,19 @@ where
     deserializer.deserialize_any(RoundedTempVisitor)
 }
 
+fn deserialize_bounded_temp<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let temp = deserialize_rounded_temp(deserializer)?;
+    if !(-20..=150).contains(&temp) {
+        return Err(serde::de::Error::custom(format!(
+            "temperature {temp}°C out of valid range (-20..=150)"
+        )));
+    }
+    Ok(temp)
+}
+
 fn deserialize_safe_pump_speed<'de, D>(deserializer: D) -> Result<u8, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -449,7 +462,7 @@ where
 /// Single temperature/pump speed level coordinate point in a pump curve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PumpPoint {
-    #[serde(deserialize_with = "deserialize_rounded_temp")]
+    #[serde(deserialize_with = "deserialize_bounded_temp")]
     pub temp: i32,
     /// Pump speed discrete level: 0=Off, 1=V7, 2=V8, 3=V11 (level 4/V12 is forbidden)
     #[serde(deserialize_with = "deserialize_safe_pump_speed")]
@@ -644,5 +657,24 @@ impl FanProfile {
 
     pub fn get_pump_speed_for_temp(&self, temp: i32) -> PumpVoltage {
         get_pump_speed_for_temp(&self.table_pump, temp)
+    }
+}
+
+#[cfg(test)]
+mod r2_fan_deserialize_tests {
+    use super::*;
+
+    #[test]
+    fn fan_and_pump_points_reject_out_of_range_temperatures_on_deserialize() {
+        assert!(serde_json::from_str::<FanPoint>(r#"{"temp": 999999, "speed": 50}"#).is_err());
+        assert!(serde_json::from_str::<FanPoint>(r#"{"temp": -21, "speed": 50}"#).is_err());
+        assert!(serde_json::from_str::<FanPoint>(r#"{"temp": 151, "speed": 50}"#).is_err());
+        assert!(serde_json::from_str::<PumpPoint>(r#"{"temp": -500, "speed": 3}"#).is_err());
+        assert!(serde_json::from_str::<PumpPoint>(r#"{"temp": 151, "speed": 2}"#).is_err());
+
+        let fp: FanPoint = serde_json::from_str(r#"{"temp": -20, "speed": 100}"#).unwrap();
+        assert_eq!(fp, FanPoint::new(-20, 100));
+        let pp: PumpPoint = serde_json::from_str(r#"{"temp": 150, "speed": 3}"#).unwrap();
+        assert_eq!(pp, PumpPoint::new(150, 3));
     }
 }

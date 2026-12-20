@@ -21,6 +21,7 @@ pub const NVML_ERROR_UNINITIALIZED: c_uint = 1;
 pub const NVML_ERROR_NOT_SUPPORTED: c_uint = 3;
 pub const NVML_ERROR_GPU_IS_LOST: c_uint = 15;
 pub const NVML_ERROR_RESET_REQUIRED: c_uint = 16;
+pub const NVML_ERROR_UNKNOWN: c_uint = 999;
 /// Detaches all GPUs on real NVIDIA drivers (`count = 0`, `byPciBusId = NVML_ERROR_NOT_FOUND`);
 /// retained for constant parity and never used for GPU telemetry/control.
 pub const NVML_INIT_FLAG_NO_ATTACH: c_uint = 2;
@@ -1163,7 +1164,14 @@ impl NvApiState {
                     if fn_bus(h, &mut bus) == 0 && fn_slot(h, &mut slot) == 0 {
                         self.bus_slot_handles
                             .entry((bus, slot))
-                            .and_modify(|slot_entry| *slot_entry = None)
+                            .and_modify(|slot_entry| {
+                                tracing::warn!(
+                                    bus,
+                                    slot,
+                                    "NvAPI reported colliding (bus, slot) handles; clearing ambiguous mapping"
+                                );
+                                *slot_entry = None;
+                            })
                             .or_insert(Some(raw));
                     }
                 }
@@ -2072,7 +2080,7 @@ impl NvmlWrapper {
             }
             drop(write_guard);
         }
-        Err(NvmlError::NvmlCall(999))
+        Err(NvmlError::NvmlCall(NVML_ERROR_UNKNOWN))
     }
 
     /// Resolves an NVML handle for the already-pinned and awake sysfs PCI device path (`W1-08`).
@@ -2285,13 +2293,17 @@ impl NvmlWrapper {
 
     /// Clears cached static NVML metadata for a single PCI BDF (e.g. `"0000:01:00.0"`).
     pub fn invalidate_static_metadata_for_bdf(&self, bdf: &str) {
-        let bdf_key = bdf.to_ascii_lowercase();
+        let bdf_key: std::borrow::Cow<'_, str> = if bdf.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(bdf.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(bdf)
+        };
         let mut cache = self
             .static_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.static_metadata_epoch.fetch_add(1, Ordering::AcqRel);
-        cache.remove(&bdf_key);
+        cache.remove(bdf_key.as_ref());
     }
 
     unsafe fn resolve_static_metadata(
@@ -2300,14 +2312,19 @@ impl NvmlWrapper {
         target_bdf: &str,
         last_err: &mut Option<c_uint>,
     ) -> Result<StaticDeviceMetadata, c_uint> {
-        let bdf_key = target_bdf.to_ascii_lowercase();
+        let bdf_key: std::borrow::Cow<'_, str> =
+            if target_bdf.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(target_bdf.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(target_bdf)
+            };
         let (existing, epoch) = {
             let cache = self
                 .static_metadata
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             (
-                cache.get(&bdf_key).cloned(),
+                cache.get(bdf_key.as_ref()).cloned(),
                 self.static_metadata_epoch.load(Ordering::Acquire),
             )
         };
@@ -2431,9 +2448,9 @@ impl NvmlWrapper {
                 || meta.default_power_limit_mw.is_some()
                 || meta.max_core_clock_mhz.is_some()
             {
-                cache.insert(bdf_key, meta.clone());
+                cache.insert(bdf_key.into_owned(), meta.clone());
             } else {
-                cache.remove(&bdf_key);
+                cache.remove(bdf_key.as_ref());
             }
         }
         Ok(meta)

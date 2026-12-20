@@ -940,7 +940,7 @@ fn ipc_register_power_request_passes_caller_principal() {
             params: json!({
                 "name": "game-boost",
                 "reason": "shader compilation",
-                "mode": "performance"
+                "mode": "ac"
             }),
         },
         &interactive,
@@ -968,7 +968,7 @@ fn ipc_register_power_request_passes_caller_principal() {
         params: json!({
             "name": "backup-job",
             "reason": "nightly snapshot",
-            "mode_val": "balanced"
+            "mode_val": "type_c"
         }),
     })
     .unwrap();
@@ -1006,13 +1006,13 @@ fn ipc_register_power_request_passes_caller_principal() {
                 "IU:pid:9876".to_string(),
                 "game-boost".to_string(),
                 "shader compilation".to_string(),
-                "performance".to_string(),
+                "ac".to_string(),
             ),
             (
                 "BA:pid:4321".to_string(),
                 "backup-job".to_string(),
                 "nightly snapshot".to_string(),
-                "balanced".to_string(),
+                "type_c".to_string(),
             ),
         ]
     );
@@ -1028,11 +1028,14 @@ fn ipc_register_power_request_passes_caller_principal() {
 #[cfg(windows)]
 #[test]
 fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::Duration;
     use ucc_dbus::{NamedPipeError, Win32NamedPipeClient, Win32NamedPipeTransport};
 
-    let pipe_path = format!(r"\\.\pipe\ucc-rusted-test-{}", std::process::id());
+    static PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pipe_path = format!(r"\\.\pipe\ucc-rusted-test-{}-{seq}", std::process::id());
 
     // Reject overly permissive SDDL (Everyone / WD) before creating any Win32 pipe handle.
     let bad_sddl = Win32NamedPipeTransport::new(
@@ -1050,6 +1053,10 @@ fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
     assert_eq!(transport.acl_policy().sddl(), WINDOWS_PIPE_SDDL);
 
     let server = NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend::new()));
+    server
+        .transport()
+        .prepare_first_instance()
+        .expect("prepare_first_instance should bind the test pipe");
     let server_handle = thread::spawn(move || {
         let mut conn = server
             .transport()
@@ -1062,16 +1069,27 @@ fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
     });
 
     let mut client_opt = None;
-    for _ in 0..50 {
+    let mut last_err = None;
+    for _ in 0..100 {
+        if server_handle.is_finished() {
+            let server_res = server_handle.join();
+            panic!("Win32 Named Pipe server thread exited before client connected (last_err={last_err:?}, server={server_res:?})");
+        }
         match Win32NamedPipeClient::connect(&pipe_path) {
             Ok(c) => {
                 client_opt = Some(c);
                 break;
             }
-            Err(_) => thread::sleep(Duration::from_millis(20)),
+            Err(err) => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(20));
+            }
         }
     }
-    let mut client = client_opt.expect("Win32NamedPipeClient should connect to test pipe");
+    let mut client = client_opt.unwrap_or_else(|| {
+        let server_done = server_handle.is_finished();
+        panic!("Win32NamedPipeClient should connect to test pipe (last_err={last_err:?}, server_finished={server_done})")
+    });
 
     // Multi-frame roundtrip on the same Win32 Named Pipe connection
     let resp1 = client

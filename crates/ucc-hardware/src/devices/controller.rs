@@ -460,11 +460,13 @@ impl PowerDeviceController {
                 }
             }
 
-            // 3. Apply individual device policies
+            // 3. Apply individual device policies (bounded count & subprocess budget)
             let mut device_results = Vec::new();
+            const MAX_SUBPROCESS_CALLS: usize = 16;
+            let mut subprocess_calls: usize = 0;
 
             if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
-                for dev in devices {
+                for dev in devices.iter().take(super::whitelist::MAX_POWER_DEVICES) {
                     let dev_type = dev.get("type").and_then(|t| t.as_str()).unwrap_or_default();
                     let raw_path = dev.get("path").and_then(|p| p.as_str()).unwrap_or_default();
                     let path = normalize_device_path(dev_type, raw_path);
@@ -474,10 +476,20 @@ impl PowerDeviceController {
                     let mut guarded = false;
 
                     let ok = if dev_type == "wifi" {
-                        self.run_command("iw", &["dev", path_str, "set", "power_save", value])
+                        if subprocess_calls >= MAX_SUBPROCESS_CALLS {
+                            false
+                        } else {
+                            subprocess_calls += 1;
+                            self.run_command("iw", &["dev", path_str, "set", "power_save", value])
+                        }
                     } else if dev_type == "service" {
-                        let action = if value == "active" { "start" } else { "stop" };
-                        self.run_command("systemctl", &[action, "nvidia-powerd.service"])
+                        if subprocess_calls >= MAX_SUBPROCESS_CALLS {
+                            false
+                        } else {
+                            subprocess_calls += 1;
+                            let action = if value == "active" { "start" } else { "stop" };
+                            self.run_command("systemctl", &[action, "nvidia-powerd.service"])
+                        }
                     } else if let Some(&wake_res) = (dev_type == "pci")
                         .then(|| nvidia_gpus.get(path_str))
                         .flatten()

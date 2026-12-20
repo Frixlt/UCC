@@ -17,7 +17,6 @@
 #include "DetectLayout.hpp"
 #include <QProcess>
 #include <QDebug>
-#include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -185,7 +184,13 @@ QString detectKeyboardLayout()
         {
           if ( line.contains( "string \"" ) )
           {
-            QString value = line.split( '"' ).at( 1 );
+            const QStringList parts = line.split( '"' );
+            if ( parts.size() < 3 )
+            {
+              count++;
+              continue;
+            }
+            QString value = parts.at( 1 );
             if ( count % 3 == 0 )
               layouts.append( value );
             count++;

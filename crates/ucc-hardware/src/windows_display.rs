@@ -780,9 +780,9 @@ mod win32 {
             let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
             let mut modes = Vec::new();
-            let mut mode = DevModeW::zeroed();
             let mut idx: u32 = 0;
             while idx < MAX_DISPLAY_MODES {
+                let mut mode = DevModeW::zeroed();
                 mode.dm_size = size_of::<DevModeW>() as u16;
                 mode.dm_driver_extra = 0;
                 // SAFETY: `dev_ptr` is null or NUL-terminated UTF-16, and `mode` is valid writable `DevModeW`.
@@ -806,10 +806,10 @@ mod win32 {
         ) -> Result<bool, WindowsDisplayError> {
             let wide = WideDeviceName::encode(device_name)?;
             let dev_ptr = wide.as_ptr();
-            let mut mode = DevModeW::zeroed();
             let mut saw_any = false;
             let mut idx: u32 = 0;
             while idx < MAX_DISPLAY_MODES {
+                let mut mode = DevModeW::zeroed();
                 mode.dm_size = size_of::<DevModeW>() as u16;
                 mode.dm_driver_extra = 0;
                 // SAFETY: `dev_ptr` is null or NUL-terminated UTF-16, and `mode` is valid writable `DevModeW`.
@@ -889,8 +889,11 @@ mod win32 {
 
         fn read_brightness(&self) -> Result<u8, WindowsDisplayError> {
             if let Some(ref wmi) = self.wmi_brightness {
-                if let Ok(val) = wmi.read_wmi_brightness() {
-                    return Ok(val.min(100));
+                match wmi.read_wmi_brightness() {
+                    Ok(val) => return Ok(val.min(100)),
+                    Err(err) => {
+                        tracing::warn!(%err, "WMI brightness read failed; falling back to DDC/CI");
+                    }
                 }
             }
             let guard = PhysicalMonitorsGuard::for_primary()?;
@@ -922,8 +925,11 @@ mod win32 {
         fn write_brightness(&self, percent: u8) -> Result<(), WindowsDisplayError> {
             let pct = percent.min(100);
             if let Some(ref wmi) = self.wmi_brightness {
-                if wmi.write_wmi_brightness(pct).is_ok() {
-                    return Ok(());
+                match wmi.write_wmi_brightness(pct) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        tracing::warn!(%err, percent = pct, "WMI brightness write failed; falling back to DDC/CI");
+                    }
                 }
             }
             let guard = PhysicalMonitorsGuard::for_primary()?;

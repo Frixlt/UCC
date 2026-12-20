@@ -25,6 +25,15 @@ pub fn windows_connect_error(pipe_path: &str) -> String {
     )
 }
 
+pub(crate) fn is_access_denied_io_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("(win32 error 5)")
+        || lower.contains("(os error 5)")
+        || lower.contains("access is denied")
+        || lower.contains("access denied")
+        || lower.contains("permission denied")
+}
+
 fn map_named_pipe_error(err: NamedPipeError) -> zbus::Error {
     match err {
         NamedPipeError::Disconnected => zbus::Error::InputOutput(Arc::new(io::Error::new(
@@ -32,7 +41,13 @@ fn map_named_pipe_error(err: NamedPipeError) -> zbus::Error {
             "uccd named pipe disconnected",
         ))),
         NamedPipeError::Io(msg) => {
-            zbus::Error::InputOutput(Arc::new(io::Error::new(io::ErrorKind::NotConnected, msg)))
+            if is_access_denied_io_msg(&msg) {
+                zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(msg)))
+            } else if msg.to_ascii_lowercase().contains("timed out") {
+                zbus::Error::InputOutput(Arc::new(io::Error::new(io::ErrorKind::TimedOut, msg)))
+            } else {
+                zbus::Error::InputOutput(Arc::new(io::Error::new(io::ErrorKind::NotConnected, msg)))
+            }
         }
         NamedPipeError::FrameTooLarge { actual, max } => {
             zbus::Error::Failure(format!("IPC frame too large ({actual} > {max} bytes)"))
@@ -72,36 +87,38 @@ fn map_ipc_failure(msg: String) -> zbus::Error {
     }
 }
 
-fn json_to_owned_value_depth(v: &Value, depth: usize) -> Option<OwnedValue> {
+fn json_to_owned_value_depth(v: &Value, depth: usize) -> zbus::Result<Option<OwnedValue>> {
     if depth == 0 {
-        return None;
+        return Err(zbus::Error::Failure(
+            "IPC JSON nesting depth exceeded".to_string(),
+        ));
     }
     match v {
-        Value::Bool(b) => Some(OwnedValue::from(*b)),
+        Value::Bool(b) => Ok(Some(OwnedValue::from(*b))),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 if let Ok(i32_val) = i32::try_from(i) {
-                    Some(OwnedValue::from(i32_val))
+                    Ok(Some(OwnedValue::from(i32_val)))
                 } else {
-                    Some(OwnedValue::from(i))
+                    Ok(Some(OwnedValue::from(i)))
                 }
             } else if let Some(u) = n.as_u64() {
-                Some(OwnedValue::from(u))
+                Ok(Some(OwnedValue::from(u)))
             } else {
-                n.as_f64().map(OwnedValue::from)
+                Ok(n.as_f64().map(OwnedValue::from))
             }
         }
-        Value::String(s) => OwnedValue::try_from(zbus::zvariant::Value::from(s.as_str())).ok(),
+        Value::String(s) => Ok(OwnedValue::try_from(zbus::zvariant::Value::from(s.as_str())).ok()),
         Value::Object(obj) => {
             let mut map: HashMap<String, OwnedValue> = HashMap::with_capacity(obj.len());
             for (k, val) in obj {
-                if let Some(ov) = json_to_owned_value_depth(val, depth - 1) {
+                if let Some(ov) = json_to_owned_value_depth(val, depth - 1)? {
                     map.insert(k.clone(), ov);
                 }
             }
-            OwnedValue::try_from(zbus::zvariant::Value::from(map)).ok()
+            Ok(OwnedValue::try_from(zbus::zvariant::Value::from(map)).ok())
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 
@@ -113,7 +130,7 @@ fn json_to_fan_data(val: Value) -> zbus::Result<HashMap<String, OwnedValue>> {
     };
     let mut out = HashMap::with_capacity(obj.len());
     for (k, v) in obj {
-        if let Some(ov) = json_to_owned_value_depth(v, MAX_JSON_DEPTH) {
+        if let Some(ov) = json_to_owned_value_depth(v, MAX_JSON_DEPTH)? {
             out.insert(k.clone(), ov);
         }
     }
@@ -129,14 +146,6 @@ pub struct Win32IpcProxy {
 }
 
 impl Win32IpcProxy {
-    pub fn from_client(client: Win32NamedPipeClient) -> Self {
-        Self {
-            client: Arc::new(Mutex::new(Some(client))),
-            pipe_path: None,
-            next_id: Arc::new(AtomicU64::new(1)),
-        }
-    }
-
     pub fn from_client_with_path(
         client: Win32NamedPipeClient,
         pipe_path: impl Into<String>,
@@ -155,7 +164,7 @@ impl Win32IpcProxy {
         let _ = self
             .call_raw_with_timeout_and_reconnect(
                 "GetPowerState",
-                json!([]),
+                json!({}),
                 READ_IPC_TIMEOUT_MS,
                 false,
             )
@@ -181,104 +190,168 @@ impl Win32IpcProxy {
         timeout_ms: u32,
         allow_reconnect_retry: bool,
     ) -> zbus::Result<Value> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = loop {
+            let candidate = self.next_id.fetch_add(1, Ordering::Relaxed);
+            if candidate != 0 {
+                break candidate;
+            }
+        };
         let req = IpcRequest {
             id,
             method: method.to_string(),
             params,
         };
-        let deadline = std::time::Instant::now()
-            + std::time::Duration::from_millis(u64::from(timeout_ms.max(1)));
+        let timeout_dur = std::time::Duration::from_millis(u64::from(timeout_ms.max(1)));
+        let deadline = std::time::Instant::now() + timeout_dur;
         let client = Arc::clone(&self.client);
         let pipe_path = self.pipe_path.clone();
-        let resp = tokio::task::spawn_blocking(move || {
-            let mut guard = client.lock().unwrap_or_else(|e| e.into_inner());
-            if deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .is_zero()
-            {
-                return Err(zbus::Error::Failure(
-                    "RPC call deadline exceeded".to_string(),
-                ));
-            }
-            if guard.is_none() && allow_reconnect_retry {
-                if let Some(path) = pipe_path.as_deref() {
-                    if let Ok(reconnected) = Win32NamedPipeClient::connect(path) {
-                        *guard = Some(reconnected);
-                    }
-                }
-            }
-            let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            if rem.is_zero() {
-                return Err(zbus::Error::Failure(
-                    "RPC call deadline exceeded".to_string(),
-                ));
-            }
-            let remaining_ms = rem.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
-            let Some(pipe) = guard.as_mut() else {
-                return Err(map_named_pipe_error(NamedPipeError::Disconnected));
-            };
-            match pipe.call_with_timeout(&req, remaining_ms) {
-                Ok(resp) if resp.id == id => Ok(resp),
-                Ok(resp) => {
-                    *guard = None;
-                    Err(map_named_pipe_error(NamedPipeError::InvalidFrame(format!(
-                        "mismatched IPC response id (expected {id}, got {})",
-                        resp.id
-                    ))))
-                }
-                Err(err @ (NamedPipeError::Disconnected | NamedPipeError::Io(_)))
-                    if allow_reconnect_retry =>
+        let resp = tokio::time::timeout(
+            timeout_dur,
+            tokio::task::spawn_blocking(move || {
+                let mut guard = client.lock().unwrap_or_else(|e| e.into_inner());
+                if deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .is_zero()
                 {
-                    *guard = None;
-                    let Some(path) = pipe_path.as_deref() else {
-                        return Err(map_named_pipe_error(err));
-                    };
-                    if deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .is_zero()
-                    {
-                        return Err(zbus::Error::Failure(
-                            "RPC call deadline exceeded".to_string(),
-                        ));
-                    }
-                    match Win32NamedPipeClient::connect(path) {
-                        Ok(mut reconnected) => {
-                            let rem2 =
-                                deadline.saturating_duration_since(std::time::Instant::now());
-                            if rem2.is_zero() {
-                                *guard = Some(reconnected);
-                                return Err(zbus::Error::Failure(
-                                    "RPC call deadline exceeded".to_string(),
-                                ));
-                            }
-                            let remaining_ms2 =
-                                rem2.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
-                            let res = reconnected.call_with_timeout(&req, remaining_ms2);
-                            match res {
-                                Ok(resp) if resp.id == id => {
-                                    *guard = Some(reconnected);
-                                    Ok(resp)
-                                }
-                                Ok(resp) => Err(map_named_pipe_error(
-                                    NamedPipeError::InvalidFrame(format!(
-                                        "mismatched IPC response id (expected {id}, got {})",
-                                        resp.id
-                                    )),
-                                )),
-                                Err(err2) => Err(map_named_pipe_error(err2)),
+                    return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "RPC call deadline exceeded",
+                    ))));
+                }
+                if guard.is_none() && allow_reconnect_retry {
+                    if let Some(path) = pipe_path.as_deref() {
+                        let rem_connect =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem_connect.is_zero() {
+                            return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "RPC call deadline exceeded",
+                            ))));
+                        }
+                        let connect_ms =
+                            rem_connect.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                        match Win32NamedPipeClient::connect_with_timeout(path, connect_ms) {
+                            Ok(reconnected) => *guard = Some(reconnected),
+                            Err(err) => {
+                                return Err(map_named_pipe_error(err));
                             }
                         }
-                        Err(_) => Err(map_named_pipe_error(err)),
                     }
                 }
-                Err(err) => {
-                    *guard = None;
-                    Err(map_named_pipe_error(err))
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "RPC call deadline exceeded",
+                    ))));
                 }
-            }
-        })
+                let remaining_ms = rem.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                let Some(pipe) = guard.as_mut() else {
+                    return Err(map_named_pipe_error(NamedPipeError::Disconnected));
+                };
+                match pipe.call_with_timeout(&req, remaining_ms) {
+                    Ok(resp) if resp.id == id => Ok(resp),
+                    Ok(resp) if resp.id == 0 && !resp.ok => {
+                        *guard = None;
+                        match resp.error {
+                            Some(reason) => Err(map_ipc_failure(reason)),
+                            None => Err(map_named_pipe_error(NamedPipeError::InvalidFrame(
+                                "server rejected IPC request before decode".to_string(),
+                            ))),
+                        }
+                    }
+                    Ok(resp) => {
+                        *guard = None;
+                        Err(map_named_pipe_error(NamedPipeError::InvalidFrame(format!(
+                            "mismatched IPC response id (expected {id}, got {})",
+                            resp.id
+                        ))))
+                    }
+                    Err(err @ (NamedPipeError::Disconnected | NamedPipeError::Io(_)))
+                        if allow_reconnect_retry
+                            && !matches!(
+                                &err,
+                                NamedPipeError::Io(msg) if is_access_denied_io_msg(msg)
+                            ) =>
+                    {
+                        *guard = None;
+                        let Some(path) = pipe_path.as_deref() else {
+                            return Err(map_named_pipe_error(err));
+                        };
+                        let rem_connect2 =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem_connect2.is_zero() {
+                            return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "RPC call deadline exceeded",
+                            ))));
+                        }
+                        let connect_ms2 =
+                            rem_connect2.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                        match Win32NamedPipeClient::connect_with_timeout(path, connect_ms2) {
+                            Ok(mut reconnected) => {
+                                let rem2 =
+                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                if rem2.is_zero() {
+                                    *guard = Some(reconnected);
+                                    return Err(zbus::Error::InputOutput(Arc::new(
+                                        io::Error::new(
+                                            io::ErrorKind::TimedOut,
+                                            "RPC call deadline exceeded",
+                                        ),
+                                    )));
+                                }
+                                let remaining_ms2 =
+                                    rem2.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                                let res = reconnected.call_with_timeout(&req, remaining_ms2);
+                                match res {
+                                    Ok(resp) if resp.id == id => {
+                                        *guard = Some(reconnected);
+                                        Ok(resp)
+                                    }
+                                    Ok(resp) if resp.id == 0 && !resp.ok => match resp.error {
+                                        Some(reason) => Err(map_ipc_failure(reason)),
+                                        None => {
+                                            Err(map_named_pipe_error(NamedPipeError::InvalidFrame(
+                                                "server rejected IPC request before decode"
+                                                    .to_string(),
+                                            )))
+                                        }
+                                    },
+                                    Ok(resp) => Err(map_named_pipe_error(
+                                        NamedPipeError::InvalidFrame(format!(
+                                            "mismatched IPC response id (expected {id}, got {})",
+                                            resp.id
+                                        )),
+                                    )),
+                                    Err(err2) => Err(map_named_pipe_error(err2)),
+                                }
+                            }
+                            Err(connect_err @ NamedPipeError::InvalidAcl(_)) => {
+                                Err(map_named_pipe_error(connect_err))
+                            }
+                            Err(NamedPipeError::Io(ref msg)) if is_access_denied_io_msg(msg) => {
+                                Err(zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+                                    msg.clone(),
+                                ))))
+                            }
+                            Err(_) => Err(map_named_pipe_error(err)),
+                        }
+                    }
+                    Err(err) => {
+                        *guard = None;
+                        Err(map_named_pipe_error(err))
+                    }
+                }
+            }),
+        )
         .await
+        .map_err(|_| {
+            zbus::Error::InputOutput(Arc::new(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "RPC call deadline exceeded",
+            )))
+        })?
         .map_err(|err| zbus::Error::Failure(format!("IPC worker task failed: {err}")))??;
 
         if resp.ok {
@@ -577,6 +650,11 @@ impl Win32IpcProxy {
     }
 
     pub async fn set_water_cooler_pump_voltage(&self, voltage: i32) -> zbus::Result<bool> {
+        if !ucc_dbus::is_valid_pump_voltage_code(voltage) {
+            return Err(zbus::Error::Failure(format!(
+                "unsupported pump voltage code {voltage} (allowed: 0, 2, 3, 4)"
+            )));
+        }
         self.call_write_bool("SetWaterCoolerPumpVoltage", json!({ "voltage": voltage }))
             .await
     }
@@ -650,6 +728,22 @@ mod tests {
         assert_eq!(extract_variant_i32(map.get("temp").unwrap()), Some(62));
         assert_eq!(extract_variant_i32(map.get("speed").unwrap()), Some(45));
         assert_eq!(extract_variant_i32(map.get("realRpm").unwrap()), Some(3200));
+    }
+
+    #[test]
+    fn map_named_pipe_error_maps_access_denied_io_to_fdo_access_denied() {
+        let err = map_named_pipe_error(NamedPipeError::Io(
+            "CreateFileW failed (win32 error 5): Access denied".into(),
+        ));
+        assert!(matches!(
+            err,
+            zbus::Error::FDO(ref inner) if matches!(**inner, zbus::fdo::Error::AccessDenied(_))
+        ));
+        assert!(ucc_dbus::is_access_denied(&err));
+
+        let non_denied = map_named_pipe_error(NamedPipeError::Io("pipe busy".into()));
+        assert!(matches!(non_denied, zbus::Error::InputOutput(_)));
+        assert!(!ucc_dbus::is_access_denied(&non_denied));
     }
 
     #[test]
@@ -752,5 +846,27 @@ mod tests {
             "SetActiveProfile",
             &json!({ "id": "Balanced" })
         ));
+    }
+
+    #[test]
+    fn json_to_fan_data_rejects_excessive_nesting_depth() {
+        let mut at_limit = json!(42);
+        for _ in 0..MAX_JSON_DEPTH {
+            at_limit = json!({ "next": at_limit });
+        }
+        assert!(
+            json_to_fan_data(at_limit).is_ok(),
+            "JSON exactly at MAX_JSON_DEPTH must be accepted"
+        );
+
+        let mut nested = json!(42);
+        for _ in 0..=MAX_JSON_DEPTH {
+            nested = json!({ "next": nested });
+        }
+        let err = json_to_fan_data(nested).expect_err("deep JSON must fail closed");
+        assert!(
+            err.to_string().contains("depth"),
+            "unexpected error for excessive nesting depth: {err}"
+        );
     }
 }

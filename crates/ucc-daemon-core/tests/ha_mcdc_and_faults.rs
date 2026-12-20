@@ -2,6 +2,8 @@
 //! HA-02 Combined Faults, HA-05 Mutation Survivor Killers, and HA-06 MC/DC Safety-Critical
 //! Decision Independence Tests.
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -205,17 +207,25 @@ fn ha06_mcdc_d11_timeout_poison_latching_non_ec() {
     let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter.claim_ownership().expect("claim");
 
-    let started = Arc::new(std::sync::Barrier::new(2));
-    struct ReleaseOnDrop(Option<Arc<std::sync::Barrier>>);
+    arbiter
+        .execute_sync(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .expect("warmup HidLighting worker");
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    struct ReleaseOnDrop(Option<Arc<Barrier>>);
     impl Drop for ReleaseOnDrop {
         fn drop(&mut self) {
             if let Some(b) = self.0.take() {
-                b.wait();
+                b.release_best_effort();
             }
         }
     }
-    let release = Arc::new(std::sync::Barrier::new(2));
-    let s1 = Arc::clone(&started);
+    let release = Arc::new(Barrier::new(2));
     let r1 = Arc::clone(&release);
     let arb1 = Arc::clone(&arbiter);
     let t1 = std::thread::spawn(move || {
@@ -223,15 +233,17 @@ fn ha06_mcdc_d11_timeout_poison_latching_non_ec() {
             HardwareDomain::HidLighting,
             ArbiterPriority::P2Interactive,
             None,
-            Duration::from_millis(50),
+            Duration::from_millis(200),
             move |_| {
-                s1.wait();
+                let _ = started_tx.send(());
                 r1.wait();
                 Ok::<_, ()>(())
             },
         )
     });
-    started.wait();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("HidLighting worker entered closure");
     let _release_guard = ReleaseOnDrop(Some(Arc::clone(&release)));
     let res = t1.join().unwrap();
     assert!(matches!(res, Err(ArbiterError::TimedOut { .. })));

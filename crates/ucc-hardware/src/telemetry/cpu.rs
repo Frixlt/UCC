@@ -24,7 +24,19 @@ pub(crate) fn read_boottime() -> Option<Duration> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Reads monotonic time since boot on Windows via `GetTickCount64` (advances across sleep/S0ix).
+#[cfg(windows)]
+pub(crate) fn read_boottime() -> Option<Duration> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    // SAFETY: `GetTickCount64` takes no arguments and always succeeds on Windows Vista+.
+    let ms = unsafe { GetTickCount64() };
+    Some(Duration::from_millis(ms))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn read_boottime() -> Option<Duration> {
     None
 }
@@ -114,12 +126,20 @@ impl RaplEnergyCounter {
         };
 
         if !self.max_energy_range_probed {
-            self.max_energy_range_probed = true;
             let mut max_range: Option<u64> = None;
-            let _ = sysfs.read_with_str(&self.domain_path.join("max_energy_range_uj"), &mut |s| {
+            match sysfs.read_with_str(&self.domain_path.join("max_energy_range_uj"), &mut |s| {
                 max_range = s.trim().parse::<u64>().ok();
-            });
-            self.max_energy_range_uj = max_range;
+            }) {
+                Ok(_) => {
+                    self.max_energy_range_probed = true;
+                    self.max_energy_range_uj = max_range;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.max_energy_range_probed = true;
+                    self.max_energy_range_uj = None;
+                }
+                Err(_) => {}
+            }
         }
 
         if let Some(t0) = self.prev_time {
@@ -416,12 +436,17 @@ impl CpuTelemetryReader {
             found
         };
         if let Some(ref path) = cached_path {
+            let name_still_valid = path
+                .parent()
+                .and_then(|dir| sysfs.read(&dir.join("name")).ok())
+                .is_some_and(|n| matches!(n.trim(), "coretemp" | "k10temp" | "zenpower"));
             let mut parsed: Option<i64> = None;
-            if sysfs
-                .read_with_str(path, &mut |milli_c| {
-                    parsed = milli_c.trim().parse::<i64>().ok();
-                })
-                .is_ok()
+            if name_still_valid
+                && sysfs
+                    .read_with_str(path, &mut |milli_c| {
+                        parsed = milli_c.trim().parse::<i64>().ok();
+                    })
+                    .is_ok()
             {
                 if let Some(val) = parsed {
                     if (1..=150_000).contains(&val) {

@@ -18,6 +18,30 @@ const PRIME_SELECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IGPU_EDID_MAX_REFRESH_HZ: i32 = 240;
 const EMPTY_DISPLAY_MODES_JSON: &str = r#"{"activeMode":{"refreshRates":[],"xResolution":0,"yResolution":0},"displayModes":[],"displayName":""}"#;
 
+struct BrightnessWriteSeqGuard<'a> {
+    seq: &'a std::sync::atomic::AtomicU64,
+    armed: bool,
+}
+
+impl<'a> BrightnessWriteSeqGuard<'a> {
+    fn new(seq: &'a std::sync::atomic::AtomicU64) -> Self {
+        Self { seq, armed: true }
+    }
+
+    fn finish(mut self) -> u64 {
+        self.armed = false;
+        self.seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    }
+}
+
+impl Drop for BrightnessWriteSeqGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.seq.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 impl LiveUccdBackend {
     fn is_backlight_internal_connector(name: &str) -> bool {
         name.contains("-eDP-") || name.contains("-LVDS-") || name.contains("-DSI-")
@@ -43,6 +67,11 @@ impl LiveUccdBackend {
         let canonical = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
         let mut cursor = canonical.as_path();
         loop {
+            if self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            {
+                return -1;
+            }
             if let Some(name) = cursor.file_name().and_then(|n| n.to_str()) {
                 if Self::is_backlight_internal_connector(name) {
                     return self.backlight_connector_score(cursor);
@@ -59,11 +88,26 @@ impl LiveUccdBackend {
                         }
                         if let Ok(conns) = std::fs::read_dir(card.path()) {
                             for conn in conns.flatten() {
+                                if self.cooler_suspending.load(Ordering::SeqCst)
+                                    || self.is_domain_poisoned(
+                                        ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                    )
+                                {
+                                    return -1;
+                                }
                                 if let Some(cname) = conn.file_name().to_str() {
                                     if Self::is_backlight_internal_connector(cname) {
                                         found = true;
-                                        best =
-                                            best.max(self.backlight_connector_score(&conn.path()));
+                                        let conn_score =
+                                            self.backlight_connector_score(&conn.path());
+                                        if self.cooler_suspending.load(Ordering::SeqCst)
+                                            || self.is_domain_poisoned(
+                                                ucc_daemon_core::HardwareDomain::SysfsDevice,
+                                            )
+                                        {
+                                            return -1;
+                                        }
+                                        best = best.max(conn_score);
                                     }
                                 }
                             }
@@ -85,6 +129,11 @@ impl LiveUccdBackend {
 
     /// Selects best backlight device using `DisplayBacklight.hpp` priority (DRM topology + `raw`>`platform`>`firmware`).
     pub(super) fn discover_backlight_device(&self) -> Option<(PathBuf, i32)> {
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
+            return None;
+        }
         let bl_dir = self.sys_root.join("sys/class/backlight");
         let Ok(mut entries) = self.sysfs.read_dir(&bl_dir) else {
             return None;
@@ -92,6 +141,11 @@ impl LiveUccdBackend {
         entries.sort();
         let mut best: Option<(i32, PathBuf, i32)> = None;
         for entry in entries {
+            if self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            {
+                return None;
+            }
             let Ok(max_raw) = self.sysfs.read(&entry.join("max_brightness")) else {
                 continue;
             };
@@ -102,6 +156,11 @@ impl LiveUccdBackend {
                 continue;
             }
             let topo = self.backlight_topology_score(&entry);
+            if self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            {
+                return None;
+            }
             if topo < 0 {
                 continue;
             }
@@ -119,6 +178,11 @@ impl LiveUccdBackend {
                     best = Some((score, entry, max_val));
                 }
             }
+        }
+        if self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
+            return None;
         }
         best.map(|(_, path, max_val)| (path, max_val))
     }
@@ -142,6 +206,21 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_display_brightness_impl(&self) -> i32 {
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
+            return -1;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return -1;
+        };
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        {
+            return -1;
+        }
         let Some((dev, max_val)) = self.discover_backlight_device() else {
             return -1;
         };
@@ -173,7 +252,9 @@ impl LiveUccdBackend {
             } else {
                 self.write_aborted_by_shutdown()
             };
-            shutdown_aborted || self.cooler_suspending.load(Ordering::SeqCst)
+            shutdown_aborted
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
         };
         if !(0..=100).contains(&brightness) || aborted() {
             return (false, own_writes);
@@ -206,9 +287,10 @@ impl LiveUccdBackend {
             }
         }
         self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
+        let _write_seq_guard = BrightnessWriteSeqGuard::new(&self.brightness_write_seq);
         own_writes = own_writes.wrapping_add(1);
         let write_ok = self.sysfs.write(&brightness_path, &raw.to_string()).is_ok();
-        self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
+        let expected_seq = _write_seq_guard.finish();
         own_writes = own_writes.wrapping_add(1);
         if !write_ok {
             return (false, own_writes);
@@ -261,13 +343,32 @@ impl LiveUccdBackend {
         if !allow_during_shutdown_rollback
             && !self.shutdown_wait_expired.load(Ordering::SeqCst)
             && !self.cooler_suspending.load(Ordering::SeqCst)
+            && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
         {
             if let Some(prev) = prev_raw {
-                self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
-                own_writes = own_writes.wrapping_add(1);
-                let _ = self.sysfs.write(&brightness_path, prev.trim());
-                self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
-                own_writes = own_writes.wrapping_add(1);
+                if self
+                    .brightness_write_seq
+                    .compare_exchange(
+                        expected_seq,
+                        expected_seq.wrapping_add(1),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    own_writes = own_writes.wrapping_add(1);
+                    let _rb_write_seq_guard =
+                        BrightnessWriteSeqGuard::new(&self.brightness_write_seq);
+                    if let Err(err) = self.sysfs.write(&brightness_path, prev.trim()) {
+                        tracing::warn!(
+                            path = %brightness_path.display(),
+                            error = %err,
+                            "failed to restore previous display brightness during rollback"
+                        );
+                    }
+                    drop(_rb_write_seq_guard);
+                    own_writes = own_writes.wrapping_add(1);
+                }
             }
         }
         (false, own_writes)
@@ -430,8 +531,24 @@ impl LiveUccdBackend {
 
     fn read_connector_edid_bytes(path: &Path) -> Option<Vec<u8>> {
         use std::io::Read as _;
-        let file = std::fs::File::open(path).ok()?;
-        let mut buf = Vec::new();
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(
+                (nix::fcntl::OFlag::O_NONBLOCK
+                    | nix::fcntl::OFlag::O_CLOEXEC
+                    | nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_NOCTTY)
+                    .bits(),
+            );
+        }
+        let file = opts.open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(256);
         file.take(4096).read_to_end(&mut buf).ok()?;
         if buf.len() >= 128 {
             Some(buf)
@@ -441,6 +558,20 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_display_modes_json_impl(&self) -> String {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return EMPTY_DISPLAY_MODES_JSON.to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return EMPTY_DISPLAY_MODES_JSON.to_string();
+        };
+        if sysfs_blocked() {
+            return EMPTY_DISPLAY_MODES_JSON.to_string();
+        }
         let drm_dir = self.sys_root.join("sys/class/drm");
         let Ok(mut entries) = self.sysfs.read_dir(&drm_dir) else {
             return EMPTY_DISPLAY_MODES_JSON.to_string();
@@ -523,6 +654,7 @@ impl LiveUccdBackend {
                     if !comp_modes.is_empty() {
                         mode_source = "compositor";
                         resolved_from_compositor = true;
+                        order.reserve(comp_modes.len());
                         for ((w, h), mut rates) in comp_modes {
                             rates.sort_unstable_by(|a, b| b.cmp(a));
                             rates.dedup();
@@ -588,6 +720,7 @@ impl LiveUccdBackend {
                                     Self::read_connector_edid_bytes(&entry.join("edid"))
                                 {
                                     let mux_state = if !not_internal
+                                        && !self.write_aborted_by_shutdown()
                                         && !self.is_ec_poisoned()
                                         && !self.cooler_suspending.load(Ordering::SeqCst)
                                     {
@@ -775,37 +908,51 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_is_x11_impl(&self) -> bool {
-        let sessions_dir = self.sys_root.join("run/systemd/sessions");
-        if let Ok(mut entries) = self.sysfs.read_dir(&sessions_dir) {
-            entries.sort();
-            for entry in entries {
-                if entry
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".ref"))
-                {
-                    continue;
-                }
-                let Ok(content) = self.sysfs.read(&entry) else {
-                    continue;
-                };
-                let mut active = false;
-                let mut session_type = None::<String>;
-                for line in content.lines() {
-                    let line = line.trim();
-                    if let Some(val) = line.strip_prefix("ACTIVE=") {
-                        active |= val.trim() == "1";
-                    } else if let Some(val) = line.strip_prefix("STATE=") {
-                        active |= val.trim() == "active";
-                    } else if let Some(val) = line.strip_prefix("TYPE=") {
-                        session_type = Some(val.trim().to_ascii_lowercase());
-                    }
-                }
-                if active {
-                    match session_type.as_deref() {
-                        Some("x11") => return true,
-                        Some("wayland") => return false,
-                        _ => {}
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if !sysfs_blocked() {
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                if !sysfs_blocked() {
+                    let sessions_dir = self.sys_root.join("run/systemd/sessions");
+                    if let Ok(mut entries) = self.sysfs.read_dir(&sessions_dir) {
+                        entries.sort();
+                        for entry in entries {
+                            if sysfs_blocked() {
+                                break;
+                            }
+                            if entry
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.ends_with(".ref"))
+                            {
+                                continue;
+                            }
+                            let Ok(content) = self.sysfs.read(&entry) else {
+                                continue;
+                            };
+                            let mut active = false;
+                            let mut session_type = None::<String>;
+                            for line in content.lines() {
+                                let line = line.trim();
+                                if let Some(val) = line.strip_prefix("ACTIVE=") {
+                                    active |= val.trim() == "1";
+                                } else if let Some(val) = line.strip_prefix("STATE=") {
+                                    active |= val.trim() == "active";
+                                } else if let Some(val) = line.strip_prefix("TYPE=") {
+                                    session_type = Some(val.trim().to_ascii_lowercase());
+                                }
+                            }
+                            if active {
+                                match session_type.as_deref() {
+                                    Some("x11") => return true,
+                                    Some("wayland") => return false,
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -833,7 +980,7 @@ impl LiveUccdBackend {
         let Some(entries) = ycbcr else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(entries.len());
         for (idx, entry) in entries.into_iter().enumerate() {
             let default_card = idx as i32;
             match entry {
@@ -869,6 +1016,20 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_force_yuv420_output_switch_available_impl(&self) -> bool {
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return false;
+        };
+        if sysfs_blocked() {
+            return false;
+        }
         let targets = self.configured_ycbcr_targets();
         if !targets.is_empty() {
             return targets.into_iter().any(|(card, port)| {
@@ -927,12 +1088,23 @@ impl LiveUccdBackend {
         let writable = !ucc_config::is_read_only_preview()
             && !self.is_vendor_unsupported()
             && !self.is_ec_poisoned()
+            && !self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
             && !self.write_aborted_by_shutdown()
             && !self.cooler_suspending.load(Ordering::SeqCst)
             && !self.is_tx_journal_blocked()
             && self.allows_runtime_mutation()
             && self.platform.is_available();
-        let mux_res = if self.is_ec_poisoned() || self.cooler_suspending.load(Ordering::SeqCst) {
+        let ec_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.is_ec_poisoned()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+        };
+        let _op_guard = if ec_blocked() {
+            None
+        } else {
+            self.enter_worker_hw_op()
+        };
+        let mux_res = if _op_guard.is_none() || ec_blocked() {
             Err(ucc_hardware::PlatformError::Unavailable)
         } else {
             self.platform.read_mux_state()
@@ -949,6 +1121,12 @@ impl LiveUccdBackend {
                     // Keep GetMuxStateJSON read-only with respect to `pending_mux_boot_mode` so an
                     // unverified OEM byte never poisons `prev_pending` in `set_mux_boot_mode_impl`.
                     tracked.or_else(|| {
+                        if self.write_aborted_by_shutdown()
+                            || self.cooler_suspending.load(Ordering::SeqCst)
+                            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+                        {
+                            return None;
+                        }
                         ucc_hardware::read_uniwill_oem_mux_mode(&self.sys_root).and_then(
                             |oem_mode| {
                                 (!ucc_hardware::oem_mux_mode_matches_boot_mode(
@@ -1017,12 +1195,22 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown()
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_ec_poisoned()
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
             || !self.allows_runtime_mutation()
             || self.is_tx_journal_blocked()
         {
             return false;
         }
         let prev_boot_mode = self.platform.read_mux_state().ok().map(|m| m.boot_mode);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+            || !self.allows_runtime_mutation()
+            || self.is_tx_journal_blocked()
+        {
+            return false;
+        }
         let prev_pending_change = *self.lock_mutex(&self.pending_mux_boot_mode);
         let platform_change_pending = prev_pending_change.is_some_and(|p| p.cold_reboot_required);
         let prev_efi_pending = prev_pending_change
@@ -1067,7 +1255,11 @@ impl LiveUccdBackend {
                             })
                         };
                     }
-                    *self.lock_mutex(&self.prime_state_cache) = None;
+                    {
+                        let mut cache = self.lock_mutex(&self.prime_state_cache);
+                        self.prime_state_cache_gen.fetch_add(1, Ordering::SeqCst);
+                        *cache = None;
+                    }
                     return true;
                 }
                 Ok(ucc_hardware::UniwillOemMuxWriteOutcome::NotApplicable) => {}
@@ -1081,42 +1273,97 @@ impl LiveUccdBackend {
             }
         }
 
-        match self.platform.set_mux_boot_mode(parsed) {
-            Ok(()) => {
-                {
-                    let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
-                    *guard = match prev_boot_mode {
-                        Some(prev) if prev == parsed => None,
-                        _ => Some(super::PendingMuxChange {
-                            mode: parsed,
-                            cold_reboot_required: true,
-                        }),
-                    };
-                }
-                *self.lock_mutex(&self.prime_state_cache) = None;
-                true
-            }
-            Err(err) => {
-                tracing::warn!(mode = %mode.trim(), error = %err, "Failed to set MUX boot mode");
-                false
-            }
+        drop(_reconcile_guard);
+        if self.write_aborted_by_shutdown()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.is_ec_poisoned()
+            || !self.allows_runtime_mutation()
+            || self.is_tx_journal_blocked()
+        {
+            return false;
         }
+        self.run_arbited_write(
+            ucc_daemon_core::HardwareDomain::Ec,
+            ucc_daemon_core::ArbiterPriority::P2Interactive,
+            || {
+                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || !self.allows_runtime_mutation()
+                    || self.is_tx_journal_blocked()
+                {
+                    return false;
+                }
+                let latest_prev_boot_mode =
+                    self.platform.read_mux_state().ok().map(|m| m.boot_mode);
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || !self.allows_runtime_mutation()
+                    || self.is_tx_journal_blocked()
+                {
+                    return false;
+                }
+                match self.platform.set_mux_boot_mode(parsed) {
+                    Ok(()) => {
+                        {
+                            let mut guard = self.lock_mutex(&self.pending_mux_boot_mode);
+                            *guard = match latest_prev_boot_mode {
+                                Some(prev) if prev == parsed => None,
+                                _ => Some(super::PendingMuxChange {
+                                    mode: parsed,
+                                    cold_reboot_required: true,
+                                }),
+                            };
+                        }
+                        {
+                            let mut cache = self.lock_mutex(&self.prime_state_cache);
+                            self.prime_state_cache_gen.fetch_add(1, Ordering::SeqCst);
+                            *cache = None;
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(mode = %mode.trim(), error = %err, "Failed to set MUX boot mode");
+                        false
+                    }
+                }
+            },
+        )
+        .unwrap_or(false)
     }
 
     pub(super) fn get_prime_state_impl(&self) -> String {
         const PRIME_STATE_CACHE_TTL: Duration = Duration::from_secs(10);
-        {
+        let cache_gen = {
             let cache = self.lock_mutex(&self.prime_state_cache);
             if let Some((cached_at, ref val)) = *cache {
                 if self.clock.elapsed_since(cached_at) < PRIME_STATE_CACHE_TTL {
                     return val.clone();
                 }
             }
+            self.prime_state_cache_gen.load(Ordering::SeqCst)
+        };
+        let sysfs_blocked = || {
+            self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
+        };
+        if sysfs_blocked() {
+            return "-1".to_string();
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return "-1".to_string();
+        };
+        if sysfs_blocked() {
+            return "-1".to_string();
         }
         let prime_cmd = if self.sys_root == Path::new("/") {
             [
                 PathBuf::from("/usr/bin/prime-select"),
                 PathBuf::from("/sbin/prime-select"),
+                PathBuf::from("/run/current-system/sw/bin/prime-select"),
             ]
             .into_iter()
             .find(|p| p.is_file())
@@ -1125,87 +1372,136 @@ impl LiveUccdBackend {
                 self.sys_root.join("usr/bin/prime-select"),
                 self.sys_root.join("sbin/prime-select"),
                 self.sys_root.join("bin/prime-select"),
+                self.sys_root.join("run/current-system/sw/bin/prime-select"),
             ]
             .into_iter()
             .find(|p| p.is_file())
         };
         if let Some(cmd) = prime_cmd {
-            if let Ok(mut child) = std::process::Command::new(cmd)
+            let mut prime_cmd_failed = false;
+            match std::process::Command::new(cmd)
                 .arg("query")
+                .env_remove("LD_PRELOAD")
+                .env_remove("LD_LIBRARY_PATH")
+                .env_remove("LD_AUDIT")
+                .env_remove("PYTHONPATH")
+                .env_remove("PYTHONHOME")
+                .env(
+                    "PATH",
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                )
+                .env("LANG", "C")
+                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
             {
-                const MAX_PRIME_SELECT_STDOUT_BYTES: u64 = 64 * 1024;
-                const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
-                let reader = child.stdout.take().and_then(|stdout| {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::Builder::new()
-                        .name("prime-select-read".into())
-                        .spawn(move || {
-                            let mut buf = Vec::new();
-                            let mut limited =
-                                std::io::Read::take(stdout, MAX_PRIME_SELECT_STDOUT_BYTES);
-                            let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
-                            drop(limited);
-                            let _ = tx.send(buf);
-                        })
-                        .ok()
-                        .map(|handle| (handle, rx))
-                });
-                let deadline = self.clock.now() + PRIME_SELECT_TIMEOUT;
-                let mut exit_status = None;
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            exit_status = Some(status);
-                            break;
-                        }
-                        Ok(None) => {
-                            if self.clock.now() >= deadline {
+                Ok(mut child) => {
+                    const MAX_PRIME_SELECT_STDOUT_BYTES: u64 = 64 * 1024;
+                    use crate::backend::READER_DRAIN_TIMEOUT;
+                    let reader = child.stdout.take().and_then(|stdout| {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::Builder::new()
+                            .name("prime-select-read".into())
+                            .spawn(move || {
+                                let mut buf = Vec::new();
+                                let mut limited =
+                                    std::io::Read::take(stdout, MAX_PRIME_SELECT_STDOUT_BYTES);
+                                let _ = std::io::Read::read_to_end(&mut limited, &mut buf);
+                                drop(limited);
+                                let _ = tx.send(buf);
+                            })
+                            .map_err(|err| {
+                                tracing::warn!(
+                                    worker = "prime-select-read",
+                                    error = %err,
+                                    "Failed to spawn stdout reader thread"
+                                );
+                            })
+                            .ok()
+                            .map(|handle| (handle, rx))
+                    });
+                    let deadline = self.clock.now() + PRIME_SELECT_TIMEOUT;
+                    let mut exit_status = None;
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                exit_status = Some(status);
+                                break;
+                            }
+                            Ok(None) => {
+                                if sysfs_blocked() {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    return "-1".to_string();
+                                }
+                                if self.clock.now() >= deadline {
+                                    prime_cmd_failed = true;
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+                            Err(_) => {
+                                prime_cmd_failed = true;
                                 let _ = child.kill();
                                 let _ = child.wait();
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(15));
                         }
-                        Err(_) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
+                    }
+                    // Only collect stdout when the child exited normally, and bound the wait so a
+                    // grandchild holding the pipe fd open cannot block forever on `handle.join()`.
+                    let stdout_bytes = if exit_status.is_some() {
+                        let drained = super::drain_reader_thread(
+                            "prime-select",
+                            reader,
+                            READER_DRAIN_TIMEOUT,
+                        );
+                        if drained.is_none() {
+                            prime_cmd_failed = true;
+                        }
+                        drained
+                    } else {
+                        drop(reader);
+                        None
+                    };
+                    if let (Some(status), Some(bytes)) = (exit_status, stdout_bytes) {
+                        if status.success() {
+                            let stdout = String::from_utf8_lossy(&bytes);
+                            if let Some(mapped) = Self::map_prime_token(&stdout) {
+                                if !sysfs_blocked() {
+                                    let mut cache = self.lock_mutex(&self.prime_state_cache);
+                                    if self.prime_state_cache_gen.load(Ordering::SeqCst)
+                                        == cache_gen
+                                    {
+                                        *cache = Some((self.clock.now(), mapped.clone()));
+                                    }
+                                }
+                                return mapped;
+                            }
                         }
                     }
                 }
-                // Only collect stdout when the child exited normally, and bound the wait so a
-                // grandchild holding the pipe fd open cannot block forever on `handle.join()`.
-                let stdout_bytes = if exit_status.is_some() {
-                    reader.and_then(|(handle, rx)| match rx.recv_timeout(READER_DRAIN_TIMEOUT) {
-                        Ok(bytes) => {
-                            let _ = handle.join();
-                            Some(bytes)
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                "Timed out draining prime-select stdout reader thread; detaching"
-                            );
-                            None
-                        }
-                    })
-                } else {
-                    drop(reader);
-                    None
-                };
-                if let (Some(status), Some(bytes)) = (exit_status, stdout_bytes) {
-                    if status.success() {
-                        let stdout = String::from_utf8_lossy(&bytes);
-                        if let Some(mapped) = Self::map_prime_token(&stdout) {
-                            *self.lock_mutex(&self.prime_state_cache) =
-                                Some((self.clock.now(), mapped.clone()));
-                            return mapped;
-                        }
-                    }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to spawn prime-select");
+                    prime_cmd_failed = true;
                 }
             }
+            if prime_cmd_failed {
+                if sysfs_blocked() {
+                    return "-1".to_string();
+                }
+                let prime_file = self.sys_root.join("etc/prime-discrete");
+                if let Ok(raw) = self.sysfs.read(&prime_file) {
+                    return Self::map_prime_token(&raw).unwrap_or_else(|| "-1".to_string());
+                }
+                return "-1".to_string();
+            }
+        }
+        if sysfs_blocked() {
+            return "-1".to_string();
         }
         let prime_file = self.sys_root.join("etc/prime-discrete");
         let (result, should_cache) = if let Ok(raw) = self.sysfs.read(&prime_file) {
@@ -1218,8 +1514,11 @@ impl LiveUccdBackend {
         } else {
             ("-1".to_string(), true)
         };
-        if should_cache {
-            *self.lock_mutex(&self.prime_state_cache) = Some((self.clock.now(), result.clone()));
+        if should_cache && !sysfs_blocked() {
+            let mut cache = self.lock_mutex(&self.prime_state_cache);
+            if self.prime_state_cache_gen.load(Ordering::SeqCst) == cache_gen {
+                *cache = Some((self.clock.now(), result.clone()));
+            }
         }
         result
     }

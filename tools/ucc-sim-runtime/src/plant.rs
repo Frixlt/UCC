@@ -429,6 +429,7 @@ pub struct AdversarialPlantEnvelope {
         deserialize_with = "crate::math::deserialize_canonical_f64"
     )]
     pub dust_resistance_multiplier: f64,
+    #[serde(deserialize_with = "crate::math::deserialize_unique_btreemap")]
     pub active_profiles: BTreeMap<String, AdversarialProfile>,
     #[serde(
         default,
@@ -581,7 +582,9 @@ impl AdversarialPlantEnvelope {
                 self.cpu_power_w = w;
                 if let Some((ref mut nom_cpu, nom_gpu)) = self.nominal_power_w {
                     *nom_cpu = w;
-                    if self.gpu_power_w.to_bits() == nom_gpu.to_bits() {
+                    if canonicalize_f64(self.gpu_power_w).to_bits()
+                        == canonicalize_f64(nom_gpu).to_bits()
+                    {
                         self.nominal_power_w = None;
                         self.active_profiles.remove("sudden_load_step");
                     } else if let Some(AdversarialProfile::SuddenLoadStep { cpu_power_w, .. }) =
@@ -597,7 +600,9 @@ impl AdversarialPlantEnvelope {
                 self.gpu_power_w = w;
                 if let Some((nom_cpu, ref mut nom_gpu)) = self.nominal_power_w {
                     *nom_gpu = w;
-                    if self.cpu_power_w.to_bits() == nom_cpu.to_bits() {
+                    if canonicalize_f64(self.cpu_power_w).to_bits()
+                        == canonicalize_f64(nom_cpu).to_bits()
+                    {
                         self.nominal_power_w = None;
                         self.active_profiles.remove("sudden_load_step");
                     } else if let Some(AdversarialProfile::SuddenLoadStep { gpu_power_w, .. }) =
@@ -1462,19 +1467,18 @@ impl AdversarialPlantEnvelope {
                         || total_subdiv_nodes >= MAX_TOTAL_SUBDIV_NODES
                     {
                         // Fail closed at the left endpoint of the unresolved straddling interval.
-                        let node = match (cpu_may_hit, gpu_may_hit) {
-                            (false, true) => ThermalNode::Gpu,
-                            (true, false) => ThermalNode::Cpu,
-                            (true, true) => {
-                                let cpu_excess = cu - critical_cpu_c;
-                                let gpu_excess = gu - critical_gpu_c;
-                                if gpu_excess > cpu_excess {
-                                    ThermalNode::Gpu
-                                } else {
-                                    ThermalNode::Cpu
-                                }
+                        let node = if !cpu_may_hit {
+                            ThermalNode::Gpu
+                        } else if !gpu_may_hit {
+                            ThermalNode::Cpu
+                        } else {
+                            let cpu_excess = cu - critical_cpu_c;
+                            let gpu_excess = gu - critical_gpu_c;
+                            if gpu_excess > cpu_excess {
+                                ThermalNode::Gpu
+                            } else {
+                                ThermalNode::Cpu
                             }
-                            (false, false) => unreachable!(),
                         };
                         found = Some((seg.t0, node));
                         break;
@@ -2197,5 +2201,41 @@ mod tests {
         assert_eq!(plant.nominal_power_w, None);
         assert_eq!(plant.cpu_power_w, 50.0);
         assert_eq!(plant.gpu_power_w, 60.0);
+    }
+
+    #[test]
+    fn rc_a3_16_apply_change_canonicalizes_negative_zero_in_sudden_load_step() {
+        let mut plant = AdversarialPlantEnvelope {
+            cpu_power_w: -0.0,
+            gpu_power_w: -0.0,
+            ..Default::default()
+        };
+        plant.apply_profile(AdversarialProfile::SuddenLoadStep {
+            cpu_power_w: 80.0,
+            gpu_power_w: 0.0,
+        });
+        // Restoring CPU power while GPU is already equal (+0.0 == -0.0) must clear the overlay.
+        plant.gpu_power_w = -0.0;
+        plant.apply_change(&ActuatorChange::CpuPowerW(20.0));
+        assert!(
+            !plant.active_profiles.contains_key("sudden_load_step"),
+            "-0.0 vs +0.0 on gpu_power_w must match nominal_power_w and clear sudden_load_step"
+        );
+        assert_eq!(plant.nominal_power_w, None);
+
+        // Symmetric check on cpu_power_w (-0.0 vs +0.0) when overriding GpuPowerW.
+        plant.cpu_power_w = 0.0;
+        plant.gpu_power_w = 15.0;
+        plant.apply_profile(AdversarialProfile::SuddenLoadStep {
+            cpu_power_w: 0.0,
+            gpu_power_w: 95.0,
+        });
+        plant.cpu_power_w = -0.0;
+        plant.apply_change(&ActuatorChange::GpuPowerW(30.0));
+        assert!(
+            !plant.active_profiles.contains_key("sudden_load_step"),
+            "-0.0 vs +0.0 on cpu_power_w must match nominal_power_w and clear sudden_load_step"
+        );
+        assert_eq!(plant.nominal_power_w, None);
     }
 }

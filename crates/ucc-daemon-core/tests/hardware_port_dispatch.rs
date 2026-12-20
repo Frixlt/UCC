@@ -665,7 +665,7 @@ fn w13_set_active_profile_revokes_profile_bound_temp_fan_curves_and_clears_appli
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::ExplicitOrProfileBound,
             ttl_ms: Some(60_000),
-            payload: json!({ "fan_profiles_json": "[{\"name\":\"quiet\"}]" }),
+            payload: json!({ "fan_profiles_json": "{\"name\":\"quiet\"}" }),
         },
         PrivilegeLevel::ManageHardware,
     ));
@@ -706,7 +706,7 @@ fn w13_set_active_profile_preserves_and_reapplies_session_bound_temp_fan_curves(
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::SessionBound,
             ttl_ms: Some(60_000),
-            payload: json!({ "fan_profiles_json": "[{\"name\":\"session_custom\"}]" }),
+            payload: json!({ "fan_profiles_json": "{\"name\":\"session_custom\"}" }),
         },
         PrivilegeLevel::ManageHardware,
     ));
@@ -783,7 +783,7 @@ fn w13_set_active_profile_deferred_by_temp_profile_preserves_profile_bound_temp_
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::ExplicitOrProfileBound,
             ttl_ms: Some(60_000),
-            payload: json!({ "fan_profiles_json": "[{\"name\":\"boost\"}]" }),
+            payload: json!({ "fan_profiles_json": "{\"name\":\"boost\"}" }),
         },
         PrivilegeLevel::ManageHardware,
     ));
@@ -818,7 +818,7 @@ fn w13_set_active_profile_error_preserves_profile_bound_temp_fan_curves_without_
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::ExplicitOrProfileBound,
             ttl_ms: Some(60_000),
-            payload: json!({ "fan_profiles_json": "[{\"name\":\"quiet\"}]" }),
+            payload: json!({ "fan_profiles_json": "{\"name\":\"quiet\"}" }),
         },
         PrivilegeLevel::ManageHardware,
     ));
@@ -852,7 +852,7 @@ fn w13_set_active_profile_keeps_profile_bound_temp_fan_curves_intact_during_io()
             resource: LeaseResource::TempFanCurves,
             scope: LeaseScope::ExplicitOrProfileBound,
             ttl_ms: Some(60_000),
-            payload: json!({ "fan_profiles_json": "[{\"name\":\"quiet\"}]" }),
+            payload: json!({ "fan_profiles_json": "{\"name\":\"quiet\"}" }),
         },
         PrivilegeLevel::ManageHardware,
     ));
@@ -924,7 +924,7 @@ fn w14_set_active_profile_reverts_concurrent_profile_bound_temp_fan_lease_acquir
                 resource: LeaseResource::TempFanCurves,
                 scope: LeaseScope::ExplicitOrProfileBound,
                 ttl_ms: Some(60_000),
-                payload: json!({ "fan_profiles_json": "[{\"name\":\"quiet\"}]" }),
+                payload: json!({ "fan_profiles_json": "{\"name\":\"quiet\"}" }),
             },
             PrivilegeLevel::ManageHardware,
         ));

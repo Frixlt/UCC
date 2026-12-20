@@ -80,7 +80,10 @@ const HIDIOCGRAWINFO: u32 = (IOC_READ << 30)
 /// Returns the safe inter-packet pause required after sending an ITE HID feature report
 /// (clean-room `HIDManager.WriteFeature` timing: 100 ms for `0x14` flash save, 20 ms for
 /// effect/palette/power commands `0x08`/`0x14`/`0x1A`, 1 ms for frame rows and read queries).
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
 pub(crate) fn hidraw_post_feature_delay(report: &[u8]) -> std::time::Duration {
     if report.first() == Some(&0x14) && report.get(7) == Some(&0x01) {
         std::time::Duration::from_millis(100)
@@ -108,14 +111,14 @@ pub const fn hidiocgfeature_request(len: usize) -> Option<u32> {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn validate_hidiocsfeature_result(ret: i32, payload_len: usize) -> Result<(), LightingError> {
+fn validate_hidiocsfeature_result(ret: i32, total_len: usize) -> Result<(), LightingError> {
     if ret < 0 {
         return Err(LightingError::Io(std::io::Error::last_os_error()));
     }
-    if (ret as usize) < payload_len {
+    if (ret as usize) < total_len {
         return Err(LightingError::Io(std::io::Error::new(
             std::io::ErrorKind::WriteZero,
-            format!("HIDIOCSFEATURE short write: wrote {ret} of {payload_len} payload bytes"),
+            format!("HIDIOCSFEATURE short write: wrote {ret} of {total_len} total report bytes"),
         )));
     }
     Ok(())
@@ -125,35 +128,50 @@ fn validate_hidiocsfeature_result(ret: i32, payload_len: usize) -> Result<(), Li
 fn write_hidraw_output_report<W: std::io::Write>(
     writer: &mut W,
     slice: &[u8],
-    payload_len: usize,
+    expected_len: usize,
 ) -> Result<(), LightingError> {
+    let required_len = expected_len.max(slice.len());
     let mut attempt = 0usize;
     loop {
         match writer.write(slice) {
             Ok(written) => {
-                if written < payload_len {
+                if written < required_len {
                     return Err(LightingError::Io(std::io::Error::new(
                         std::io::ErrorKind::WriteZero,
                         format!(
-                            "hidraw output report short write: wrote {written} of {payload_len} payload bytes"
+                            "hidraw output report short write: wrote {written} of {required_len} bytes"
                         ),
                     )));
                 }
                 return Ok(());
             }
             Err(err) => {
-                let is_eintr = err.kind() == std::io::ErrorKind::Interrupted || {
+                let is_would_block = err.kind() == std::io::ErrorKind::WouldBlock || {
                     #[cfg(unix)]
                     {
-                        err.raw_os_error() == Some(libc::EINTR)
+                        err.raw_os_error() == Some(libc::EAGAIN)
                     }
                     #[cfg(not(unix))]
                     {
                         false
                     }
                 };
-                if is_eintr && attempt < MAX_IOCTL_EINTR_RETRIES {
+                let is_retryable =
+                    err.kind() == std::io::ErrorKind::Interrupted || is_would_block || {
+                        #[cfg(unix)]
+                        {
+                            err.raw_os_error() == Some(libc::EINTR)
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            false
+                        }
+                    };
+                if is_retryable && attempt < MAX_IOCTL_EINTR_RETRIES {
                     attempt += 1;
+                    if is_would_block {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     continue;
                 }
                 return Err(LightingError::Io(err));
@@ -399,10 +417,10 @@ fn hidraw_numeric_index(name: &str) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
-/// Real Linux `/dev/hidraw*` implementation of [`HidDeviceTransport`].
 #[cfg(target_os = "linux")]
 type KnownHidIdentityMap = BTreeMap<String, (u16, u16, Option<u16>)>;
 
+/// Real Linux `/dev/hidraw*` implementation of [`HidDeviceTransport`].
 #[derive(Debug, Clone)]
 pub struct HidrawDeviceTransport {
     sysfs_hidraw_root: PathBuf,
@@ -411,6 +429,8 @@ pub struct HidrawDeviceTransport {
     open_files: HandleSlotCache<fs::File>,
     #[cfg(target_os = "linux")]
     known_ids: Arc<Mutex<KnownHidIdentityMap>>,
+    #[cfg(target_os = "linux")]
+    enumerate_lock: Arc<Mutex<()>>,
 }
 
 impl Default for HidrawDeviceTransport {
@@ -422,6 +442,8 @@ impl Default for HidrawDeviceTransport {
             open_files: HandleSlotCache::default(),
             #[cfg(target_os = "linux")]
             known_ids: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(target_os = "linux")]
+            enumerate_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -441,6 +463,8 @@ impl HidrawDeviceTransport {
             open_files: HandleSlotCache::default(),
             #[cfg(target_os = "linux")]
             known_ids: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(target_os = "linux")]
+            enumerate_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -453,6 +477,8 @@ impl HidrawDeviceTransport {
             open_files: HandleSlotCache::default(),
             #[cfg(target_os = "linux")]
             known_ids: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(target_os = "linux")]
+            enumerate_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -512,7 +538,7 @@ impl HidrawDeviceTransport {
         let mut opts = OpenOptions::new();
         opts.read(true)
             .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
         let file = opts.open(&target).map_err(LightingError::Io)?;
         let meta = file.metadata().map_err(LightingError::Io)?;
         if !meta.file_type().is_char_device() {
@@ -538,11 +564,17 @@ impl HidrawDeviceTransport {
                 break info;
             }
             let err = std::io::Error::last_os_error();
+            let is_would_block = err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EAGAIN);
             if (err.kind() == std::io::ErrorKind::Interrupted
-                || err.raw_os_error() == Some(libc::EINTR))
+                || err.raw_os_error() == Some(libc::EINTR)
+                || is_would_block)
                 && attempt < MAX_IOCTL_EINTR_RETRIES
             {
                 attempt += 1;
+                if is_would_block {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 continue;
             }
             return Err(LightingError::Io(err));
@@ -573,11 +605,17 @@ impl HidrawDeviceTransport {
                     break;
                 }
                 let err = std::io::Error::last_os_error();
+                let is_would_block = err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EAGAIN);
                 if (err.kind() == std::io::ErrorKind::Interrupted
-                    || err.raw_os_error() == Some(libc::EINTR))
+                    || err.raw_os_error() == Some(libc::EINTR)
+                    || is_would_block)
                     && sz_attempt < MAX_IOCTL_EINTR_RETRIES
                 {
                     sz_attempt += 1;
+                    if is_would_block {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     continue;
                 }
                 return Err(LightingError::Io(err));
@@ -606,11 +644,17 @@ impl HidrawDeviceTransport {
                     break;
                 }
                 let err = std::io::Error::last_os_error();
+                let is_would_block = err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EAGAIN);
                 if (err.kind() == std::io::ErrorKind::Interrupted
-                    || err.raw_os_error() == Some(libc::EINTR))
+                    || err.raw_os_error() == Some(libc::EINTR)
+                    || is_would_block)
                     && rd_attempt < MAX_IOCTL_EINTR_RETRIES
                 {
                     rd_attempt += 1;
+                    if is_would_block {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     continue;
                 }
                 return Err(LightingError::Io(err));
@@ -646,6 +690,12 @@ impl HidrawDeviceTransport {
 
 impl HidDeviceTransport for HidrawDeviceTransport {
     fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+        // Serialize concurrent enumerations so a stale sysfs snapshot never overwrites newer `known_ids`.
+        #[cfg(target_os = "linux")]
+        let _enum_guard = self
+            .enumerate_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Evict cached FDs on re-enumeration so stale pre-suspend/hot-swap handles are never reused.
         #[cfg(target_os = "linux")]
         {
@@ -729,7 +779,12 @@ impl HidDeviceTransport for HidrawDeviceTransport {
         // Linux `hidraw` `HIDIOCSFEATURE` always treats `buf[0]` as the HID Report ID.
         // Uniwill/ITE controllers (`048D:600B`, `048D:7001`, `048D:7000`) use unnumbered
         // feature reports (Report ID `0x00`, `wValue = 0x0300`), so prepend `0x00`.
-        let total_len = report.len().saturating_add(1);
+        let total_len = report.len().checked_add(1).ok_or_else(|| {
+            LightingError::InvalidConfig(format!(
+                "Invalid HID feature report length: {}",
+                report.len()
+            ))
+        })?;
         let req = hidiocsfeature_request(total_len).ok_or_else(|| {
             LightingError::InvalidConfig(format!(
                 "Invalid HID feature report length: {}",
@@ -760,15 +815,21 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 // `req` is `HIDIOCSFEATURE(total_len)`, and `ptr` points to `total_len` valid bytes.
                 let ret = unsafe { libc::ioctl(file.as_raw_fd(), req as libc::Ioctl, ptr) };
                 if ret >= 0 {
-                    validate_hidiocsfeature_result(ret, report.len())?;
+                    validate_hidiocsfeature_result(ret, total_len)?;
                     break;
                 }
                 let err = std::io::Error::last_os_error();
+                let is_would_block = err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EAGAIN);
                 if (err.kind() == std::io::ErrorKind::Interrupted
-                    || err.raw_os_error() == Some(libc::EINTR))
+                    || err.raw_os_error() == Some(libc::EINTR)
+                    || is_would_block)
                     && attempt < MAX_IOCTL_EINTR_RETRIES
                 {
                     attempt += 1;
+                    if is_would_block {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     continue;
                 }
                 return Err(LightingError::Io(err));
@@ -798,7 +859,7 @@ impl HidDeviceTransport for HidrawDeviceTransport {
         buf[1..=report.len()].copy_from_slice(report);
         let slice = &buf[..=report.len()];
         self.with_hidraw_file(path, |file| {
-            write_hidraw_output_report(file, slice, report.len())
+            write_hidraw_output_report(file, slice, slice.len())
         })
     }
 
@@ -826,7 +887,17 @@ impl HidDeviceTransport for HidrawDeviceTransport {
             LightingError::InvalidConfig(format!("Invalid HID feature report length: {len}"))
         })?;
         self.with_hidraw_file(path, |file| {
-            let mut buf = vec![0u8; total_len];
+            let mut stack_buf = [0u8; 65];
+            let mut heap_buf = if total_len > stack_buf.len() {
+                vec![0u8; total_len]
+            } else {
+                Vec::new()
+            };
+            let buf: &mut [u8] = if total_len <= stack_buf.len() {
+                &mut stack_buf[..total_len]
+            } else {
+                &mut heap_buf[..total_len]
+            };
             let mut attempt = 0usize;
             let ret = loop {
                 buf.fill(0);
@@ -840,11 +911,17 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                     break ret;
                 }
                 let err = std::io::Error::last_os_error();
+                let is_would_block = err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EAGAIN);
                 if (err.kind() == std::io::ErrorKind::Interrupted
-                    || err.raw_os_error() == Some(libc::EINTR))
+                    || err.raw_os_error() == Some(libc::EINTR)
+                    || is_would_block)
                     && attempt < MAX_IOCTL_EINTR_RETRIES
                 {
                     attempt += 1;
+                    if is_would_block {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
                     continue;
                 }
                 return Err(LightingError::Io(err));
@@ -856,7 +933,13 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                     "empty HID feature report",
                 )));
             }
-            Ok(buf[1..received].to_vec())
+            if total_len <= stack_buf.len() {
+                Ok(stack_buf[1..received].to_vec())
+            } else {
+                heap_buf.copy_within(1..received, 0);
+                heap_buf.truncate(received - 1);
+                Ok(heap_buf)
+            }
         })
     }
 
@@ -895,20 +978,20 @@ mod tests {
 
     #[test]
     fn validate_hidiocsfeature_result_checks_short_writes() {
-        let payload_len = 8;
+        let total_len = 8;
 
-        match validate_hidiocsfeature_result(0, payload_len) {
+        match validate_hidiocsfeature_result(0, total_len) {
             Err(LightingError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::WriteZero),
             other => panic!("expected WriteZero for ret == 0, got {other:?}"),
         }
 
-        match validate_hidiocsfeature_result(4, payload_len) {
+        match validate_hidiocsfeature_result(4, total_len) {
             Err(LightingError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::WriteZero),
-            other => panic!("expected WriteZero for 0 < ret < payload_len, got {other:?}"),
+            other => panic!("expected WriteZero for 0 < ret < total_len, got {other:?}"),
         }
 
-        assert!(validate_hidiocsfeature_result(payload_len as i32, payload_len).is_ok());
-        assert!(validate_hidiocsfeature_result((payload_len + 1) as i32, payload_len).is_ok());
+        assert!(validate_hidiocsfeature_result(total_len as i32, total_len).is_ok());
+        assert!(validate_hidiocsfeature_result((total_len + 1) as i32, total_len).is_ok());
     }
 
     #[cfg(unix)]
@@ -955,10 +1038,10 @@ mod tests {
             }
         }
 
-        let payload_len = 64usize;
         let slice = [0u8; 65];
+        let expected_len = slice.len();
 
-        // 1. Retries EINTR up to MAX_IOCTL_EINTR_RETRIES times, then succeeds on written == payload_len.
+        // 1. Retries EINTR up to MAX_IOCTL_EINTR_RETRIES times, then succeeds on written == slice.len().
         let mut outcomes = std::collections::VecDeque::new();
         for _ in 0..MAX_IOCTL_EINTR_RETRIES {
             outcomes.push_back(Err(std::io::Error::new(
@@ -966,9 +1049,9 @@ mod tests {
                 "EINTR",
             )));
         }
-        outcomes.push_back(Ok(payload_len));
+        outcomes.push_back(Ok(expected_len));
         let mut writer = ScriptedWriter { outcomes, calls: 0 };
-        assert!(write_hidraw_output_report(&mut writer, &slice, payload_len).is_ok());
+        assert!(write_hidraw_output_report(&mut writer, &slice, expected_len).is_ok());
         assert_eq!(writer.calls, MAX_IOCTL_EINTR_RETRIES + 1);
 
         // 2. Exceeding MAX_IOCTL_EINTR_RETRIES fails with Interrupted.
@@ -980,7 +1063,7 @@ mod tests {
             )));
         }
         let mut writer = ScriptedWriter { outcomes, calls: 0 };
-        match write_hidraw_output_report(&mut writer, &slice, payload_len) {
+        match write_hidraw_output_report(&mut writer, &slice, expected_len) {
             Err(LightingError::Io(err)) => {
                 assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
             }
@@ -988,13 +1071,14 @@ mod tests {
         }
         assert_eq!(writer.calls, MAX_IOCTL_EINTR_RETRIES + 1);
 
-        // 3. Short write fails immediately with WriteZero in a single write() call (never splits report).
-        for short_len in [0usize, 32, payload_len - 1] {
+        // 3. Short write (including 1-byte short write at slice.len() - 1) fails closed with WriteZero
+        // in a single write() call (never splits report or silently truncates the last byte).
+        for short_len in [0usize, 32, expected_len - 1] {
             let mut writer = ScriptedWriter {
                 outcomes: std::collections::VecDeque::from([Ok(short_len)]),
                 calls: 0,
             };
-            match write_hidraw_output_report(&mut writer, &slice, payload_len) {
+            match write_hidraw_output_report(&mut writer, &slice, expected_len) {
                 Err(LightingError::Io(err)) => {
                     assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
                 }
@@ -1006,12 +1090,17 @@ mod tests {
             );
         }
 
-        // 4. Full slice write (payload_len + 1) also succeeds in a single call.
+        // 4. Passing a smaller expected_len still enforces written >= slice.len() (fail closed).
         let mut writer = ScriptedWriter {
-            outcomes: std::collections::VecDeque::from([Ok(payload_len + 1)]),
+            outcomes: std::collections::VecDeque::from([Ok(expected_len - 1)]),
             calls: 0,
         };
-        assert!(write_hidraw_output_report(&mut writer, &slice, payload_len).is_ok());
+        match write_hidraw_output_report(&mut writer, &slice, expected_len - 1) {
+            Err(LightingError::Io(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+            }
+            other => panic!("expected WriteZero for 1-byte short write, got {other:?}"),
+        }
         assert_eq!(writer.calls, 1);
     }
 

@@ -96,6 +96,7 @@ struct LifecycleInner {
     last_suspend_boot: Option<BootTimestamp>,
     resume_safety_check: Option<ResumeSafetyCheck>,
     resume_preconditions_verified: Option<ResumePreconditions>,
+    shutdown_waiters: usize,
 }
 
 /// Coordinates daemon lifecycle transitions, P0 fencing, and sleep inhibitor release (`C02`, `C03`).
@@ -132,6 +133,7 @@ impl LifecycleCoordinator {
                 last_suspend_boot: None,
                 resume_safety_check: None,
                 resume_preconditions_verified: None,
+                shutdown_waiters: 0,
             }),
             shutdown_cv: Condvar::new(),
         }
@@ -141,6 +143,15 @@ impl LifecycleCoordinator {
     #[must_use]
     pub fn phase(&self) -> LifecycleState {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).phase
+    }
+
+    /// Returns the number of concurrent callers currently waiting for an in-flight shutdown to complete.
+    #[must_use]
+    pub fn shutdown_waiter_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown_waiters
     }
 
     /// Returns whether the sleep inhibitor is currently held.
@@ -276,18 +287,19 @@ impl LifecycleCoordinator {
         )
     }
 
-    /// Transitions `Starting -> Running` or `Resuming -> Running` and claims hardware ownership.
+    /// Transitions `Starting -> Running` and claims hardware ownership.
     ///
     /// Preserves any existing `TransitionStatus::Unknown` or `TransitionStatus::PartialDegraded`
     /// state until explicit full reconciliation via [`Self::mark_reconciled`] (`F-13`).
     ///
-    /// # Note on C02 Resume Preconditions
-    /// For strict C02 resume validation (`AutoVerified`/`NotApplicable`, expired `Boot`-axis
-    /// leases, and monotonic `BootTimestamp`/`AwakeInstant`), callers transitioning from
-    /// `Resuming -> Running` should prefer [`Self::mark_running_from_resume`].
+    /// Rejects `Resuming -> Running`; callers transitioning from `Resuming` must use
+    /// [`Self::mark_running_from_resume`] so full C02 resume preconditions are validated
+    /// (`R4-P3-1`).
     pub fn mark_running(&self, degraded: bool) -> Result<u64, LifecycleError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !Self::is_valid_transition(inner.phase, LifecycleState::Running) {
+        if inner.phase == LifecycleState::Resuming
+            || !Self::is_valid_transition(inner.phase, LifecycleState::Running)
+        {
             return Err(LifecycleError::InvalidTransition {
                 from: inner.phase,
                 to: LifecycleState::Running,
@@ -295,26 +307,6 @@ impl LifecycleCoordinator {
         }
         if self.arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
             return Err(LifecycleError::EcPoisoned);
-        }
-        if inner.phase == LifecycleState::Resuming {
-            if inner.resume_safety_check == Some(ResumeSafetyCheck::SafetyPending) {
-                return Err(LifecycleError::ResumePreconditionFailed {
-                    reason: "thermal safety state is SafetyPending (AutoVerified required)"
-                        .to_string(),
-                });
-            }
-            let snap = self.state_store.load();
-            if matches!(
-                snap.observed.thermal_safety,
-                ThermalSafetyState::SensorInvalid | ThermalSafetyState::Emergency
-            ) {
-                return Err(LifecycleError::ResumePreconditionFailed {
-                    reason: format!(
-                        "thermal_safety is {} during resume",
-                        snap.observed.thermal_safety.as_str()
-                    ),
-                });
-            }
         }
         self.finish_mark_running_locked(&mut inner, degraded)
     }
@@ -616,12 +608,14 @@ impl LifecycleCoordinator {
                 }
             }
             if inner.phase == LifecycleState::ShuttingDown {
+                inner.shutdown_waiters = inner.shutdown_waiters.saturating_add(1);
                 while inner.phase != LifecycleState::Stopped {
                     inner = self
                         .shutdown_cv
                         .wait(inner)
                         .unwrap_or_else(|e| e.into_inner());
                 }
+                inner.shutdown_waiters = inner.shutdown_waiters.saturating_sub(1);
                 if let Some(ref rep) = inner.shutdown_report {
                     return rep.clone();
                 }
@@ -952,6 +946,52 @@ mod tests {
                 "suspend() from Resuming must clear resume_preconditions_verified directly"
             );
         }
+        arbiter.shutdown_workers();
+    }
+
+    #[test]
+    fn mark_running_rejects_resuming_state_requiring_mark_running_from_resume() {
+        let store = Arc::new(StateStore::new(StateSnapshot::default()));
+        let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+        let coord = LifecycleCoordinator::new(
+            Arc::clone(&arbiter),
+            Arc::clone(&store),
+            Duration::from_secs(2),
+        );
+        let hw = Arc::new(TestNoopP0Port);
+
+        coord.mark_running(false).expect("Starting -> Running");
+        coord
+            .suspend(Arc::clone(&hw))
+            .expect("Running -> Suspended");
+        coord.begin_resume().expect("Suspended -> Resuming");
+
+        let pre = ResumePreconditions {
+            safety_check: ResumeSafetyCheck::AutoVerified,
+            boot_leases_expired: true,
+            boot_now: BootTimestamp {
+                boot_id: [0x11; 16],
+                boot_ns: 1_000_000,
+            },
+            awake_now: AwakeInstant::from_nanos(1_000_000),
+        };
+        coord
+            .verify_resume_preconditions(pre)
+            .expect("verify preconditions while Resuming");
+
+        assert!(matches!(
+            coord.mark_running(false),
+            Err(LifecycleError::InvalidTransition {
+                from: LifecycleState::Resuming,
+                to: LifecycleState::Running,
+            })
+        ));
+        assert_eq!(coord.phase(), LifecycleState::Resuming);
+
+        coord
+            .mark_running_from_resume(false, pre)
+            .expect("mark_running_from_resume succeeds with validated preconditions");
+        assert_eq!(coord.phase(), LifecycleState::Running);
         arbiter.shutdown_workers();
     }
 }

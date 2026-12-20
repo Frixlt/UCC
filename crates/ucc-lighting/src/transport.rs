@@ -94,6 +94,16 @@ pub trait LightingTransport: Send + Sync {
         Ok(false)
     }
 
+    /// Use a single held pulse on controllers that restart their static
+    /// effect on every color update.
+    fn needs_held_lightbar_pulse(&self) -> bool {
+        false
+    }
+
+    /// Updates the RGB power budget limit percentage (`10..=100`, `100` = uncapped)
+    /// for controllers with USB power constraints (e.g., ITE `048D:7001`).
+    fn set_lightbar_power_limit_percent(&self, _percent: u8) {}
+
     /// Returns `true` when turning off the lid logo (`write_lid_logo(false, ...)`)
     /// extinguishes the front lightbar (e.g., `048D:7001` global `stop_fx` `0x08 0x05`).
     /// Returns `false` for independent/shared-zone topologies such as `048D:7000`.
@@ -465,24 +475,43 @@ impl LightingTransport for SysfsLedTransport {
         let Some(first) = paths.first() else {
             return Ok(None);
         };
-        let raw = self.sysfs.read(&first.brightness)?;
-        Ok(raw.trim().parse::<u32>().ok())
+        let mut parsed = None;
+        self.sysfs.read_with_str(&first.brightness, &mut |raw| {
+            parsed = raw.trim().parse::<u32>().ok();
+        })?;
+        Ok(parsed)
     }
 
     fn write_keyboard_brightness(&self, brightness: u32) -> Result<(), LightingError> {
-        let paths = Arc::clone(
-            &self
-                .cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .kbd_led_paths,
-        );
+        let (paths, prev_cached) = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            (Arc::clone(&cache.kbd_led_paths), cache.last_kbd_brightness)
+        };
         if paths.is_empty() {
             return Err(LightingError::Unavailable);
         }
+        let prev_val = prev_cached.or_else(|| {
+            paths
+                .first()
+                .and_then(|first| self.read_u32(&first.brightness))
+        });
         let val = brightness.to_string();
-        for p in paths.iter() {
-            self.sysfs.write(&p.brightness, &val)?;
+        for (idx, p) in paths.iter().enumerate() {
+            if let Err(err) = self.sysfs.write(&p.brightness, &val) {
+                if idx > 0 {
+                    if let Some(prev_b) = prev_val {
+                        let prev_str = prev_b.to_string();
+                        for prev_p in &paths[..idx] {
+                            let _ = self.sysfs.write(&prev_p.brightness, &prev_str);
+                        }
+                    }
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if Arc::ptr_eq(&cache.kbd_led_paths, &paths) {
+                        cache.last_kbd_brightness = None;
+                    }
+                }
+                return Err(err.into());
+            }
         }
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if Arc::ptr_eq(&cache.kbd_led_paths, &paths) {
@@ -511,20 +540,53 @@ impl LightingTransport for SysfsLedTransport {
                 .first()
                 .and_then(|first| self.read_u32(&first.brightness))
         });
+        if paths
+            .iter()
+            .zip(colors.iter())
+            .any(|(p, _)| !p.has_multi_intensity)
+        {
+            return Err(LightingError::Unavailable);
+        }
         let commit_brightness_str = commit_brightness.map(|b| b.to_string());
-        let mut payload = String::with_capacity(12);
-        for (p, color) in paths.iter().zip(colors.iter()) {
-            if !p.has_multi_intensity {
-                return Err(LightingError::Unavailable);
+        let prev_colors: Vec<Option<String>> = paths
+            .iter()
+            .zip(colors.iter())
+            .map(|(p, _)| {
+                let mut raw_prev = None;
+                let _ = self.sysfs.read_with_str(&p.multi_intensity, &mut |s| {
+                    raw_prev = Some(s.trim().to_string());
+                });
+                raw_prev
+            })
+            .collect();
+        let rollback_zones = |count: usize| {
+            for idx in (0..count).rev() {
+                if let Some(ref prev_payload) = prev_colors[idx] {
+                    let _ = self.sysfs.write(&paths[idx].multi_intensity, prev_payload);
+                    if let Some(ref b_val) = commit_brightness_str {
+                        let _ = self.sysfs.write(&paths[idx].brightness, b_val);
+                    }
+                }
             }
+        };
+        let mut payload = String::with_capacity(12);
+        for (idx, (p, color)) in paths.iter().zip(colors.iter()).enumerate() {
             payload.clear();
             let _ = write!(payload, "{} {} {}", color.r, color.g, color.b);
-            self.sysfs.write(&p.multi_intensity, &payload)?;
+            if let Err(err) = self.sysfs.write(&p.multi_intensity, &payload) {
+                if idx > 0 {
+                    rollback_zones(idx);
+                }
+                return Err(err.into());
+            }
             // Linux led-class-multicolor drivers such as ite_8291 copy subled_info intensities
             // into row_data inside brightness_set; rewrite brightness after multi_intensity so
             // color updates take effect on buffer_input=0 flush without changing existing colors.
             if let Some(ref b_val) = commit_brightness_str {
-                self.sysfs.write(&p.brightness, b_val)?;
+                if let Err(err) = self.sysfs.write(&p.brightness, b_val) {
+                    rollback_zones(idx + 1);
+                    return Err(err.into());
+                }
             }
         }
         Ok(())
@@ -547,9 +609,10 @@ impl LightingTransport for SysfsLedTransport {
                     break;
                 }
                 let before = out.len();
-                match self.sysfs.read(&p.multi_intensity) {
-                    Ok(text) => {
-                        Self::parse_rgb_triples_into(&text, &mut out);
+                match self.sysfs.read_with_str(&p.multi_intensity, &mut |text| {
+                    Self::parse_rgb_triples_into(text, &mut out);
+                }) {
+                    Ok(()) => {
                         if out.len() == before {
                             complete = false;
                             break;

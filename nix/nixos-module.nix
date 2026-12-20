@@ -190,6 +190,7 @@ in
           "char-misc rw"
           "char-hidraw rw"
           "char-drm r"
+          "char-nvidia rw"
           "char-nvidia-frontend rw"
           "char-nvidia-caps rw"
         ];

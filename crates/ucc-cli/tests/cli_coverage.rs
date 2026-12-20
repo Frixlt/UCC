@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![cfg(unix)]
+
 mod common;
 
 use common::{connect_on_bus, run_cli_on_bus, unique_service_name, PrivateDbusDaemon};
@@ -10,8 +12,10 @@ use std::sync::{Arc, Mutex};
 struct TempDir(std::path::PathBuf);
 impl TempDir {
     fn new() -> std::io::Result<Self> {
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "ucc-cli-cov-{}-{}",
+            "ucc-cli-cov-{}-{}-{seq}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -288,7 +292,7 @@ impl UccdBackend for RichMockBackend {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_fan_profile_lifecycle_and_client_coverage() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(RichMockBackend::new());
     let svc = unique_service_name("cli_cov_rich");
     let _conn = connect_on_bus(&daemon.address, &svc).await;
@@ -297,41 +301,44 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
         .expect("register service");
 
     // 1. Fan commands (list, get text+json, get non-object, set custom, invalid payloads)
-    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "list"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "list"]).await;
     assert!(out.status.success(), "fan list failed: {:?}", out);
-    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "list", "--json"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "list", "--json"]).await;
     assert!(out.status.success());
-    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "balanced"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "balanced"]).await;
     assert!(out.status.success(), "fan get balanced failed: {:?}", out);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("CPU fan curve") && stdout.contains("Pump curve"));
-    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "balanced", "--json"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "balanced", "--json"]).await;
     assert!(out.status.success());
-    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "not_an_object"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "not_an_object"]).await;
     assert!(!out.status.success());
-    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "custom_fan_null"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "custom_fan_null"]).await;
     assert!(!out.status.success());
-    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "custom_fan_num"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "custom_fan_num"]).await;
     assert!(!out.status.success());
-    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "set", "custom_fan_1"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "set", "custom_fan_1"]).await;
     assert!(out.status.success());
 
     // Invalid non-array fan responses
     *backend.fan_profile_names_json.lock().unwrap() = "{}".to_string();
-    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "list"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["fan", "list"]).await;
     assert!(!out.status.success());
     *backend.fan_profile_names_json.lock().unwrap() = json!(["balanced"]).to_string();
     *backend.custom_fan_profiles_json.lock().unwrap() = "{}".to_string();
     assert!(!run_cli_on_bus(&daemon.address, &svc, &["fan", "list"])
+        .await
         .status
         .success());
     assert!(
         !run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "missing"])
+            .await
             .status
             .success()
     );
     assert!(
         !run_cli_on_bus(&daemon.address, &svc, &["fan", "set", "missing"])
+            .await
             .status
             .success()
     );
@@ -340,21 +347,25 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
     // 2. Profile commands (defaults, customs, set --for text & json, error paths)
     assert!(
         run_cli_on_bus(&daemon.address, &svc, &["profile", "defaults"])
+            .await
             .status
             .success()
     );
     assert!(
         run_cli_on_bus(&daemon.address, &svc, &["profile", "defaults", "--json"])
+            .await
             .status
             .success()
     );
     assert!(
         run_cli_on_bus(&daemon.address, &svc, &["profile", "customs"])
+            .await
             .status
             .success()
     );
     assert!(
         run_cli_on_bus(&daemon.address, &svc, &["profile", "customs", "--json"])
+            .await
             .status
             .success()
     );
@@ -369,7 +380,8 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
             "--for",
             "20ms",
         ],
-    );
+    )
+    .await;
     assert!(out.status.success(), "profile set --for failed: {:?}", out);
     let out = run_cli_on_bus(
         &daemon.address,
@@ -382,7 +394,8 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
             "20ms",
             "--json",
         ],
-    );
+    )
+    .await;
     assert!(out.status.success());
     let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid json");
     assert_eq!(parsed["ok"], true);
@@ -401,7 +414,8 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
             "--for",
             "10ms",
         ],
-    );
+    )
+    .await;
     assert!(!out.status.success());
     backend.fail_set_profile_on_call.store(0, Ordering::SeqCst);
 
@@ -418,6 +432,7 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
             "10ms"
         ],
     )
+    .await
     .status
     .success());
     *backend.active_profile_json.lock().unwrap() = "".to_string();
@@ -432,6 +447,7 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
             "10ms"
         ],
     )
+    .await
     .status
     .success());
 
@@ -441,15 +457,17 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
 
     // 3. Lifecycle reset & run with --profile
     assert!(!run_cli_on_bus(&daemon.address, &svc, &["reset"])
+        .await
         .status
         .success());
     assert!(!run_cli_on_bus(&daemon.address, &svc, &["reset", "--json"])
+        .await
         .status
         .success());
-    let out = run_cli_on_bus(&daemon.address, &svc, &["reset", "--safe"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["reset", "--safe"]).await;
     assert!(out.status.success());
     assert!(backend.revert_fan_called.load(Ordering::SeqCst));
-    let out = run_cli_on_bus(&daemon.address, &svc, &["reset", "--safe", "--json"]);
+    let out = run_cli_on_bus(&daemon.address, &svc, &["reset", "--safe", "--json"]).await;
     assert!(out.status.success());
 
     let out = run_cli_on_bus(
@@ -464,7 +482,8 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
             "-c",
             "exit 0",
         ],
-    );
+    )
+    .await;
     assert!(out.status.success(), "run --profile failed: {:?}", out);
 
     // run --profile when spawn fails -> restores profile & exits 127
@@ -478,7 +497,8 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
             "--",
             "/nonexistent-ucc-cli-cov-bin",
         ],
-    );
+    )
+    .await;
     assert_eq!(out.status.code(), Some(127));
 
     // run --profile when restore fails on child exit 0 -> non-zero error
@@ -496,7 +516,8 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
             "-c",
             "exit 0",
         ],
-    );
+    )
+    .await;
     assert!(!out.status.success());
 
     // run --profile when restore fails on child exit 7 -> warns and returns 7
@@ -514,35 +535,44 @@ async fn cli_fan_profile_lifecycle_and_client_coverage() {
             "-c",
             "exit 7",
         ],
-    );
+    )
+    .await;
     assert_eq!(out.status.code(), Some(7));
     backend.fail_set_profile_on_call.store(0, Ordering::SeqCst);
 
     // 4. Status & charging & gpu & cpu (exercises client.rs TolerantOptF64, WC, charging metrics)
     assert!(run_cli_on_bus(&daemon.address, &svc, &["status"])
+        .await
         .status
         .success());
     assert!(run_cli_on_bus(&daemon.address, &svc, &["status", "--json"])
+        .await
         .status
         .success());
     assert!(run_cli_on_bus(&daemon.address, &svc, &["charging"])
+        .await
         .status
         .success());
     assert!(
         run_cli_on_bus(&daemon.address, &svc, &["charging", "--json"])
+            .await
             .status
             .success()
     );
     assert!(run_cli_on_bus(&daemon.address, &svc, &["gpu"])
+        .await
         .status
         .success());
     assert!(run_cli_on_bus(&daemon.address, &svc, &["gpu", "--json"])
+        .await
         .status
         .success());
     assert!(run_cli_on_bus(&daemon.address, &svc, &["cpu"])
+        .await
         .status
         .success());
     assert!(run_cli_on_bus(&daemon.address, &svc, &["cpu", "--json"])
+        .await
         .status
         .success());
 }
@@ -695,7 +725,7 @@ async fn lifecycle_export_and_import_error_and_text_paths() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let backend = Arc::new(RichMockBackend::new());
     let svc_ok = unique_service_name("cli_cov_sig");
     let _conn_ok = connect_on_bus(&daemon.address, &svc_ok).await;
@@ -708,7 +738,6 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
     .expect("register service");
 
     // 1. Send SIGTERM to `ucc-cli run --profile ... -- sleep 10` to exercise signal forwarding & restore
-    #[cfg(unix)]
     {
         let mut child = common::ChildGuard(
             common::cli_command_on_bus(&daemon.address, &svc_ok)
@@ -721,7 +750,7 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
                     "10",
                 ])
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .expect("spawn ucc-cli run"),
         );
@@ -737,12 +766,15 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
             "timed out waiting for temporary profile switch before SIGTERM"
         );
         let pid = child.0.id().to_string();
-        let kill_status = std::process::Command::new("kill")
+        let kill_status = tokio::process::Command::new("kill")
             .args(["-s", "TERM", &pid])
             .status()
+            .await
             .expect("kill -TERM");
         assert!(kill_status.success());
-        let exit = child.0.wait().expect("wait child");
+        let exit = wait_child_status_async(&mut child.0, std::time::Duration::from_secs(10))
+            .await
+            .expect("wait child");
         assert_eq!(exit.code(), Some(143));
         let calls = backend.set_profile_calls.lock().unwrap().clone();
         assert!(
@@ -766,6 +798,7 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
             "true",
         ],
     )
+    .await
     .status
     .success());
     *backend.active_profile_json.lock().unwrap() = json!({"id": ""}).to_string();
@@ -780,6 +813,7 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
             "true",
         ],
     )
+    .await
     .status
     .success());
 
@@ -794,7 +828,7 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
     .await
     .expect("register denied service");
 
-    let denied_status = run_cli_on_bus(&daemon.address, &svc_deny, &["status"]);
+    let denied_status = run_cli_on_bus(&daemon.address, &svc_deny, &["status"]).await;
     let denied_status_stdout = String::from_utf8_lossy(&denied_status.stdout);
     assert!(
         denied_status.status.success()
@@ -802,13 +836,13 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
             && !denied_status_stdout.contains("Performance"),
         "denied status must not leak active profile data: stdout={denied_status_stdout}"
     );
-    let denied_charging = run_cli_on_bus(&daemon.address, &svc_deny, &["charging"]);
+    let denied_charging = run_cli_on_bus(&daemon.address, &svc_deny, &["charging"]).await;
     let denied_charging_stdout = String::from_utf8_lossy(&denied_charging.stdout);
     assert!(
         denied_charging.status.success() && !denied_charging_stdout.contains("stationary"),
         "denied charging must not leak backend charging profiles: stdout={denied_charging_stdout}"
     );
-    let denied_fan_list = run_cli_on_bus(&daemon.address, &svc_deny, &["fan", "list"]);
+    let denied_fan_list = run_cli_on_bus(&daemon.address, &svc_deny, &["fan", "list"]).await;
     let denied_fan_stdout = String::from_utf8_lossy(&denied_fan_list.stdout);
     assert!(
         denied_fan_list.status.success()
@@ -818,6 +852,7 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
     );
     assert!(
         !run_cli_on_bus(&daemon.address, &svc_deny, &["fan", "get", "balanced"])
+            .await
             .status
             .success()
     );
@@ -826,6 +861,7 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
         &svc_deny,
         &["profile", "set", "p1", "--for", "10ms"]
     )
+    .await
     .status
     .success());
 
@@ -844,4 +880,25 @@ async fn cli_signal_forwarding_and_denied_rpc_error_paths() {
         .await,
         0
     );
+}
+
+async fn wait_child_status_async(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child wait timed out",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }

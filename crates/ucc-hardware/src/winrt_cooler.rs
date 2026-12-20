@@ -1089,7 +1089,6 @@ mod winrt_ffi {
         }
 
         fn disconnect(&self, bluetooth_address: u64) -> Result<(), WinRtBleError> {
-            let _com = ComApartmentGuard::acquire()?;
             self.sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

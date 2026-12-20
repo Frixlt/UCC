@@ -12,9 +12,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ucc_contracts::OwnershipState;
+use ucc_core::clock::DeterministicClock;
 
 use crate::arbiter_queue::{AbortFlag, BoxedTask, DomainQueue};
 pub use crate::arbiter_queue::{
@@ -49,6 +50,7 @@ thread_local! {
 }
 
 #[derive(Debug)]
+#[repr(align(64))]
 pub(crate) struct FenceState {
     /// Atomically packs `(OwnershipState tag, p0_latch bit, 61-bit epoch)` (`F-02`).
     pub(super) ownership_epoch: AtomicU64,
@@ -375,22 +377,26 @@ impl HardwareArbiter {
         self.ownership_and_epoch().0
     }
 
-    #[inline]
-    fn monotonic_now() -> Instant {
-        // CLOCK_HYGIENE: RealClock adapter
-        Instant::now()
-    }
-
     /// Waits up to `timeout` until all domains in `HardwareDomain::ALL` have no live queued
     /// work and no in-flight task (`W9-R3`), returning `true` once quiescent or `false` if
     /// `timeout` elapses, any worker stopped, `shutting_down` is set, `HardwareDomain::Ec` is
     /// `Poisoned`, or `cancelled()` returns `true`.
-    pub fn wait_quiescent_until(
+    pub fn wait_quiescent_until(&self, timeout: Duration, cancelled: impl FnMut() -> bool) -> bool {
+        let clock = ucc_core::clock::MonotonicDeterministicClock::new();
+        self.wait_quiescent_until_with_clock(timeout, &clock, cancelled)
+    }
+
+    /// Deterministic clock-injected variant of [`Self::wait_quiescent_until`] (`CLOCK_HYGIENE`).
+    pub fn wait_quiescent_until_with_clock(
         &self,
         timeout: Duration,
+        clock: &dyn DeterministicClock,
         mut cancelled: impl FnMut() -> bool,
     ) -> bool {
-        let deadline = Self::monotonic_now().checked_add(timeout);
+        let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        let deadline_ns = clock.awake_now().0.saturating_add(timeout_ns);
+        let wait_mu = Mutex::new(());
+        let wait_cv = Condvar::new();
         loop {
             if cancelled()
                 || self.fence.shutting_down.load(Ordering::SeqCst)
@@ -398,57 +404,64 @@ impl HardwareArbiter {
             {
                 return false;
             }
-            let mut aborted_to_drop = Vec::new();
-            let mut all_idle = true;
-            let mut any_stopped = false;
-            for domain in HardwareDomain::ALL {
-                let dom_idx = domain as usize;
-                let exec = &self.executors[dom_idx];
-                let (lock, _) = &*exec.queue;
-                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let (pruned_p0, aborted) = q.prune_aborted();
-                if pruned_p0 > 0 {
-                    self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
-                }
-                aborted_to_drop.extend(aborted);
-                if q.stopped {
-                    any_stopped = true;
-                    break;
-                }
-                if q.total_len() > 0
-                    || exec.in_flight.load(Ordering::SeqCst)
-                    || self.fence.p0_pending[dom_idx].load(Ordering::Acquire) > 0
-                {
-                    all_idle = false;
-                    break;
-                }
-            }
-            drop_tasks_safely(aborted_to_drop);
+            let (all_idle, any_stopped) = self.poll_quiescence_once();
             if any_stopped {
                 return false;
             }
             if all_idle {
                 return true;
             }
-            if let Some(deadline) = deadline {
-                let now = Self::monotonic_now();
-                if now >= deadline {
-                    return false;
-                }
-                let step = deadline
-                    .saturating_duration_since(now)
-                    .min(Duration::from_millis(1));
-                std::thread::sleep(step);
-            } else {
-                std::thread::sleep(Duration::from_millis(1));
+            let now_ns = clock.awake_now().0;
+            if now_ns >= deadline_ns {
+                return false;
+            }
+            let remaining_ns = deadline_ns.saturating_sub(now_ns);
+            let step = Duration::from_nanos(remaining_ns).min(Duration::from_millis(1));
+            let guard = wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = wait_cv.wait_timeout(guard, step);
+        }
+    }
+
+    fn poll_quiescence_once(&self) -> (bool, bool) {
+        let mut aborted_to_drop = Vec::new();
+        let mut all_idle = true;
+        let mut any_stopped = false;
+        for domain in HardwareDomain::ALL {
+            let dom_idx = domain as usize;
+            let exec = &self.executors[dom_idx];
+            let (lock, _) = &*exec.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (pruned_p0, aborted) = q.prune_aborted();
+            if pruned_p0 > 0 {
+                self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
+            }
+            aborted_to_drop.extend(aborted);
+            if q.stopped {
+                any_stopped = true;
+                break;
+            }
+            if q.total_len() > 0
+                || exec.in_flight.load(Ordering::SeqCst)
+                || self.fence.p0_pending[dom_idx].load(Ordering::Acquire) > 0
+            {
+                all_idle = false;
+                break;
             }
         }
+        drop_tasks_safely(aborted_to_drop);
+        (all_idle, any_stopped)
     }
 
     /// Claims hardware ownership (e.g., startup or resume) and increments `arbiter_epoch`.
     /// Refuses to claim if `HardwareDomain::Ec` is `Poisoned`, if shutting down, or if any
     /// domain in `HardwareDomain::ALL` has an in-flight task or live queued work (`F-02`, `C01`).
     pub fn claim_ownership(&self) -> Result<u64, ArbiterError> {
+        self.claim_ownership_with_state().map(|(_, epoch)| epoch)
+    }
+
+    /// Claims hardware ownership and returns `(OwnershipState, arbiter_epoch)` atomically under
+    /// the ownership lock.
+    pub fn claim_ownership_with_state(&self) -> Result<(OwnershipState, u64), ArbiterError> {
         let mut aborted_to_drop = Vec::new();
         let res = {
             let _tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
@@ -496,11 +509,11 @@ impl HardwareArbiter {
                     let (_, _, cur_epoch) =
                         unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
                     if let Some(next) = checked_next_epoch(cur_epoch) {
-                        self.fence.ownership_epoch.store(
-                            pack_ownership_epoch(OwnershipState::Claimed(next), false, next),
-                            Ordering::SeqCst,
-                        );
-                        Ok(next)
+                        let own = OwnershipState::Claimed(next);
+                        self.fence
+                            .ownership_epoch
+                            .store(pack_ownership_epoch(own, false, next), Ordering::SeqCst);
+                        Ok((own, next))
                     } else {
                         self.fence.ownership_epoch.store(
                             pack_ownership_epoch(
@@ -552,15 +565,25 @@ impl HardwareArbiter {
     /// `Revoking` or `Fenced` in a single `AtomicU64` store (`F-02`).
     /// All queued P1–P4 tasks observe `FencingToken::is_cancelled() == true`.
     pub fn engage_p0_fence(&self, target_ownership: OwnershipState) -> u64 {
+        self.engage_p0_fence_with_state(target_ownership).1
+    }
+
+    /// Atomically engages a P0 fence and returns `(OwnershipState, arbiter_epoch)` under the
+    /// ownership lock.
+    pub fn engage_p0_fence_with_state(
+        &self,
+        target_ownership: OwnershipState,
+    ) -> (OwnershipState, u64) {
         let _tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
         let (_, _, cur_epoch) =
             unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
         let Some(next) = checked_next_epoch(cur_epoch) else {
+            let own = OwnershipState::Fenced(EPOCH_MASK);
             self.fence.ownership_epoch.store(
-                pack_ownership_epoch(OwnershipState::Fenced(EPOCH_MASK), true, EPOCH_MASK),
+                pack_ownership_epoch(own, true, EPOCH_MASK),
                 Ordering::SeqCst,
             );
-            return EPOCH_MASK;
+            return (own, EPOCH_MASK);
         };
         let next_own = if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
             OwnershipState::Fenced(next)
@@ -573,7 +596,7 @@ impl HardwareArbiter {
         self.fence
             .ownership_epoch
             .store(pack_ownership_epoch(next_own, true, next), Ordering::SeqCst);
-        next
+        (next_own, next)
     }
 
     /// Marks `domain` as `Poisoned` (draining queued waiters with `DomainPoisoned`).
@@ -670,6 +693,16 @@ impl HardwareArbiter {
         if self.domain_health(domain) == HardwareHealth::Poisoned {
             return Err(ArbiterError::DomainPoisoned { domain: dom });
         }
+        let (pre_ownership, pre_p0_latch, _) =
+            unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::Acquire));
+        if let Some(err) = check_admission(dom, priority, pre_ownership, pre_p0_latch) {
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(op)));
+            return Err(err);
+        }
+        if self.fence.shutting_down.load(Ordering::Acquire) {
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(op)));
+            return Err(ArbiterError::WorkerStopped { domain: dom });
+        }
 
         let exec = &self.executors[dom_idx];
         let slot = Arc::new(TaskSlot::<T>::new());
@@ -684,9 +717,16 @@ impl HardwareArbiter {
                     Ok((conflict_locks, in_flight, token)) => {
                         let res = {
                             let _bus_guard = conflict_locks.lock_for(domain);
-                            let (_, _, current_epoch) = unpack_ownership_epoch(
+                            let (ownership, p0_latch, current_epoch) = unpack_ownership_epoch(
                                 fence.ownership_epoch.load(Ordering::SeqCst),
                             );
+                            let cancelled = if priority == ArbiterPriority::P0Safety {
+                                matches!(ownership, OwnershipState::Free)
+                            } else {
+                                !matches!(ownership, OwnershipState::Claimed(_))
+                                    || p0_latch
+                                    || fence.p0_pending[dom_idx].load(Ordering::Acquire) > 0
+                            };
                             if fence.health[dom_idx].load(Ordering::Acquire) == HEALTH_POISONED {
                                 Err(ArbiterError::DomainPoisoned { domain: dom })
                             } else if fence.shutting_down.load(Ordering::Acquire) {
@@ -696,7 +736,7 @@ impl HardwareArbiter {
                                     issued_epoch: token.issued_epoch,
                                     current_epoch,
                                 })
-                            } else if token.is_cancelled()
+                            } else if cancelled
                                 || slot_for_worker
                                     .state
                                     .compare_exchange(
@@ -981,7 +1021,12 @@ mod tests {
             let mut q_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let arb_clone = std::sync::Arc::clone(&arbiter);
             let claim_handle = std::thread::spawn(move || arb_clone.claim_ownership());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while arbiter.ownership_tx.try_write().is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for claim_ownership to acquire ownership_tx"
+                );
                 std::thread::yield_now();
             }
             q_guard.stopped = true;
@@ -1004,7 +1049,12 @@ mod tests {
             let q_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let arb_clone = std::sync::Arc::clone(&arbiter);
             let claim_handle = std::thread::spawn(move || arb_clone.claim_ownership());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while arbiter.ownership_tx.try_write().is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for claim_ownership to acquire ownership_tx"
+                );
                 std::thread::yield_now();
             }
             arbiter.fence.shutting_down.store(true, Ordering::SeqCst);

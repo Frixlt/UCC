@@ -1,9 +1,9 @@
 %global _hardened_build 1
-%global dist_version 1.2.0
+%global dist_version 1.2.0-rc.3
 
 Name:           ucc
 Epoch:          1
-Version:        1.2.0
+Version:        1.2.0~rc.3
 Release:        1%{?dist}
 Summary:        ucc-rusted - System control application suite for Uniwill/Clevo/TUXEDO laptops
 License:        GPL-3.0-or-later
@@ -29,6 +29,7 @@ Requires:       qt6-qtbase >= 6.0
 Requires:       qt6-qtcharts
 Requires:       qt6-qtsvg
 Requires:       polkit
+Requires:       libxcb
 Recommends:     (uwcc-dkms >= 1.1.3 or tuxedo-drivers)
 Requires(post): systemd
 Requires(preun): systemd
@@ -168,10 +169,10 @@ fi
 %{_bindir}/ucc-cli
 %{_bindir}/ucc-desktop-tray
 %{_bindir}/ucc-session-agent
-%dir /usr/lib/ucc
-/usr/lib/ucc/ucc-hardware
-/usr/lib/ucc/ucc-sleep
-/usr/lib/ucc/ucc-import-check
+%dir %{_prefix}/lib/ucc
+%{_prefix}/lib/ucc/ucc-hardware
+%{_prefix}/lib/ucc/ucc-sleep
+%{_prefix}/lib/ucc/ucc-import-check
 %config(noreplace) %{_sysconfdir}/xdg/autostart/ucc-desktop-tray.desktop
 %config(noreplace) %{_sysconfdir}/xdg/autostart/ucc-session-agent.desktop
 %{_unitdir}/uccd.service

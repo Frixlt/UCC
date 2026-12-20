@@ -88,22 +88,48 @@ impl ScopedLiveHardwarePort {
             ));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(M16HardwareEnvelope {
+        const TOTAL_TIMEOUT_MS: u64 = 10_000;
+        const RETRY_SLEEP_MS: u64 = 1;
+        let mut remaining_ms = TOTAL_TIMEOUT_MS;
+        let mut env = M16HardwareEnvelope {
             req,
             reply: reply_tx,
-        })
-        .map_err(|_| {
-            ActionError::retryable(
-                ActionErrorCode::HardwareUnavailable,
-                "hardware dispatch channel closed before execution",
-            )
-        })?;
-        reply_rx.recv().map_err(|_| {
-            ActionError::retryable(
-                ActionErrorCode::HardwareUnavailable,
-                "hardware dispatch worker dropped before replying",
-            )
-        })?
+        };
+        loop {
+            if remaining_ms == 0 {
+                return Err(ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "hardware dispatch channel full; timed out before enqueue",
+                ));
+            }
+            match tx.try_send(env) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        "hardware dispatch channel closed before execution",
+                    ));
+                }
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    env = returned;
+                    let step_ms = remaining_ms.min(RETRY_SLEEP_MS);
+                    std::thread::sleep(std::time::Duration::from_millis(step_ms));
+                    remaining_ms = remaining_ms.saturating_sub(step_ms);
+                }
+            }
+        }
+        reply_rx
+            .recv_timeout(std::time::Duration::from_millis(remaining_ms))
+            .map_err(|err| match err {
+                mpsc::RecvTimeoutError::Timeout => ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "hardware dispatch worker timed out before replying",
+                ),
+                mpsc::RecvTimeoutError::Disconnected => ActionError::retryable(
+                    ActionErrorCode::HardwareUnavailable,
+                    "hardware dispatch worker dropped before replying",
+                ),
+            })?
     }
 }
 
@@ -237,7 +263,7 @@ impl PlatformP0SafetyPort {
         self.panicked.load(Ordering::Acquire)
     }
 
-    fn run_guarded<F>(&self, allow_unsupported: bool, f: F) -> Result<(), String>
+    fn run_guarded<F>(&self, op: &'static str, allow_unsupported: bool, f: F) -> Result<(), String>
     where
         F: FnOnce() -> Result<(), PlatformError>,
     {
@@ -245,7 +271,9 @@ impl PlatformP0SafetyPort {
             Ok(Ok(())) => Ok(()),
             Ok(Err(PlatformError::Unsupported(_))) if allow_unsupported => Ok(()),
             Ok(Err(err)) => Err(err.to_string()),
-            Err(_) => {
+            Err(payload) => {
+                let msg = ucc_dbus::panic_payload_str(payload.as_ref());
+                tracing::error!(operation = op, panic = %msg, "platform P0 callback panicked");
                 self.panicked.store(true, Ordering::Release);
                 Err("platform P0 callback panicked".to_string())
             }
@@ -259,7 +287,9 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             return Ok(());
         }
         self.ran_p0_port.store(true, Ordering::Release);
-        let res = self.run_guarded(true, || self.platform.set_pwup(enable, u32::from(level)));
+        let res = self.run_guarded("set_pwup", true, || {
+            self.platform.set_pwup(enable, u32::from(level))
+        });
         if res.is_ok() {
             self.pwup_ok.store(true, Ordering::Release);
         }
@@ -271,7 +301,9 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             return Ok(());
         }
         self.ran_p0_port.store(true, Ordering::Release);
-        let res = self.run_guarded(true, || self.platform.set_mode_enable(enable));
+        let res = self.run_guarded("set_mode_enable", true, || {
+            self.platform.set_mode_enable(enable)
+        });
         if res.is_ok() {
             self.mode_enable_ok.store(true, Ordering::Release);
         }
@@ -293,7 +325,13 @@ impl P0SafetyHardwarePort for PlatformP0SafetyPort {
             }
             Ok(Err(PlatformError::Unsupported(_))) if !self.has_fan_control => Ok(()),
             Ok(Err(err)) => Err(err.to_string()),
-            Err(_) => {
+            Err(payload) => {
+                let msg = ucc_dbus::panic_payload_str(payload.as_ref());
+                tracing::error!(
+                    operation = "set_fans_auto",
+                    panic = %msg,
+                    "platform P0 callback panicked"
+                );
                 self.panicked.store(true, Ordering::Release);
                 Err("platform P0 callback panicked".to_string())
             }
@@ -396,6 +434,8 @@ struct FacadeAtomics {
     next_correlation_id: AtomicU64,
     session_epoch: AtomicU64,
     journal_recovery_blocked: Arc<AtomicBool>,
+    pending_journal_durability_publish: AtomicBool,
+    tx_engine_id_exhausted: AtomicBool,
     degraded_run_epoch: AtomicU64,
     reconciled_epoch: AtomicU64,
     pending_degraded_starts: std::sync::atomic::AtomicUsize,
@@ -546,6 +586,8 @@ impl UccdFacade {
                 next_correlation_id: AtomicU64::new(1),
                 session_epoch: AtomicU64::new(1),
                 journal_recovery_blocked,
+                pending_journal_durability_publish: AtomicBool::new(false),
+                tx_engine_id_exhausted: AtomicBool::new(false),
                 degraded_run_epoch: AtomicU64::new(0),
                 reconciled_epoch: AtomicU64::new(0),
                 pending_degraded_starts: std::sync::atomic::AtomicUsize::new(0),
@@ -600,6 +642,52 @@ impl UccdFacade {
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 
+    /// Lock-free atomic latch for `journal_recovery_blocked` (`W8-01`).
+    /// Call immediately on `DurabilityUncertain` while holding outer locks, then invoke
+    /// [`Self::mark_journal_durability_unknown`] after releasing outer locks to publish to `StateStore`.
+    pub fn latch_journal_recovery_blocked(&self) {
+        self.atomics
+            .journal_recovery_blocked
+            .store(true, Ordering::Release);
+    }
+
+    /// Lock-free deferred durability-unknown latch (`W11-01`).
+    /// Latches `journal_recovery_blocked` immediately and marks a pending `StateStore`
+    /// publication to be flushed by [`Self::flush_deferred_journal_durability_unknown`]
+    /// once outer locks (`hw_reconcile_lock` / `config_manager`) are dropped.
+    pub fn defer_journal_durability_unknown(&self) {
+        self.latch_journal_recovery_blocked();
+        self.atomics
+            .pending_journal_durability_publish
+            .store(true, Ordering::Release);
+    }
+
+    /// Publishes any deferred durability-unknown latch to `StateStore` (`W11-01`).
+    /// Must only be called when `hw_reconcile_lock` and `config_manager` are NOT held.
+    pub fn flush_deferred_journal_durability_unknown(&self) {
+        if self
+            .atomics
+            .pending_journal_durability_publish
+            .load(Ordering::Acquire)
+        {
+            self.mark_journal_durability_unknown();
+        }
+    }
+
+    /// Returns `true` when `ProfileTxEngine` has consumed `tx_id == u64::MAX` (`W12-02`).
+    #[must_use]
+    pub fn is_tx_engine_id_exhausted(&self) -> bool {
+        self.atomics.tx_engine_id_exhausted.load(Ordering::Acquire)
+    }
+
+    /// Latches `tx_engine_id_exhausted` so subsequent lock-held preflights fail closed without
+    /// calling `ProfileTxEngine::execute` (which would acquire `StateStore::writer_lock`) (`W12-02`).
+    pub fn mark_tx_engine_id_exhausted(&self) {
+        self.atomics
+            .tx_engine_id_exhausted
+            .store(true, Ordering::Release);
+    }
+
     /// Latches `journal_recovery_blocked` and marks `StateStore` durability unknown when a
     /// live durable journal commit fails (`W2-R2 P2-4`).
     pub fn mark_journal_durability_unknown(&self) {
@@ -611,6 +699,9 @@ impl UccdFacade {
             st.applied.mode_reapply_pending = true;
             st.mark_unknown_outcome();
         });
+        self.atomics
+            .pending_journal_durability_publish
+            .store(false, Ordering::Release);
         self.event_bus.notify_stream(rev);
     }
 
@@ -692,13 +783,6 @@ impl UccdFacade {
                 Err(cur) => packed = cur,
             }
         }
-    }
-
-    /// Returns the current D-Bus `NameOwnerChanged` watcher state (`UCC-27`, `R4-P3`).
-    #[must_use]
-    pub fn dbus_watcher_state(&self) -> DbusWatcherState {
-        let packed = self.atomics.dbus_watcher_state_epoch.load(Ordering::SeqCst);
-        DbusWatcherState::from_u8((packed & 0b11) as u8)
     }
 
     /// Returns the current D-Bus watcher state paired with its monotonic transition epoch (`R7`, `R4-P3`).
@@ -1109,22 +1193,7 @@ impl UccdFacade {
         self.compute_pending_temp_profile_target(now_ns, now_boot, base_profile_id)
     }
 
-    /// Lazily resolves `base_profile_id` only when an active state transition or reconciliation is
-    /// actually needed, avoiding sysfs/policy reads on idle ticks (`#55`).
-    #[must_use]
-    pub fn pending_expired_temp_profile_target_lazy(
-        &self,
-        lease_expired_cleanup: bool,
-        base_profile_id_fn: impl FnOnce() -> String,
-    ) -> Option<(String, String)> {
-        self.pending_expired_temp_profile_target_lazy_with_mismatch(
-            lease_expired_cleanup,
-            false,
-            base_profile_id_fn,
-        )
-    }
-
-    /// Variant of [`Self::pending_expired_temp_profile_target_lazy`] that also heals hardware
+    /// Variant of `pending_expired_temp_profile_target_lazy_with_mismatch` that heals hardware
     /// drift when an active `TempProfile` lease is held in `StateStore` (`R10-A2-01`).
     #[must_use]
     pub fn pending_expired_temp_profile_target_lazy_with_mismatch(
@@ -1240,23 +1309,49 @@ impl UccdFacade {
             base_profile_id,
             mode_reapply_pending,
             None,
+            None,
+            None,
             false,
         )
     }
 
-    /// Commits a reconciled legacy (non-lease) temporary profile retry when no `TempProfile`
-    /// lease is currently active (`R21-R3-02`).
-    pub fn commit_reconciled_legacy_temp_profile_with_pending(
+    /// Epoch-guarded commit for reconciled legacy (non-lease) temporary profile retries (`W11-08`).
+    pub fn commit_reconciled_legacy_temp_profile_with_pending_at_epoch(
         &self,
         target_id: &str,
         base_profile_id: &str,
         mode_reapply_pending: bool,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
     ) -> bool {
         self.commit_reconciled_temp_profile_inner(
             target_id,
             base_profile_id,
             mode_reapply_pending,
             None,
+            commit_epoch_guard,
+            None,
+            true,
+        )
+    }
+
+    /// Epoch- and `base_profile_sync_seq`-guarded variant of
+    /// `commit_reconciled_legacy_temp_profile_with_pending` (`W23-01` / `W24-01`).
+    pub fn commit_reconciled_legacy_temp_profile_with_guards(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+        mode_reapply_pending_flag: Option<&AtomicBool>,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+        base_sync_seq_guard: Option<(&AtomicU64, u64)>,
+    ) -> bool {
+        self.commit_reconciled_temp_profile_inner(
+            target_id,
+            base_profile_id,
+            mode_reapply_pending,
+            mode_reapply_pending_flag,
+            commit_epoch_guard,
+            base_sync_seq_guard,
             true,
         )
     }
@@ -1274,17 +1369,44 @@ impl UccdFacade {
             target_id,
             base_profile_id,
             mode_reapply_pending,
+            None,
             commit_epoch_guard,
+            None,
             false,
         )
     }
 
+    /// Epoch- and `base_profile_sync_seq`-guarded variant of
+    /// `commit_reconciled_temp_profile_with_pending` (`W23-01` / `W24-01`).
+    pub fn commit_reconciled_temp_profile_with_guards(
+        &self,
+        target_id: &str,
+        base_profile_id: &str,
+        mode_reapply_pending: bool,
+        mode_reapply_pending_flag: Option<&AtomicBool>,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+        base_sync_seq_guard: Option<(&AtomicU64, u64)>,
+    ) -> bool {
+        self.commit_reconciled_temp_profile_inner(
+            target_id,
+            base_profile_id,
+            mode_reapply_pending,
+            mode_reapply_pending_flag,
+            commit_epoch_guard,
+            base_sync_seq_guard,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn commit_reconciled_temp_profile_inner(
         &self,
         target_id: &str,
         base_profile_id: &str,
         mode_reapply_pending: bool,
+        mode_reapply_pending_flag: Option<&AtomicBool>,
         commit_epoch_guard: Option<(&AtomicU64, u64)>,
+        base_sync_seq_guard: Option<(&AtomicU64, u64)>,
         allow_legacy_temp: bool,
     ) -> bool {
         if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
@@ -1294,10 +1416,17 @@ impl UccdFacade {
         }
         let expected_committed = (!target_id.is_empty()).then_some(target_id);
         let snap = self.state_store.load();
-        let base_stale =
-            !base_profile_id.is_empty() && snap.desired.base_profile_id != base_profile_id;
+        let snap_allow_base_update = base_sync_seq_guard
+            .is_none_or(|(seq_src, expected_seq)| seq_src.load(Ordering::SeqCst) == expected_seq);
+        let base_stale = snap_allow_base_update
+            && !base_profile_id.is_empty()
+            && snap.desired.base_profile_id != base_profile_id;
         let committed_stale = snap.applied.committed_profile_id.as_deref() != expected_committed;
-        let snap_can_converge = !mode_reapply_pending
+        let snap_effective_pending = mode_reapply_pending
+            || mode_reapply_pending_flag.is_some_and(|f| f.load(Ordering::SeqCst))
+            || snap.applied.durability_unknown
+            || self.is_profile_journal_blocked();
+        let snap_can_converge = !snap_effective_pending
             && matches!(
                 snap.transition_status,
                 TransitionStatus::PartialDegraded | TransitionStatus::Unknown
@@ -1310,11 +1439,11 @@ impl UccdFacade {
                 snap.applied.durability_unknown,
                 &snap.observed.domain_health,
             );
-        let snap_needs_degrade = mode_reapply_pending
+        let snap_needs_degrade = snap_effective_pending
             && snap.transition_status != TransitionStatus::Unknown
             && snap.transition_status != TransitionStatus::PartialDegraded;
         if snap.desired.active_profile_id == target_id
-            && snap.applied.mode_reapply_pending == mode_reapply_pending
+            && snap.applied.mode_reapply_pending == snap_effective_pending
             && !base_stale
             && !committed_stale
             && !snap_can_converge
@@ -1331,13 +1460,21 @@ impl UccdFacade {
                     return Err(());
                 }
             }
+            let effective_pending = mode_reapply_pending
+                || mode_reapply_pending_flag.is_some_and(|f| f.load(Ordering::SeqCst))
+                || st.applied.durability_unknown
+                || self.is_profile_journal_blocked();
             let active_changed = st.desired.active_profile_id != target_id
-                || st.applied.mode_reapply_pending != mode_reapply_pending;
-            let base_changed =
-                !base_profile_id.is_empty() && st.desired.base_profile_id != base_profile_id;
+                || st.applied.mode_reapply_pending != effective_pending;
+            let allow_base_update = base_sync_seq_guard.is_none_or(|(seq_src, expected_seq)| {
+                seq_src.load(Ordering::SeqCst) == expected_seq
+            });
+            let base_changed = allow_base_update
+                && !base_profile_id.is_empty()
+                && st.desired.base_profile_id != base_profile_id;
             let committed_changed =
                 st.applied.committed_profile_id.as_deref() != expected_committed;
-            let can_converge_status = !mode_reapply_pending
+            let can_converge_status = !effective_pending
                 && matches!(
                     *st.transition_status,
                     TransitionStatus::PartialDegraded | TransitionStatus::Unknown
@@ -1349,7 +1486,7 @@ impl UccdFacade {
                     st.applied.durability_unknown,
                     &st.observed.domain_health,
                 );
-            let needs_degrade_status = mode_reapply_pending
+            let needs_degrade_status = effective_pending
                 && *st.transition_status != TransitionStatus::Unknown
                 && *st.transition_status != TransitionStatus::PartialDegraded;
             let status_changed = can_converge_status || needs_degrade_status;
@@ -1384,7 +1521,7 @@ impl UccdFacade {
             }
             if !active_changed {
                 if status_changed {
-                    if mode_reapply_pending {
+                    if effective_pending {
                         *st.transition_status = TransitionStatus::PartialDegraded;
                     } else if can_converge_status {
                         *st.transition_status = TransitionStatus::Converged;
@@ -1400,8 +1537,8 @@ impl UccdFacade {
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
             st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
             st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-            st.applied.mode_reapply_pending = mode_reapply_pending;
-            if mode_reapply_pending {
+            st.applied.mode_reapply_pending = effective_pending;
+            if effective_pending {
                 if *st.transition_status != TransitionStatus::Unknown {
                     *st.transition_status = TransitionStatus::PartialDegraded;
                 }
@@ -1521,6 +1658,30 @@ impl UccdFacade {
         mode_reapply_pending: bool,
         commit_epoch_guard: Option<(&AtomicU64, u64)>,
     ) -> (bool, bool) {
+        self.sync_committed_base_profile_at_epoch_with_guards(
+            profile_id,
+            revoke_profile_bound_temp_profile,
+            revoke_profile_bound_temp_fan_curves,
+            mode_reapply_pending,
+            None,
+            commit_epoch_guard,
+            None,
+        )
+    }
+
+    /// Epoch- and `base_profile_sync_seq`-guarded variant so a stale Phase 3 commit cannot
+    /// overwrite `desired.base_profile_id` after a concurrent deferred base update (`W22-01` / `W24-01`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_committed_base_profile_at_epoch_with_guards(
+        &self,
+        profile_id: &str,
+        revoke_profile_bound_temp_profile: bool,
+        revoke_profile_bound_temp_fan_curves: bool,
+        mode_reapply_pending: bool,
+        mode_reapply_pending_flag: Option<&AtomicBool>,
+        commit_epoch_guard: Option<(&AtomicU64, u64)>,
+        base_sync_seq_guard: Option<(&AtomicU64, u64)>,
+    ) -> (bool, bool) {
         if let Some((epoch_src, expected_epoch)) = commit_epoch_guard {
             if epoch_src.load(Ordering::SeqCst) != expected_epoch {
                 return (false, false);
@@ -1566,12 +1727,19 @@ impl UccdFacade {
                         .map(ToOwned::to_owned)
                 });
             let expected_committed = (!profile_id.is_empty()).then_some(profile_id);
-            let base_changed = st.desired.base_profile_id != profile_id;
+            let allow_base_update = base_sync_seq_guard.is_none_or(|(seq_src, expected_seq)| {
+                seq_src.load(Ordering::SeqCst) == expected_seq
+            });
+            let base_changed = allow_base_update && st.desired.base_profile_id != profile_id;
             let active_changed =
                 active_lease_target.is_none() && st.desired.active_profile_id != profile_id;
-            let effective_pending = active_lease_target.is_some() || mode_reapply_pending;
+            let effective_pending = active_lease_target.is_some()
+                || mode_reapply_pending
+                || mode_reapply_pending_flag.is_some_and(|f| f.load(Ordering::SeqCst))
+                || st.applied.durability_unknown
+                || self.is_profile_journal_blocked();
             let pending_changed = st.applied.mode_reapply_pending != effective_pending;
-            let can_converge_status = !mode_reapply_pending
+            let can_converge_status = !effective_pending
                 && active_lease_target.is_none()
                 && matches!(
                     *st.transition_status,
@@ -1584,7 +1752,7 @@ impl UccdFacade {
                     st.applied.durability_unknown,
                     &st.observed.domain_health,
                 );
-            let status_changed = ((active_lease_target.is_some() || mode_reapply_pending)
+            let status_changed = (effective_pending
                 && *st.transition_status != TransitionStatus::Unknown
                 && *st.transition_status != TransitionStatus::PartialDegraded)
                 || can_converge_status;
@@ -1599,12 +1767,14 @@ impl UccdFacade {
             {
                 return Err(());
             }
-            st.desired.base_profile_id = profile_id.to_string();
+            if allow_base_update {
+                st.desired.base_profile_id = profile_id.to_string();
+            }
             if active_lease_target.is_none() {
                 st.desired.active_profile_id = profile_id.to_string();
                 st.applied.committed_profile_id = expected_committed.map(str::to_owned);
-                st.applied.mode_reapply_pending = mode_reapply_pending;
-                if mode_reapply_pending {
+                st.applied.mode_reapply_pending = effective_pending;
+                if effective_pending {
                     if *st.transition_status != TransitionStatus::Unknown {
                         *st.transition_status = TransitionStatus::PartialDegraded;
                     }
@@ -1740,7 +1910,7 @@ impl UccdFacade {
     /// yet been superseded by explicit reconciliation or a subsequent non-degraded `Running`
     /// transition (`R2-W5-1`, `R2-W5-2`).
     #[inline]
-    fn is_started_degraded(&self) -> bool {
+    pub(crate) fn is_started_degraded(&self) -> bool {
         // Check `pending_degraded_starts` BEFORE reading `degraded_run_epoch` and
         // `reconciled_epoch` (`R2-W7-1`) so observing `pending_degraded_starts == 0`
         // (after `PendingDegradedGuard::drop` runs `fetch_sub(1, SeqCst)`) guarantees
@@ -1881,6 +2051,13 @@ impl UccdFacade {
 
     /// Explicitly marks the core lifecycle `TransitionStatus::Converged` after full reconciliation (`F-13`).
     pub fn mark_reconciled(&self) -> Result<(), ucc_daemon_core::lifecycle::LifecycleError> {
+        if self.executor.needs_temp_fan_curves_reconcile() {
+            return Err(
+                ucc_daemon_core::lifecycle::LifecycleError::ReconciliationBlocked {
+                    reason: "TempFanCurves lease reconciliation pending".into(),
+                },
+            );
+        }
         // Capture `pre_epoch` BEFORE `lifecycle.mark_reconciled()` (`R2-W6-1`) so a delayed
         // reconciliation from an older epoch can never advance `reconciled_epoch` past a newer
         // degraded `Running` epoch claimed concurrently after `lifecycle.mark_reconciled()`.
@@ -1898,6 +2075,51 @@ impl UccdFacade {
                 .fetch_max(pre_epoch, Ordering::SeqCst);
         }
         res
+    }
+
+    /// Engages a P0 arbiter fence, synchronizes `(observed.ownership, observed.arbiter_epoch)`
+    /// into [`StateStore`], and publishes a [`SafetyLatchSnapshot`] on [`EventBus`] (`W3-P2-6`).
+    pub fn engage_p0_fence_and_sync(
+        &self,
+        target: ucc_contracts::OwnershipState,
+    ) -> Result<u64, ucc_daemon_core::ArbiterError> {
+        let (ownership, epoch) = self.arbiter.engage_p0_fence_with_state(target);
+        let (rev, _) = self.state_store.commit_transition(|state| {
+            if epoch >= state.observed.arbiter_epoch {
+                state.observed.ownership = ownership;
+                state.observed.arbiter_epoch = epoch;
+            }
+        });
+        let snap = self.state_store.load();
+        self.event_bus
+            .publish_safety(ucc_daemon_core::SafetyLatchSnapshot {
+                thermal_safety: snap.observed.thermal_safety,
+                lifecycle: snap.observed.lifecycle,
+                arbiter_epoch: snap.observed.arbiter_epoch,
+            });
+        self.event_bus.notify_stream(rev);
+        Ok(epoch)
+    }
+
+    /// Reclaims arbiter ownership, synchronizes `(observed.ownership, observed.arbiter_epoch)`
+    /// into [`StateStore`], and publishes a [`SafetyLatchSnapshot`] on [`EventBus`] (`W3-P2-6`).
+    pub fn claim_ownership_and_sync(&self) -> Result<u64, ucc_daemon_core::ArbiterError> {
+        let (ownership, epoch) = self.arbiter.claim_ownership_with_state()?;
+        let (rev, _) = self.state_store.commit_transition(|state| {
+            if epoch >= state.observed.arbiter_epoch {
+                state.observed.ownership = ownership;
+                state.observed.arbiter_epoch = epoch;
+            }
+        });
+        let snap = self.state_store.load();
+        self.event_bus
+            .publish_safety(ucc_daemon_core::SafetyLatchSnapshot {
+                thermal_safety: snap.observed.thermal_safety,
+                lifecycle: snap.observed.lifecycle,
+                arbiter_epoch: snap.observed.arbiter_epoch,
+            });
+        self.event_bus.notify_stream(rev);
+        Ok(epoch)
     }
 
     /// Transitions the core lifecycle to `Suspended` via the real `PlatformP0SafetyPort` (`#37`, `#64`).
@@ -2149,7 +2371,10 @@ impl UccdFacade {
     where
         FP: FnOnce() -> ucc_daemon_core::PersistOutcome,
     {
-        if self.is_profile_journal_blocked() {
+        if self.is_profile_journal_blocked() || self.is_tx_engine_id_exhausted() {
+            if self.is_tx_engine_id_exhausted() && !self.is_profile_journal_blocked() {
+                self.mark_journal_durability_unknown();
+            }
             return ucc_daemon_core::TxExecutionReport {
                 tx_id: 0,
                 outcome: ucc_contracts::TxOutcome::Unknown,
@@ -2168,6 +2393,13 @@ impl UccdFacade {
             }
             persist_fn()
         });
+        if report.tx_id == u64::MAX
+            || (report.tx_id == 0
+                && report.durability_unknown
+                && report.detail.contains("tx_id space exhausted"))
+        {
+            self.mark_tx_engine_id_exhausted();
+        }
         self.event_bus
             .notify_stream(self.state_store.load().published_revision);
         report

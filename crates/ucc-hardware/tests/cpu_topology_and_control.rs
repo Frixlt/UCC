@@ -816,13 +816,19 @@ fn w15_02_no_turbo_without_explicit_freqs_detects_base_frequency_drift() {
 #[cfg(unix)]
 #[test]
 fn w15_03_cpufreq_boost_write_error_propagates_and_rolls_back_prev_boost() {
-    // Under root (CAP_DAC_OVERRIDE), chmod 0o444 does not block writes.
-    if unsafe { libc::geteuid() } == 0 {
-        return;
-    }
-    use std::os::unix::fs::PermissionsExt;
     use ucc_core::profile::UccProfile;
     use ucc_hardware::cpu::CpuWorker;
+
+    // Replacing a sysfs leaf file with a directory forces EISDIR on open(O_WRONLY)
+    // deterministically under both non-root and root (CAP_DAC_OVERRIDE).
+    let block_writes_as_dir = |path: &std::path::Path| {
+        std::fs::remove_file(path).unwrap();
+        std::fs::create_dir(path).unwrap();
+    };
+    let restore_file = |path: &std::path::Path, content: &str| {
+        std::fs::remove_dir(path).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
@@ -855,12 +861,12 @@ fn w15_03_cpufreq_boost_write_error_propagates_and_rolls_back_prev_boost() {
     let mut worker = CpuWorker::new(root);
 
     // Part A: boost write failure must propagate Err and roll back scaling_max_freq
-    std::fs::set_permissions(&boost_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    block_writes_as_dir(&boost_path);
     let mut profile_a = UccProfile::new("w15_03_a", "W15-03 A");
     profile_a.cpu.no_turbo = true;
     profile_a.cpu.governor = "powersave".to_string();
     let res_a = worker.apply_cpu_profile(&profile_a);
-    std::fs::set_permissions(&boost_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    restore_file(&boost_path, "1");
     assert!(
         res_a.is_err(),
         "cpufreq/boost write error must propagate instead of being silently ignored"
@@ -875,13 +881,13 @@ fn w15_03_cpufreq_boost_write_error_propagates_and_rolls_back_prev_boost() {
 
     // Part B: step-3 reset enables cpufreq/boost; if step-4 governor fails, prev_boost=0 must be restored
     std::fs::write(&boost_path, "0").unwrap();
-    std::fs::set_permissions(&gov_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    block_writes_as_dir(&gov_path);
     let mut profile_b = UccProfile::new("w15_03_b", "W15-03 B");
     profile_b.cpu.no_turbo = false;
     profile_b.cpu.governor = "performance".to_string();
     profile_b.cpu.max_freq_khz = Some(4_000_000);
     let res_b = worker.apply_cpu_profile(&profile_b);
-    std::fs::set_permissions(&gov_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    restore_file(&gov_path, "powersave");
     assert!(res_b.is_err(), "governor write failure must fail apply");
     assert_eq!(
         std::fs::read_to_string(&boost_path).unwrap().trim(),

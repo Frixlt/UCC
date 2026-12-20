@@ -219,6 +219,27 @@ fn backend_recovers_corrupt_config_and_enforces_lid_and_wakeup_policies() {
         sysfs.as_ref()
     ));
 
+    // Edge cases: traversal, empty device suffix, and deeper nested children must be rejected.
+    let traversal = dev_root.join("platform/../platform/PNP0C0D:00");
+    let empty_lid_suffix = dev_root.join("platform/PNP0C0D:");
+    let nested_lid = dev_root.join("platform/PNP0C0D:00/child");
+    let empty_serio = dev_root.join("platform/i8042/serio");
+    let nested_kbd = dev_root.join("platform/i8042/serio0/extra");
+    sysfs.set_file(empty_serio.join("description"), "i8042 KBD port");
+    for rejected in [
+        &traversal,
+        &empty_lid_suffix,
+        &nested_lid,
+        &empty_serio,
+        &nested_kbd,
+    ] {
+        assert!(
+            !is_allowed_wakeup_device(rejected, &dev_root, sysfs.as_ref()),
+            "expected wakeup path {} to be rejected",
+            rejected.display()
+        );
+    }
+
     let acpi_wakeup = tmp.path().join("proc/acpi/wakeup");
     sysfs.set_file(
         &acpi_wakeup,
@@ -570,11 +591,17 @@ async fn m8_review_persistence_statemap_fan_profiles_signals_and_hardware_probin
         .await
         .unwrap());
     let sig = tokio::time::timeout(
-        Duration::from_millis(400),
+        Duration::from_millis(1500),
         std::future::poll_fn(|cx| signals.as_mut().poll_next(cx)),
     )
     .await;
-    assert!(matches!(sig, Ok(Some(_))));
+    let sig_msg = sig
+        .expect("timed out waiting for ProfileChanged")
+        .expect("ProfileChanged stream ended");
+    assert_eq!(
+        sig_msg.args().unwrap().profile_id,
+        default_quiet_profile().id
+    );
 
     // SaveCustomFanProfile persists across restart with {id, name, json}
     let id = "review-fan-id";
@@ -703,4 +730,152 @@ async fn m8_review_disconnected_client_power_request_is_evicted() {
     }
     assert_eq!(client.get_power_state().await.unwrap(), "power_bat");
     runtime.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn r8_untested_dbus_methods_and_signals() {
+    let root = tempfile::tempdir().unwrap();
+    write_distinct_power_profiles(root.path());
+    let (backend, _platform, sysfs, lighting) = build_test_backend(root.path());
+    let name = unique_bus_name("com.tuxedocomputers.uccd.test.r8cov");
+    let rt = start_runtime(backend, name, true).await;
+    let client_conn = session_conn().await;
+    let proxy = uccd_proxy(&client_conn, name).await;
+
+    // 1. All 11 previously untested Uccd D-Bus RPC methods.
+    let version = proxy.uccd_version().await.unwrap();
+    assert!(!version.trim().is_empty(), "UccdVersion must be non-empty");
+
+    let power_dev_status: serde_json::Value =
+        serde_json::from_str(&proxy.get_power_device_status_json().await.unwrap()).unwrap();
+    assert!(power_dev_status.is_array() || power_dev_status.is_object());
+
+    let default_prof: serde_json::Value =
+        serde_json::from_str(&proxy.get_default_values_profile_json().await.unwrap()).unwrap();
+    assert!(default_prof.get("name").is_some());
+
+    let kb_caps: serde_json::Value = serde_json::from_str(
+        &proxy
+            .get_keyboard_backlight_capabilities_json()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(kb_caps["zones"], 1);
+
+    assert_eq!(proxy.get_fans_min_speed().await.unwrap(), 20);
+    assert!(proxy.get_fans_off_available().await.unwrap());
+    assert_eq!(
+        proxy.get_nvidia_power_ctrl_max_power_limit().await.unwrap(),
+        0
+    );
+    assert!(proxy.get_water_cooler_available().await.unwrap());
+    assert!(proxy.get_water_cooler_supported().await.unwrap());
+    assert!(proxy.get_ctgp_adjustment_supported().await.unwrap());
+    assert!(proxy.get_hwp_dynamic_boost_supported().await.unwrap());
+
+    // 2. All remaining D-Bus signals:
+    //    LightbarSettingsChanged, PowerStateChanged, PowerPolicyChanged,
+    //    WaterCoolerStatusChanged, PowerDeviceStatusChanged, ModeReapplyPendingChanged.
+    let mut sig_lightbar = std::pin::pin!(proxy.receive_lightbar_settings_changed().await.unwrap());
+    let mut sig_power_state = std::pin::pin!(proxy.receive_power_state_changed().await.unwrap());
+    let mut sig_power_policy = std::pin::pin!(proxy.receive_power_policy_changed().await.unwrap());
+    let mut sig_wc_status =
+        std::pin::pin!(proxy.receive_water_cooler_status_changed().await.unwrap());
+    let mut sig_pd_status =
+        std::pin::pin!(proxy.receive_power_device_status_changed().await.unwrap());
+    let mut sig_mode_reapply =
+        std::pin::pin!(proxy.receive_mode_reapply_pending_changed().await.unwrap());
+
+    let lb_json = proxy.get_lightbar_settings_json().await.unwrap();
+    let mut lb_val: serde_json::Value = serde_json::from_str(&lb_json).unwrap();
+    let new_silent = !lb_val["silent_mode"].as_bool().unwrap_or(false);
+    lb_val["silent_mode"] = serde_json::json!(new_silent);
+    let lb_modified_str = serde_json::to_string(&lb_val).unwrap();
+    assert!(proxy
+        .set_lightbar_settings_json(&lb_modified_str)
+        .await
+        .unwrap());
+    let lb_msg = tokio::time::timeout(
+        Duration::from_secs(2),
+        std::future::poll_fn(|cx| sig_lightbar.as_mut().poll_next(cx)),
+    )
+    .await
+    .expect("timed out waiting for LightbarSettingsChanged")
+    .expect("LightbarSettingsChanged stream ended");
+    let lb_args = lb_msg.args().unwrap();
+    let lb_emitted: serde_json::Value = serde_json::from_str(&lb_args.json).unwrap();
+    assert_eq!(lb_emitted["silent_mode"].as_bool(), Some(new_silent));
+
+    // Ensure power_policy baseline is initialized, then switch AC -> BAT to trigger
+    // PowerStateChanged and PowerPolicyChanged.
+    let _ = proxy.get_power_policy_json().await.unwrap();
+    set_battery_files(&sysfs, root.path());
+
+    let ps_msg = tokio::time::timeout(
+        Duration::from_secs(3),
+        std::future::poll_fn(|cx| sig_power_state.as_mut().poll_next(cx)),
+    )
+    .await
+    .expect("timed out waiting for PowerStateChanged")
+    .expect("PowerStateChanged stream ended");
+    assert_eq!(ps_msg.args().unwrap().state, "power_bat");
+
+    let pp_msg = tokio::time::timeout(
+        Duration::from_secs(3),
+        std::future::poll_fn(|cx| sig_power_policy.as_mut().poll_next(cx)),
+    )
+    .await
+    .expect("timed out waiting for PowerPolicyChanged")
+    .expect("PowerPolicyChanged stream ended");
+    let pp_val: serde_json::Value = serde_json::from_str(&pp_msg.args().unwrap().json).unwrap();
+    assert_eq!(pp_val["profile_state"], "power_bat");
+    assert_eq!(pp_val["real_power_source"], "bat");
+
+    // WaterCoolerStatusChanged via EnableWaterCooler toggle.
+    let target_wc = !proxy.is_water_cooler_enabled().await.unwrap();
+    assert!(proxy.enable_water_cooler(target_wc).await.unwrap());
+    let wc_msg = tokio::time::timeout(
+        Duration::from_secs(2),
+        std::future::poll_fn(|cx| sig_wc_status.as_mut().poll_next(cx)),
+    )
+    .await
+    .expect("timed out waiting for WaterCoolerStatusChanged")
+    .expect("WaterCoolerStatusChanged stream ended");
+    let expected_wc = if target_wc { "enabled" } else { "disabled" };
+    assert_eq!(wc_msg.args().unwrap().status, expected_wc);
+
+    // PowerDeviceStatusChanged via ScanPowerDevices.
+    assert!(proxy.scan_power_devices().await.unwrap());
+    let pd_msg = tokio::time::timeout(
+        Duration::from_secs(2),
+        std::future::poll_fn(|cx| sig_pd_status.as_mut().poll_next(cx)),
+    )
+    .await
+    .expect("timed out waiting for PowerDeviceStatusChanged")
+    .expect("PowerDeviceStatusChanged stream ended");
+    let pd_val: serde_json::Value = serde_json::from_str(&pd_msg.args().unwrap().json).unwrap();
+    assert!(pd_val.is_array() || pd_val.is_object());
+
+    // ModeReapplyPendingChanged via failing lightbar write + rollback failure.
+    lighting.set_fail_on_lightbar_write(true);
+    let mut lb_fail_val = lb_val.clone();
+    lb_fail_val["managed"] = serde_json::json!(true);
+    lb_fail_val["silent_mode"] = serde_json::json!(!new_silent);
+    let lb_fail_str = serde_json::to_string(&lb_fail_val).unwrap();
+    assert!(!proxy
+        .set_lightbar_settings_json(&lb_fail_str)
+        .await
+        .unwrap());
+    lighting.set_fail_on_lightbar_write(false);
+    let mr_msg = tokio::time::timeout(
+        Duration::from_secs(2),
+        std::future::poll_fn(|cx| sig_mode_reapply.as_mut().poll_next(cx)),
+    )
+    .await
+    .expect("timed out waiting for ModeReapplyPendingChanged")
+    .expect("ModeReapplyPendingChanged stream ended");
+    assert!(mr_msg.args().unwrap().pending);
+
+    rt.shutdown(Duration::from_secs(1)).await;
 }

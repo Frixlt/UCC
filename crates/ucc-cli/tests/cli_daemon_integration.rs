@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+
+#![cfg(unix)]
 mod common;
 
-use common::{cli_command_on_bus, connect_on_bus, unique_service_name, PrivateDbusDaemon};
+use common::{cli_async_command_on_bus, connect_on_bus, unique_service_name, PrivateDbusDaemon};
 use std::sync::Arc;
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend};
 
@@ -59,7 +61,7 @@ impl UccdBackend for CliTestBackend {
 }
 
 async fn start_test_daemon() -> (PrivateDbusDaemon, String, zbus::connection::Connection) {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let bus_name = unique_service_name("cli_test");
     let server_conn = connect_on_bus(&daemon.address, &bus_name).await;
 
@@ -79,10 +81,15 @@ async fn test_cli_status_human_and_json() {
     let (daemon, bus_name, _server) = start_test_daemon().await;
 
     // 1. Text status output
-    let output = cli_command_on_bus(&daemon.address, &bus_name)
-        .arg("status")
-        .output()
-        .expect("run ucc-cli status");
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .arg("status")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli status");
 
     assert!(output.status.success(), "Exit code must be 0 for status");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -91,11 +98,16 @@ async fn test_cli_status_human_and_json() {
     assert!(stdout.contains("85 %"));
 
     // 2. JSON status output
-    let json_output = cli_command_on_bus(&daemon.address, &bus_name)
-        .arg("status")
-        .arg("--json")
-        .output()
-        .expect("run ucc-cli status --json");
+    let json_output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .arg("status")
+            .arg("--json")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli status --json");
 
     assert!(
         json_output.status.success(),
@@ -122,11 +134,16 @@ async fn test_cli_profile_list_human_and_json() {
     let (daemon, bus_name, _server) = start_test_daemon().await;
 
     // 1. Text profile list output
-    let output = cli_command_on_bus(&daemon.address, &bus_name)
-        .arg("profile")
-        .arg("list")
-        .output()
-        .expect("run ucc-cli profile list");
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .arg("profile")
+            .arg("list")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli profile list");
 
     assert!(
         output.status.success(),
@@ -139,12 +156,17 @@ async fn test_cli_profile_list_human_and_json() {
     assert!(stdout.contains("Performance"));
 
     // 2. JSON profile list output
-    let json_output = cli_command_on_bus(&daemon.address, &bus_name)
-        .arg("profile")
-        .arg("list")
-        .arg("--json")
-        .output()
-        .expect("run ucc-cli profile list --json");
+    let json_output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .arg("profile")
+            .arg("list")
+            .arg("--json")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli profile list --json");
 
     assert!(
         json_output.status.success(),
@@ -168,11 +190,16 @@ async fn test_cli_profile_get_human_and_json() {
     let (daemon, bus_name, _server) = start_test_daemon().await;
 
     // 1. Text profile get
-    let output = cli_command_on_bus(&daemon.address, &bus_name)
-        .arg("profile")
-        .arg("get")
-        .output()
-        .expect("run ucc-cli profile get");
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .arg("profile")
+            .arg("get")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli profile get");
 
     assert!(
         output.status.success(),
@@ -183,12 +210,17 @@ async fn test_cli_profile_get_human_and_json() {
     assert!(stdout.contains("office") || stdout.contains("Office"));
 
     // 2. JSON profile get
-    let json_output = cli_command_on_bus(&daemon.address, &bus_name)
-        .arg("profile")
-        .arg("get")
-        .arg("--json")
-        .output()
-        .expect("run ucc-cli profile get --json");
+    let json_output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .arg("profile")
+            .arg("get")
+            .arg("--json")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli profile get --json");
 
     assert!(
         json_output.status.success(),
@@ -208,10 +240,15 @@ async fn test_cli_fan_human_and_json() {
     let (daemon, bus_name, _server) = start_test_daemon().await;
 
     // 1. Text fan output
-    let output = cli_command_on_bus(&daemon.address, &bus_name)
-        .arg("fan")
-        .output()
-        .expect("run ucc-cli fan");
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .arg("fan")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli fan");
 
     assert!(output.status.success(), "Exit code must be 0 for fan");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -219,11 +256,16 @@ async fn test_cli_fan_human_and_json() {
     assert!(stdout.contains("office"));
 
     // 2. JSON fan output
-    let json_output = cli_command_on_bus(&daemon.address, &bus_name)
-        .arg("fan")
-        .arg("--json")
-        .output()
-        .expect("run ucc-cli fan --json");
+    let json_output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .arg("fan")
+            .arg("--json")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli fan --json");
 
     assert!(
         json_output.status.success(),
@@ -236,10 +278,15 @@ async fn test_cli_fan_human_and_json() {
     assert!(json_val["builtin"].is_array() || json_val["availableFanProfiles"].is_array());
 
     // 3. Text fan get profile output
-    let get_text_output = cli_command_on_bus(&daemon.address, &bus_name)
-        .args(["fan", "get", "office"])
-        .output()
-        .expect("run ucc-cli fan get office");
+    let get_text_output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .args(["fan", "get", "office"])
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli fan get office");
     assert!(
         get_text_output.status.success(),
         "Exit code must be 0 for fan get office"
@@ -255,13 +302,18 @@ async fn test_cli_fan_human_and_json() {
     );
 
     // 4. JSON fan get profile output
-    let get_output = cli_command_on_bus(&daemon.address, &bus_name)
-        .arg("fan")
-        .arg("get")
-        .arg("office")
-        .arg("--json")
-        .output()
-        .expect("run ucc-cli fan get office --json");
+    let get_output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .arg("fan")
+            .arg("get")
+            .arg("office")
+            .arg("--json")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli fan get office --json");
 
     assert!(
         get_output.status.success(),
@@ -279,10 +331,15 @@ async fn test_cli_exit_codes_on_errors() {
     let (daemon, bus_name, _server) = start_test_daemon().await;
 
     // 1. Unknown command -> non-zero exit code
-    let unknown_cmd = cli_command_on_bus(&daemon.address, &bus_name)
-        .arg("nonexistent_command_xyz")
-        .output()
-        .expect("run unknown command");
+    let unknown_cmd = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .arg("nonexistent_command_xyz")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run unknown command");
 
     assert!(
         !unknown_cmd.status.success(),
@@ -290,11 +347,16 @@ async fn test_cli_exit_codes_on_errors() {
     );
 
     // 2. Unknown subcommand -> non-zero exit code
-    let unknown_sub = cli_command_on_bus(&daemon.address, &bus_name)
-        .arg("profile")
-        .arg("unsupported_subcmd")
-        .output()
-        .expect("run unknown subcommand");
+    let unknown_sub = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .arg("profile")
+            .arg("unsupported_subcmd")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run unknown subcommand");
 
     assert!(
         !unknown_sub.status.success(),
@@ -302,11 +364,16 @@ async fn test_cli_exit_codes_on_errors() {
     );
 
     // 3. Daemon unavailable / unreachable service -> non-zero exit code
-    let offline_output = cli_command_on_bus(&daemon.address, &bus_name)
-        .arg("status")
-        .env("UCCD_DBUS_SERVICE", "com.uniwill.uccd.offline_daemon_xyz")
-        .output()
-        .expect("run with offline daemon");
+    let offline_output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .arg("status")
+            .env("UCCD_DBUS_SERVICE", "com.uniwill.uccd.offline_daemon_xyz")
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run with offline daemon");
 
     assert!(
         !offline_output.status.success(),
@@ -319,10 +386,13 @@ async fn ta_18_fan_get_missing_profile_fails_in_text_and_json_modes() {
     let (daemon, bus_name, _server) = start_test_daemon().await;
 
     for extra_args in [&[][..], &["--json"][..]] {
-        let mut cmd = cli_command_on_bus(&daemon.address, &bus_name);
+        let mut cmd = cli_async_command_on_bus(&daemon.address, &bus_name);
         cmd.args(["fan", "get", "nonexistent-profile"]);
         cmd.args(extra_args);
-        let out = cmd.output().expect("run ucc-cli fan get missing");
+        let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+            .await
+            .expect("ucc-cli fan get missing timed out")
+            .expect("run ucc-cli fan get missing");
 
         assert!(
             !out.status.success(),
@@ -351,9 +421,14 @@ async fn ta_18_fan_get_missing_profile_fails_in_text_and_json_modes() {
         }
     }
 
-    let valid = cli_command_on_bus(&daemon.address, &bus_name)
-        .args(["fan", "get", "balanced", "--json"])
-        .output()
-        .expect("run ucc-cli fan get balanced --json");
+    let valid = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        cli_async_command_on_bus(&daemon.address, &bus_name)
+            .args(["fan", "get", "balanced", "--json"])
+            .output(),
+    )
+    .await
+    .expect("ucc-cli command timed out")
+    .expect("run ucc-cli fan get balanced --json");
     assert!(valid.status.success());
 }

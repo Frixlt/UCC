@@ -12,6 +12,7 @@ ucc_require_private_bus() {
   fi
   export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
   export GIO_USE_VFS=local
+  unset UCCD_DBUS_SERVICE UCCD_DBUS_SESSION
 }
 
 ucc_setup_isolated_home() {

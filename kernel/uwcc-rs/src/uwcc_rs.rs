@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Rust-for-Linux kernel module for Uniwill `INOU0000` EC/WMI/hwmon (`/dev/uwcc`).
+//! Freestanding Rust core for Uniwill `INOU0000` EC/WMI/hwmon (`/dev/uwcc`).
 //!
-//! Target kernel: Linux 7.3+ with `CONFIG_RUST=y`.
+//! No dependency on Linux Rust metadata. The C shim owns module registration.
 //!
 //! Architecture:
 //! - Driver state, strict EC/SMRW/PWUP/GPU-power/MUX validation (`validation.rs`),
@@ -10,6 +10,9 @@
 //! - Minimal C FFI (`acpi_shim.c`) wraps Linux 7.3 ACPI (`INOU0000`),
 //!   `struct wmi_driver`, `hwmon_device_register_with_info`, IRQ-safe
 //!   `spinlock_t`, and `/dev/uwcc` `miscdevice` (`file_operations`).
+
+#![no_std]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 mod ring_buffer;
 mod validation;
@@ -21,8 +24,6 @@ use core::ffi::c_ulong;
 use core::marker::PhantomData;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-use kernel::prelude::*;
 
 pub use ring_buffer::WmiEvent;
 use ring_buffer::WmiRingBuffer;
@@ -207,14 +208,6 @@ fn with_state<R>(f: impl FnOnce(&mut DriverState) -> R) -> R {
     // SAFETY: `uwcc_state_lock` is held for the lifetime of `_guard`, granting exclusive access.
     let state = unsafe { &mut *DRIVER_STATE.0.get() };
     f(state)
-}
-
-fn c_ret_to_result(ret: i32) -> Result {
-    if ret == 0 {
-        Ok(())
-    } else {
-        Err(Error::from_errno(ret))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -582,100 +575,86 @@ pub unsafe extern "C" fn uwcc_rs_ioctl_mux_set(
 // Kernel module entry & teardown
 // ---------------------------------------------------------------------------
 
-struct UwccModule;
+/// Called once by the C module entry point before publication.
+///
+/// # Safety
+/// Must be serialized by the Linux module loader, with no live driver instance.
+#[no_mangle]
+pub unsafe extern "C" fn uwcc_rs_init() -> i32 {
+    // Mark state ready and clear ring buffer BEFORE registering WMI/event handlers
+    // inside `uwcc_acpi_init()` so early WMI events are never dropped on init.
+    // Neither hwmon nor /dev/uwcc is exposed yet.
+    with_state(|s| {
+        s.ring.clear();
+        WMI_WRITE_SEQ.store(s.ring.write_seq(), Ordering::Release);
+        WMI_READY.store(true, Ordering::Release);
+    });
 
-impl kernel::Module for UwccModule {
-    fn init(_module: &'static ThisModule) -> Result<Self> {
-        // Mark state ready and clear ring buffer BEFORE registering WMI/event handlers
-        // inside `uwcc_acpi_init()` so early WMI events are never dropped on init.
-        // Neither hwmon nor /dev/uwcc is exposed yet.
-        with_state(|s| {
-            s.ring.clear();
-            WMI_WRITE_SEQ.store(s.ring.write_seq(), Ordering::Release);
-            WMI_READY.store(true, Ordering::Release);
+    let mut caps = UwccAcpiCaps::default();
+    // SAFETY: `caps` is a valid stack struct; initializes ACPI INOU0000 and WMI driver.
+    let ret = unsafe { uwcc_acpi_init(&mut caps) };
+    if ret != 0 {
+        with_state(|_s| {
+            WMI_READY.store(false, Ordering::Release);
         });
-
-        let mut caps = UwccAcpiCaps::default();
-        // SAFETY: `caps` is a valid stack struct; initializes ACPI INOU0000 and WMI driver.
-        let ret = unsafe { uwcc_acpi_init(&mut caps) };
-        if let Err(err) = c_ret_to_result(ret) {
-            with_state(|_s| {
-                WMI_READY.store(false, Ordering::Release);
-            });
-            return Err(err);
-        }
-
-        // Register native /sys/class/hwmon/hwmonX BEFORE exposing /dev/uwcc so
-        // `UWCC_FLAG_HAS_HWMON` is finalized prior to any userspace `UWCC_IOC_GET_INFO`.
-        let mut flags = caps.flags;
-        // SAFETY: ACPI EC handle is initialized above; hwmon binds to the ACPI device (or NULL).
-        if unsafe { uwcc_hwmon_register() } == 0 {
-            flags |= UWCC_FLAG_HAS_HWMON;
-        } else {
-            pr_warn!("uwcc_rs: hwmon registration failed; continuing with /dev/uwcc only\n");
-        }
-
-        // SAFETY: `/dev/uwcc` is not yet registered; no concurrent `DRIVER_INFO` readers exist.
-        unsafe {
-            *DRIVER_INFO.0.get() = UwccInfo {
-                api_version: UWCC_API_VERSION,
-                project_id: caps.project_id,
-                ec_version: caps.ec_version,
-                flags,
-            };
-        }
-        UWCC_READY.store(true, Ordering::Release);
-
-        // SAFETY: State, WMI, and hwmon are fully initialized before exposing /dev/uwcc.
-        let misc_ret = unsafe { uwcc_misc_register() };
-        if let Err(err) = c_ret_to_result(misc_ret) {
-            with_state(|_s| {
-                WMI_READY.store(false, Ordering::Release);
-                UWCC_READY.store(false, Ordering::Release);
-            });
-            // SAFETY: Wake blocked readers, then unregister hwmon and tear down WMI/ACPI handles.
-            unsafe {
-                uwcc_wmi_wake_all();
-                uwcc_hwmon_unregister();
-                uwcc_acpi_exit();
-            }
-            return Err(err);
-        }
-
-        pr_info!(
-            "uwcc_rs: initialized /dev/uwcc (project_id=0x{:02x}, ec_ver=0x{:04x}, flags=0x{:x})\n",
-            caps.project_id,
-            caps.ec_version,
-            flags
-        );
-
-        Ok(Self)
+        return ret;
     }
-}
 
-impl Drop for UwccModule {
-    fn drop(&mut self) {
+    // Register native /sys/class/hwmon/hwmonX BEFORE exposing /dev/uwcc so
+    // `UWCC_FLAG_HAS_HWMON` is finalized prior to any userspace `UWCC_IOC_GET_INFO`.
+    let mut flags = caps.flags;
+    // SAFETY: ACPI EC handle is initialized above; hwmon binds to the ACPI device (or NULL).
+    if unsafe { uwcc_hwmon_register() } == 0 {
+        flags |= UWCC_FLAG_HAS_HWMON;
+    }
+
+    // SAFETY: `/dev/uwcc` is not yet registered; no concurrent `DRIVER_INFO` readers exist.
+    unsafe {
+        *DRIVER_INFO.0.get() = UwccInfo {
+            api_version: UWCC_API_VERSION,
+            project_id: caps.project_id,
+            ec_version: caps.ec_version,
+            flags,
+        };
+    }
+    UWCC_READY.store(true, Ordering::Release);
+
+    // SAFETY: State, WMI, and hwmon are fully initialized before exposing /dev/uwcc.
+    let misc_ret = unsafe { uwcc_misc_register() };
+    if misc_ret != 0 {
         with_state(|_s| {
             WMI_READY.store(false, Ordering::Release);
             UWCC_READY.store(false, Ordering::Release);
         });
-        // SAFETY: Wake blocked /dev/uwcc readers, then deregister /dev/uwcc,
-        // restore automatic EC fan control, unregister hwmon, and tear down
-        // WMI driver & ACPI handles.
+        // SAFETY: Wake blocked readers, then unregister hwmon and tear down WMI/ACPI handles.
         unsafe {
             uwcc_wmi_wake_all();
-            uwcc_misc_deregister();
             uwcc_hwmon_unregister();
             uwcc_acpi_exit();
         }
-        pr_info!("uwcc_rs: unloaded\n");
+        return misc_ret;
     }
+
+    0
 }
 
-module! {
-    type: UwccModule,
-    name: "uwcc_rs",
-    authors: ["ucc-rusted contributors"],
-    description: "Uniwill INOU0000 EC/WMI/hwmon driver (Rust-for-Linux)",
-    license: "GPL v2",
+/// Shut the driver down after the last open file has been released.
+///
+/// # Safety
+/// Called once by the loader on unload after successful initialization.
+#[no_mangle]
+pub unsafe extern "C" fn uwcc_rs_exit() {
+    with_state(|_s| {
+        WMI_READY.store(false, Ordering::Release);
+        UWCC_READY.store(false, Ordering::Release);
+    });
+    // SAFETY: Wake blocked /dev/uwcc readers, then deregister /dev/uwcc,
+    // restore automatic EC fan control, unregister hwmon, and tear down
+    // WMI driver & ACPI handles.
+    unsafe {
+        uwcc_wmi_wake_all();
+        uwcc_misc_deregister();
+        uwcc_hwmon_unregister();
+        uwcc_acpi_exit();
+    }
 }

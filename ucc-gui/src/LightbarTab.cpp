@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "LightbarTab.hpp"
+#include <QDebug>
 #include "FluentTheme.hpp"
 #include "PreviewMode.hpp"
 #include "AsyncRead.hpp"
@@ -16,10 +17,6 @@
 #include <QWheelEvent>
 namespace ucc {
 namespace {
-const QStringList &modeKeys() {
-  static const QStringList keys = {QStringLiteral("ac"), QStringLiteral("type_c"), QStringLiteral("bat")};
-  return keys;
-}
 const QStringList &animationNames() {
   static const QStringList names = {
     QStringLiteral("Pulse (stays on)"), QStringLiteral("Pulse (stays off)"),
@@ -98,7 +95,7 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
   m_save=new QPushButton("Save and apply");m_save->setObjectName("saveLightbar");m_save->setProperty("primary",true);buttons->addWidget(m_save);layout->addLayout(buttons);
   auto *hint=new QLabel("Test uses the saved settings for the current effective power mode and bypasses Silent mode. A disabled mode stays off. Flash and Pulse (stays off) end off; the other animations restore the selected color.");
   hint->setWordWrap(true);hint->setObjectName("muted");layout->addWidget(hint);
-  m_status=new QLabel;m_status->setObjectName("lightbarStatus");m_status->setWordWrap(true);layout->addWidget(m_status);layout->addStretch();
+  m_status=new QLabel;m_status->setObjectName("lightbarStatus");m_status->setTextFormat(Qt::PlainText);m_status->setWordWrap(true);layout->addWidget(m_status);layout->addStretch();
   setControlsEnabled(false);
   auto markDirty=[this]{if(!m_updatingUi) m_dirty=true;};
   connect(m_managed,&QCheckBox::toggled,this,markDirty);
@@ -116,11 +113,12 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
     if(readOnlyPreview || m_op.busy || m_testOp.busy || !m_client || !m_client->isConnected()) return;
     const auto testGen=m_testOp.begin();
     m_test->setEnabled(false);
-    m_client->triggerLightbarAnimationAsync(true,this,[this,testGen](bool ok,const QString &) {
+    m_client->triggerLightbarAnimationAsync(true,this,[this,testGen](bool ok,const QString &errMsg) {
       if(!m_testOp.isCurrent(testGen)) return;
       m_testOp.finish(testGen);
       m_test->setEnabled(m_available && !readOnlyPreview && !m_op.busy && !m_testOp.busy && m_client && m_client->isConnected());
-      emit message(ok ? "Lightbar animation started" : "Animation did not start; check hardware, control enable and the current power mode");
+      if(!ok && !errMsg.isEmpty()) qWarning() << "TriggerLightbarAnimation failed:" << errMsg;
+      emit message(ok ? QStringLiteral("Lightbar animation started") : (errMsg.isEmpty() ? QStringLiteral("Animation did not start; check hardware, control enable and the current power mode") : QStringLiteral("Animation did not start: %1").arg(errMsg)));
       showStatus();
     });
   });
@@ -368,7 +366,7 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
   m_save=new QPushButton("Save and apply");m_save->setObjectName("saveLidLogo");m_save->setProperty("primary",true);buttons->addWidget(m_save);
   layout->addLayout(buttons);
 
-  m_status=new QLabel;m_status->setObjectName("lidLogoStatus");m_status->setWordWrap(true);layout->addWidget(m_status);
+  m_status=new QLabel;m_status->setObjectName("lidLogoStatus");m_status->setTextFormat(Qt::PlainText);m_status->setWordWrap(true);layout->addWidget(m_status);
   layout->addStretch(1);
 
   setControlsEnabled(false);

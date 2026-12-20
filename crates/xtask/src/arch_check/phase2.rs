@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Phase 2 kernel validation gates (`VALIDATION_GEN_ZERO_DIFF` and `KERNEL_VALIDATION_SAFETY_BOUNDS`).
-use super::rust_ast::{collect_cfg_test_only_files, has_cfg_test_attr, unraw_ident};
+use super::rust_ast::{has_cfg_test_attr, parse_prod_rs_files, unraw_ident};
 use super::{
     collect_contract_rs_files, gate_json, KERNEL_VALIDATION_REL_PATH as KV_PATH,
     SAFETY_CONTRACT_SRC_REL_PATH, SPEC_GEN_MANIFEST_REL_PATH, VALIDATION_GEN_REL_PATH as VG_PATH,
@@ -57,10 +57,10 @@ fn run_bounds(root: &Path) -> Result<Vec<String>, String> {
     let rd = |p: &Path| crate::read_regular_to_string_nofollow(p).map_err(|e| e.to_string());
     let (src, gen) = (rd(&root.join(KV_PATH))?, rd(&root.join(VG_PATH))?);
     let files = collect_contract_rs_files(&root.join(SAFETY_CONTRACT_SRC_REL_PATH))?;
-    let tests = collect_cfg_test_only_files(root, &files);
     let mut cv = ContractV(DEFAULT_BOUNDS, 0);
-    for p in files.iter().filter(|p| !tests.contains(*p)) {
-        cv.visit_file(&syn::parse_file(&rd(p)?).map_err(|e| e.to_string())?);
+    for (_, res) in parse_prod_rs_files(&files) {
+        let (_, file) = res.map_err(|(_, e)| e)?;
+        cv.visit_file(&file);
     }
     let (mut v, gmap) = validate_src(VG_PATH, "ec_write_clear_mask_gen", &gen, cv.0, None);
     if cv.1 != 3 {

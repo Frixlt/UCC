@@ -8,6 +8,7 @@
 #include <QIcon>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QStringList>
 namespace ucc::FluentTheme {
 enum class Mode { Light, Dark, Auto };
 struct Colors {
@@ -37,4 +38,11 @@ void collapseWhenEmpty(QFrame *card);
 void styleSliderRow(QHBoxLayout *layout, QLabel *value);
 QIcon icon(const QString &name);
 QIcon icon(const QString &name, const QColor &stroke);
+}
+
+namespace ucc {
+inline const QStringList &modeKeys() {
+  static const QStringList keys = {QStringLiteral("ac"), QStringLiteral("type_c"), QStringLiteral("bat")};
+  return keys;
+}
 }

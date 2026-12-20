@@ -22,7 +22,6 @@
 #include <QDBusInterface>
 #include <QDBusConnection>
 #include <QDBusPendingCallWatcher>
-#include <QDBusReply>
 #include <QDBusServiceWatcher>
 #include <QVariantList>
 #include <string>
@@ -169,6 +168,13 @@ public:
     const std::string &action,
     QObject *context,
     std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *getLightbarPowerLimitPercentAsync(
+    QObject *context,
+    std::function< void( const std::optional< int > &, const QString & ) > callback );
+  QDBusPendingCallWatcher *setLightbarPowerLimitPercentAsync(
+    int percent,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
   QDBusPendingCallWatcher *setWebcamEnabledAsync(
     bool enabled,
     QObject *context,
@@ -217,11 +223,8 @@ public:
   // Display Control
   bool setDisplayBrightness( int brightness );
   void setDisplayBrightnessAsync(int brightness, std::function<void(bool)> ready, QObject *context = nullptr);
-  std::optional< int > getDisplayBrightness();
 
   // CPU Control
-  std::optional< std::vector< std::string > > getAvailableCpuGovernors();
-  std::optional< std::vector< std::string > > getAvailableEPPs();
   std::optional< int > getCpuCoreCount();
 
   // Fan Control
@@ -242,7 +245,6 @@ public:
 
   // Keyboard Control
   bool setKeyboardBacklight( const std::string &config );
-  std::optional< std::string > getKeyboardBacklightInfo();
   
   // Custom Keyboard Profiles
   std::optional< std::string > getCustomKeyboardProfiles();
@@ -260,10 +262,7 @@ public:
 
   // System Monitoring
   std::optional< int > getCpuTemperature();
-  std::optional< int > getGpuTemperature();
-  std::optional< int > getGpuFrequency();
   std::optional< double > getCpuPower();
-  std::optional< double > getGpuPower();
   // Extended discrete GPU metrics (NVIDIA, std::nullopt when unavailable; daemon sentinel -999)
   std::optional< int > getDGpuGrClockOffsetMHz();     ///< Graphics-clock offset at current P-state
   std::optional< int > getDGpuMemClockOffsetMHz();    ///< Memory-clock offset at current P-state

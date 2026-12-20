@@ -9,6 +9,9 @@
 //! 6. Charging lane queue overload vs isolated Lighting lane (`DEEP-02`)
 //! 7. Sleep state handoff + shutdown deadline preemption (`DEEP-01`)
 
+#[cfg(unix)]
+mod common;
+
 use serde_json::{json, Value};
 #[cfg(unix)]
 use std::future::Future;
@@ -146,8 +149,9 @@ fn seed_basic_sysfs(root: &Path) -> Arc<MockSysfs> {
 async fn m8_7_case_1_restart_reacquires_bus_and_reloads_persisted_state() {
     let root = tempfile::tempdir().unwrap();
     let sysfs = seed_basic_sysfs(root.path());
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let bus_name = next_bus_name("restart");
-    let conn = zbus::Connection::session().await.unwrap();
+    let conn = daemon.connect().await;
 
     let (b1, _) = build_backend_with_sysfs(root.path(), DeviceVendor::Uniwill, sysfs.clone());
     let rt1 = DaemonRuntime::start_on_connection(
@@ -221,7 +225,8 @@ async fn m8_7_case_3_unavailable_device_runs_passive_with_zero_writes() {
     let sysfs = seed_basic_sysfs(root.path());
     let (backend, platform) =
         build_backend_with_sysfs(root.path(), DeviceVendor::Unsupported, sysfs.clone());
-    let conn = zbus::Connection::session().await.unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
     let bus_name = next_bus_name("unsupported");
     let runtime = DaemonRuntime::start_on_connection(
         conn.clone(),
@@ -266,8 +271,9 @@ async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reco
     let root = tempfile::tempdir().unwrap();
     let sysfs = seed_basic_sysfs(root.path());
     let (backend, _) = build_backend_with_sysfs(root.path(), DeviceVendor::Uniwill, sysfs);
+    let daemon = common::PrivateDbusDaemon::spawn().await;
     let bus_name = next_bus_name("client_drop");
-    let host_conn = zbus::Connection::session().await.unwrap();
+    let host_conn = daemon.connect().await;
     let runtime = DaemonRuntime::start_on_connection(
         host_conn,
         bus_name.clone(),
@@ -278,7 +284,7 @@ async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reco
     .await
     .unwrap();
 
-    let ephemeral_conn = zbus::Connection::session().await.unwrap();
+    let ephemeral_conn = daemon.connect().await;
     let eph_proxy = UccdProxy::builder(&ephemeral_conn)
         .destination(bus_name.clone())
         .unwrap()
@@ -295,12 +301,15 @@ async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reco
         serde_json::from_str(&eph_proxy.get_power_policy_json().await.unwrap()).unwrap();
     assert!(registered_policy["registered_apps"]
         .as_array()
-        .is_some_and(|a| a.iter().any(|r| r["name"] == "transient-game")));
+        .is_some_and(|a| a.len() == 1
+            && a[0]["force_mode"] == "ac"
+            && a[0]["name"] == "redacted"
+            && a[0]["owner"] == "redacted"));
     drop(eph_proxy);
     drop(ephemeral_conn);
 
     // Reconnect from a fresh client and verify the disconnected client's request is evicted.
-    let fresh_conn = zbus::Connection::session().await.unwrap();
+    let fresh_conn = daemon.connect().await;
     let fresh_proxy = UccdProxy::builder(&fresh_conn)
         .destination(bus_name)
         .unwrap()
@@ -366,7 +375,8 @@ async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
     let root = tempfile::tempdir().unwrap();
     let sysfs = seed_basic_sysfs(root.path());
     let (backend, _) = build_backend_with_sysfs(root.path(), DeviceVendor::Uniwill, sysfs);
-    let conn = zbus::Connection::session().await.unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
     let bus_name = next_bus_name("slow_auth");
     let delayed = Arc::new(AtomicBool::new(false));
     let release = Arc::new(tokio::sync::Notify::new());
@@ -491,7 +501,8 @@ async fn m8_7_case_6_queue_overload_rejects_excess_without_starving_independent_
         signal: Arc::clone(&signal),
     });
     let (backend, _) = build_backend_with_sysfs(root.path(), DeviceVendor::Uniwill, blocking);
-    let conn = zbus::Connection::session().await.unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
     let bus_name = next_bus_name("overload");
     let runtime = DaemonRuntime::start_on_connection(
         conn.clone(),
@@ -565,7 +576,7 @@ async fn m8_7_case_6_queue_overload_rejects_excess_without_starving_independent_
     *signal.0.lock().unwrap() = true;
     signal.1.notify_all();
     for h in sat {
-        let _ = h.await;
+        let _ = h.await.unwrap();
     }
     runtime.shutdown(Duration::from_secs(1)).await;
 }
@@ -588,7 +599,7 @@ async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let sleep_path = root.path().join("sleep-state.json");
     #[cfg(unix)]
-    let uid = unsafe { nix::libc::geteuid() };
+    let uid = nix::unistd::geteuid().as_raw();
     #[cfg(not(unix))]
     let uid = 0;
     let store = SleepStateStore::new(&sleep_path, uid);
@@ -610,7 +621,8 @@ async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
         "sleep handoff must restore persisted manual_mode"
     );
 
-    let conn = zbus::Connection::session().await.unwrap();
+    let daemon = common::PrivateDbusDaemon::spawn().await;
+    let conn = daemon.connect().await;
     let bus_name = next_bus_name("shutdown");
     let runtime = DaemonRuntime::start_on_connection(
         conn,
@@ -656,5 +668,5 @@ async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
         *open = true;
         signal.1.notify_all();
     }
-    let _ = inflight.await;
+    let _ = inflight.await.unwrap();
 }

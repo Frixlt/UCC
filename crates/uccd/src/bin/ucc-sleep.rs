@@ -23,25 +23,15 @@ mod unix_impl {
         SleepOperations, SleepState, SleepStateStore, WakeupPolicy, ENV_PLATFORM_BACKEND,
     };
 
-    fn parse_env_bool(raw: &str) -> Option<bool> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" | "on" => Some(true),
-            "0" | "false" | "no" | "off" => Some(false),
-            _ => None,
-        }
-    }
-
     fn resolve_dbus_targets(
         service_env: Option<&str>,
         session_env: Option<&str>,
     ) -> (bool, Vec<(String, &'static str, &'static str)>) {
+        let target = ucc_dbus::resolve_dbus_target(service_env, session_env);
         let custom_service = service_env
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let use_session = session_env
-            .and_then(parse_env_bool)
-            .unwrap_or(custom_service.is_some());
         let targets = match custom_service {
             Some(svc) if svc == DBUS_SERVICE_ALT => vec![
                 (svc.clone(), DBUS_PATH_ALT, DBUS_INTERFACE_ALT),
@@ -57,7 +47,7 @@ mod unix_impl {
                 ),
             ],
         };
-        (use_session, targets)
+        (target.use_session, targets)
     }
     const MAX_CHILD_OUTPUT_BYTES: u64 = 1024 * 1024;
 
@@ -71,7 +61,7 @@ mod unix_impl {
         name: &'static str,
     ) -> Option<std::thread::JoinHandle<Vec<u8>>> {
         let mut reader = pipe?;
-        std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name(name.to_string())
             .spawn(move || {
                 let mut buf = Vec::new();
@@ -81,8 +71,15 @@ mod unix_impl {
                     .read_to_end(&mut buf);
                 let _ = std::io::copy(&mut reader, &mut std::io::sink());
                 buf
-            })
-            .ok()
+            }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                super::write_stderr_line(&format!(
+                    "Warning: failed to spawn {name} pipe reader thread: {err}"
+                ));
+                None
+            }
+        }
     }
 
     fn join_pipe_reader_with_timeout(
@@ -103,16 +100,40 @@ mod unix_impl {
             std::thread::sleep(sleep_dur);
             backoff_ms = (backoff_ms * 2).min(10);
         }
-        handle.join().unwrap_or_default()
+        match handle.join() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let panic_msg = ucc_dbus::format_panic_payload(err);
+                super::write_stderr_line(&format!(
+                    "Warning: systemctl pipe reader thread panicked: {panic_msg}"
+                ));
+                Vec::new()
+            }
+        }
     }
 
     fn run_systemctl(verb: &str) -> Result<String, String> {
         let mut cmd = Command::new(systemctl_bin());
-        cmd.arg(verb).arg("uccd.service");
+        cmd.env_remove("LD_PRELOAD")
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_AUDIT")
+            .env_remove("SYSTEMD_PAGER")
+            .env_remove("SYSTEMD_LESS")
+            .env_remove("PAGER")
+            .env(
+                "PATH",
+                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            )
+            .env("LANG", "C")
+            .arg(verb)
+            .arg("uccd.service")
+            .arg("--no-pager")
+            .arg("--no-ask-password");
         if verb == "show" {
             cmd.arg("--property=ActiveState").arg("--value");
         }
         let mut child = cmd
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -214,12 +235,18 @@ mod unix_impl {
 
         fn capture_runtime_state(&self) -> Result<SleepState, String> {
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name("ucc-sleep-dbus".to_string())
                 .spawn(move || {
                     let res = (|| -> Result<SleepState, String> {
-                        let service_env = std::env::var("UCCD_DBUS_SERVICE").ok();
-                        let session_env = std::env::var("UCCD_DBUS_SESSION").ok();
+                        let (service_env, session_env) = if cfg!(test) {
+                            (
+                                std::env::var("UCCD_DBUS_SERVICE").ok(),
+                                std::env::var("UCCD_DBUS_SESSION").ok(),
+                            )
+                        } else {
+                            (None, None)
+                        };
                         let (use_session, targets) =
                             resolve_dbus_targets(service_env.as_deref(), session_env.as_deref());
                         let conn = if use_session {
@@ -295,8 +322,30 @@ mod unix_impl {
                     let _ = tx.send(res);
                 })
                 .map_err(|e| format!("Cannot spawn D-Bus state capture thread: {e}"))?;
-            rx.recv_timeout(Duration::from_secs(5))
-                .map_err(|_| "Timed out capturing daemon runtime state over D-Bus".to_string())?
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(res) => {
+                    if let Err(err) = handle.join() {
+                        let panic_msg = ucc_dbus::format_panic_payload(err);
+                        super::write_stderr_line(&format!(
+                            "Warning: ucc-sleep-dbus thread panicked: {panic_msg}"
+                        ));
+                    }
+                    res
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    Err("Timed out capturing daemon runtime state over D-Bus".to_string())
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match handle.join() {
+                    Ok(()) => Err(
+                        "D-Bus state capture thread disconnected without sending result"
+                            .to_string(),
+                    ),
+                    Err(err) => Err(format!(
+                        "D-Bus state capture thread panicked: {}",
+                        ucc_dbus::format_panic_payload(err)
+                    )),
+                },
+            }
         }
 
         fn stop_daemon(&self) -> Result<(), String> {
@@ -346,7 +395,12 @@ mod unix_impl {
         if args[1] == "prepare" {
             let (wake_only, platform_choice) = load_sleep_config();
             let wakeup_res = WakeupPolicy::default().apply(wake_only, &RealSysfs);
-            tracing::debug!(?wakeup_res, "Applied wakeup policy before sleep");
+            if wakeup_res.failed > 0 {
+                super::write_stderr_line(&format!(
+                    "ucc-sleep: warning: wakeup policy before sleep had {} failure(s) (enabled={}, disabled={})",
+                    wakeup_res.failed, wakeup_res.enabled, wakeup_res.disabled
+                ));
+            }
             prepare_sleep_with_ec_handoff(&store, &ops, || {
                 restore_platform_safe_sleep_state(platform_choice.as_deref());
             })
@@ -375,10 +429,18 @@ mod unix_impl {
                     Ok(())
                 }
                 Err(err) => {
-                    super::write_stderr_line(&format!(
-                        "ucc-sleep: clearing unreadable/corrupted sleep snapshot: {err}"
-                    ));
-                    let _ = store.clear();
+                    if err == "Invalid sleep snapshot"
+                        || err == "Sleep snapshot exceeds maximum size"
+                    {
+                        super::write_stderr_line(&format!(
+                            "ucc-sleep: clearing corrupted sleep snapshot: {err}"
+                        ));
+                        let _ = store.clear();
+                    } else {
+                        super::write_stderr_line(&format!(
+                            "ucc-sleep: preserving unreadable/unsafe sleep snapshot: {err}"
+                        ));
+                    }
                     restore_if_inactive();
                     Err(err)
                 }
@@ -394,10 +456,7 @@ mod unix_impl {
     }
 }
 
-fn write_stderr_line(msg: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(), "{msg}");
-}
+use uccd::write_stderr_line;
 
 #[cfg(unix)]
 fn main() {

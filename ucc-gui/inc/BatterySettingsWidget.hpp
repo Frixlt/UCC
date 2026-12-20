@@ -32,7 +32,7 @@ public:
     m_limit->addItem("Full capacity (100%)","full");m_limit->addItem("Reduced (60–90%)","reduced");m_limit->addItem("Stationary (40–80%)","stationary");
     form->addRow("Charging mode",m_mode);form->addRow("USB-C priority",m_priority);form->addRow("Charge limit",m_limit);
     m_apply=new QPushButton("Save and apply");m_apply->setObjectName("saveBatterySettings");m_apply->setProperty("primary",true);m_apply->setEnabled(false);
-    form->addRow(m_apply);m_status=new QLabel("Loading charging settings…");m_status->setWordWrap(true);form->addRow(m_status);
+    form->addRow(m_apply);m_status=new QLabel("Loading charging settings…");m_status->setTextFormat(Qt::PlainText);m_status->setWordWrap(true);form->addRow(m_status);
     m_form=form;
     connect(m_apply,&QPushButton::clicked,this,[this]{apply();});
     if(m_client) connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){m_op.reset();if(connected) reload();else {setControlsEnabled(false);setStatusText(QStringLiteral("Service unavailable"));}});

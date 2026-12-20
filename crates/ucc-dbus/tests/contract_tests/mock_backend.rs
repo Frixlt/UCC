@@ -431,8 +431,9 @@ pub(crate) async fn setup_contract_test_stand(
     let seq = CONTRACT_BUS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let bus_name = format!("com.uniwill.uccd.contract_{}_{seq}", std::process::id());
 
-    let server_conn = zbus::connection::Builder::session()
-        .expect("session builder")
+    let addr = crate::common::shared_private_bus_address();
+    let server_conn = zbus::connection::Builder::address(addr)
+        .expect("private bus address")
         .name(bus_name.as_str())
         .expect("bus name")
         .build()
@@ -447,8 +448,8 @@ pub(crate) async fn setup_contract_test_stand(
     .await
     .expect("register_uccd_service");
 
-    let client_conn = zbus::connection::Builder::session()
-        .expect("client session builder")
+    let client_conn = zbus::connection::Builder::address(addr)
+        .expect("client private bus address")
         .build()
         .await
         .expect("client connection");

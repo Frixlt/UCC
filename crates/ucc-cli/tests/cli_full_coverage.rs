@@ -5,15 +5,21 @@
 //! - `crates/ucc-cli/src/client.rs`
 //! - `crates/ucc-cli/src/commands/profile.rs`
 
+#[cfg(unix)]
 mod common;
 
 #[cfg(unix)]
-use common::{cli_command_on_bus, ChildGuard};
-use common::{connect_on_bus, run_cli_on_bus, unique_service_name, PrivateDbusDaemon};
+use common::{
+    cli_command_on_bus, connect_and_serve_on_bus, run_cli_on_bus, unique_service_name, ChildGuard,
+    PrivateDbusDaemon,
+};
 use serde_json::json;
+#[cfg(unix)]
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use ucc_cli::cli::{ExportArgs, ExportPlatformArg, ImportArgs};
 #[cfg(unix)]
@@ -27,15 +33,19 @@ use ucc_cli::commands::lifecycle::{
     run_reset, run_wrapped_command, run_wrapped_command_with_bus_and_service,
 };
 use ucc_cli::commands::profile::print_profile_summary;
+#[cfg(unix)]
 use ucc_dbus::DBUS_PATH;
+#[cfg(unix)]
 use zbus::zvariant::OwnedValue;
 
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "ucc-cli-full-cov-{tag}-{}-{}",
+            "ucc-cli-full-cov-{tag}-{}-{}-{seq}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -59,6 +69,7 @@ impl Drop for TempDir {
 
 /// Shared mutable state for our real zbus `com.uniwill.uccd` mock service supporting
 /// exact per-method `AccessDenied` injection and scripted `SetActiveProfile` outcomes.
+#[cfg(unix)]
 struct MockDbusState {
     denied_methods: Mutex<HashSet<String>>,
     active_profile_json: Mutex<String>,
@@ -72,6 +83,7 @@ struct MockDbusState {
     set_profile_count: AtomicUsize,
 }
 
+#[cfg(unix)]
 impl MockDbusState {
     fn new() -> Self {
         Self {
@@ -138,10 +150,12 @@ impl MockDbusState {
     }
 }
 
+#[cfg(unix)]
 struct ErrorInjectingUccd {
     state: Arc<MockDbusState>,
 }
 
+#[cfg(unix)]
 #[zbus::interface(name = "com.uniwill.uccd")]
 impl ErrorInjectingUccd {
     #[zbus(name = "GetDeviceName")]
@@ -650,19 +664,18 @@ fn client_helpers_and_profile_summary_coverage() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let state = Arc::new(MockDbusState::new());
     let svc = unique_service_name("cli_full_inproc");
-    let conn = connect_on_bus(&daemon.address, &svc).await;
-    conn.object_server()
-        .at(
-            DBUS_PATH,
-            ErrorInjectingUccd {
-                state: Arc::clone(&state),
-            },
-        )
-        .await
-        .expect("register mock dbus interface");
+    let _conn = connect_and_serve_on_bus(
+        &daemon.address,
+        &svc,
+        DBUS_PATH,
+        ErrorInjectingUccd {
+            state: Arc::clone(&state),
+        },
+    )
+    .await;
 
     // 1. Connect client directly to the isolated bus without mutating process env vars.
     let client = CliClient::connect_with_bus_and_service(&daemon.address, &svc, true)
@@ -837,21 +850,21 @@ async fn client_in_process_rpc_error_paths_and_lifecycle_reset_run() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_command_error_paths_and_signal_interrupts() {
-    let daemon = PrivateDbusDaemon::spawn();
+    let daemon = PrivateDbusDaemon::spawn().await;
     let state = Arc::new(MockDbusState::new());
     let svc = unique_service_name("cli_full_prof");
-    let conn = connect_on_bus(&daemon.address, &svc).await;
-    conn.object_server()
-        .at(
-            DBUS_PATH,
-            ErrorInjectingUccd {
-                state: Arc::clone(&state),
-            },
-        )
-        .await
-        .expect("register mock dbus interface");
+    let _conn = connect_and_serve_on_bus(
+        &daemon.address,
+        &svc,
+        DBUS_PATH,
+        ErrorInjectingUccd {
+            state: Arc::clone(&state),
+        },
+    )
+    .await;
 
     // 1. Non-array JSON responses for profile get, list, defaults, customs
     *state.default_profiles_json.lock().unwrap() = "{}".to_string();
@@ -864,7 +877,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
         &["profile", "defaults"][..],
         &["profile", "customs"][..],
     ] {
-        let out = run_cli_on_bus(&daemon.address, &svc, args);
+        let out = run_cli_on_bus(&daemon.address, &svc, args).await;
         assert!(
             !out.status.success(),
             "expected failure for {args:?}, got success"
@@ -874,11 +887,13 @@ async fn profile_command_error_paths_and_signal_interrupts() {
     // Valid defaults, non-array customs -> hits profile.rs line 200
     *state.default_profiles_json.lock().unwrap() = "[]".to_string();
     assert!(!run_cli_on_bus(&daemon.address, &svc, &["profile", "list"])
+        .await
         .status
         .success());
     // Valid defaults & customs, non-array all -> hits profile.rs line 209
     *state.custom_profiles_json.lock().unwrap() = "[]".to_string();
     assert!(!run_cli_on_bus(&daemon.address, &svc, &["profile", "list"])
+        .await
         .status
         .success());
     *state.all_profiles_json.lock().unwrap() = "[]".to_string();
@@ -887,6 +902,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
     state.set_denied(&["GetCustomProfilesJSON"]);
     assert!(
         !run_cli_on_bus(&daemon.address, &svc, &["--json", "profile", "list"])
+            .await
             .status
             .success()
     );
@@ -904,6 +920,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
             "50ms"
         ]
     )
+    .await
     .status
     .success());
 
@@ -921,6 +938,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
             "20ms"
         ]
     )
+    .await
     .status
     .success());
 
@@ -928,6 +946,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
     #[cfg(unix)]
     {
         for (sig, expected_code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+            state.set_profile_calls.lock().unwrap().clear();
             state.set_write_outcomes(vec![Ok(true), Ok(true)]);
             let mut child = ChildGuard(
                 cli_command_on_bus(&daemon.address, &svc)
@@ -954,12 +973,15 @@ async fn profile_command_error_paths_and_signal_interrupts() {
                 "timed out waiting for profile set before SIG{sig}"
             );
             let pid = child.0.id().to_string();
-            let ks = std::process::Command::new("kill")
+            let ks = tokio::process::Command::new("kill")
                 .args(["-s", sig, &pid])
                 .status()
+                .await
                 .expect("kill signal");
             assert!(ks.success());
-            let status = child.0.wait().expect("wait profile set");
+            let status = wait_child_status_async(&mut child.0, std::time::Duration::from_secs(10))
+                .await
+                .expect("wait profile set");
             assert_eq!(status.code(), Some(expected_code));
         }
 
@@ -983,7 +1005,7 @@ async fn profile_command_error_paths_and_signal_interrupts() {
                     .as_nanos()
             ));
             let _ready_guard = ReadyFileGuard(ready_file.clone());
-            let child = ChildGuard(
+            let mut child = ChildGuard(
                 cli_command_on_bus(&daemon.address, &svc)
                     .args([
                         "run",
@@ -1023,9 +1045,8 @@ async fn profile_command_error_paths_and_signal_interrupts() {
                 .expect("kill signal");
             assert!(ks.success(), "kill -s {sig} failed");
 
-            let output = tokio::task::spawn_blocking(move || child.wait_with_output())
+            let output = wait_child_output_async(&mut child.0, std::time::Duration::from_secs(10))
                 .await
-                .expect("spawn_blocking wait_with_output panicked")
                 .expect("wait run output");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(
@@ -1059,4 +1080,74 @@ async fn profile_command_error_paths_and_signal_interrupts() {
             }
         }
     }
+}
+
+#[cfg(unix)]
+async fn wait_child_status_async(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child wait timed out",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+async fn wait_child_output_async(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Read as _;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = tokio::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "child output wait timed out",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }

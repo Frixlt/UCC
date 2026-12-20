@@ -297,6 +297,18 @@ pub async fn run_profile(
                 #[cfg(unix)]
                 let mut sighup =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+                #[cfg(not(unix))]
+                let (ctrl_c_task, mut ctrl_c_rx) = {
+                    let (ctrl_c_tx, ctrl_c_rx) = tokio::sync::oneshot::channel::<()>();
+                    let task = tokio::spawn(async move {
+                        if tokio::signal::ctrl_c().await.is_ok() {
+                            let _ = ctrl_c_tx.send(());
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    });
+                    (task, ctrl_c_rx)
+                };
 
                 let lease_handle = client
                     .acquire_temp_profile_lease(id, Some(*dur), json_mode)
@@ -305,7 +317,7 @@ pub async fn run_profile(
                 #[cfg(unix)]
                 let interrupted_code = {
                     tokio::select! {
-                        _ = tokio::time::sleep(*dur) => None,
+                        biased;
                         _ = async {
                             if let Some(ref mut s) = sigint {
                                 s.recv().await;
@@ -327,38 +339,44 @@ pub async fn run_profile(
                                 std::future::pending::<()>().await;
                             }
                         } => Some(129),
+                        _ = tokio::time::sleep(*dur) => None,
                     }
                 };
                 #[cfg(not(unix))]
                 let interrupted_code = {
                     let sleep = tokio::time::sleep(*dur);
                     tokio::pin!(sleep);
-                    let (ctrl_c_tx, mut ctrl_c_rx) = tokio::sync::oneshot::channel::<()>();
-                    let ctrl_c_task = tokio::spawn(async move {
-                        if tokio::signal::ctrl_c().await.is_ok() {
-                            let _ = ctrl_c_tx.send(());
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    });
                     let mut keepalive =
                         tokio::time::interval(CliClient::SESSION_LEASE_KEEPALIVE_INTERVAL);
                     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     // Consume the immediate first tick so the first keepalive fires after 120s.
                     keepalive.tick().await;
                     let mut keepalive_active = true;
+                    let mut keepalive_fut: Option<super::KeepaliveFuture<'_>> = None;
+                    let mut ctrl_c_dropped = false;
                     let code = loop {
                         tokio::select! {
                             biased;
-                            _ = &mut ctrl_c_rx => break Some(130),
+                            res = &mut ctrl_c_rx, if !ctrl_c_dropped => {
+                                match res {
+                                    Ok(()) => break Some(130),
+                                    Err(_) => {
+                                        ctrl_c_dropped = true;
+                                    }
+                                }
+                            }
                             _ = &mut sleep => break None,
-                            _ = keepalive.tick(), if keepalive_active => {
-                                if let Err(err) = client.keepalive_session_lease().await {
+                            res = async { if let Some(fut) = keepalive_fut.as_mut() { fut.await } else { std::future::pending().await } }, if keepalive_fut.is_some() => {
+                                keepalive_fut = None;
+                                if let Err(err) = res {
                                     keepalive_active = false;
                                     crate::format::write_stderr_line(&format!(
                                         "Warning: temporary profile lease for '{id}' may have been revoked early (daemon connection lost during keepalive: {err})"
                                     ));
                                 }
+                            }
+                            _ = keepalive.tick(), if keepalive_active && keepalive_fut.is_none() => {
+                                keepalive_fut = Some(Box::pin(client.keepalive_session_lease()));
                             }
                         }
                     };
@@ -439,6 +457,9 @@ pub async fn run_profile(
         ProfileAction::Apply { json } => {
             client.ensure_writable(json_mode)?;
             validate_json_payload_mode(json, json_mode)?;
+            if let Err(err) = ucc_dbus::validate_profile_json(json) {
+                return Err(err_json(&err, json_mode, 1));
+            }
             client
                 .run_write_rpc(client.proxy().apply_profile(json), json_mode)
                 .await
@@ -446,6 +467,9 @@ pub async fn run_profile(
         ProfileAction::Save { json } => {
             client.ensure_writable(json_mode)?;
             validate_json_payload_mode(json, json_mode)?;
+            if let Err(err) = ucc_dbus::validate_profile_json(json) {
+                return Err(err_json(&err, json_mode, 1));
+            }
             client
                 .run_write_rpc(client.proxy().save_custom_profile(json), json_mode)
                 .await

@@ -31,10 +31,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const DEFAULT_SLEEP_STATE_PATH: &str = "/run/ucc/sleep-state.json";
 const MAX_SLEEP_SNAPSHOT_BYTES: u64 = 4096;
 
+#[cfg(not(unix))]
+use ucc_config::is_reparse_point_or_symlink;
 #[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+use ucc_config::FILE_FLAG_OPEN_REPARSE_POINT;
 
 /// Returns the platform-appropriate default sleep snapshot path.
 ///
@@ -44,17 +44,14 @@ pub fn default_sleep_state_path() -> PathBuf {
     ucc_config::default_runtime_dir().join("sleep-state.json")
 }
 
-#[cfg(not(unix))]
-fn is_reparse_point_or_symlink(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
+#[cfg(windows)]
+fn map_config_reparse_err(err: ucc_config::ConfigError) -> std::io::Error {
+    match err {
+        ucc_config::ConfigError::PermissionDenied(msg) => {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+        }
+        ucc_config::ConfigError::Io(io_err) => io_err,
+        other => std::io::Error::other(other.to_string()),
     }
 }
 
@@ -63,178 +60,37 @@ fn is_reparse_point_or_symlink(meta: &fs::Metadata) -> bool {
 /// non-directory component before creating or opening files beneath it (`R20-R2`).
 #[cfg(windows)]
 pub(crate) fn verify_windows_ancestors_no_reparse(dir: &Path) -> std::io::Result<()> {
-    use std::path::Component;
-    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "Refusing to traverse parent-directory component in {}",
-                dir.display()
-            ),
-        ));
-    }
-    let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        match comp {
-            Component::Prefix(_) | Component::RootDir => {
-                cur.push(comp);
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "Refusing to traverse parent-directory component in {}",
-                        dir.display()
-                    ),
-                ));
-            }
-            Component::Normal(_) => {
-                cur.push(comp);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                format!(
-                                    "Refusing to traverse reparse-point or non-directory ancestor {}",
-                                    cur.display()
-                                ),
-                            ));
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        break;
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-    }
-    Ok(())
+    ucc_config::verify_ancestors_no_reparse(dir).map_err(map_config_reparse_err)
 }
 
 #[cfg(windows)]
 pub(crate) fn create_windows_dir_all_no_reparse(dir: &Path) -> std::io::Result<()> {
-    use std::path::Component;
     if dir.as_os_str().is_empty() {
         return Ok(());
     }
-    verify_windows_ancestors_no_reparse(dir)?;
-    let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        match comp {
-            Component::Prefix(_) | Component::RootDir => cur.push(comp),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "Refusing to create directory with parent-directory component in {}",
-                        dir.display()
-                    ),
-                ));
-            }
-            Component::Normal(_) => {
-                cur.push(comp);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                format!(
-                                    "Refusing to traverse reparse-point or non-directory {}",
-                                    cur.display()
-                                ),
-                            ));
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        match fs::create_dir(&cur) {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                            Err(e) => return Err(e),
-                        }
-                        let meta = fs::symlink_metadata(&cur)?;
-                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                format!(
-                                    "Refusing to use reparse-point or non-directory {}",
-                                    cur.display()
-                                ),
-                            ));
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-    }
-    Ok(())
+    ucc_config::create_dir_all_no_reparse(dir, 0o700).map_err(map_config_reparse_err)
 }
 
 #[cfg(not(unix))]
 fn verify_non_unix_parent_dir(path: &Path, create_dir: bool) -> Result<Option<PathBuf>, String> {
-    let dir = path
+    let parent = path
         .parent()
         .ok_or_else(|| "Invalid sleep snapshot path".to_string())?;
-    if dir.as_os_str().is_empty() {
-        return Ok(Some(dir.to_path_buf()));
-    }
+    let dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     #[cfg(windows)]
     verify_windows_ancestors_no_reparse(dir)
         .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
     if create_dir {
-        #[cfg(windows)]
-        create_windows_dir_all_no_reparse(dir).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::PermissionDenied {
+        ucc_config::create_dir_all_no_reparse(dir, 0o700).map_err(|err| match err {
+            ucc_config::ConfigError::PermissionDenied(_) => {
                 "Unsafe sleep snapshot directory".to_string()
-            } else {
-                "Cannot create sleep snapshot directory".to_string()
             }
+            _ => "Cannot create sleep snapshot directory".to_string(),
         })?;
-        #[cfg(not(windows))]
-        {
-            use std::path::Component;
-            let mut cur = PathBuf::new();
-            for comp in dir.components() {
-                match comp {
-                    Component::Prefix(_) | Component::RootDir => cur.push(comp),
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        return Err("Unsafe sleep snapshot directory".to_string());
-                    }
-                    Component::Normal(_) => {
-                        cur.push(comp);
-                        match fs::symlink_metadata(&cur) {
-                            Ok(meta) => {
-                                if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                                    return Err("Unsafe sleep snapshot directory".to_string());
-                                }
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                match fs::create_dir(&cur) {
-                                    Ok(()) => {}
-                                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                                    Err(_) => {
-                                        return Err(
-                                            "Cannot create sleep snapshot directory".to_string()
-                                        );
-                                    }
-                                }
-                                let meta = fs::symlink_metadata(&cur)
-                                    .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
-                                if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                                    return Err("Unsafe sleep snapshot directory".to_string());
-                                }
-                            }
-                            Err(_) => return Err("Unsafe sleep snapshot directory".to_string()),
-                        }
-                    }
-                }
-            }
-        }
     }
     let meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
@@ -274,11 +130,11 @@ fn open_non_unix_nofollow_read(path: &Path) -> Result<Option<File>, String> {
     let meta = file
         .metadata()
         .map_err(|_| "Cannot stat sleep snapshot".to_string())?;
-    if is_reparse_point_or_symlink(&meta)
-        || !meta.is_file()
-        || meta.len() > MAX_SLEEP_SNAPSHOT_BYTES
-    {
+    if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
         return Err("Unsafe sleep snapshot ownership, permissions or size".to_string());
+    }
+    if meta.len() > MAX_SLEEP_SNAPSHOT_BYTES {
+        return Err("Sleep snapshot exceeds maximum size".to_string());
     }
     Ok(Some(file))
 }
@@ -396,8 +252,11 @@ impl SleepStateStore {
         let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
         let bad_perms = (st.st_mode & 0o077) != 0;
         let size = u64::try_from(st.st_size).unwrap_or(u64::MAX);
-        if !is_reg || st.st_uid != self.owner_uid || bad_perms || size > MAX_SLEEP_SNAPSHOT_BYTES {
+        if !is_reg || st.st_uid != self.owner_uid || bad_perms {
             return Err("Unsafe sleep snapshot ownership, permissions or size".to_string());
+        }
+        if size > MAX_SLEEP_SNAPSHOT_BYTES {
+            return Err("Sleep snapshot exceeds maximum size".to_string());
         }
         Ok(Some(File::from(owned_fd)))
     }
@@ -433,7 +292,11 @@ impl SleepStateStore {
         let dir_file = self
             .open_verified_directory(true)?
             .ok_or_else(|| "Cannot open sleep snapshot directory".to_string())?;
-        let _ = self.open_verified_file_in_dir(&dir_file)?;
+        match self.open_verified_file_in_dir(&dir_file) {
+            Ok(_) => {}
+            Err(err) if err == "Sleep snapshot exceeds maximum size" => {}
+            Err(err) => return Err(err),
+        }
         let target_name = self.file_name()?;
 
         let payload = SleepStatePayload {
@@ -445,7 +308,8 @@ impl SleepStateStore {
         let bytes =
             serde_json::to_vec(&payload).map_err(|_| "Cannot encode sleep snapshot".to_string())?;
 
-        let (tmp_name, owned_fd) = loop {
+        let mut created = None;
+        for _ in 0..64 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate = format!(
                 ".sleep-state.tmp.{}.{}.{}",
@@ -463,14 +327,20 @@ impl SleepStateStore {
                     | OFlag::O_CREAT
                     | OFlag::O_EXCL
                     | OFlag::O_CLOEXEC
-                    | OFlag::O_NOFOLLOW,
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_NONBLOCK,
                 Mode::from_bits_truncate(0o600),
             ) {
-                Ok(fd) => break (candidate, fd),
+                Ok(fd) => {
+                    created = Some((candidate, fd));
+                    break;
+                }
                 Err(Errno::EEXIST) => continue,
                 Err(_) => return Err("Cannot create private sleep snapshot".to_string()),
             }
-        };
+        }
+        let (tmp_name, owned_fd) =
+            created.ok_or_else(|| "Cannot allocate unique sleep snapshot temp file".to_string())?;
 
         let write_res: Result<(), String> = (|| {
             let mut tmp = File::from(owned_fd);
@@ -489,7 +359,13 @@ impl SleepStateStore {
             let _ = unlinkat(&dir_file, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
             return Err(format!("Cannot commit sleep snapshot: {err}"));
         }
-        let _ = dir_file.sync_all();
+        loop {
+            match dir_file.sync_all() {
+                Ok(()) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(format!("Cannot sync sleep snapshot directory: {err}")),
+            }
+        }
         Ok(())
     }
 
@@ -501,7 +377,11 @@ impl SleepStateStore {
         }
         let dir = verify_non_unix_parent_dir(&self.path, true)?
             .ok_or_else(|| "Cannot open sleep snapshot directory".to_string())?;
-        let _ = open_non_unix_nofollow_read(&self.path)?;
+        match open_non_unix_nofollow_read(&self.path) {
+            Ok(_) => {}
+            Err(err) if err == "Sleep snapshot exceeds maximum size" => {}
+            Err(err) => return Err(err),
+        }
 
         let payload = SleepStatePayload {
             version: 1,
@@ -512,7 +392,8 @@ impl SleepStateStore {
         let bytes =
             serde_json::to_vec(&payload).map_err(|_| "Cannot encode sleep snapshot".to_string())?;
 
-        let (tmp_path, mut tmp_file) = loop {
+        let mut created = None;
+        for _ in 0..64 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate = dir.join(format!(
                 ".sleep-state.tmp.{}.{}.{}",
@@ -532,9 +413,14 @@ impl SleepStateStore {
             }
             match opts.open(&candidate) {
                 Ok(file) => {
-                    let meta = file
-                        .metadata()
-                        .map_err(|_| "Cannot stat private sleep snapshot".to_string())?;
+                    let meta = match file.metadata() {
+                        Ok(meta) => meta,
+                        Err(_) => {
+                            drop(file);
+                            let _ = fs::remove_file(&candidate);
+                            return Err("Cannot stat private sleep snapshot".to_string());
+                        }
+                    };
                     if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
                         drop(file);
                         let _ = fs::remove_file(&candidate);
@@ -542,12 +428,15 @@ impl SleepStateStore {
                             "Unsafe sleep snapshot ownership, permissions or size".to_string()
                         );
                     }
-                    break (candidate, file);
+                    created = Some((candidate, file));
+                    break;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(_) => return Err("Cannot create private sleep snapshot".to_string()),
             }
-        };
+        }
+        let (tmp_path, mut tmp_file) =
+            created.ok_or_else(|| "Cannot allocate unique sleep snapshot temp file".to_string())?;
 
         let write_res: Result<(), String> = (|| {
             tmp_file
@@ -577,7 +466,14 @@ impl SleepStateStore {
         };
         let name = self.file_name()?;
         match unlinkat(&dir_file, name, UnlinkatFlags::NoRemoveDir) {
-            Ok(()) | Err(Errno::ENOENT) => Ok(()),
+            Ok(()) => loop {
+                match dir_file.sync_all() {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(format!("Cannot sync sleep snapshot directory: {err}")),
+                }
+            },
+            Err(Errno::ENOENT) => Ok(()),
             Err(_) => Err("Cannot remove sleep snapshot".to_string()),
         }
     }
@@ -605,10 +501,15 @@ impl SleepStateStore {
 
     #[cfg(unix)]
     fn open_verified_directory(&self, create: bool) -> Result<Option<File>, String> {
-        let dir = self
+        let parent = self
             .path
             .parent()
             .ok_or_else(|| "Invalid sleep snapshot path".to_string())?;
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
         if create {
             let mut builder = DirBuilder::new();
             builder.mode(0o700);
@@ -620,7 +521,7 @@ impl SleepStateStore {
         }
         let dir_file = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(dir)
         {
             Ok(f) => f,
@@ -659,7 +560,9 @@ pub trait SleepOperations {
 pub fn prepare_sleep(store: &SleepStateStore, ops: &dyn SleepOperations) -> Result<(), String> {
     let previous = match store.load_for_prepare() {
         Ok(state) => state,
-        Err(err) if err == "Invalid sleep snapshot" => {
+        Err(err)
+            if err == "Invalid sleep snapshot" || err == "Sleep snapshot exceeds maximum size" =>
+        {
             tracing::warn!(
                 path = %store.path().display(),
                 "Ignoring corrupted sleep snapshot during prepare_sleep; will overwrite"
@@ -715,7 +618,11 @@ pub fn resolve_systemctl_bin(env_override: Option<&str>, allow_test_override: bo
             }
         }
     }
-    for candidate in ["/usr/bin/systemctl", "/bin/systemctl"] {
+    for candidate in [
+        "/usr/bin/systemctl",
+        "/bin/systemctl",
+        "/run/current-system/sw/bin/systemctl",
+    ] {
         if Path::new(candidate).exists() {
             return candidate.to_string();
         }
@@ -734,5 +641,79 @@ pub fn resume_sleep(store: &SleepStateStore, ops: &dyn SleepOperations) -> Resul
         ops.start_daemon()
     } else {
         store.clear()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_root_and_empty_snapshot_paths() {
+        let uid = u32::MAX;
+        for bad in ["/", ""] {
+            let store = SleepStateStore::new(bad, uid);
+            assert_eq!(
+                store.load().unwrap_err(),
+                "Invalid sleep snapshot path",
+                "load should reject {bad:?}"
+            );
+            assert_eq!(
+                store.save(&SleepState::default()).unwrap_err(),
+                "Invalid sleep snapshot path",
+                "save should reject {bad:?}"
+            );
+            assert_eq!(
+                store.clear().unwrap_err(),
+                "Invalid sleep snapshot path",
+                "clear should reject {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_relative_filename_normalizes_parent_to_dot() {
+        // Use a mismatched UID so open_verified_directory(false) fails ownership
+        // verification on "." without touching permissions or mutating cwd.
+        let store = SleepStateStore::new("sleep-state.json", u32::MAX);
+        assert_eq!(
+            store.load().unwrap_err(),
+            "Unsafe sleep snapshot directory",
+            "bare relative filename should normalize empty parent to '.'"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_overwrites_oversized_safe_snapshot_but_rejects_bad_perms() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod dir");
+        let path = dir.path().join("sleep-state.json");
+        let oversized = vec![b'a'; (MAX_SLEEP_SNAPSHOT_BYTES + 1) as usize];
+        std::fs::write(&path, &oversized).expect("write oversized");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod file");
+
+        let euid = nix::unistd::geteuid().as_raw();
+        let store = SleepStateStore::new(&path, euid);
+        assert_eq!(
+            store.load().unwrap_err(),
+            "Sleep snapshot exceeds maximum size"
+        );
+        store
+            .save(&SleepState::default())
+            .expect("save should overwrite oversized safe snapshot");
+        assert_eq!(store.load().expect("reload"), Some(SleepState::default()));
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod bad perms");
+        assert_eq!(
+            store.save(&SleepState::default()).unwrap_err(),
+            "Unsafe sleep snapshot ownership, permissions or size"
+        );
     }
 }

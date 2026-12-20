@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Regression tests for Wave 6 F2 defects: W6-09, W6-10, and W6-11.
 
+mod common;
+use common::BoundedBarrier as Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -268,11 +270,48 @@ fn w6_09_direct_fan_commands_blocked_by_active_lease_and_reset_applied_key_after
     assert!(matches!(ok_revert.outcome, ActionOutcome::Applied { .. }));
     exec.reconcile_expired_leases()
         .expect("reconcile after direct revert");
+    {
+        let ops = port.ops.lock().unwrap();
+        assert_eq!(
+            ops.iter().filter(|op| op.as_str() == "revert").count(),
+            1,
+            "reconcile must not issue duplicate RevertFanProfiles after direct RevertFanProfiles: {ops:?}"
+        );
+    }
+
+    // 8. Re-acquire, expire, inject failure on direct ApplyFanProfiles, then immediately run
+    //    reconcile_expired_leases() -> MUST still issue RevertFanProfiles, proving that a failed
+    //    direct ApplyFanProfiles does NOT clear applied_temp_fan_lease.
+    let acq3 = exec.execute(make_env(
+        8,
+        user_auth(1000),
+        ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempFanCurves,
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(1_000),
+            payload: json!({ "fan_profiles_json": VALID_FAN_CURVE_A }),
+        }),
+        None,
+    ));
+    assert!(matches!(acq3.outcome, ActionOutcome::Applied { .. }));
+    clock.advance_awake(Duration::from_millis(2_000));
+    port.fail_next.store(true, Ordering::Release);
+    let failed_apply2 = exec.execute(make_env(
+        9,
+        user_auth(1000),
+        ActionPayload::Core(CoreCommand::ApplyFanProfiles {
+            fan_profiles_json: VALID_FAN_CURVE_B.to_owned(),
+        }),
+        None,
+    ));
+    assert!(matches!(failed_apply2.outcome, ActionOutcome::Rejected(_)));
+    exec.reconcile_expired_leases()
+        .expect("reconcile after failed direct ApplyFanProfiles");
     let ops = port.ops.lock().unwrap();
     assert_eq!(
         ops.iter().filter(|op| op.as_str() == "revert").count(),
-        1,
-        "reconcile must not issue duplicate RevertFanProfiles after direct RevertFanProfiles: {ops:?}"
+        2,
+        "failed direct ApplyFanProfiles must not clear applied_temp_fan_lease before reconcile: {ops:?}"
     );
 }
 
@@ -580,16 +619,8 @@ fn w7_01_stale_rev_reconcile_failure_keeps_resource_unresolved_until_reapplied()
         }
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "ucc_w7_01_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
-    let journal_path = tmp_dir.join("tx.journal");
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let journal_path = tmp_dir.path().join("tx.journal");
     let store = running_store();
     let engine = ProfileTxEngine::new(Arc::clone(&store), Arc::new(TxJournal::new(&journal_path)));
 
@@ -660,7 +691,7 @@ fn w7_01_stale_rev_reconcile_failure_keeps_resource_unresolved_until_reapplied()
         final_rep.unresolved_tx_ids
     );
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    drop(tmp_dir);
 }
 
 // ===========================================================================
@@ -991,28 +1022,37 @@ fn w8_03_temp_fan_curves_post_io_expiry_reconciles_immediately() {
 
 #[test]
 fn w9_01_shared_ec_acpi_bus_timeout_poisons_conflicting_ec_and_fences_ownership() {
-    use std::sync::Barrier;
     use ucc_contracts::OwnershipState;
     use ucc_daemon_core::{
         ArbiterError, ArbiterLimits, ArbiterPriority, HardwareArbiter, HardwareDomain,
         HardwareHealth,
     };
+    use Barrier;
 
     let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter.claim_ownership().expect("claim");
 
-    let started = Arc::new(Barrier::new(2));
+    arbiter
+        .execute_sync(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            None,
+            Duration::from_secs(2),
+            |_| {},
+        )
+        .expect("warmup HidLighting worker");
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
     let release = Arc::new(Barrier::new(2));
     struct ReleaseGuard(Option<Arc<Barrier>>);
     impl Drop for ReleaseGuard {
         fn drop(&mut self) {
             if let Some(b) = self.0.take() {
-                b.wait();
+                b.release_best_effort();
             }
         }
     }
 
-    let s = Arc::clone(&started);
     let r = Arc::clone(&release);
     let arb = Arc::clone(&arbiter);
     let t = std::thread::spawn(move || {
@@ -1020,14 +1060,16 @@ fn w9_01_shared_ec_acpi_bus_timeout_poisons_conflicting_ec_and_fences_ownership(
             HardwareDomain::HidLighting,
             ArbiterPriority::P2Interactive,
             None,
-            Duration::from_millis(40),
+            Duration::from_millis(200),
             move |_| {
-                s.wait();
+                let _ = started_tx.send(());
                 r.wait();
             },
         )
     });
-    started.wait();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("HidLighting worker entered closure");
     let _guard = ReleaseGuard(Some(Arc::clone(&release)));
     assert!(matches!(
         t.join().unwrap(),
@@ -1333,11 +1375,11 @@ fn w10_04_tx_commit_does_not_mark_converged_when_domain_poisoned_or_thermal_emer
 
 #[test]
 fn w10_05_p0_ec_timeout_in_pending_poisons_shared_ec_acpi_domains() {
-    use std::sync::Barrier;
     use ucc_daemon_core::{
         ArbiterError, ArbiterLimits, ArbiterPriority, HardwareArbiter, HardwareDomain,
         HardwareHealth,
     };
+    use Barrier;
 
     let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arbiter.claim_ownership().expect("claim");
@@ -1348,7 +1390,7 @@ fn w10_05_p0_ec_timeout_in_pending_poisons_shared_ec_acpi_domains() {
     impl Drop for ReleaseGuard {
         fn drop(&mut self) {
             if let Some(b) = self.0.take() {
-                b.wait();
+                b.release_best_effort();
             }
         }
     }
@@ -1442,7 +1484,7 @@ fn w10_06_power_state_revocation_prevents_removed_snapshot_resurrection() {
 
 #[test]
 fn w11_01_post_lock_gates_block_read_only_preview_on_sibling_handlers() {
-    use std::sync::Barrier;
+    use Barrier;
 
     struct BlockingProfilePort {
         entered: Arc<Barrier>,
@@ -1525,7 +1567,14 @@ fn w11_01_post_lock_gates_block_read_only_preview_on_sibling_handlers() {
             None,
         ))
     });
-    std::thread::sleep(Duration::from_millis(30));
+    let wait_start = std::time::Instant::now();
+    while exec.active_non_cas_count() < 2 {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "timed out waiting for Thread 2 to pass dispatch admission"
+        );
+        std::thread::yield_now();
+    }
 
     // Flip ReadOnlyPreview while Thread 2 is queued on profile_io_lock.
     exec.set_read_only_preview(true);
@@ -1658,15 +1707,15 @@ fn w11_02_tx_superseded_degraded_journal_preserves_durability_unknown() {
 
 #[test]
 fn w11_03_lighting_arbiter_timeout_syncs_ec_conflict_poison_and_fence_to_state_store() {
-    use std::sync::Barrier;
     use ucc_contracts::OwnershipState;
     use ucc_daemon_core::{HardwareDomain, HardwareHealth, LightingController};
+    use Barrier;
 
     struct ReleaseGuard(Option<Arc<Barrier>>);
     impl Drop for ReleaseGuard {
         fn drop(&mut self) {
             if let Some(b) = self.0.take() {
-                b.wait();
+                b.release_best_effort();
             }
         }
     }
@@ -2916,8 +2965,8 @@ fn w20_01_phase2_journal_intent_failure_downgrades_converged_to_partial_degraded
 
 #[test]
 fn w20_02_sidecar_persist_failure_does_not_bump_external_unknown_epoch() {
-    use std::sync::Barrier;
     use ucc_daemon_core::CapabilityRegistry;
+    use Barrier;
 
     struct DualThreadPort {
         clock: Arc<MockDeterministicClock>,
