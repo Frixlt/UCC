@@ -2,8 +2,8 @@
   "schema_version": 1,
   "artifact_id": "workspace_verification_1_2_0_rc1",
   "target_release": "1.2.0",
-  "canary_tag": "v1.2.0-rc.2",
-  "git_revision": "bffffe9dd7b19aff56b87fd79e8d92afa162bc64",
+  "canary_tag": "v1.2.0-rc.3",
+  "git_revision": "c83fa922858bdd158a5f0aeace09ddc8c6fa99d7",
   "status": "passed",
   "root_workspace_tests": {
     "suites": 230,
