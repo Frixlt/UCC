@@ -151,8 +151,7 @@ pub(super) fn resolve_live_pci_path(
         return Err("pci_id_mismatch");
     };
     if ctrl.path_exists(normalized_path)
-        && read_pci_id(ctrl, dev_prefix)
-            .is_some_and(|live| live.eq_ignore_ascii_case(expected))
+        && read_pci_id(ctrl, dev_prefix).is_some_and(|live| live.eq_ignore_ascii_case(expected))
     {
         return Ok((normalized_path.to_string(), None));
     }
@@ -212,7 +211,10 @@ pub(super) fn apply_service_policy(
         return false;
     }
     *subprocess_calls += 1;
-    let is_active = ctrl.run_command("systemctl", &["is-active", "--quiet", "nvidia-powerd.service"]);
+    let is_active = ctrl.run_command(
+        "systemctl",
+        &["is-active", "--quiet", "nvidia-powerd.service"],
+    );
     let want_active = value == "active";
     if is_active == want_active {
         return true;
@@ -288,7 +290,10 @@ mod tests {
         let (sys, proc, bins) = (tmp.join("sys"), tmp.join("proc"), tmp.join("bin"));
         fs::create_dir_all(&proc).unwrap();
         fs::create_dir_all(&bins).unwrap();
-        (sys.clone(), PowerDeviceController::new(&sys, &proc, runner, &bins))
+        (
+            sys.clone(),
+            PowerDeviceController::new(&sys, &proc, runner, &bins),
+        )
     }
 
     fn make_usb(sys: &Path, port: &str, vid: &str, pid: &str, serial: Option<&str>, ctrl: &str) {
@@ -333,7 +338,9 @@ mod tests {
             "/sys/bus/pci/devices/0000:04:00.0/power/control"
         );
         assert_eq!(
-            fs::read_to_string(dir.join("power/control")).unwrap().trim(),
+            fs::read_to_string(dir.join("power/control"))
+                .unwrap()
+                .trim(),
             "on"
         );
     }
@@ -358,7 +365,10 @@ mod tests {
         ctrl.apply("ac");
         let st = ctrl.status();
         assert_eq!(st["devices"][0]["ok"], true);
-        assert_eq!(st["devices"][0]["path"], "/sys/bus/usb/devices/3-4/power/control");
+        assert_eq!(
+            st["devices"][0]["path"],
+            "/sys/bus/usb/devices/3-4/power/control"
+        );
         assert_eq!(
             fs::read_to_string(sys.join("bus/usb/devices/3-4/power/control"))
                 .unwrap()

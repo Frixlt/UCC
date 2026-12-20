@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-
-//! Daemon startup ordering (`Type=dbus` readiness), exclusive name ownership,
-//! `NameOwnerChanged` client eviction, signal dispatching, periodic worker loops,
-//! and bounded shutdown (`M8.1`, `M8.2`, `M8.3`).
+//! Daemon startup, name ownership, client eviction, signals, workers, and shutdown (`M8.1`–`M8.3`).
 
 use crate::backend::{
     join_thread_with_deadline, run_water_cooler_ble_loop, CpuDefaultsSnapshot, DbusSignalEvent,
@@ -28,19 +25,15 @@ enum ShutdownOutcome {
     Completed(Option<CpuDefaultsSnapshot>),
     Failed(String),
 }
-
 type ShutdownWaiter = (u64, watch::Receiver<ShutdownOutcome>);
 type ShutdownRegistryMap = HashMap<String, Vec<ShutdownWaiter>>;
-
 static NEXT_SHUTDOWN_ID: AtomicU64 = AtomicU64::new(1);
 static SUSPEND_TEARDOWN_TIMEOUT_MS: AtomicU64 = AtomicU64::new(4_000);
-
 #[doc(hidden)]
 pub fn set_suspend_teardown_timeout_ms_for_test(timeout_ms: u64) -> u64 {
     SUSPEND_TEARDOWN_TIMEOUT_MS.swap(timeout_ms.max(1), Ordering::SeqCst)
 }
 static IN_FLIGHT_SHUTDOWNS: OnceLock<Mutex<ShutdownRegistryMap>> = OnceLock::new();
-
 fn shutdown_registry() -> &'static Mutex<ShutdownRegistryMap> {
     IN_FLIGHT_SHUTDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -1434,7 +1427,11 @@ impl DaemonRuntime {
                 match std::thread::Builder::new()
                     .name("uccd-worker-tel".to_string())
                     .spawn(move || {
-                        let tel_interval = || tel_backend.adaptive_cadence.effective_interval(tel_backend.clock.now());
+                        let tel_interval = || {
+                            tel_backend
+                                .adaptive_cadence
+                                .effective_interval(tel_backend.clock.now())
+                        };
                         let mut next_tick = tel_backend.clock.now() + tel_interval();
                         loop {
                             if *stop.0.lock().unwrap_or_else(|e| e.into_inner())

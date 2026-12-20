@@ -16,14 +16,14 @@ mod profile_tx;
 mod system_info;
 pub(super) const MAX_CUSTOM_PROFILES: usize = 64;
 pub use crate::facade::DbusWatcherState;
+use crate::lid::{LidController, LidPolicyConfig};
+use crate::sleep_state::SleepStateStore;
 pub use cooling::{build_default_custom_fan_catalog, run_water_cooler_ble_loop};
+use cooling::{default_custom_fan_profiles, normalize_and_parse_custom_fan_profile};
 pub use lighting_power::{
     has_ite_sysfs_leds, lighting_transport_kind_for, select_lighting_transport,
     select_lighting_transport_with_platform, LightingTransportKind,
 };
-use crate::lid::{LidController, LidPolicyConfig};
-use crate::sleep_state::SleepStateStore;
-use cooling::{default_custom_fan_profiles, normalize_and_parse_custom_fan_profile};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
