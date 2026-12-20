@@ -3572,8 +3572,8 @@ impl UccdBackend for LiveUccdBackend {
     fn get_hwp_dynamic_boost_supported(&self) -> bool {
         self.capabilities.device.hwp_dynamic_boost_supported
     }
-
     fn get_monitor_data_since(&self, since_timestamp_ms: i64) -> Vec<u8> {
+        self.adaptive_cadence.record_monitor_poll(self.clock.now());
         self.history.query_since_binary(since_timestamp_ms)
     }
 

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-
 //! Modular daemon backend orchestrating hardware controllers, telemetry, lighting, config,
 //! power policy, and cooling into [`ucc_dbus::UccdBackend`].
-
+mod adaptive_telemetry;
 mod charging;
 mod cooling;
 mod cpu;
@@ -16,14 +15,12 @@ mod profile_rollback;
 mod profile_tx;
 mod system_info;
 pub(super) const MAX_CUSTOM_PROFILES: usize = 64;
-
 pub use crate::facade::DbusWatcherState;
 pub use cooling::{build_default_custom_fan_catalog, run_water_cooler_ble_loop};
 pub use lighting_power::{
     has_ite_sysfs_leds, lighting_transport_kind_for, select_lighting_transport,
     select_lighting_transport_with_platform, LightingTransportKind,
 };
-
 use crate::lid::{LidController, LidPolicyConfig};
 use crate::sleep_state::SleepStateStore;
 use cooling::{default_custom_fan_profiles, normalize_and_parse_custom_fan_profile};
@@ -832,6 +829,7 @@ pub struct LiveUccdBackend {
     pub(super) facade_partial_degraded_flush_lock: Mutex<()>,
     pub(super) lightbar_wake: Arc<(Mutex<u64>, Condvar)>,
     pub(super) telemetry_wake: Arc<(Mutex<u64>, Condvar)>,
+    pub(crate) adaptive_cadence: adaptive_telemetry::AdaptiveTelemetryCadence,
     pub(super) power_wake: Arc<(Mutex<u64>, Condvar)>,
     pub(super) disconnect_reconcile: Arc<(AtomicBool, tokio::sync::Notify)>,
     pub(super) power_supply_dir_cache: Mutex<PowerSupplyDirCache>,
@@ -1327,6 +1325,7 @@ impl LiveUccdBackend {
             facade_partial_degraded_flush_lock: Mutex::new(()),
             lightbar_wake: Arc::new((Mutex::new(0), Condvar::new())),
             telemetry_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            adaptive_cadence: adaptive_telemetry::AdaptiveTelemetryCadence::new(),
             power_wake: Arc::new((Mutex::new(0), Condvar::new())),
             disconnect_reconcile: Arc::new((AtomicBool::new(false), tokio::sync::Notify::new())),
             power_supply_dir_cache: Mutex::new((0, None)),

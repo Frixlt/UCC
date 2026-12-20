@@ -1434,8 +1434,8 @@ impl DaemonRuntime {
                 match std::thread::Builder::new()
                     .name("uccd-worker-tel".to_string())
                     .spawn(move || {
-                        let tel_interval = Duration::from_millis(800);
-                        let mut next_tick = tel_backend.clock.now() + tel_interval;
+                        let tel_interval = || tel_backend.adaptive_cadence.effective_interval(tel_backend.clock.now());
+                        let mut next_tick = tel_backend.clock.now() + tel_interval();
                         loop {
                             if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
                                 || tel_backend.is_shutting_down()
@@ -1453,7 +1453,7 @@ impl DaemonRuntime {
                                     }
                                     seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
                                 }
-                                next_tick = tel_backend.clock.now() + tel_interval;
+                                next_tick = tel_backend.clock.now() + tel_interval();
                                 continue;
                             }
                             {
@@ -1477,10 +1477,10 @@ impl DaemonRuntime {
                                     break;
                                 }
                             }
-                            let now = tel_backend.clock.now();
-                            next_tick = match next_tick.checked_add(tel_interval) {
+                            let (now, step) = (tel_backend.clock.now(), tel_interval());
+                            next_tick = match next_tick.checked_add(step) {
                                 Some(t) if t > now => t,
-                                _ => now + tel_interval,
+                                _ => now + step,
                             };
                             if !tel_backend.get_sensor_data_collection_status()
                                 || tel_backend.is_telemetry_poll_blocked()
