@@ -238,4 +238,9 @@ pub(super) fn update_settings(ui: &Shell, v: &Vm, backend: &str, opaque: bool, s
         })
         .collect();
     set_model(ui.get_hotkey_rows(), |m| ui.set_hotkey_rows(m), hk_rows);
+    set_model(
+        ui.get_ec_rows(),
+        |m| ui.set_ec_rows(m),
+        super::ec_controls::build_ec_control_rows(v),
+    );
 }

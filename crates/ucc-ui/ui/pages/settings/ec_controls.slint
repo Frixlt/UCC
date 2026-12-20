@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { DiagPair, Style } from "../../theme.slint";
+import { Badge, Card } from "../../widgets.slint";
+
+export component EcControlsCard inherits Card {
+    in property <string> title: "EC v2";
+    in property <[DiagPair]> rows;
+
+    dense: true;
+    VerticalLayout {
+        padding: 18px;
+        spacing: 8px;
+        Text {
+            text: root.title;
+            font-size: 15px;
+            font-weight: 600;
+            color: Style.p.ink;
+        }
+        for row in root.rows: HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: row.label;
+                font-size: 13px;
+                color: Style.p.sub;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Badge {
+                text: row.value;
+                tone: row.tone;
+                compact: true;
+            }
+        }
+    }
+}

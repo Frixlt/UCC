@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{
-    compute_cpu_load_json, decode, enrich_topology_l2_json, now_epoch_ms, Call, Client,
-    CpuStatSnapshot, Reply,
+    apply_l2_cache_map_to_topology, decode, ec_ext, now_epoch_ms, parse_cpu_load_l2_json, Call,
+    Client, Reply,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -14,11 +14,35 @@ pub struct Live {
     fallback_bus: Mutex<Option<zbus::blocking::Connection>>,
     terminate_rt: Option<tokio::runtime::Runtime>,
     alt: bool,
-    cpu_prev: Option<CpuStatSnapshot>,
     l2_cache: BTreeMap<u32, u64>,
 }
 
 impl Live {
+    fn ensure_bus(&mut self) -> Result<&zbus::blocking::Connection, String> {
+        if self.bus.is_none() {
+            self.bus = Some(
+                zbus::blocking::connection::Builder::system()
+                    .map_err(|e| e.to_string())?
+                    .method_timeout(std::time::Duration::from_secs(35))
+                    .build()
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        self.bus.as_ref().ok_or_else(|| "bus".into())
+    }
+
+    fn fetch_cpu_load_l2(&mut self) -> Option<Value> {
+        use ucc_dbus::*;
+        let bus = self.ensure_bus().ok()?;
+        let proxy = zbus::blocking::Proxy::new(bus, DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE).ok()?;
+        let raw: String = proxy.call("GetCpuLoadL2JSON", &()).ok()?;
+        let (load, l2_map) = parse_cpu_load_l2_json(&raw, now_epoch_ms())?;
+        if !l2_map.is_empty() {
+            self.l2_cache = l2_map;
+        }
+        Some(load)
+    }
+
     fn query(&self, q: &Call) -> Reply {
         use ucc_dbus::*;
         let (service, path, interface) = if self.alt {
@@ -37,27 +61,37 @@ impl Live {
                 }};
             }
             Ok(match q {
-                Call::Read(
-                    "GetChargeStartThreshold"
-                    | "GetChargeEndThreshold"
-                    | "GetCpuFrequencyMHz"
-                    | "GetWaterCoolerPumpLevel"
-                    | "GetWaterCoolerFanSpeed"
-                    | "GetNVIDIAPowerCTRLDefaultPowerLimit"
-                    | "GetNVIDIAPowerCTRLMaxPowerLimit",
-                ) => invoke!(i32, ()),
-                Call::Read(
-                    "IsWaterCoolerEnabled"
-                    | "GetWaterCoolerConnected"
-                    | "GetWaterCoolerSupported"
-                    | "IsWaterCoolerAutoControlEnabled"
-                    | "HasTemporaryFanCurves"
-                    | "GetCTGPAdjustmentSupported"
-                    | "GetNVIDIAPowerCTRLAvailable"
-                    | "ScanPowerDevices"
-                    | "RevertFanProfiles"
-                    | "TurnOffWaterCoolerLED",
-                ) => invoke!(bool, ()),
+                Call::Read(name)
+                    if matches!(
+                        *name,
+                        "GetChargeStartThreshold"
+                            | "GetChargeEndThreshold"
+                            | "GetCpuFrequencyMHz"
+                            | "GetWaterCoolerPumpLevel"
+                            | "GetWaterCoolerFanSpeed"
+                            | "GetNVIDIAPowerCTRLDefaultPowerLimit"
+                            | "GetNVIDIAPowerCTRLMaxPowerLimit"
+                    ) || ec_ext::is_i32_read(name) =>
+                {
+                    invoke!(i32, ())
+                }
+                Call::Read(name)
+                    if matches!(
+                        *name,
+                        "IsWaterCoolerEnabled"
+                            | "GetWaterCoolerConnected"
+                            | "GetWaterCoolerSupported"
+                            | "IsWaterCoolerAutoControlEnabled"
+                            | "HasTemporaryFanCurves"
+                            | "GetCTGPAdjustmentSupported"
+                            | "GetNVIDIAPowerCTRLAvailable"
+                            | "ScanPowerDevices"
+                            | "RevertFanProfiles"
+                            | "TurnOffWaterCoolerLED"
+                    ) || ec_ext::is_bool_read(name) =>
+                {
+                    invoke!(bool, ())
+                }
                 Call::Read("GetFanDataCPU" | "GetFanDataGPU1" | "GetFanDataGPU2") => {
                     let fields: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
                         p.call(n, &())?;
@@ -87,6 +121,7 @@ impl Live {
                 Call::Pair(_, a, b) => invoke!(bool, (a, b)),
                 Call::SaveFan(a, b, c) | Call::SaveKeys(a, b, c) => invoke!(bool, (a, b, c)),
                 Call::WcLed(r, g, b, m) => invoke!(bool, (*r, *g, *b, *m)),
+                Call::FanSwitch(enabled, level) => invoke!(bool, (*enabled, *level)),
                 Call::History(since) => {
                     let bytes: Vec<u8> = p.call(n, &(since,))?;
                     if bytes.len() > MAX {
@@ -143,13 +178,11 @@ impl Client for Live {
                     .map_err(|e| e.to_string())?;
             let has_server_load = val.get("cpuLoad").is_some_and(|v| !v.is_null());
             if !has_server_load {
-                if let Ok(raw) = std::fs::read_to_string("/proc/stat") {
-                    let (snap, load) =
-                        compute_cpu_load_json(self.cpu_prev.as_ref(), &raw, now_epoch_ms());
-                    self.cpu_prev = Some(snap);
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("cpuLoad".into(), load);
-                    }
+                let load = self
+                    .fetch_cpu_load_l2()
+                    .unwrap_or_else(|| ec_ext::empty_cpu_load_json(now_epoch_ms()));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("cpuLoad".into(), load);
                 }
             }
             return Ok(val);
@@ -175,15 +208,7 @@ impl Client for Live {
                 report.errors.is_empty() && report.terminated + report.killed > 0
             ));
         }
-        if self.bus.is_none() {
-            self.bus = Some(
-                zbus::blocking::connection::Builder::system()
-                    .map_err(|e| e.to_string())?
-                    .method_timeout(std::time::Duration::from_secs(35))
-                    .build()
-                    .map_err(|e| e.to_string())?,
-            )
-        }
+        let _ = self.ensure_bus()?;
         let mut v = self.query(q);
         if v.is_err() && matches!(q, Call::Read("GetPowerPolicyJSON")) {
             self.alt = !self.alt;
@@ -193,12 +218,11 @@ impl Client for Live {
             }
         }
         if matches!(q, Call::Read("GetCpuTopologyJSON")) {
+            if self.l2_cache.is_empty() {
+                let _ = self.fetch_cpu_load_l2();
+            }
             if let Ok(Value::String(ref raw)) = v {
-                if let Some(enriched) = enrich_topology_l2_json(
-                    raw,
-                    &mut self.l2_cache,
-                    std::path::Path::new("/sys/devices/system/cpu"),
-                ) {
+                if let Some(enriched) = apply_l2_cache_map_to_topology(raw, &self.l2_cache) {
                     v = Ok(Value::String(enriched));
                 }
             }

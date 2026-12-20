@@ -210,30 +210,18 @@ fn l2_clusters_order_by_logical_core_fallback_and_sysfs_enrichment() -> Result<(
         Some([0u32, 8, 9, 10, 11].as_slice())
     );
 
-    // Enrich missing l2Id from mock sysfs (both cache/index*/id and shared_cpu_list fallback).
-    let tmp = std::env::temp_dir().join(format!("ucc-l2-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    for (cpu, l2_file, shared) in [
-        (0u32, Some(0u64), "0"),
-        (8, Some(2), "8-11"),
-        (9, None, "8-11"),
-    ] {
-        let dir = tmp.join(format!("cpu{cpu}/cache/index2"));
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("level"), "2\n")?;
-        std::fs::write(dir.join("shared_cpu_list"), format!("{shared}\n"))?;
-        if let Some(id) = l2_file {
-            std::fs::write(dir.join("id"), format!("{id}\n"))?;
-        }
-    }
+    // Enrich missing l2Id from in-memory map (received from GetCpuLoadL2JSON, zero sysfs).
     let mut cache = std::collections::BTreeMap::new();
+    cache.insert(0u32, 0u64);
+    cache.insert(8, 2);
+    cache.insert(9, 8);
     let raw = r#"[{"id":0,"type":"P"},{"id":8,"type":"E"},{"id":9,"type":"E"}]"#;
-    let enriched = ipc::enrich_topology_l2_json(raw, &mut cache, &tmp).ok_or("expected enrich")?;
+    let enriched =
+        ipc::apply_l2_cache_map_to_topology(raw, &cache).ok_or("expected enrich")?;
     let parsed: Value = serde_json::from_str(&enriched)?;
     assert_eq!(parsed[0]["l2Id"], 0);
     assert_eq!(parsed[1]["l2Id"], 2);
     assert_eq!(parsed[2]["l2Id"], 8);
-    assert!(ipc::enrich_topology_l2_json(&enriched, &mut cache, &tmp).is_none());
-    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(ipc::apply_l2_cache_map_to_topology(&enriched, &cache).is_none());
     Ok(())
 }

@@ -26,6 +26,7 @@ pub enum Call {
     SaveFan(String, String, String),
     SaveKeys(String, String, String),
     WcLed(i32, i32, i32, i32),
+    FanSwitch(bool, u8),
     // A profile may refer to a new, private keyboard preset. Never edit a shared preset.
     Profile {
         method: &'static str,
@@ -53,6 +54,7 @@ impl Call {
             Self::SaveFan(..) => "SaveCustomFanProfile",
             Self::SaveKeys(..) => "SaveCustomKeyboardProfile",
             Self::WcLed(..) => "SetWaterCoolerLEDColor",
+            Self::FanSwitch(..) => "SetFanSwitchSpeed",
             Self::Profile { method, .. } => method,
             Self::Session(_) => "session",
             Self::Terminate(..) => "terminate",
@@ -75,6 +77,7 @@ impl Call {
                 json!({"id":id,"name":name,"json":data})
             }
             Self::WcLed(r, g, b, m) => json!({"red": r, "green": g, "blue": b, "mode": m}),
+            Self::FanSwitch(enabled, level) => json!({"enabled": enabled, "level": level}),
             Self::Session(_) | Self::Terminate(..) | Self::Catalog { .. } => Value::Null,
         }
     }
@@ -89,6 +92,7 @@ impl Call {
         if let Self::Int("SetWaterCoolerPumpVoltage", _, v) = self {
             ucc_core::SafePumpVoltage::from_discrete_code(*v).map_err(|e| e.to_string())?;
         }
+        super::ec_ext::validate_call(self)?;
         if let Self::WcLed(r, g, b, m) = self {
             if !(0..=255).contains(r)
                 || !(0..=255).contains(g)
@@ -133,7 +137,7 @@ impl Call {
             if s.len() > MAX {
                 return Err("IPC payload".into());
             }
-            if self.name().ends_with("JSON")
+            if super::ec_ext::is_json_read(self.name())
                 || matches!(
                     self,
                     Self::Fan(_)
@@ -164,6 +168,8 @@ impl Call {
                 | Self::Pair(..)
                 | Self::SaveFan(..)
                 | Self::SaveKeys(..)
+                | Self::WcLed(..)
+                | Self::FanSwitch(..)
                 | Self::Terminate(..)
                 | Self::Read("ScanPowerDevices" | "RevertFanProfiles")
         ) && v != true
@@ -318,6 +324,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
             7 | 8 => gets.extend(["GetDiagnosticsJSON", "GetSystemInfoJSON", "UccdVersion"]),
             _ => {}
         }
+        super::ec_ext::append_route_reads(&mut gets, w.route.0, w.full);
     }
     if w.route.0 == 0 {
         gets.extend(["GetCpuPowerValuesJSON", "GetCpuFrequencyMHz"]);

@@ -157,7 +157,7 @@ export component Shell inherits Window {
     in property <int> density-idx; in property <int> tint-idx; in property <int> blur-idx;
     in property <string> compositor-name; in property <string> effective-alpha;
     in property <bool> mux-writable; in property <[Choice]> mux-choices; in property <string> mux-confirm-mode;
-    in property <[PolicyTripleRow]> hotkey-rows; in property <string> gate-status;
+    in property <[PolicyTripleRow]> hotkey-rows; in property <[DiagPair]> ec-rows; in property <string> gate-status;
     in property <[DiagPair]> hw-left; in property <[DiagPair]> hw-right; in property <[DiagPair]> service-rows; in property <[DiagPair]> sensor-rows;
     in property <int> about-tab; in property <string> about-build-commit;
     in property <string> diag-model; in property <string> diag-cpu; in property <string> diag-igpu;
@@ -408,7 +408,7 @@ export component Shell inherits Window {
                                 density-idx: root.density-idx; tint-idx: root.tint-idx; blur-idx: root.blur-idx;
                                 compositor-name: root.compositor-name; effective-alpha: root.effective-alpha;
                                 mux-writable: root.mux-writable; mux-choices: root.mux-choices; mux-confirm-mode: root.mux-confirm-mode;
-                                hotkey-rows: root.hotkey-rows; action(a) => { root.action(a); } edit(k, v) => { root.edit(k, v); }
+                                hotkey-rows: root.hotkey-rows; ec-rows: root.ec-rows; action(a) => { root.action(a); } edit(k, v) => { root.edit(k, v); }
                             }
                             if !root.search && !root.lab.open && root.hub == 7: DiagnosticsPage {
                                 t: root.t; tab: root.tab; hw-left: root.hw-left; hw-right: root.hw-right;

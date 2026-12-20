@@ -53,8 +53,32 @@ fn no_speculative_calls_for_extensions() {
 #[test]
 fn every_requested_wire_name_exists_on_both_dbus_interfaces() {
     let proxy = include_str!("../../../ucc-dbus/src/proxy.rs");
+    let iface = include_str!("../../../ucc-dbus/src/interface.rs");
+    let v2_ec_only = [
+        "GetCpuLoadL2JSON",
+        "GetEcDiagnosticsJSON",
+        "GetHasDiscreteGpuEc",
+        "GetWinKeyLock",
+        "SetWinKeyLock",
+        "GetTouchpadLocked",
+        "SetTouchpadLocked",
+        "GetTypeCPowerPriority",
+        "SetTypeCPowerPriority",
+        "GetAcAutoBoot",
+        "SetAcAutoBoot",
+        "GetLightbarBatteryStateJSON",
+        "SetLightbarBatteryStateJSON",
+        "GetStorageDrainJSON",
+        "SetStorageDrainJSON",
+        "GetFanSwitchSpeedJSON",
+        "SetFanSwitchSpeed",
+        "GetTccTargetTempAmd",
+        "SetTccTargetTempAmd",
+        "SetTurboMode0x1A",
+    ];
     let mut methods = std::collections::BTreeSet::new();
     for file in [
+        include_str!("../ipc/ec_ext.rs"),
         include_str!("../ipc/linux.rs"),
         include_str!("../ipc/mod.rs"),
         include_str!("../ipc/protocol.rs"),
@@ -63,11 +87,13 @@ fn every_requested_wire_name_exists_on_both_dbus_interfaces() {
         include_str!("../model/curve_points.rs"),
         include_str!("../model/curves.rs"),
         include_str!("../model/draft.rs"),
+        include_str!("../model/ec_controls.rs"),
         include_str!("../model/mod.rs"),
         include_str!("../model/profiles.rs"),
         include_str!("../model/state.rs"),
         include_str!("../model/telemetry.rs"),
         include_str!("../actions/cooling.rs"),
+        include_str!("../actions/ec_controls.rs"),
         include_str!("../actions/io.rs"),
         include_str!("../actions/mod.rs"),
         include_str!("../actions/navigation.rs"),
@@ -88,11 +114,18 @@ fn every_requested_wire_name_exists_on_both_dbus_interfaces() {
                 .any(|p| token.starts_with(p))
             {
                 methods.insert(token);
-                assert_eq!(
-                    proxy.matches(&format!("name = \"{token}\"")).count(),
-                    2,
-                    "{token}"
-                );
+                if v2_ec_only.contains(&token) {
+                    assert!(
+                        iface.contains(&format!("name = \"{token}\"")),
+                        "missing v2 EC method on uccd interface: {token}"
+                    );
+                } else {
+                    assert_eq!(
+                        proxy.matches(&format!("name = \"{token}\"")).count(),
+                        2,
+                        "{token}"
+                    );
+                }
             }
         }
     }

@@ -5,6 +5,7 @@ mod cooling;
 mod curves;
 mod dashboard;
 mod dgpu;
+pub(crate) mod ec_controls;
 mod helpers;
 pub mod lab;
 mod lab_schema;

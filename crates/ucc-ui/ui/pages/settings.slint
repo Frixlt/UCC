@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { Choice, Icon, Icons, Labels, LangOptionData, PolicyTripleRow, Style } from "../theme.slint";
+import { Choice, DiagPair, Icon, Icons, Labels, LangOptionData, PolicyTripleRow, Style } from "../theme.slint";
 import {
     ActionButton,
     Badge,
@@ -12,6 +12,7 @@ import {
 } from "../widgets.slint";
 import { SettingsGeneralTab } from "./settings/general_tab.slint";
 import { SettingsAppearanceTab } from "./settings/appearance_tab.slint";
+import { EcControlsCard } from "./settings/ec_controls.slint";
 
 export component SettingsPage inherits VerticalLayout {
     in property <Labels> t;
@@ -52,6 +53,7 @@ export component SettingsPage inherits VerticalLayout {
     in property <[Choice]> mux-choices;
     in property <string> mux-confirm-mode;
     in property <[PolicyTripleRow]> hotkey-rows;
+    in property <[DiagPair]> ec-rows;
 
     callback action(string);
     callback edit(string, string);
@@ -155,6 +157,11 @@ export component SettingsPage inherits VerticalLayout {
                     }
                 }
             }
+        }
+
+        if root.ec-rows.length > 0: EcControlsCard {
+            title: "Extended EC controls";
+            rows: root.ec-rows;
         }
     }
 }

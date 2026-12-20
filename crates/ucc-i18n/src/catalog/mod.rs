@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod cooling_power;
 mod core;
+mod ec_ext;
 mod lighting_settings;
 
 use crate::Language;
@@ -398,6 +399,20 @@ define_messages!(
     ThanksNoteMaster,
     ThanksNanomatters,
     ThanksTuxedo,
+    EcControlsTitle,
+    EcWinKeyLock,
+    EcTouchpadLock,
+    EcTypeCPriority,
+    EcAcAutoBoot,
+    EcLightbarPowerLimit,
+    EcLightbarBattery,
+    EcStorageDrain,
+    EcStorageDrainStart,
+    EcStorageDrainStop,
+    EcFanSwitchSpeed,
+    EcTccTargetTempAmd,
+    EcDiagnosticsTitle,
+    EcUnavailable,
 );
 
 pub(crate) const fn text(lang: Language, key: Message) -> &'static str {
@@ -408,6 +423,9 @@ pub(crate) const fn text(lang: Language, key: Message) -> &'static str {
         return s;
     }
     if let Some(s) = lighting_settings::text(lang, key) {
+        return s;
+    }
+    if let Some(s) = ec_ext::text(lang, key) {
         return s;
     }
     ""

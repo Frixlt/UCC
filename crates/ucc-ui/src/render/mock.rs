@@ -183,6 +183,17 @@ impl Client for Mock {
                     json!({"writable":true,"supportedModes":["mshybrid","dgpu_only","igpu_only"],"bootMode":"mshybrid"})
                 }
                 "GetHotkeyActionsJSON" => json!({"fn_f2":"default","fan_boost":"firmware"}),
+                "GetCpuLoadL2JSON" => json!({"avg_percent":34,"cores":{"0":42,"8":21},"l2_cache_map":{"0":0,"8":8}}),
+                "GetEcDiagnosticsJSON" => json!({"ec_version":"1.07","mode":"balanced","temp_ok":true}),
+                "GetWinKeyLock" => json!(false),
+                "GetTouchpadLocked" => json!(false),
+                "GetTypeCPowerPriority" => json!("charging"),
+                "GetAcAutoBoot" => json!(false),
+                "GetLightbarPowerLimitPercent" => json!(100),
+                "GetLightbarBatteryStateJSON" => json!({"enabled":true,"red":0,"green":120,"blue":200}),
+                "GetStorageDrainJSON" => json!({"remaining_minutes":0,"target_percent":50}),
+                "GetFanSwitchSpeedJSON" => json!({"enabled":false,"level":0}),
+                "GetTccTargetTempAmd" => json!(-1),
                 "TurnOffWaterCoolerLED" => json!(true),
                 "UccdVersion" => json!("1.2.0 · DEMO"),
                 _ => Value::Null,

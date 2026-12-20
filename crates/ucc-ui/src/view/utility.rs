@@ -167,7 +167,8 @@ pub(super) fn update_diagnostics(ui: &Shell, v: &Vm) {
     }
     set_model(ui.get_service_rows(), |m| ui.set_service_rows(m), svc_rows);
 
-    let sensor_rows = build_diagnostics_sensor_rows(v, dgpu_cold);
+    let mut sensor_rows = build_diagnostics_sensor_rows(v, dgpu_cold);
+    sensor_rows.extend(super::ec_controls::build_ec_diag_rows(v));
     set_model(ui.get_sensor_rows(), |m| ui.set_sensor_rows(m), sensor_rows);
 
     ui.set_about_tab(v.about_tab as i32);

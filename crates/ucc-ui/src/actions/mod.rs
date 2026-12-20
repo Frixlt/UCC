@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod cooling;
+mod ec_controls;
 mod io;
 mod navigation;
 mod peripherals;
@@ -99,6 +100,7 @@ impl Vm {
             cooling::handle,
             power_dgpu::handle,
             peripherals::handle,
+            ec_controls::handle,
         ];
         for handler in handlers {
             match handler(self, cmd, k, arg, call, &mut route) {

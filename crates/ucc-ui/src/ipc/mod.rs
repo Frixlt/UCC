@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Only this module creates real transports. No retries of uncertain mutations.
 
+mod ec_ext;
 mod protocol;
 mod telemetry;
 
@@ -10,10 +11,9 @@ mod linux;
 mod windows;
 
 pub use protocol::{collect, decode, sleeping, Call, Client, Data, Reply, Route, Update, Work};
-pub use telemetry::{compute_cpu_load_json, CpuStatSnapshot};
-
-#[cfg(any(target_os = "linux", test))]
-pub(crate) use telemetry::enrich_topology_l2_json;
+pub use telemetry::{apply_l2_cache_map_to_topology, parse_cpu_load_l2_json};
+#[cfg(test)]
+pub use telemetry::compute_cpu_load_json;
 
 #[cfg(target_os = "linux")]
 pub use linux::{watch_power, Live};

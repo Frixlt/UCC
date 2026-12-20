@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+//! Pure CPU load and L2 topology JSON helpers (zero direct `/proc` or `/sys` access).
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub struct CpuStatSnapshot {
     pub total: Option<(u64, u64)>,
     pub cores: BTreeMap<usize, (u64, u64)>,
 }
 
+#[cfg(test)]
 pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
     let mut total = None;
     let mut cores = BTreeMap::new();
@@ -36,6 +39,7 @@ pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
     CpuStatSnapshot { total, cores }
 }
 
+#[cfg(test)]
 pub fn cpu_load_percent(prev: Option<(u64, u64)>, cur: (u64, u64)) -> i32 {
     let pct = match prev {
         Some((pb, pt)) if cur.1 > pt => {
@@ -50,6 +54,7 @@ pub fn cpu_load_percent(prev: Option<(u64, u64)>, cur: (u64, u64)) -> i32 {
     pct as i32
 }
 
+#[cfg(test)]
 pub fn compute_cpu_load_json(
     prev: Option<&CpuStatSnapshot>,
     text: &str,
@@ -80,72 +85,50 @@ pub fn compute_cpu_load_json(
     (snap, val)
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn first_cpu_in_list(spec: &str) -> Option<u64> {
-    spec.split(',')
-        .filter_map(|part| part.trim().split('-').next()?.trim().parse::<u64>().ok())
-        .min()
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn read_cpu_l2_ids(cpu_root: &std::path::Path) -> BTreeMap<u32, u64> {
-    let mut map = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(cpu_root) else {
-        return map;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Some(cpu_id) = name.strip_prefix("cpu").and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        let cache_base = entry.path().join("cache");
-        for index in 0..=6 {
-            let dir = cache_base.join(format!("index{index}"));
-            let Ok(level) = std::fs::read_to_string(dir.join("level")) else {
-                continue;
-            };
-            if level.trim() != "2" {
-                continue;
-            }
-            let l2_id = std::fs::read_to_string(dir.join("id"))
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .or_else(|| {
-                    std::fs::read_to_string(dir.join("shared_cpu_list"))
-                        .ok()
-                        .and_then(|s| first_cpu_in_list(&s))
-                });
-            if let Some(id) = l2_id {
-                map.insert(cpu_id, id);
-                break;
+/// Parses `GetCpuLoadL2JSON()` payload from `com.uniwill.uccd` into normalized
+/// `cpuLoad` JSON (`{"t", "avg", "cores"}`) and a `logical_cpu_id -> l2_cache_id` map.
+///
+/// Returns `None` if `raw` is not a valid JSON object.
+pub fn parse_cpu_load_l2_json(raw: &str, now_ms: i64) -> Option<(Value, BTreeMap<u32, u64>)> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let obj = parsed.as_object()?;
+    let avg = obj
+        .get("avg_percent")
+        .or_else(|| obj.get("avg"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(0, 100);
+    let mut core_map = serde_json::Map::new();
+    if let Some(cores) = obj.get("cores").and_then(Value::as_object) {
+        for (k, v) in cores {
+            if let Some(pct) = v.as_i64() {
+                core_map.insert(k.clone(), json!(pct.clamp(0, 100)));
             }
         }
     }
-    map
+    let mut l2_map = BTreeMap::new();
+    if let Some(map_obj) = obj.get("l2_cache_map").and_then(Value::as_object) {
+        for (k, v) in map_obj {
+            if let (Ok(cpu_id), Some(l2_id)) = (k.parse::<u32>(), v.as_u64()) {
+                l2_map.insert(cpu_id, l2_id);
+            }
+        }
+    }
+    let load = json!({
+        "t": now_ms,
+        "avg": avg,
+        "cores": core_map,
+    });
+    Some((load, l2_map))
 }
 
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn enrich_topology_l2_json(
-    raw: &str,
-    cache: &mut BTreeMap<u32, u64>,
-    cpu_root: &std::path::Path,
-) -> Option<String> {
+/// Enriches missing `l2Id` fields in a `GetCpuTopologyJSON` string using an in-memory
+/// `l2_cache_map` previously obtained from `GetCpuLoadL2JSON()`.
+pub fn apply_l2_cache_map_to_topology(raw: &str, l2_map: &BTreeMap<u32, u64>) -> Option<String> {
+    if l2_map.is_empty() {
+        return None;
+    }
     let mut rows = serde_json::from_str::<Vec<Value>>(raw).ok()?;
-    let missing_any = rows
-        .iter()
-        .any(|r| r.is_object() && r.get("l2Id").is_none() && r.get("l2CacheId").is_none());
-    if !missing_any {
-        return None;
-    }
-    if cache.is_empty() {
-        *cache = read_cpu_l2_ids(cpu_root);
-    }
-    if cache.is_empty() {
-        return None;
-    }
     let mut changed = false;
     for row in &mut rows {
         let Some(obj) = row.as_object_mut() else {
@@ -158,7 +141,7 @@ pub(crate) fn enrich_topology_l2_json(
             .get("id")
             .and_then(Value::as_u64)
             .and_then(|id| u32::try_from(id).ok())
-            .and_then(|id| cache.get(&id).copied())
+            .and_then(|id| l2_map.get(&id).copied())
         {
             obj.insert("l2Id".into(), json!(l2));
             changed = true;
