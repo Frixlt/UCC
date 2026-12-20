@@ -141,12 +141,15 @@ impl Client for Live {
             let mut val =
                 serde_json::to_value(SessionReader::new(Default::default()).snapshot(*processes))
                     .map_err(|e| e.to_string())?;
-            if let Ok(raw) = std::fs::read_to_string("/proc/stat") {
-                let (snap, load) =
-                    compute_cpu_load_json(self.cpu_prev.as_ref(), &raw, now_epoch_ms());
-                self.cpu_prev = Some(snap);
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("cpuLoad".into(), load);
+            let has_server_load = val.get("cpuLoad").is_some_and(|v| !v.is_null());
+            if !has_server_load {
+                if let Ok(raw) = std::fs::read_to_string("/proc/stat") {
+                    let (snap, load) =
+                        compute_cpu_load_json(self.cpu_prev.as_ref(), &raw, now_epoch_ms());
+                    self.cpu_prev = Some(snap);
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("cpuLoad".into(), load);
+                    }
                 }
             }
             return Ok(val);

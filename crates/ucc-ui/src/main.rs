@@ -5,6 +5,8 @@ mod actions;
 mod changes;
 mod color_wheel;
 mod device_policy;
+#[allow(dead_code)]
+mod dto;
 mod effects;
 mod forecast;
 mod ipc;

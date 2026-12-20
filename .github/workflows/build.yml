@@ -707,3 +707,38 @@ jobs:
           git -C "$BADGES_DIR" commit -m "chore(badges): update CI metrics for ${GITHUB_SHA:0:12}"
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="$GIT_AUTH_KEY" GIT_CONFIG_VALUE_0="$GIT_AUTH_VAL" \
             git -C "$BADGES_DIR" push origin HEAD:refs/heads/badges
+
+  rust-ui-and-i18n:
+    name: Rust/Slint GUI (ucc-ui) & i18n (ucc-i18n)
+    needs: [changes]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
+        if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
+        run: echo "Only PKGBUILD _release_sha256 changed; skipping ucc-ui build."
+      - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.99.1"
+          components: clippy, rustfmt
+      - name: Install Linux GUI system libraries
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libwayland-dev libxkbcommon-dev libgl1-mesa-dev
+      - name: Test ucc-i18n
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        run: cargo test --manifest-path crates/ucc-i18n/Cargo.toml
+      - name: Clippy & test ucc-ui
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        run: |
+          cargo clippy --manifest-path crates/ucc-ui/Cargo.toml --locked --all-targets -- -D warnings -A clippy::disallowed_methods
+          cargo test --manifest-path crates/ucc-ui/Cargo.toml --locked
+

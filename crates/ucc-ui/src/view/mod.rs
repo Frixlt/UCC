@@ -14,6 +14,8 @@ mod overview;
 mod peripherals;
 mod power;
 mod profiles;
+#[allow(dead_code)]
+pub mod registry;
 mod routes;
 mod settings;
 mod utility;

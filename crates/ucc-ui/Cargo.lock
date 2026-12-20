@@ -4595,7 +4595,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-i18n"
-version = "1.2.0"
+version = "1.2.0-rc.3"
 dependencies = [
  "icu_locale_core",
  "icu_plurals",
@@ -4603,9 +4603,10 @@ dependencies = [
 
 [[package]]
 name = "ucc-ui"
-version = "1.2.0"
+version = "1.2.0-rc.3"
 dependencies = [
  "i-slint-backend-winit",
+ "libc",
  "png",
  "serde",
  "serde_json",
