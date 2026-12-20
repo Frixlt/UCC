@@ -220,6 +220,14 @@ impl HardwareConfigV2 {
                 self.lightbar_power_limit_pct
             ));
         }
+        if let Some(lb) = self.lightbar_battery {
+            if lb.red > 200 || lb.green > 200 || lb.blue > 200 {
+                return Err(format!(
+                    "lightbar_battery RGB channels must be in 0..=200, got ({}, {}, {})",
+                    lb.red, lb.green, lb.blue
+                ));
+            }
+        }
         Ok(())
     }
 }

@@ -341,6 +341,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn ec_set_fan_switch_speed_impl(&self, enabled: bool, level: u8) -> bool {
+        if !ucc_dbus::ec_ext_dbus::is_valid_fan_switch_speed(level) {
+            return false;
+        }
         self.platform
             .ec_extended()
             .is_some_and(|ec| ec.set_fan_switch_speed(enabled, level).is_ok())
@@ -355,6 +358,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn ec_set_tcc_target_temp_amd_impl(&self, temp_c: i32) -> bool {
+        if !ucc_dbus::ec_ext_dbus::is_valid_amd_tcc_temp(temp_c) {
+            return false;
+        }
         let Ok(temp) = u8::try_from(temp_c) else {
             return false;
         };

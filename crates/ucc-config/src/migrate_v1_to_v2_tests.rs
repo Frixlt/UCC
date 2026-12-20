@@ -331,3 +331,67 @@ fn auto_migration_backup_log_dry_run_and_rollback() {
     assert_eq!(fs::read_to_string(&settings_path).unwrap(), original_v1);
     assert!(fs::read_to_string(&log_path).unwrap().contains("rollback"));
 }
+
+#[test]
+fn real_v1_2_default_ids_with_empty_profiles_normalize_and_autofix_battery() {
+    let v1 = json!({
+        "schemaVersion": "1.2",
+        "stateMap": {
+            "power_ac": "__ucc_default_performance__",
+            "power_type_c": "__ucc_default_balanced__",
+            "power_bat": "__ucc_default_performance__",
+            "power_wc": "__ucc_default_performance__"
+        },
+        "profiles": {}
+    });
+    let out = migrate_v1_json_to_v2(&v1.to_string()).expect("migrate real v1.2 default IDs");
+    let sm = &out.config.power_routing.state_map;
+    assert_eq!(sm.get(&PowerSlot::Ac), Some(&ProfileId::new("performance")));
+    assert_eq!(sm.get(&PowerSlot::TypeC), Some(&ProfileId::new("balanced")));
+    assert_eq!(sm.get(&PowerSlot::Battery), Some(&ProfileId::new("quiet")));
+    assert_eq!(
+        sm.get(&PowerSlot::WaterCooler),
+        Some(&ProfileId::new("performance"))
+    );
+    assert!(out.report.stats.battery_default_fixed);
+    assert_eq!(out.report.stats.state_map_normalized, 4);
+    assert!(
+        out.report.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        out.report.warnings
+    );
+    assert!(out
+        .report
+        .resolved_conflicts
+        .iter()
+        .any(|c| c.contains("power_bat")));
+}
+
+#[test]
+fn real_v1_2_legacy_dunder_ids_with_empty_profiles_normalize() {
+    let v1 = json!({
+        "schemaVersion": "1.2",
+        "stateMap": {
+            "power_ac": "__high_performance__",
+            "power_type_c": "__office__",
+            "power_bat": "__quiet__",
+            "power_wc": "__high_performance__"
+        },
+        "profiles": {}
+    });
+    let out = migrate_v1_json_to_v2(&v1.to_string()).expect("migrate legacy dunder IDs");
+    let sm = &out.config.power_routing.state_map;
+    assert_eq!(sm.get(&PowerSlot::Ac), Some(&ProfileId::new("performance")));
+    assert_eq!(sm.get(&PowerSlot::TypeC), Some(&ProfileId::new("balanced")));
+    assert_eq!(sm.get(&PowerSlot::Battery), Some(&ProfileId::new("quiet")));
+    assert_eq!(
+        sm.get(&PowerSlot::WaterCooler),
+        Some(&ProfileId::new("performance"))
+    );
+    assert!(!out.report.stats.battery_default_fixed);
+    assert!(
+        out.report.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        out.report.warnings
+    );
+}

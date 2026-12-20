@@ -27,15 +27,41 @@ pub(crate) fn map_v1_state_key(raw: &str) -> Option<PowerSlot> {
 pub(crate) fn is_hp_ref(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
-        "__high_performance__" | "high_performance" | "high performance" | "performance"
+        "__ucc_default_performance__"
+            | "__high_performance__"
+            | "high_performance"
+            | "high performance"
+            | "performance"
     )
 }
 
 pub(crate) fn is_office_ref(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
-        "__office__" | "office" | "balanced"
+        "__ucc_default_balanced__" | "__office__" | "office" | "balanced"
     )
+}
+
+pub(crate) fn normalize_v1_builtin_profile_id(
+    raw: &str,
+    profiles: &BTreeMap<ProfileId, ProfileV2>,
+) -> ProfileId {
+    let direct = ProfileId::new(raw);
+    if profiles.contains_key(&direct) {
+        return direct;
+    }
+    let mapped = match raw.trim().to_ascii_lowercase().as_str() {
+        "__ucc_default_performance__" | "__high_performance__" => "performance",
+        "__ucc_default_balanced__" | "__office__" => "balanced",
+        "__ucc_default_quiet__" | "__quiet__" => "quiet",
+        _ => return direct,
+    };
+    let candidate = ProfileId::new(mapped);
+    if profiles.contains_key(&candidate) {
+        candidate
+    } else {
+        direct
+    }
 }
 
 fn to_v2_fan_pts(points: &[FanPoint], ctx: &str) -> Result<Vec<FanPointV2>, MigrationError> {

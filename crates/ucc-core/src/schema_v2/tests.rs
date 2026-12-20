@@ -60,6 +60,15 @@ fn config_validation_catches_broken_references_and_bounds() {
     let mut cfg = ConfigV2::default_v2();
     cfg.hardware.lightbar_power_limit_pct = 5;
     assert!(cfg.validate().is_err());
+
+    let mut cfg = ConfigV2::default_v2();
+    cfg.hardware.lightbar_battery = Some(LightbarBatteryStateV2 {
+        enabled: true,
+        red: 201,
+        green: 0,
+        blue: 0,
+    });
+    assert!(cfg.validate().is_err());
 }
 
 #[test]

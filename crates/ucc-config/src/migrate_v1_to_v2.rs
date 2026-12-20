@@ -3,7 +3,7 @@
 
 use crate::migrate_v1_to_v2_helpers::{
     format_utc_stamp, is_hp_ref, is_office_ref, map_v1_state_key, migrate_fan_presets,
-    migrate_power_devices, resolve_fan_binding,
+    migrate_power_devices, normalize_v1_builtin_profile_id, resolve_fan_binding,
 };
 use crate::persistence::{atomic_write_bytes_nofollow, read_bounded_nofollow_with_limit};
 use crate::settings::UccSettings;
@@ -263,10 +263,10 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
     for (raw_key, raw_prof) in &v1.state_map {
         match map_v1_state_key(raw_key) {
             Some(slot) => {
-                if raw_key != slot.as_str() {
+                let pid = normalize_v1_builtin_profile_id(raw_prof, &profiles);
+                if raw_key != slot.as_str() || pid.0 != *raw_prof {
                     report.stats.state_map_normalized += 1;
                 }
-                let pid = ProfileId::new(raw_prof.clone());
                 if profiles.contains_key(&pid) {
                     state_map.insert(slot, pid);
                 } else {
