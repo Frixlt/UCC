@@ -66,6 +66,7 @@ export component DiagnosticsPage inherits VerticalLayout {
     in property <[DiagPair]> hw-left;
     in property <[DiagPair]> hw-right;
     in property <[DiagPair]> service-rows;
+    in property <[DiagPair]> sensor-rows;
     in property <[LeaseRowData]> leases;
 
     in property <int> about-tab;
@@ -94,6 +95,7 @@ export component DiagnosticsPage inherits VerticalLayout {
         hw-left: root.hw-left;
         hw-right: root.hw-right;
         service-rows: root.service-rows;
+        sensor-rows: root.sensor-rows;
         leases: root.leases;
         action(a) => { root.action(a); }
     }

@@ -167,6 +167,9 @@ pub(super) fn update_diagnostics(ui: &Shell, v: &Vm) {
     }
     set_model(ui.get_service_rows(), |m| ui.set_service_rows(m), svc_rows);
 
+    let sensor_rows = build_diagnostics_sensor_rows(v, dgpu_cold);
+    set_model(ui.get_sensor_rows(), |m| ui.set_sensor_rows(m), sensor_rows);
+
     ui.set_about_tab(v.about_tab as i32);
     ui.set_about_build_commit(build_commit_label().into());
     ui.set_diag_model(model.into());
@@ -235,4 +238,127 @@ pub(super) fn update_diagnostics(ui: &Shell, v: &Vm) {
         |m| ui.set_about_open_doc_blocks(m),
         open_blocks,
     );
+}
+
+fn build_diagnostics_sensor_rows(v: &Vm, dgpu_cold: bool) -> Vec<DiagPair> {
+    let mut rows = Vec::new();
+    let last = v.history.back();
+    let sample_f64 = |key: &str| last.and_then(|r| r.get(key)).and_then(Value::as_f64);
+
+    if let Some(temp) = v
+        .fan_sample("GetFanDataCPU", "temp")
+        .map(f64::from)
+        .or_else(|| sample_f64("0"))
+    {
+        let tone = if temp >= 90.0 { 3 } else if temp >= 78.0 { 2 } else { 1 };
+        rows.push(DiagPair {
+            label: "CPU Temp".into(),
+            value: format!("{:.0} °C", temp).into(),
+            tone,
+        });
+    }
+    if let Some(rpm) = v.fan_sample("GetFanDataCPU", "realRpm") {
+        let pct = v.fan_sample("GetFanDataCPU", "speed").unwrap_or(0);
+        rows.push(DiagPair {
+            label: "CPU Fan".into(),
+            value: format!("{rpm} RPM · {pct}%").into(),
+            tone: 0,
+        });
+    }
+    if let Some(w) = sample_f64("2") {
+        rows.push(DiagPair {
+            label: "CPU Package Power".into(),
+            value: format!("{:.1} W", w).into(),
+            tone: 0,
+        });
+    }
+    if let Some(mhz) = sample_f64("3") {
+        rows.push(DiagPair {
+            label: "CPU Frequency".into(),
+            value: format!("{:.0} MHz", mhz).into(),
+            tone: 0,
+        });
+    }
+    if dgpu_cold {
+        rows.push(DiagPair {
+            label: "dGPU Sensors".into(),
+            value: "D3cold (sleeping)".into(),
+            tone: 2,
+        });
+    } else {
+        if let Some(temp) = v
+            .fan_sample("GetFanDataGPU1", "temp")
+            .map(f64::from)
+            .or_else(|| sample_f64("4"))
+        {
+            let tone = if temp >= 86.0 { 3 } else if temp >= 75.0 { 2 } else { 1 };
+            rows.push(DiagPair {
+                label: "dGPU Temp".into(),
+                value: format!("{:.0} °C", temp).into(),
+                tone,
+            });
+        }
+        if let Some(rpm) = v.fan_sample("GetFanDataGPU1", "realRpm") {
+            let pct = v.fan_sample("GetFanDataGPU1", "speed").unwrap_or(0);
+            rows.push(DiagPair {
+                label: "dGPU Fan".into(),
+                value: format!("{rpm} RPM · {pct}%").into(),
+                tone: 0,
+            });
+        }
+        if let Some(w) = sample_f64("6") {
+            rows.push(DiagPair {
+                label: "dGPU Power".into(),
+                value: format!("{:.1} W", w).into(),
+                tone: 0,
+            });
+        }
+        if let Some(mhz) = sample_f64("7") {
+            rows.push(DiagPair {
+                label: "dGPU Clock".into(),
+                value: format!("{:.0} MHz", mhz).into(),
+                tone: 0,
+            });
+        }
+    }
+
+    let bat = v.get("GetBatteryEcInfoJSON");
+    if let Some(pct) = bat["chargePercent"].as_f64().or_else(|| bat["percentage"].as_f64()) {
+        rows.push(DiagPair {
+            label: "Battery Charge".into(),
+            value: format!("{:.0}%", pct).into(),
+            tone: if pct <= 15.0 { 3 } else if pct <= 30.0 { 2 } else { 1 },
+        });
+    }
+    if let Some(mv) = bat["voltageMv"].as_u64() {
+        let ma = bat["currentMa"].as_i64().unwrap_or(0);
+        rows.push(DiagPair {
+            label: "Battery Pack".into(),
+            value: format!("{:.2} V · {} mA", mv as f64 / 1000.0, ma).into(),
+            tone: 0,
+        });
+    }
+    if let Some(cells) = bat["cellVoltagesMv"].as_array().filter(|a| !a.is_empty()) {
+        let joined: Vec<String> = cells
+            .iter()
+            .filter_map(Value::as_u64)
+            .map(|c| format!("{c}"))
+            .collect();
+        if !joined.is_empty() {
+            rows.push(DiagPair {
+                label: "Battery 4S Cells".into(),
+                value: format!("{} mV", joined.join(" / ")).into(),
+                tone: 0,
+            });
+        }
+    }
+    if v.get("GetWaterCoolerConnected") == true {
+        let fan = v.get("GetWaterCoolerFanSpeed").as_i64().unwrap_or(0);
+        rows.push(DiagPair {
+            label: "Water Cooler".into(),
+            value: format!("Connected · Fan {fan}%").into(),
+            tone: 1,
+        });
+    }
+    rows
 }

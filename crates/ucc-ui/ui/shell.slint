@@ -158,7 +158,7 @@ export component Shell inherits Window {
     in property <string> compositor-name; in property <string> effective-alpha;
     in property <bool> mux-writable; in property <[Choice]> mux-choices; in property <string> mux-confirm-mode;
     in property <[PolicyTripleRow]> hotkey-rows; in property <string> gate-status;
-    in property <[DiagPair]> hw-left; in property <[DiagPair]> hw-right; in property <[DiagPair]> service-rows;
+    in property <[DiagPair]> hw-left; in property <[DiagPair]> hw-right; in property <[DiagPair]> service-rows; in property <[DiagPair]> sensor-rows;
     in property <int> about-tab; in property <string> about-build-commit;
     in property <string> diag-model; in property <string> diag-cpu; in property <string> diag-igpu;
     in property <string> diag-gpu; in property <string> diag-driver;
@@ -412,7 +412,7 @@ export component Shell inherits Window {
                             }
                             if !root.search && !root.lab.open && root.hub == 7: DiagnosticsPage {
                                 t: root.t; tab: root.tab; hw-left: root.hw-left; hw-right: root.hw-right;
-                                service-rows: root.service-rows; leases: root.leases; about-tab: root.about-tab;
+                                service-rows: root.service-rows; sensor-rows: root.sensor-rows; leases: root.leases; about-tab: root.about-tab;
                                 build-commit: root.about-build-commit; model-name: root.diag-model; cpu-name: root.diag-cpu;
                                 igpu-name: root.diag-igpu; gpu-name: root.diag-gpu; driver-status: root.diag-driver;
                                 license-docs: root.about-license-docs; credit-docs: root.about-credit-docs;

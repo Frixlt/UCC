@@ -7,6 +7,7 @@ export component DiagnosticsView inherits VerticalLayout {
     in property <[DiagPair]> hw-left;
     in property <[DiagPair]> hw-right;
     in property <[DiagPair]> service-rows;
+    in property <[DiagPair]> sensor-rows;
     in property <[LeaseRowData]> leases;
 
     callback action(string);
@@ -52,6 +53,34 @@ export component DiagnosticsView inherits VerticalLayout {
                             font-size: 13px;
                             font-weight: 600;
                             color: pair.tone == 1 ? Style.p.ok : pair.tone == 2 ? Style.p.warn : pair.tone == 3 ? Style.p.bad : Style.p.ink;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Live Sensors & EC/Battery Telemetry Card (#33)
+    if root.sensor-rows.length > 0: Card {
+        dense: true;
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+            Text { text: "EC, Power & Battery Sensors"; font-size: 15px; font-weight: 600; color: Style.p.ink; }
+            for r in Math.ceil(root.sensor-rows.length / 2): HorizontalLayout {
+                spacing: 24px;
+                for c in 2: Rectangle {
+                    horizontal-stretch: 1;
+                    height: 22px;
+                    property <int> idx: r * 2 + c;
+                    if idx < root.sensor-rows.length: HorizontalLayout {
+                        Text { text: root.sensor-rows[idx].label; font-size: 13px; color: Style.p.sub; horizontal-stretch: 1; vertical-alignment: center; }
+                        Text {
+                            text: root.sensor-rows[idx].value;
+                            font-size: 13px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            color: root.sensor-rows[idx].tone == 1 ? Style.p.ok : root.sensor-rows[idx].tone == 2 ? Style.p.warn : root.sensor-rows[idx].tone == 3 ? Style.p.bad : Style.p.ink;
                         }
                     }
                 }
