@@ -31,6 +31,7 @@ use helpers::{
 };
 use routes::TABS;
 pub use routes::{results, valid_route};
+use slint::{ComponentHandle, SharedString};
 #[cfg(test)]
 pub(crate) use {
     charts::{metric_scale, metric_unit},
@@ -38,7 +39,6 @@ pub(crate) use {
     helpers::format_build_commit,
     routes::device_order,
 };
-use slint::{ComponentHandle, SharedString};
 
 use cooling::update_cooling;
 use dgpu::update_dgpu;

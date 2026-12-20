@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+
+#[test]
+fn key_contrast_layout_device_order_and_import() {
+    let mut v = vm(4, 0);
+    assert!(!keyboard::dark_text([148; 3]) && keyboard::dark_text([149; 3]));
+    let calibrated = keyboard::tiles(&v);
+    assert!(calibrated
+        .iter()
+        .any(|k| k.title == "W" && k.id == "key:66"));
+    v.data.insert(
+        "GetKeyboardBacklightCapabilitiesJSON",
+        json!({"zones":101,"ledIds":[66,44,45,46]}),
+    );
+    assert!(keyboard::tiles(&v)
+        .iter()
+        .any(|k| k.title == "W" && k.id == "key:0"));
+    v.data.remove("GetSystemInfoJSON");
+    let ansi = keyboard::tiles(&v);
+    v.command("layout:1");
+    let iso = keyboard::tiles(&v);
+    assert_eq!(ansi.len() + 1, iso.len());
+    assert!(iso
+        .iter()
+        .all(|k| k.x + k.w <= 1.00001 && k.y + k.h <= 1.00001));
+    assert!(v
+        .pref
+        .import_qt("[General]\nlanguage=en_US\ntheme=light\nanimations=false"));
+    assert!(v.pref.english && v.pref.theme == 1 && v.pref.motion == 0);
+    for (i, name) in ["NVIDIA", "Wi-Fi", "Audio", "USB", "Other"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(view::device_order(&json!({"name":name})), i);
+    }
+}
+
+#[test]
+fn color_wheel_swatches_and_calibrated_layout() {
+    let [r, g, b] = crate::color_wheel::hsv_to_rgb(168.0, 0.57, 0.93);
+    let (h, s, val) = crate::color_wheel::rgb_to_hsv(r, g, b);
+    assert!((h - 168.0).abs() < 4.0 && s > 0.5 && val > 0.85);
+    assert!(crate::color_wheel::pick_at(0.7, 0.3, 0.9).is_some());
+    let wheel_sz = crate::color_wheel::wheel_image(1.0).size();
+    assert_eq!((wheel_sz.width, wheel_sz.height), (168, 168));
+
+    let mut v = vm(4, 0);
+    v.command("toggle-wheel");
+    assert!(v.color_wheel_open);
+    v.command("wheel-pick:0.75:0.4");
+    assert!(v.draft.dirty.contains(&4));
+    v.command("save-swatch");
+    let count_after_save = v.pref.custom_colors.len();
+    assert_eq!(count_after_save, 1);
+    let saved = v.pref.custom_colors[0].clone();
+    v.command("save-swatch");
+    assert_eq!(v.pref.custom_colors.len(), 1);
+    v.command(&format!("remove-swatch:{saved}"));
+    assert!(v.message.is_none());
+    assert!(v.pref.custom_colors.is_empty());
+
+    // Calibrated laptop keeps MECHREVO YAOSHI · 101 layout even when pref.iso is true
+    v.command("layout:1");
+    let tiles = keyboard::tiles(&v);
+    assert_eq!(tiles.len(), 101);
+    assert!(tiles.iter().any(|k| k.title == "Fn"));
+    assert!(tiles
+        .iter()
+        .all(|k| k.x + k.w <= 1.00001 && k.y + k.h <= 1.00001));
+}
+
+#[test]
+fn pending_rows_show_differences_and_reset_the_right_light() -> Result<()> {
+    let mut v = vm(4, 0);
+    v.command("key:1");
+    v.command("key:4");
+    v.command("brightness-slider:224");
+    let rows = crate::changes::pending(&v);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].detail.contains("150 → 224"));
+    assert!(!rows[0].detail.contains('#'));
+    let Some(Call::Text(_, _, data)) = keyboard::write(&v) else {
+        return Err("missing LED write".into());
+    };
+    let applied: Value = serde_json::from_str(&data)?;
+    for idx in [1, 4] {
+        assert_eq!(applied[idx]["brightness"], 224);
+        assert_eq!(
+            applied[idx]["red"],
+            v.get("GetKeyboardBacklightStatesJSON")[idx]["red"]
+        );
+    }
+    v.change(Route(4, 2));
+    v.command("swatch:#318272");
+    v.change(Route(0, 0));
+    let rows = crate::changes::pending(&v);
+    assert_eq!(rows.len(), 2);
+    assert!(rows[1].detail.contains("#62E4BE → #318272"));
+    v.command(&rows[1].jump_cmd);
+    assert_eq!(v.route, Route(4, 2));
+    v.command(&rows[0].discard_cmd);
+    assert_eq!(crate::changes::pending(&v).len(), 1);
+    v.command("discard-all");
+    assert!(crate::changes::pending(&v).is_empty());
+    assert!(v.draft.value("rgb2-0").is_empty());
+    Ok(())
+}
+
+#[test]
+fn effect_gallery_is_local_and_animates_every_dynamic_mode() {
+    use crate::effects::{Frame, Scene};
+    for tab in 0..3 {
+        let mut v = vm(4, tab);
+        let catalog = Scene::catalog(tab);
+        assert_eq!(catalog.len(), if tab == 0 { 27 } else { 7 });
+        for &(code, name) in catalog {
+            assert!(v.command(&format!("fx:{code}")).is_none());
+            let f = Frame::new(&v);
+            assert_eq!(f.scene.code, code);
+            if f.scene.animated() {
+                assert!(keyboard::write(&v).is_none());
+                let changes = (0..=20).any(|x| {
+                    let x = x as f32 / 20.;
+                    let first = f.sample("W", x, 0.5, 0.);
+                    (1..=15).any(|k| f.sample("W", x, 0.5, k as f32 / 10.) != first)
+                });
+                assert!(changes, "{tab} {name}");
+            }
+        }
+        assert!(v.draft.dirty.is_empty());
+    }
+}
+
+#[test]
+fn keyboard_layers_do_not_overwrite_unselected_keys_and_reject_bad_payloads() -> Result<()> {
+    let mut v = vm(4, 0);
+    for cmd in [
+        "led-preset:3",
+        "led-group:0",
+        "swatch:#ABCDEF",
+        "led-fill",
+        "led-group:3",
+        "swatch:#FF0000",
+        "led-fill",
+    ] {
+        assert!(v.command(cmd).is_none());
+    }
+    let Some(Call::Text("SetKeyboardBacklightStatesJSON", _, payload)) = v.command("lights") else {
+        return Err("no frame".into());
+    };
+    let data: Value = serde_json::from_str(&payload)?;
+    assert_eq!(data[66]["red"], 171);
+    assert_eq!(data[14]["red"], 255);
+    assert_eq!(data[105]["red"], 58);
+    v.edit("led-name", "Game".into());
+    let Some(Call::SaveKeys(_, name, saved)) = v.command("led-save") else {
+        return Err("no preset".into());
+    };
+    assert_eq!(name, "Game");
+    assert_eq!(saved, payload);
+    v.command("discard-light:0-0");
+    assert!(v.draft.keymap.is_none() && !v.draft.dirty.contains(&4));
+    v.data.insert(
+        "GetCustomKeyboardProfilesJSON",
+        json!([{"id":"bad","name":"wrong size","json":[data[0]]}]),
+    );
+    assert!(v.command("led-load:bad").is_none());
+    assert!(keyboard::write(&v).is_none());
+    Ok(())
+}
+
+#[test]
+fn saved_lighting_links_and_protected_removal() -> Result<()> {
+    let mut v = vm(4, 0);
+    let rows = v.get("GetKeyboardBacklightStatesJSON").clone();
+    v.data.insert(
+        "GetCustomKeyboardProfilesJSON",
+        json!([{"id":"lamp","name":"Mint","json":{"states":rows}}]),
+    );
+    v.command("led-load:lamp");
+    let Some(Call::Text(_, _, data)) = keyboard::write(&v) else {
+        return Err("no apply".into());
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&data)?["keyboardProfileId"],
+        "lamp"
+    );
+    v.command("led-delete:lamp");
+    assert!(v.confirm_removal.is_some());
+    assert!(matches!(
+        v.command("confirm"),
+        Some(Call::Catalog { restore: false, .. })
+    ));
+    v.change(Route(1, 0));
+    v.command("link-light:lamp");
+    assert!(v.draft.dirty.contains(&1));
+    let Some(Call::Profile {
+        json, keys: None, ..
+    }) = v.command("save-profile")
+    else {
+        return Err("link save".into());
+    };
+    assert_eq!(
+        ucc_dbus::validate_profile_json(&json)?
+            .selected_keyboard_profile
+            .as_deref(),
+        Some("lamp")
+    );
+    v.change(Route(4, 0));
+    v.command("led-delete:lamp");
+    assert!(v.confirm_removal.is_none());
+    assert_eq!(v.message, Some(ucc_i18n::Message::LightInUse));
+    Ok(())
+}
+
+#[test]
+fn comparison_defaults_to_other_profile_and_effects_titles_strip_hex_noise() {
+    assert_eq!(crate::effects::KEYS[0], (51, "UserMode"));
+    for tab in [0usize, 1usize] {
+        for &(code, _) in crate::effects::Scene::catalog(tab) {
+            let ru = crate::effects::effect_title(tab, code, false);
+            let en = crate::effects::effect_title(tab, code, true);
+            assert!(!ru.starts_with("0x") && !en.starts_with("0x"));
+        }
+    }
+    assert_ne!(crate::effects::theme_title(0, false), "Silent");
+}
+
+#[test]
+fn builtin_lighting_presets_can_be_hidden_undone_and_restored() {
+    let mut v = vm(4, 0);
+    v.command("led-preset:3");
+    assert_eq!(v.draft.key_id, "preset:3");
+    v.command("led-delete:preset:3");
+    assert!(v
+        .confirm_removal
+        .as_ref()
+        .is_some_and(|r| r.builtin && r.keyboard));
+    assert!(v.command("confirm").is_none());
+    assert_eq!(v.pref.hidden_builtin_lighting_presets, vec!["preset:3"]);
+    assert!(v.draft.key_id.is_empty());
+
+    assert!(v.command("undo-removal").is_none());
+    assert!(v.pref.hidden_builtin_lighting_presets.is_empty());
+
+    v.command("led-preset:0");
+    v.command("led-delete:preset:0");
+    v.command("confirm");
+    assert_eq!(v.pref.hidden_builtin_lighting_presets, vec!["preset:0"]);
+    assert!(v.command("led-delete:preset:0").is_none());
+    assert!(v.confirm_removal.is_none());
+    v.command("restore-builtin-lights");
+    assert!(v.pref.hidden_builtin_lighting_presets.is_empty());
+}

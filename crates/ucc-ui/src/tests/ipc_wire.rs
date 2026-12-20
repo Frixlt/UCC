@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+
+#[test]
+fn bounded_ipc_and_native_endian_history() -> Result<()> {
+    let mut m = Mock::default();
+    let huge = "x".repeat(ucc_dbus::MAX_JSON_PAYLOAD_BYTES + 1);
+    assert!(Call::Text("SaveCustomProfile", "profileJson", huge.clone())
+        .checked(&mut m)
+        .is_err());
+    assert!(m.calls.is_empty());
+    struct Oversized(String);
+    impl Client for Oversized {
+        fn call(&mut self, _: &Call) -> Reply {
+            Ok(Value::String(self.0.clone()))
+        }
+    }
+    assert!(Call::Read("GetProfilesJSON")
+        .checked(&mut Oversized(huge))
+        .is_err());
+    let mut buf = vec![0];
+    buf.extend(1u32.to_ne_bytes());
+    buf.extend(42i64.to_ne_bytes());
+    buf.extend(68.5f64.to_ne_bytes());
+    assert_eq!(ipc::decode(&buf)?, json!([{"t":42,"0":68.5}]));
+    assert!(ipc::decode(&buf[..buf.len() - 1]).is_err());
+    Ok(())
+}
+
+#[test]
+fn no_speculative_calls_for_extensions() {
+    let mut v = vm(5, 0);
+    for (i, feature) in [
+        Feature::Plugins,
+        Feature::Input,
+        Feature::Automation,
+        Feature::Rapl,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        v.change(if i == 3 { Route(1, 3) } else { Route(5, i) });
+        let mut m = Mock::default();
+        v.apply(ipc::collect(&mut m, job(&v, None)));
+        assert!(!feature.advertised(v.get("GetCapabilitiesJSON")));
+        assert!(m
+            .calls
+            .iter()
+            .all(|c| matches!(c, Call::Read(n) if !n.to_lowercase().contains(feature.id()))));
+    }
+}
+
+#[test]
+fn every_requested_wire_name_exists_on_both_dbus_interfaces() {
+    let proxy = include_str!("../../../ucc-dbus/src/proxy.rs");
+    let mut methods = std::collections::BTreeSet::new();
+    for file in [
+        include_str!("../ipc/linux.rs"),
+        include_str!("../ipc/mod.rs"),
+        include_str!("../ipc/protocol.rs"),
+        include_str!("../ipc/telemetry.rs"),
+        include_str!("../ipc/windows.rs"),
+        include_str!("../model/curve_points.rs"),
+        include_str!("../model/curves.rs"),
+        include_str!("../model/draft.rs"),
+        include_str!("../model/mod.rs"),
+        include_str!("../model/profiles.rs"),
+        include_str!("../model/state.rs"),
+        include_str!("../model/telemetry.rs"),
+        include_str!("../actions/cooling.rs"),
+        include_str!("../actions/io.rs"),
+        include_str!("../actions/mod.rs"),
+        include_str!("../actions/navigation.rs"),
+        include_str!("../actions/peripherals.rs"),
+        include_str!("../actions/power_dgpu.rs"),
+        include_str!("../actions/profiles.rs"),
+        include_str!("../keyboard/controls.rs"),
+        include_str!("../keyboard/geometry.rs"),
+        include_str!("../keyboard/mod.rs"),
+    ] {
+        for token in file.split('"').skip(1).step_by(2) {
+            if token.chars().all(|c| c.is_ascii_alphanumeric())
+                && [
+                    "Get", "Set", "Is", "Scan", "Uccd", "Has", "Enable", "Apply", "Revert",
+                    "Update", "Save", "Turn",
+                ]
+                .iter()
+                .any(|p| token.starts_with(p))
+            {
+                methods.insert(token);
+                assert_eq!(
+                    proxy.matches(&format!("name = \"{token}\"")).count(),
+                    2,
+                    "{token}"
+                );
+            }
+        }
+    }
+    assert!(methods.len() >= 70);
+}
+
+#[test]
+fn dgpu_voltage_series_and_water_cooler_led_wire_paths() -> Result<()> {
+    let mut v = Vm::new(Preferences::default());
+    let now = 2_000_000;
+    v.change(Route(0, 1));
+    let mut u = Update {
+        connected: true,
+        ..Default::default()
+    };
+    u.data
+        .insert("GetMonitorDataSince", json!([{"t": now, "9": 925}]));
+    assert!(v.apply(u));
+    assert_eq!(v.history.back().and_then(|r| r["9"].as_i64()), Some(925));
+    assert_eq!(view::metric_unit(9), " mV");
+    assert_eq!(view::metric_scale(9), 1500.0);
+
+    let mut wc = vm(2, 2);
+    assert!(wc.command("wc-led-mode:2").is_none());
+    assert!(wc.command("wc-led-r:200").is_none());
+    let apply_call = wc
+        .command("wc-led-apply")
+        .ok_or("missing wc-led-apply call")?;
+    assert!(matches!(apply_call, Call::WcLed(200, 225, 186, 2)));
+    assert!(apply_call.checked(&mut Mock::default()).is_ok());
+    let off_call = wc.command("wc-led-off").ok_or("missing wc-led-off call")?;
+    assert!(matches!(off_call, Call::Read("TurnOffWaterCoolerLED")));
+    assert!(off_call.checked(&mut Mock::default()).is_ok());
+    assert!(Call::WcLed(256, 0, 0, 0)
+        .checked(&mut Mock::default())
+        .is_err());
+    assert!(Call::WcLed(0, 0, 0, 4)
+        .checked(&mut Mock::default())
+        .is_err());
+    Ok(())
+}

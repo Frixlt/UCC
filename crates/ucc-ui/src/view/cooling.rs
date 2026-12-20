@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::curves::{
-    builtin_preset_curves, mini_curve_path, stepped_pump_path,
-};
-use super::helpers::{
-    choice, choices, set_model,
-};
+use super::curves::{builtin_preset_curves, mini_curve_path, stepped_pump_path};
+use super::helpers::{choice, choices, set_model};
 use crate::model::*;
 use serde_json::Value;
 use slint::Color;

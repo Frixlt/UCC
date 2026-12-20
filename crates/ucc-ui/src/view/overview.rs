@@ -6,9 +6,7 @@ use crate::{ipc::sleeping, model::*};
 use serde_json::Value;
 use slint::{Model, VecModel};
 use ucc_i18n::Message::*;
-use ucc_ui::{
-    ChartCardData, Choice, FanMeterData, MetricFilterItem, Shell, ThreadTileData,
-};
+use ucc_ui::{ChartCardData, Choice, FanMeterData, MetricFilterItem, Shell, ThreadTileData};
 
 pub(super) fn update_overview(ui: &Shell, v: &Vm) {
     let t = |m| v.t(m);

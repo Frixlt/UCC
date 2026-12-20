@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::helpers::{
-    choice, choice_tip, localize_battery_status, scaled_unit, set_model,
-};
+use super::helpers::{choice, choice_tip, localize_battery_status, scaled_unit, set_model};
 use super::settings::{build_device_rows, charging_priority_info, charging_profile_info};
 use crate::model::*;
 use serde_json::Value;

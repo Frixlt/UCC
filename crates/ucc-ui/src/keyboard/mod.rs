@@ -2,9 +2,7 @@
 mod controls;
 mod geometry;
 
-pub use controls::{
-    assign, controls, link_name, linked, press, reset, saved,
-};
+pub use controls::{assign, controls, link_name, linked, press, reset, saved};
 pub use geometry::{geometry, is_calibrated, tiles};
 
 use crate::{

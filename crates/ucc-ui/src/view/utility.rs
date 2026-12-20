@@ -250,7 +250,13 @@ fn build_diagnostics_sensor_rows(v: &Vm, dgpu_cold: bool) -> Vec<DiagPair> {
         .map(f64::from)
         .or_else(|| sample_f64("0"))
     {
-        let tone = if temp >= 90.0 { 3 } else if temp >= 78.0 { 2 } else { 1 };
+        let tone = if temp >= 90.0 {
+            3
+        } else if temp >= 78.0 {
+            2
+        } else {
+            1
+        };
         rows.push(DiagPair {
             label: "CPU Temp".into(),
             value: format!("{:.0} °C", temp).into(),
@@ -291,7 +297,13 @@ fn build_diagnostics_sensor_rows(v: &Vm, dgpu_cold: bool) -> Vec<DiagPair> {
             .map(f64::from)
             .or_else(|| sample_f64("4"))
         {
-            let tone = if temp >= 86.0 { 3 } else if temp >= 75.0 { 2 } else { 1 };
+            let tone = if temp >= 86.0 {
+                3
+            } else if temp >= 75.0 {
+                2
+            } else {
+                1
+            };
             rows.push(DiagPair {
                 label: "dGPU Temp".into(),
                 value: format!("{:.0} °C", temp).into(),
@@ -323,11 +335,20 @@ fn build_diagnostics_sensor_rows(v: &Vm, dgpu_cold: bool) -> Vec<DiagPair> {
     }
 
     let bat = v.get("GetBatteryEcInfoJSON");
-    if let Some(pct) = bat["chargePercent"].as_f64().or_else(|| bat["percentage"].as_f64()) {
+    if let Some(pct) = bat["chargePercent"]
+        .as_f64()
+        .or_else(|| bat["percentage"].as_f64())
+    {
         rows.push(DiagPair {
             label: "Battery Charge".into(),
             value: format!("{:.0}%", pct).into(),
-            tone: if pct <= 15.0 { 3 } else if pct <= 30.0 { 2 } else { 1 },
+            tone: if pct <= 15.0 {
+                3
+            } else if pct <= 30.0 {
+                2
+            } else {
+                1
+            },
         });
     }
     if let Some(mv) = bat["voltageMv"].as_u64() {
