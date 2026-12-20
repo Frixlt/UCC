@@ -306,8 +306,26 @@ pub enum Commands {
     /// Lightbar RGB animation modes, colors, and triggers
     Lightbar {
         #[command(subcommand)]
-        action: LightbarAction,
+        action: crate::commands::lightbar::LightbarAction,
     },
+
+    /// Extended EC features (status, diagnostics, cpu-load, locks, drain, fan-switch, TCC)
+    Ec {
+        #[command(subcommand)]
+        action: crate::commands::ec::EcAction,
+    },
+
+    /// Display MUX state and boot mode control
+    Mux {
+        #[command(subcommand)]
+        action: crate::commands::mux::MuxAction,
+    },
+
+    /// Combined daemon and EC diagnostics
+    Diagnostics,
+
+    /// Migrate v1.2 settings to Schema v2 or roll back
+    Migrate(crate::commands::migrate::MigrateArgs),
 
     /// Connected power device status and scanning
     Devices {
@@ -715,27 +733,7 @@ pub enum ToggleAction {
     },
 }
 
-#[derive(Subcommand, Debug, Clone)]
-pub enum LightbarAction {
-    /// Read lightbar configuration settings
-    Get,
-
-    /// Read live lightbar status
-    Status,
-
-    /// Set lightbar settings from JSON string
-    Set {
-        /// Settings JSON string
-        #[arg(id = "payload", value_name = "JSON", value_parser = parse_valid_json)]
-        json: String,
-    },
-
-    /// Trigger test animation
-    Test,
-
-    /// Trigger notification animation
-    Notify,
-}
+pub use crate::commands::lightbar::LightbarAction;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum DevicesAction {

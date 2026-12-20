@@ -29,3 +29,6 @@ clap_mangen = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

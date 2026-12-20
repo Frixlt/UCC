@@ -65,12 +65,11 @@ fn is_write_command(command: &Commands) -> bool {
         Commands::Webcam { action } | Commands::Fnlock { action } => {
             matches!(action, cli::ToggleAction::Set { .. })
         }
-        Commands::Lightbar { action } => matches!(
-            action,
-            cli::LightbarAction::Set { .. }
-                | cli::LightbarAction::Test
-                | cli::LightbarAction::Notify
-        ),
+        Commands::Lightbar { action } => commands::lightbar::is_write_action(action),
+        Commands::Ec { action } => commands::ec::is_write_action(action),
+        Commands::Mux { action } => commands::mux::is_write_action(action),
+        Commands::Migrate(args) => !args.dry_run,
+        Commands::Diagnostics => false,
         Commands::Devices { action } => matches!(
             action,
             cli::DevicesAction::Scan | cli::DevicesAction::Set { .. }
@@ -181,6 +180,7 @@ where
                         | "--profile"
                         | "--output"
                         | "--config"
+                        | "--log"
                         | "--for"
                 ) {
                     skip_next = true;
@@ -279,6 +279,14 @@ where
                 client::ensure_writable(cli.json)?;
             }
             return Err(commands::lifecycle::run_import(args, cli.json)
+                .err()
+                .unwrap_or(0));
+        }
+        Commands::Migrate(args) => {
+            if !args.dry_run {
+                client::ensure_writable(cli.json)?;
+            }
+            return Err(commands::migrate::run_migrate(args, cli.json)
                 .err()
                 .unwrap_or(0));
         }
@@ -457,6 +465,9 @@ async fn run_dbus_command(command: Commands, json: bool) -> i32 {
         Commands::Lightbar { action } => {
             commands::lightbar::run_lightbar(&client, action, json).await
         }
+        Commands::Ec { action } => commands::ec::run_ec(&client, action, json).await,
+        Commands::Mux { action } => commands::mux::run_mux(&client, action, json).await,
+        Commands::Diagnostics => commands::diagnostics::run_diagnostics(&client, json).await,
         Commands::Devices { action } => commands::devices::run_devices(&client, action, json).await,
         Commands::Power { action } => commands::power::run_power(&client, action, json).await,
         Commands::Hotkeys { action } => commands::hotkeys::run_hotkeys(&client, action, json).await,
@@ -464,6 +475,7 @@ async fn run_dbus_command(command: Commands, json: bool) -> i32 {
         Commands::Run(_)
         | Commands::Export(_)
         | Commands::Import(_)
+        | Commands::Migrate(_)
         | Commands::Completions { .. }
         | Commands::Man
         | Commands::Version => unreachable!(),
