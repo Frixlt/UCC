@@ -1,6 +1,6 @@
-# Аппаратная матрица `ucc-rusted` (`v1.2.0`)
+# Аппаратная матрица `ucc-rusted` (`v1.2.0-rc.2`)
 
-Документ фиксирует поддерживаемые платформы, матрицу обнаружения шасси, EC-интерфейсы, `ioctl`-команды, `sysfs`/`procfs`-узлы, протоколы периферии и аппаратные ограничения, реализованные в `ucc-hardware`, `ucc-lighting`, `ucc-core` и `uccd` по состоянию релиза `v1.2.0`.
+Документ фиксирует поддерживаемые платформы, матрицу обнаружения шасси, EC-интерфейсы, `ioctl`-команды, `sysfs`/`procfs`-узлы, протоколы периферии и аппаратные ограничения, реализованные в `ucc-hardware`, `ucc-lighting`, `ucc-core` и `uccd` по состоянию пре-релиза `v1.2.0-rc.2`.
 
 ---
 
@@ -11,7 +11,7 @@
 | Параметр | Uniwill (`UwccBackend`, `M14`) | Uniwill (`TuxedoIoBackend`) | Clevo (`TuxedoIoBackend`) | Windows WMI (`WindowsWmiEcBackend`) | Mock / Unsupported |
 |---|---|---|---|---|---|
 | `PlatformBackendKind` | `Uwcc` (`DeviceVendor::Uniwill`) | `TuxedoIo` (`DeviceVendor::Uniwill`) | `TuxedoIo` (`DeviceVendor::Clevo`) | `WindowsWmi` (`DeviceVendor::Uniwill`) | `Mock` / `Unsupported` |
-| Транспорт | `/dev/uwcc` (`uwcc-rs` `v1.2.0`, `UWCC_API_VERSION = 1`, `O_NOFOLLOW`, 9 ioctl `0x01..=0x09` включая `UWCC_IOC_HEARTBEAT` + WMI ring) | `/dev/tuxedo_io` (`ioctl`, 64-bit pointer-size ABI = 8 байт) | `/dev/tuxedo_io` (`ioctl`, 64-bit pointer-size ABI = 8 байт) | `WmiEcTransport` (`root\WMI` `AcpiTest_MULong` через `wmiacpi.sys`) | In-memory `MockPlatformBackend` / no-op |
+| Транспорт | `/dev/uwcc` (`uwcc-rs` `v1.2.0`, `UWCC_API_VERSION = 1`, `O_NOFOLLOW`, 9 ioctl `0x01..=0x09` включая `UWCC_IOC_HEARTBEAT` / `is_deadman_lease_claimed()` + WMI ring) | `/dev/tuxedo_io` (`ioctl`, 64-bit pointer-size ABI = 8 байт) | `/dev/tuxedo_io` (`ioctl`, 64-bit pointer-size ABI = 8 байт) | `WmiEcTransport` (`root\WMI` `AcpiTest_MULong` через `wmiacpi.sys`) | In-memory `MockPlatformBackend` / no-op |
 | Кол-во вентиляторов (`fan_idx`) | `2` (`0` = CPU, `1` = GPU) | `2` (`0` = CPU, `1` = GPU) | `3` (`0..=2`, упаковка 3 байт в один `i32`) | `2` (`0` = CPU, `1` = GPU) | Настраивается / `0` |
 | Шкала скважности (raw <-> %) | `0..=200` (`RamFan 1.5` `0x0F00..=0x0F5F` + legacy `0x1804`/`0x1809`) | `0..=200` (`raw = round(200 * pct / 100)`, чтение `ceil(raw * 100 / 200)`) | `0..=255` (`raw = round(255 * pct / 100)`, чтение `round(raw * 100 / 255)`) | `0..=200` (`ec_duty = (pct * 200) / 100`, чтение `(raw * 100) / 200`) | `0..=100` |
 | Возврат в авто-режим | Сброс `CUME`/`UFME` и ручного флага EC (`0x0727`/`0x0751`) + teardown драйвера | `W_UW_FANAUTO` (`_IO`) | `W_CL_FANAUTO` с битовой маской `0x0F` (`bit 0..3`) | Маскированный RMW-сброс `0x0751 BIT(7|6)` (плюс `0x07C6 BIT(2)`, `0x0751 BIT(5|4)` и флаги `0x1A` Custom на шасси `0x1A`) | Запись в журнал |
@@ -232,7 +232,7 @@
 | Белая однозонная (sysfs) | `/sys/devices/platform/tuxedo_keyboard/leds/white:kbd_backlight`, `/sys/bus/platform/devices/tuxedo_nb05_kbd_backlight/leds/white:kbd_backlight` | `zones = 1`, `led_ids = [0]`, только `brightness` (`max_brightness`) |
 | Per-key RGB (sysfs, 126 зон) | Драйверы в порядке приоритета: `/sys/bus/hid/drivers/tuxedo-keyboard-ite`, `ite_829x`, `ite_8291`, `/sys/bus/platform/drivers/tuxedo_nb04_kbd_backlight` -> `*/leds/*rgb:kbd_backlight*` | `multi_intensity` (`"R G B"`) + перезапись `brightness` для копирования в `row_data`. Атомарный батчинг через `device/controls/buffer_input` (`1` -> запись зон -> `0` под RAII `BufferInputGuard`) |
 | 1..3-зонная RGB (sysfs fallback) | `/sys/devices/platform/tuxedo_keyboard/leds/rgb:kbd_backlight{,_1,_2}` | `zones = 1..3`, `multi_intensity` + `brightness`, опционально `buffer_input` |
-| Прямой USB HID — Per-key (`UniwillHidTransport`) | `048D:600B` (`ITE_KEYBOARD_PRODUCT_ID`), `048D:600C` и `048D:CE00` rev `0.03` (`usage_page == 0xFF03`, `version_number == 0x0003` или `output_report_byte_length == 65`) | `126` зон (`6 rows × 21 cols`, `led_ids = 0..126`), логическая яркость `0..=255` -> аппаратная `0..=50`. Строки: `SET_ROW_INDEX` `[0x16, 0x00, row, 0..]` + 64-байтный planar Output Report `[0x00, B[21], G[21], R[21]]`; commit: `[0x08, 0x02, 0x33, 0x00, level, 0, 0, 0]`; выключение: `[0x08, 0x01, 0, 0, 0, 0, 0, 0]` |
+| Прямой USB HID — Per-key (`UniwillHidTransport`) | `048D:600B` (`ITE_KEYBOARD_PRODUCT_ID`) и `048D:CE00` rev `0.03` (`usage_page == 0xFF03`, `version_number == 0x0003` или `output_report_byte_length == 65`) | `126` зон (`6 rows × 21 cols`, `led_ids = 0..126`), логическая яркость `0..=255` -> аппаратная `0..=50`. Строки: `SET_ROW_INDEX` `[0x16, 0x00, row, 0..]` + 64-байтный planar Output Report `[0x00, B[21], G[21], R[21]]`; commit: `[0x08, 0x02, 0x33, 0x00, level, 0, 0, 0]`; выключение: `[0x08, 0x01, 0, 0, 0, 0, 0, 0]` |
 | Прямой USB HID — 4-зонная (`UniwillHidTransport`) | `048D:CE00` (`ITE_KEYBOARD_PRODUCT_ID_CE00`, Usage Page `0xFF12`, `IteKeyboardKind::FourZone`) | `4` зоны (`led_ids = 0..4`), яркость `0..=50`. Слоты палитры `1..=4`: `[0x14, 0x00, slot, R, G, B, 0, 0]`; применение: `[0x08, 0x02, 0x01, 0x00, level, 0x08, 0, 0]` |
 
 - **Приоритет Usage Page (`usage_page_priority`)**: `0xFF03 (4) > 0xFF12 (3) > 0xFF02 (2) > прочие >= 0xFF00 (1)`; коллекция `0xFF89` и не-вендорные страницы `< 0xFF00` строго исключены.
@@ -260,7 +260,7 @@
 | `Police Strobe` | `1440 ms` | Шаг `60 ms`: фаза `0` = `(255,0,0)`, фаза `2` = `(0,0,255)`, фазы `1,3` = `BLACK` |
 | `Disco` | `1350 ms` | Шаг `90 ms`: `0..60 ms` цвет `hue((step*137 + 41) % 360)`, `60..90 ms` = `BLACK` |
 
-Настройки `LightbarSettings` хранят независимые профили (`enabled`, `brightness_val`, `mode`, `color_mode = Auto | Fixed(RGB)`) для режимов `ac` (default brightness `255`), `type_c` (`150`) и `bat`, а также флаги `managed`, `silent_mode`, `welcome_anim`. Дополнительно в `experimental.lightbar_power_limit_percent` (по умолчанию `39%`, управляется D-Bus методами `GetLightbarPowerLimitPercent`/`SetLightbarPowerLimitPercent`) задаётся программный лимит мощности для HID-пакетов яркости `UniwillHidTransport` (`048D:7001`), рассчитываемый с учётом суммарной нагрузки по всем 4 зонам передней полосы.
+Настройки `LightbarSettings` хранят независимые профили (`enabled`, `brightness_val`, `mode`, `color_mode = Auto | Fixed(RGB)`) для режимов `ac` (default brightness `255`), `type_c` (`150`) и `bat`, а также флаги `managed`, `silent_mode`, `welcome_anim`. Дополнительно в `experimental.lightbar_power_limit_percent` (диапазон `10–100%`, по умолчанию `39%`, константа `ITE_7001_DEFAULT_POWER_LIMIT_PERCENT = 39`, D-Bus методы `GetLightbarPowerLimitPercent`/`SetLightbarPowerLimitPercent`) задаётся программный лимит мощности для HID-пакетов яркости `UniwillHidTransport` (`048D:7001`), рассчитываемый с учётом суммарной нагрузки по всем 4 зонам передней полосы; уведомления через переднюю полосу с учётом DND вызываются методом `TriggerLightbarNotification`.
 
 ---
 
@@ -308,3 +308,22 @@
 | `sys` | `/proc/sys/kernel/nmi_watchdog` | `0`, `1` | Запись в `procfs` |
 | `sys` | `/sys/devices/system/cpu/intel_pstate/no_turbo` | `0`, `1` | Запись в `sysfs` |
 | `cpu.{ac,type_c,bat}` | `governor`, `epp`, `aspm`, `noTurbo` | `aspm`: `""`, `default`, `performance`, `powersave`, `powersupersave` (`/sys/module/pcie_aspm/parameters/policy`); `governor`/`epp` по белым спискам раздела 2.1 | Применение при смене режима питания |
+
+---
+
+## 7. Живая приёмка HIL (`v1.2.0-rc.2`)
+
+Проверка выполнена на `MECHREVO YAOSHI Series-X6AR55xY` (`project_id = 0x1A`), ядрах `Linux 7.3.9-1-cachyos` и `6.18.68-1-cachyos-lts`, драйвере `uwcc-dkms 1.2.0`:
+
+| Подсистема / тест | Результат |
+|---|---|
+| UAPI `/dev/uwcc` | `38/38` PASS (включая `UWCC_IOC_HEARTBEAT`, `is_deadman_lease_claimed()`, `0x0786` `TCC <= 40°C`) |
+| `hwmon5` RPM | `20/20` tear-free чтений (`hi -> lo -> hi2`, отсечение `0xFFFF` и `> UWCC_EC_FAN_MAX_VALID_RPM`) |
+| `SMRW` и аудит | Нативный `SMRW(0, 12)` подтверждён; `sudo /usr/lib/ucc/ucc-hardware --audit` PASS |
+| `--fan-auto` | `0x0751: 0x80 -> 0x00` |
+| D-Bus `com` / `de` | Паритет методов и ошибок PASS |
+| BLE СЖО `LCT22002` | Roundtrip PASS; `PumpVoltage::V12` (`1`) отклонён на `com` и `de` |
+| Подсветка | 126-зонная per-key RGB + Lightbar `048D:7001` (`10–100%`, default `39%`) + `TriggerLightbarNotification` |
+| Переключатели | Roundtrip Fn Lock (`0x074E BIT(4)`) и USB веб-камеры |
+| `s2idle` suspend/resume | `825 ms`, без предупреждений ядра `uwcc_rs` |
+| QEMU/KVM стенды | Clean-room `STAND.DRIVER` и `STAND.TIER2` (`IT5571`, `N133MRO62`) PASS |

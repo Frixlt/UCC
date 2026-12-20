@@ -2,9 +2,26 @@
 
 ## В разработке
 
+## 1.2.0-rc.3 — 2026-12-20
+
+Кандидат-релиз (canary) **ucc-rusted `1.2.0-rc.3`**: полная синхронизация документации репозитория под `v1.2.0`, исправление таймаута сборки Arch-пакетов в `PKGBUILD` `check()`, отвязка PR-теста `tests/test_arch_docs.py` от дрейфа `Git HEAD` при сохранении полной проверки PQC-подписей и переподписанная гибридная аттестация (`ML-DSA-87 + Ed25519`) **`40/47`** требований (`7/47` остаются `open`). Подробные заметки о релизе:
+[English](docs/releases/1.2.0-rc.3.md) | [Русский](docs/releases/1.2.0-rc.3.ru.md).
+
+- **Arch Linux `PKGBUILD` и `release.yml`:** в `PKGBUILD` (`check()`) добавлен `CARGO_PROFILE_RELEASE_LTO=off` для компиляции `--release`-тестов (релизные бинарники в `build()` сохраняют `lto = "thin"`), а для джоба `arch-packages` в `.github/workflows/release.yml` увеличен `timeout-minutes` с `45` до `60`.
+- **Тесты PQC-аттестации:** в `tests/test_arch_docs.py` (`test_live_repo_release_gate_is_blocked_until_evidence_verified`) отфильтрована только ошибка дрейфа `Git HEAD` для пост-аттестационных PR; проверки подписей, ключей, схем и SHA-256 артефактов, а также строгий `scripts/check_arch_docs.py` (`--mode rc-gate` / `--mode release-gate`) сохранены без ослаблений.
+- **Документация:** синхронизированы `README`, `CHANGELOG`, `DBUS_API`, `CLI_REFERENCE`, `MIGRATION_AND_RECOVERY`, `ARCHITECTURE`, `UWCC_DRIVER`, `HARDWARE_MATRIX`, `BUILDING`, `TESTING`, `WINDOWS_PORT`, `COMPARISON`, `docs/releases/1.2.0-rc.3.{md,ru.md}` и `uccd/uccd.8`.
+- **Зависимости и CI (PR #94, #95, #96):** обновлены `arc-swap 1.9.5` (фикс upstream type-confusion #210), `tokio 1.54.2`, `tracing 0.1.45`, `tracing-subscriber 0.3.24`, `ksni 0.3.9`, `syn 3.0.10`, `toml_edit 0.25.22`, `ml-dsa 0.1.3` (`module-lattice 0.2.7`) в `tools/Cargo.lock` и 11 GitHub Actions с SHA-pinning.
+
 ## 1.2.0-rc.2 — 2026-12-20
 
-- В `.github/workflows/release.yml` (джоб `verify`) отключён `ThinLTO` для компиляции `--release`-тестов (`CARGO_PROFILE_RELEASE_LTO: "off"` только на шаге `Run workspace tests`; релизные бинарники по-прежнему собираются с `lto = "thin"`) и увеличен `timeout-minutes` с `30` до `60`, чтобы исключить таймаут линковки 230 тестовых бинарников на `ubuntu-24.04`.
+Кандидат-релиз (canary) **ucc-rusted `1.2.0-rc.2`** (**`946` non-merge коммитов с `v1.1.3`**): объединяет архитектуру **Phase 3 / `1.2.0`**, исправления Wave 1–12, живую аппаратную приёмку на `MECHREVO YAOSHI Series-X6AR55xY` (`0x1A`), гибридную постквантовую аттестацию (`ML-DSA-87 + Ed25519`) **`40/47`** требований (`7/47` остаются `open` до завершения 7-дневного canary и кросс-ОС HIL) и фикс таймаута `Release Staging`. Подробные заметки о релизе:
+[English](docs/releases/1.2.0-rc.2.md) | [Русский](docs/releases/1.2.0-rc.2.ru.md).
+
+- **CI и сборка:** в `.github/workflows/release.yml` (джоб `verify`) отключён `ThinLTO` для компиляции `--release`-тестов (`CARGO_PROFILE_RELEASE_LTO: "off"` только на шаге `Run workspace tests`; релизные бинарники собираются с `lto = "thin"`) и увеличен `timeout-minutes` с `30` до `60`, чтобы исключить таймаут линковки тестовых бинарников на `ubuntu-24.04`.
+- **Состав workspace и бинарники:** **12** корневых крейтов + **9** крейтов `tools/` (`ucc-stand-ui`, `ucc-e6-registry` и др.); бинарники `uccd`, `ucc-cli`, `ucc-desktop-tray`, `ucc-session-agent`, `ucc-gui` (Qt6), вспомогательные утилиты `ucc-hardware`, `ucc-sleep`, `ucc-import-check`.
+- **D-Bus и границы безопасности:** **137 методов** + **7 сигналов**, лимит IPC **`256 KiB`**, строгий отказ для `PumpVoltage::V12`, `is_deadman_lease_claimed`.
+- **Ключевые функции:** M16 (`UccdFacade`, `ProfileTxEngine`, `HardwareArbiter` P0–P4), событийные воркеры M15.9, `OemMagicVariable` EFI MUX (`offset 0x62`), ограничитель мощности Lightbar `048D:7001` (`10–100%`, по умолчанию `39%`) + `TriggerLightbarNotification`, RamFan 1.5 (`0–100%` + изоляция Boost), `ucc-stand-ui`, `STAND.DRIVER` / `STAND.TIER2`, E6 PQC (`ML-DSA-87 + Ed25519`, `40/47` верифицировано, `7/47` `open`), CI Windows GNU/MSVC для **11** крейтов.
+- **Подтверждённые метрики CI:** **`2 281`** release-тест workspace (`0` failed, `2` skipped), **`414`** тестов `sim-mode-a`, **`24`** `no_std`-теста `uwcc-rs`, **`12`** offline tarball smoke-проверок, Qt6 `ucc-gui` RelWithDebInfo + Preview `ldd`/CTest, нативный `windows-2022` MSVC clippy + tests (**11** крейтов).
 
 ## 1.2.0-rc.1 — 2026-12-20
 

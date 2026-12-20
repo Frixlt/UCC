@@ -1,6 +1,6 @@
-# Драйвер ядра `uwcc-rs` (`/dev/uwcc`, `ADR-05` / `M14`, `v1.2.0`)
+# Драйвер ядра `uwcc-rs` (`/dev/uwcc`, `ADR-05` / `M14`, `v1.2.0-rc.2`)
 
-Техническая спецификация модуля ядра `uwcc-rs` (Linux x86_64, Rust no_std, `GPL-2.0-only`), поставляемого в `kernel/uwcc-rs/` в рамках этапа `M14` (`ADR-05`). Актуализировано по состоянию релиза `v1.2.0`.
+Техническая спецификация модуля ядра `uwcc-rs` (Linux x86_64, Rust no_std, `GPL-2.0-only`), поставляемого в `kernel/uwcc-rs/` в рамках этапа `M14` (`ADR-05`). Актуализировано по состоянию пре-релиза `v1.2.0-rc.2` (`uwcc-dkms 1.2.0`).
 
 ## 1. Архитектура и лицензионные границы
 
@@ -67,7 +67,7 @@
 | `UWCC_IOC_GPU_POWER` | `_IOW('U', 0x06, struct uwcc_gpu_power)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Вызов `PWBT` (`0..=2400`) или `PWDB` (`0..=800`) в единицах `1/8` Вт (флаг `UWCC_FLAG_GPU_POWER_EIGHTH_WATTS = 1 << 8`) |
 | `UWCC_IOC_MUX_GET` | `_IOR('U', 0x07, struct uwcc_mux_state)` | Чтение `/dev/uwcc` | Чтение активного GPU (`MXDS(0)` или DSDT `DPMF`/EC `BLSC`) и BIOS-режима MUX (`MXDM(0)` или `\DPMF`) |
 | `UWCC_IOC_MUX_SET` | `_IOW('U', 0x08, struct uwcc_mux_state)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Запись BIOS-режима MUX на следующую загрузку (`MXDM(1..=4)` или запись в верифицированную `TPNV + 0x36` (`SDMF`) с триггером AMI SW SMI `0xB8` на порту `0xB2`, `active_gpu == 0`). Повторные вызовы с уже подготовленным режимом обрабатываются идемпотентно без повторного триггера AMI SW SMI `0xB8` (который иначе сбрасывает `TpvSetup[0]` и отменяет отложенное переключение). При изменении режима активирует `REBOOT_COLD` и `FADT CF9 0x0E` (`FULL_RST`) на `SYS_RESTART`. |
-| `UWCC_IOC_HEARTBEAT` | `_IOWR('U', 0x09, struct uwcc_heartbeat)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Захват (`UWCC_HB_CLAIM`, выдача `owner_generation`) и продление таймера ядерного dead-man switch (`5000..=30000` мс) |
+| `UWCC_IOC_HEARTBEAT` | `_IOWR('U', 0x09, struct uwcc_heartbeat)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Захват (`UWCC_HB_CLAIM`, выдача `owner_generation`) и продление таймера ядерного dead-man switch (`5000..=30000` мс). В userspace `PlatformBackend::is_deadman_lease_claimed()` возвращает lock-free зеркало `deadman_claimed` (только при выставленном `UWCC_FLAG_HAS_DEADMAN_TOKEN`). |
 
 ### 2.3. Белый список записи EC и обработка ошибок
 
@@ -78,7 +78,7 @@
 - Запись в датчики (`0x043E`, `0x044F`, `0x0464`/`0x0465`, `0x046C`/`0x046D`), регистр идентификации шасси (`0x0740` `EC_ADDR_PROJECT_ID`), read-only PWM/возможности/ROMID (`0x075B`/`0x075C`, `0x0765`/`0x0766`, `0x0768`, `0x0770..=0x077D`), запрещённые регистры (`0x0782` и др.) и опасные регистры VRM/BIOS/OEM (`0x0753`, `0x0762`, `0x07A4`, `0x07A5`) отклоняется с `-EACCES`.
 - Адреса вне `0x0400..=0x18FF` и выход `SMRW` за пределы таблицы (`offset + len > 0x0100`) отклоняются с `-ERANGE`.
 - Отсутствие `FMODE_WRITE` или `CAP_SYS_ADMIN` для `EC_WRITE`, `PWUP`, `GPU_POWER`, `MUX_SET` и `UWCC_IOC_HEARTBEAT` отклоняется с `-EPERM`.
-- Невалидная длина `SMRW` (`0` или `> 64`), ненулевой `_pad` в `EC_READ`/`EC_WRITE`, запрещённые значения EC (`0x07A6` с `(val & 0x30) == 0x30`, `0x07B9` вне `0 | 20..=100`, `0x1804`/`0x1809` `> 200`) или невалидные параметры `PWUP`/`GPU_POWER`/`MUX_SET` отклоняются с `-EINVAL`.
+- Невалидная длина `SMRW` (`0` или `> 64`), ненулевой `_pad` в `EC_READ`/`EC_WRITE`, запрещённые значения EC (`0x0786` с `(val & 0x7F) > 40`, `0x07A6` с `(val & 0x30) == 0x30`, `0x07B9` вне `0 | 20..=100`, `0x1804`/`0x1809` `> 200`) или невалидные параметры `PWUP`/`GPU_POWER`/`MUX_SET` отклоняются с `-EINVAL`.
 
 ### 2.4. Поток WMI-событий (`read()` / `poll()`)
 
@@ -121,8 +121,8 @@
 
 | Атрибут `hwmon` | Метка (`*_label`) | Регистры EC | Преобразование и единицы |
 |---|---|---|---|
-| `fan1_input` | `CPU Fan` | `0x0464` (MSB), `0x0465` (LSB) | `((u16)hi << 8) \| lo`, реальные RPM (`0xFFFF` -> `-ENODATA`) |
-| `fan2_input` | `GPU Fan` | `0x046C` (MSB), `0x046D` (LSB) | `((u16)hi << 8) \| lo`, реальные RPM (`0xFFFF` -> `-ENODATA`) |
+| `fan1_input` | `CPU Fan` | `0x0464` (MSB), `0x0465` (LSB) | `((u16)hi << 8) \| lo`, реальные RPM; tear-free цикл `hi -> lo -> hi2` (до 3 попыток), `0xFFFF` или `> UWCC_EC_FAN_MAX_VALID_RPM` (`15000`) -> `-ENODATA` |
+| `fan2_input` | `GPU Fan` | `0x046C` (MSB), `0x046D` (LSB) | `((u16)hi << 8) \| lo`, реальные RPM; tear-free цикл `hi -> lo -> hi2` (до 3 попыток), `0xFFFF` или `> UWCC_EC_FAN_MAX_VALID_RPM` (`15000`) -> `-ENODATA` |
 | `pwm1` | — | `0x075B` | Шкала Uniwill `0..=200` -> стандартная `hwmon` `0..=255` (`(raw * 255 + 100) / 200`) |
 | `pwm2` | — | `0x075C` | Шкала Uniwill `0..=200` -> стандартная `hwmon` `0..=255` (`(raw * 255 + 100) / 200`) |
 | `temp1_input` | `CPU (EC)` | `0x043E` | `raw * 1000` м°C (`0` или `> 150` -> `-ENODATA`) |
@@ -220,7 +220,22 @@ sudo systemctl start uccd.service
 | 6 | Таблица `SMRW`, `PL1`/`PL2`/`PL4`, CPU `TCC` | `UWCC_IOC_SMRW` возвращает ненулевые заводские лимиты; запись `PL1`/`PL2`/`PL4` и `TCC` подтверждается чтением EC |
 | 7 | `RamFan 1.5` и аварийный возврат авто-режима | 16-точечные кривые (`0xF00–0xF5C`, `CUME`/`UFME`) и `Fan Boost` применяются; останов `uccd` и `ucc-hardware --fan-auto` возвращают firmware auto |
 | 8 | Внешняя СЖО `LCT22002` и `PWUP` | `UWCC_IOC_PWUP` переключает уровень мощности СЖО (`1..=7`); `PumpVoltage::V12` (`1`) остаётся заблокированным |
-| 9 | Прямой `hidraw` подсветки (`048D:600B`, `048D:600C`, `048D:CE00`, `048D:7001`, `048D:7000`) | Права `0600 root:root` из `99-uwcc.rules`; клавиатура сохраняет калибровку (`LCtrl=0`, `LShift=21`, `Enter=56`); работают Lightbar, логотип крышки с координацией EC-шины `0x0748` и 6 анимаций без `ite_8291*` |
+| 9 | Прямой `hidraw` подсветки (`048D:600B`, `048D:CE00`, `048D:7001`, `048D:7000`) | Права `0600 root:root` из `99-uwcc.rules`; клавиатура сохраняет калибровку (`LCtrl=0`, `LShift=21`, `Enter=56`); работают Lightbar (`048D:7001`, программный лимит мощности `10–100%`, по умолчанию `39%`, `TriggerLightbarNotification`), логотип крышки с координацией EC-шины `0x0748` и 6 анимаций без `ite_8291*` |
 | 10 | Зарядка, EC-переключатели и USB-камера | Применяются пороги/режимы заряда, Fn Lock, Win Lock, USB sleep charging и отключение комбинированной USB RGB+IR веб-камеры |
 | 11 | WMI-события (`read()`/`poll()`), крышка и sleep/resume | Нажатия Fn-клавиш доставляются в `/dev/uwcc` с монотонными метками; переходы suspend/resume не ломают EC/hwmon/BLE |
 | 12 | Чистый откат (`M14.8`) | Процедура из раздела 5 восстанавливает `tuxedo-drivers-dkms` + `TuxedoIoBackend` без остаточных конфликтов модулей |
+
+### 6.1. Результаты живой приёмки HIL (`v1.2.0-rc.2`)
+
+Стенд: `MECHREVO YAOSHI Series-X6AR55xY` (`project_id = 0x1A`), ядра `Linux 7.3.9-1-cachyos` и `6.18.68-1-cachyos-lts`, модуль `uwcc-dkms 1.2.0`:
+
+- UAPI `/dev/uwcc`: `38/38` PASS (включая `UWCC_IOC_HEARTBEAT` / `is_deadman_lease_claimed()`, `0x0786` `(val & 0x7F) <= 40`, fail-closed права и границы).
+- Нативный `hwmon5`: `20/20` tear-free чтений RPM (`hi -> lo -> hi2`, отсечение `0xFFFF` и `> UWCC_EC_FAN_MAX_VALID_RPM`).
+- Заводская таблица лимитов: подтверждён нативный `SMRW(0, 12)`; `sudo /usr/lib/ucc/ucc-hardware --audit` PASS.
+- Аварийный возврат вентиляторов: `sudo /usr/lib/ucc/ucc-hardware --fan-auto` сбрасывает `0x0751: 0x80 -> 0x00`.
+- D-Bus паритет (`com` / `de`): PASS.
+- Внешняя СЖО BLE `LCT22002`: roundtrip PASS, запрос `PumpVoltage::V12` (`1`) отклоняется на обоих именах D-Bus (`com` / `de`).
+- Подсветка: 126-зонная per-key RGB + Lightbar `048D:7001` (лимит мощности `10–100%`, по умолчанию `39%`, `TriggerLightbarNotification`).
+- Переключатели: roundtrip Fn Lock (`0x074E BIT(4)`) и отключение/включение USB веб-камеры.
+- Питание и сон: `s2idle` suspend/resume `825 ms`, без предупреждений ядра `uwcc_rs`.
+- Виртуальные стенды clean-room QEMU/KVM: `STAND.DRIVER` и `STAND.TIER2` (`IT5571`, `N133MRO62`) PASS.

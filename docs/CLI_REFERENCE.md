@@ -1,6 +1,6 @@
 # CLI Reference (`ucc-cli` и сопутствующие утилиты)
 
-Технический справочник командной строки `ucc-cli` (`crates/ucc-cli`) и вспомогательных бинарных файлов `ucc-rusted`.
+Технический справочник командной строки `ucc-cli` (`crates/ucc-cli`, `v1.2.0-rc.2`) и вспомогательных бинарных файлов `ucc-rusted`.
 
 ## 1. Общие сведения о `ucc-cli`
 
@@ -30,6 +30,9 @@ ucc-cli [GLOBAL_FLAGS] <COMMAND> [ARGS...]
 | `0` | Успех | Успешное выполнение команды (включая `--help`, `--version`, `completions`, `man`, `version`), а также штатное завершение при `BrokenPipe` (`SIGPIPE`) на `stdout`. |
 | `1` | Валидация / Polkit (`AccessDenied`) / ошибка выполнения | Ошибка разбора аргументов `clap` или локальной валидации (невалидный JSON, выход за диапазон, запрещённый код помпы `1`, недопустимый enum клавиши/действия, `start >= end` и т.п.); отказ авторизации Polkit / D-Bus `AccessDenied` (`org.freedesktop.DBus.Error.AccessDenied`, `org.freedesktop.PolicyKit1.Error.NotAuthorized`, `*.AccessDenied` — как на этапе подключения/проверки `GetDeviceName`, так и при RPC-вызове, с сообщением `Permission denied (Polkit/D-Bus authorization failed): ...`); блокировка записи при активной `UCC_READ_ONLY_PREVIEW`; отклонение операции демоном (`FAILED`); невалидный JSON от демона; прочие нетранспортные ошибки RPC (включая `RPC call deadline exceeded`). |
 | `2` | Транспорт / подключение D-Bus | Невозможность подключиться к шине D-Bus, невалидное имя сервиса, таймаут подключения (`2 с`) или проверки `GetDeviceName`, отсутствие владельца сервиса `com.uniwill.uccd` (или `UCCD_DBUS_SERVICE`) на шине (`NameHasOwner == false`), либо транспортная ошибка / разрыв соединения во время RPC (`InputOutput`, `Address`, `Handshake`, `org.freedesktop.DBus.Error.ServiceUnknown`, `org.freedesktop.DBus.Error.NameHasNoOwner`, `org.freedesktop.DBus.Error.Disconnected`). |
+| `129` | Сигнал `SIGHUP` | Прерывание сигналом `SIGHUP` (`128 + 1`) на Unix при ожидании временного lease (`profile set --for`) или дочернего процесса (`run`). |
+| `130` | Сигнал `SIGINT` | Прерывание сигналом `SIGINT` (`128 + 2`) при ожидании временного lease (`profile set --for`) или дочернего процесса (`run`). |
+| `143` | Сигнал `SIGTERM` | Прерывание сигналом `SIGTERM` (`128 + 15`) на Unix при ожидании временного lease (`profile set --for`) или дочернего процесса (`run`). |
 
 При параллельном выполнении нескольких RPC-запросов (например, `status`, `monitor`, `cpu`, `gpu`, `profile`, `fan`) ошибки приоритизируются в порядке: `AccessDenied` (код `1`) → транспортная ошибка D-Bus (код `2`) → первая прочая ошибка (код `1`).
 
@@ -87,7 +90,7 @@ ucc-cli status --json
 | Флаг | Короткий | По умолчанию | Описание |
 |---|---|---|---|
 | `--count <N>` | `-n` | `0` | Количество итераций (`0` — бесконечно; значения `< 0` отклоняются с кодом `1`). |
-| `--interval <SEC>` | `-i` | `2` | Интервал опроса в секундах (минимум `1`; значения `< 1` отклоняются с кодом `1`). |
+| `--interval <SEC>` | `-i` | `2` | Интервал опроса в секундах (`1..=86400`; значения вне диапазона отклоняются с кодом `1`). |
 
 ```bash
 ucc-cli monitor
@@ -109,11 +112,11 @@ ucc-cli monitor -n 5 --json
 |---|---|---|---|---|
 | `list` | `ls` | — | `GetDefaultProfilesJSON`, `GetCustomProfilesJSON`, `GetProfilesJSON`, `GetActiveProfileJSON` | Список всех профилей с тегами привязок `[AC, BAT, ...]` и активным профилем. |
 | `get` | `show`, `active` | `[ID]` | `GetActiveProfileJSON` / списки профилей | Детали активного профиля (если `ID` опущен) или профиля с указанным `ID`. |
-| `set` | `activate` | `<ID> [--for <DURATION>]` | `SetActiveProfile` / `AcquireTempProfileLease` + `RenewTempProfileLease` + `ReleaseTempProfileLease` | Активация профиля по `ID`; с `--for` (например, `30s`, `15m`, `2h`) берёт серверный `TempProfile` lease с keepalive (и откатом при обрыве/сигнале/истечении срока). |
+| `set` | `activate` | `<ID> [--for <DURATION>]` | `SetActiveProfile` / `AcquireTempProfileLease` + `RenewTempProfileLease` + `ReleaseTempProfileLease` | Активация профиля по `ID`; с `--for` (`30s`, `5m`, `1h30m`, `500ms` или секунды; максимум `86400` с / 24 ч, согласовано с `ucc_contracts::MAX_LEASE_TTL_MS`) берёт серверный `TempProfile` lease с keepalive (и откатом при обрыве/сигнале/истечении срока). |
 | `defaults` | `default` | — | `GetDefaultProfilesJSON` | Список встроенных профилей. |
 | `customs` | `custom` | — | `GetCustomProfilesJSON` | Список пользовательских профилей. |
-| `apply` | — | `<JSON>` | `ApplyProfile` | Применение профиля напрямую из JSON-строки (JSON валидируется локально до обращения к D-Bus). |
-| `save` | `create` | `<JSON>` | `SaveCustomProfile` | Сохранение пользовательского профиля из JSON-строки (JSON валидируется локально до обращения к D-Bus). |
+| `apply` | — | `<JSON>` | `ApplyProfile` | Применение профиля напрямую из JSON-строки. До обращения к D-Bus выполняются локальный разбор JSON, проверка безопасности помпы (`ucc_contracts::validate_profile_pump_safety`, отклоняет запрещённый `PumpVoltage::V12` / код `1`) и `ucc_dbus::validate_profile_json`. |
+| `save` | `create` | `<JSON>` | `SaveCustomProfile` | Сохранение пользовательского профиля из JSON-строки. До обращения к D-Bus выполняются локальный разбор JSON, проверка безопасности помпы (`ucc_contracts::validate_profile_pump_safety`, отклоняет запрещённый `PumpVoltage::V12` / код `1`) и `ucc_dbus::validate_profile_json`. |
 | `delete` | `del`, `rm` | `<ID>` | `DeleteCustomProfile` | Удаление пользовательского профиля по `ID`. |
 
 Схема `--json` для `profile list`: `{"builtin": [...], "custom": [...], "active": {...}}`. Для `get` — объект `UccProfile`; для `defaults`/`customs` — JSON-массив `UccProfile[]`.
@@ -149,7 +152,7 @@ ucc-cli state-map set power_bat __quiet__
 | `list` | `ls` | — | `GetFanProfileNames`, `GetCustomFanProfilesJSON` | Список встроенных и пользовательских профилей вентиляторов. При `--json`: `{"builtin": [...], "custom": [...]}`. |
 | `get` | `show` | `<ID>` | `GetFanProfile` / `GetCustomFanProfilesJSON` | Таблицы кривых (`tableCPU`, `tableGPU`, `tablePump`, `tableWaterCoolerFan`). При `--json` — объект кривых. |
 | `set` | `activate` | `<ID>` | `ApplyFanProfiles` | Загружает профиль по `ID`, преобразует ключи `tableCPU->cpu`, `tableGPU->gpu`, `tablePump->pump`, `tableWaterCoolerFan->waterCoolerFan`, добавляет `"fanProfileId"` и применяет. |
-| `apply` | — | `<JSON>` | `ApplyFanProfiles` | Прямое применение JSON с таблицами кривых (JSON валидируется локально до обращения к D-Bus). |
+| `apply` | — | `<JSON>` | `ApplyFanProfiles` | Прямое применение JSON с таблицами кривых. До обращения к D-Bus выполняются локальный разбор JSON и проверка безопасности помпы (`ucc_contracts::validate_fan_profile_pump_safety`, отклоняет запрещённый `PumpVoltage::V12` / код `1`). |
 | `revert` | — | — | `RevertFanProfiles` | Возврат кривых вентиляторов к значениям по умолчанию активного профиля. |
 
 ```bash
@@ -169,8 +172,8 @@ ucc-cli fan revert
 | `enable` | `on` | — | `EnableWaterCooler(true)` | Включение подключения СЖО. |
 | `disable` | `off` | — | `EnableWaterCooler(false)` | Отключение СЖО. |
 | `fan` | — | `<PERCENT>` (`0..=100`) | `SetWaterCoolerFanSpeed` | Скорость вентилятора СЖО в %. |
-| `pump` | — | `<CODE>` | `SetWaterCoolerPumpVoltage` | Код напряжения помпы: `0`=11V High, `2`=7V Low, `3`=8V Med, `4`=Off. Код `1` (12V) и любые прочие значения отклоняются локально с кодом `1`. |
-| `led` | — | `<R> <G> <B>` (`0..=255`) `<MODE>` (`0..=3`) | `SetWaterCoolerLEDColor` | Цвет RGB (`0..=255`) и режим (`0..=3`: `0`=static, `1`=breathing, `2`=color cycle, `3`=off). |
+| `pump` | — | `<CODE>` | `SetWaterCoolerPumpVoltage` | Код напряжения помпы: `0`=11V High, `2`=7V Low, `3`=8V Med, `4`=Off. Запрещённый `PumpVoltage::V12` (код `1`) и любые прочие значения отклоняются локально (`validate_pump_code` / `ucc_dbus::is_valid_pump_voltage_code`) с кодом `1`. |
+| `led` | — | `<R> <G> <B>` (`0..=255`) `<MODE>` (`0..=3`) | `SetWaterCoolerLEDColor` | Цвет RGB (`0..=255`) и режим (`0..=3`: `0=static`, `1=breathe`, `2=colorful`, `3=breathe_color`). |
 | `led-off` | `led_off` | — | `TurnOffWaterCoolerLED` | Выключение LED СЖО. |
 
 ```bash
@@ -251,7 +254,7 @@ ucc-cli odm --json
 | `status` | — | — | `GetCurrentChargingProfile`, `GetChargingProfilesAvailable`, `GetCurrentChargingPriority`, `GetChargingPrioritiesAvailable`, `GetChargeType`, `GetChargeStartThreshold`, `GetChargeEndThreshold`, `GetChargeEndAvailableThresholds` | Текущее состояние зарядки. При `--json`: `{"available", "profile", "priority", "type", "startThreshold", "endThreshold", "availableProfiles", "availablePriorities"}`. |
 | `set-profile` | `set_profile` | `<PROFILE>` | `SetChargingProfile` | Установка профиля зарядки. |
 | `set-priority` | `set_priority` | `<PRIORITY>` | `SetChargingPriority` | Установка приоритета зарядки. |
-| `set-thresholds` | `set_thresholds` | `<START> <END>` | `SetChargeStartThreshold`, `SetChargeEndThreshold` | Установка порогов (`start` в `0..=100`, `end` в `1..=100`, `start < end`). Применяет пороги в безопасном порядке относительно предыдущих `start`/`end` (с fallback, если предыдущие пороги недоступны) и откатывает первый порог при ошибке второго. Требует Polkit `manage-hardware`. |
+| `set-thresholds` | `set_thresholds` | `<START> <END>` | `SetChargeStartThreshold`, `SetChargeEndThreshold` | Установка порогов (`start` в `20..=95`, `end` в `20..=100`, `start < end`). Применяет пороги в безопасном порядке относительно предыдущих `start`/`end` (с fallback, если предыдущие пороги недоступны) и откатывает первый порог при ошибке второго. Требует Polkit `manage-hardware`. |
 
 ```bash
 ucc-cli charging status --json
@@ -382,10 +385,10 @@ ucc-cli hotkeys set fn_f4 emit_key_f13
 
 | Подкоманда | Аргументы и флаги | Описание |
 |---|---|---|
-| `run` | `[-p/--profile <PROFILE_ID>] -- <COMMAND...>` | Запускает дочернюю команду (например, Steam `%command%`) с опциональным временным профилем на время её выполнения. |
-| `export` | `[-o/--output <PATH>] [--platform auto\|linux\|windows] [--config <PATH>] [--schema <1.2\|1.0>]` | Экспортирует конфигурацию UCC в переносимый JSON-пакет Linux/Windows 11 (в `stdout`, если `--output` не задан). |
-| `import` | `<INPUT> [--config <PATH>] [--downgrade-to-v1-0] [--dry-run]` | Импортирует переносимый пакет конфигурации или `settings.json` с валидацией (поддерживает `--dry-run` и явный даунгрейд до `v1.0`). |
-| `reset` | `--safe` | Сбрасывает ручные переопределения вентиляторов и переводит систему в безопасный сбалансированный профиль (флаг `--safe` обязателен для подтверждения). |
+| `run` | `[-p/--profile <PROFILE_ID>] -- <COMMAND...>` | Запускает дочернюю команду (например, Steam `%command%`) с опциональным временным профилем на время её выполнения. При завершении восстанавливает предыдущий профиль и возвращает код выхода дочернего процесса (`128 + signal` при завершении по сигналу). |
+| `export` | `[-o/--output <PATH>] [--platform auto\|linux\|windows] [--config <PATH>] [--schema <1.2\|1.0>]` | Экспортирует конфигурацию UCC в переносимый JSON-пакет (`format: "ucc-portable-bundle"`, `schemaVersion`, `sourcePlatform`, `settings`) в `stdout` или в файл `--output`. При `--json` и заданном `--output` выводит `{"ok":true,"output":"...","schemaVersion":"...","sourcePlatform":"..."}`. |
+| `import` | `<INPUT> [--config <PATH>] [--downgrade-to-v1-0] [--dry-run]` | Импортирует переносимый пакет конфигурации или `settings.json` с валидацией (поддерживает `--dry-run` и явный даунгрейд до `v1.0` с проверкой журнала транзакций и `revocation_floor.json`). При `--json` выводит `{"ok":true,"dryRun":false,"sourcePlatform":"...","targetPlatform":"...","schemaVersion":"..."}`. |
+| `reset` | `--safe` | Сбрасывает ручные переопределения вентиляторов и переводит систему в безопасный сбалансированный профиль (`__office__`; флаг `--safe` обязателен для подтверждения, иначе код `1`). При `--json` выводит `{"ok":true,"mode":"safe","fanProfilesReverted":true,"activeProfileId":"__office__"}`. |
 
 ### 2.20. `completions`, `man`, `version`
 

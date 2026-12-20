@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/Frixlt/UCC?include_prereleases&label=release)](https://github.com/Frixlt/UCC/releases)
 [![Downloads](https://img.shields.io/github/downloads/Frixlt/UCC/total?label=downloads)](https://github.com/Frixlt/UCC/releases)
 [![Stars](https://img.shields.io/github/stars/Frixlt/UCC?style=flat&label=stars)](https://github.com/Frixlt/UCC/stargazers)
-[![Версия: 1.2.0](https://img.shields.io/badge/version-1.2.0-brightgreen.svg)](CHANGELOG.md)
+[![Версия: 1.2.0-rc.3](https://img.shields.io/badge/version-1.2.0--rc.3-brightgreen.svg)](CHANGELOG.md)
 [![CI Build](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/build.yml?branch=main&label=CI%20Build)](https://github.com/Frixlt/UCC/actions/workflows/build.yml)
 [![Release Staging](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/release.yml?label=Release%20Staging)](https://github.com/Frixlt/UCC/actions/workflows/release.yml)
 [![Windows L1/L2](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/windows-check.yml?branch=main&label=Windows%20L1%2FL2)](https://github.com/Frixlt/UCC/actions/workflows/windows-check.yml)
@@ -16,7 +16,7 @@
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17366/badge)](https://www.bestpractices.dev/projects/17366)
 [![Лицензия: GPL-3.0-or-later | Kernel GPL-2.0-only](https://img.shields.io/badge/license-GPL--3.0--or--later%20%7C%20Kernel%20GPL--2.0--only-blue.svg)](COPYING)
 
-**ucc-rusted `1.2.0`** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO (Linux-first `x86_64`, плюс порт Windows уровня L1/L2 в CI), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). Workspace из **12 крейтов Rust** (`MSRV 1.89`, закреплённый CI toolchain `1.99.1` в [`rust-toolchain.toml`](rust-toolchain.toml), edition `2021`) включает системный демон, аппаратные бэкенды (`/dev/uwcc`, `tuxedo-drivers`, sysfs, BlueZ, NVML), прямой USB HID-движок подсветки, CLI, SNI-трей, сессионный агент и утилиты сна/восстановления, а также встроенный драйвер ядра на Rust `no_std` (`kernel/uwcc-rs`, `GPL-2.0-only`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`. Журналы предрелизного аудита безопасности и оптимизаций находятся в [`docs/hardening/`](docs/hardening/), а план развития после GA — в [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md).
+**ucc-rusted `1.2.0-rc.3`** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO (Linux-first `x86_64`, плюс CI-проверки Windows GNU/MSVC для 11 крейтов), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). За **`946` non-merge коммитов с `v1.1.3`** корневой workspace из **12 крейтов Rust** дополнен **9** изолированными крейтами `tools/` (`ucc-stand-ui`, `ucc-e6-registry` и др.; `MSRV 1.89`, закреплённый CI toolchain `1.99.1` в [`rust-toolchain.toml`](rust-toolchain.toml), edition `2021`) и включает событийный демон M16 (`UccdFacade`, `ProfileTxEngine`, `HardwareArbiter` P0–P4, воркеры M15.9), аппаратные бэкенды (`/dev/uwcc`, `tuxedo-drivers`, sysfs, BlueZ, NVML), прямой USB HID-движок подсветки, CLI, SNI-трей, сессионный агент и утилиты сна/восстановления, а также встроенный драйвер ядра на Rust `no_std` (`kernel/uwcc-rs`, `GPL-2.0-only`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`. Журналы предрелизного аудита безопасности и оптимизаций находятся в [`docs/hardening/`](docs/hardening/), а план развития после GA — в [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md).
 
 <p align="center">
   <picture>
@@ -30,7 +30,7 @@
 
 ## Область проекта и архитектура процессов
 
-Все привилегированные операции с оборудованием выполняются внутри единственного root-демона (`uccd`) с последовательной обработкой команд. Пользовательские клиенты работают без прав root и взаимодействуют с демоном исключительно через системную шину D-Bus (`com.uniwill.uccd` по пути `/com/uniwill/uccd` и прозрачный совместимый псевдоним `de.uniwill.uccd` по пути `/de/uniwill/uccd`: **137 методов** — 130 базовых методов `v1.0` плюс 7 аддитивных методов M16/уведомлений/lightbar — и **7 сигналов**).
+Все привилегированные операции с оборудованием выполняются внутри единственного root-демона (`uccd`) с последовательной обработкой команд (`UccdFacade`, `ProfileTxEngine`, `HardwareArbiter` P0–P4, событийные воркеры M15.9). Пользовательские клиенты работают без прав root и взаимодействуют с демоном исключительно через системную шину D-Bus (`com.uniwill.uccd` по пути `/com/uniwill/uccd` и прозрачный совместимый псевдоним `de.uniwill.uccd` по пути `/de/uniwill/uccd`: **137 методов** — 130 базовых методов `v1.0` плюс 7 аддитивных методов M16/уведомлений/lightbar, включая `TriggerLightbarNotification` — и **7 сигналов**, лимит IPC **`256 KiB`**, `PumpVoltage::V12` отклонён).
 
 ### Исполняемые файлы времени выполнения (7 Rust + 1 автономный Qt6 GUI)
 
@@ -55,14 +55,16 @@
 | `ucc-contracts` | Библиотека (`#![forbid(unsafe_code)]`) | Версионируемые контракты M16 (`ActionRequest`, `CapabilityDescriptor`, `LeaseHandle`, `PrivilegeLevel`, `WriteState`) |
 | `ucc-daemon-core` | Библиотека (`#![forbid(unsafe_code)]`) | Арбитр оборудования, `ProfileTxEngine`, durable-журнал (`C05`), `LeaseManager`, `StateStore`, `ActionExecutor` |
 | `ucc-config` | Библиотека (`#![forbid(unsafe_code)]`) | Хранение `/etc/ucc/settings` (с резервным чтением `/etc/ucc/settings.json`) и `~/.config/ucc/settings.json`, dirfd-pinned `O_NOFOLLOW` атомарная запись с восстановлением из `.bak`, автономный импортёр |
-| `ucc-hardware` | Библиотека | Определение DMI/платформы, ioctl `/dev/uwcc` (`uwcc-rs`) и `tuxedo-drivers`, `O_NOFOLLOW` sysfs/procfs (CPU/PCI/USB/ASPM/зарядка), NVML (`libloading`, fail-closed защита `D3cold` для NVIDIA/AMD), BlueZ GATT, абстракции Windows WMI/WinRT |
-| `ucc-lighting` | Библиотека | Поклавишная RGB-подсветка клавиатуры, физическая калибровка LED Mechrevo, контроллер Lightbar и 6 анимаций уведомлений, прямые `O_NOFOLLOW` транспорты USB `hidraw` и Windows HID (`048D:600B`, `600C`, `CE00`, `7001`, `7000`) |
-| `ucc-dbus` | Библиотека | Интерфейс `zbus` 5.5 (`com.uniwill.uccd` + `de.uniwill.uccd`, 137 методов включая `HasTemporaryFanCurves`, 7 сигналов), клиентские прокси, Named Pipe IPC (Windows), авторизация Polkit |
+| `ucc-hardware` | Библиотека | Определение DMI/платформы, ioctl `/dev/uwcc` (`uwcc-rs`, `is_deadman_lease_claimed`) и `tuxedo-drivers`, `OemMagicVariable` EFI MUX (`offset 0x62`), `O_NOFOLLOW` sysfs/procfs (CPU/PCI/USB/ASPM/зарядка), NVML (`libloading`, fail-closed защита `D3cold` для NVIDIA/AMD), BlueZ GATT (`PumpVoltage::V12` отклонён), абстракции Windows WMI/WinRT |
+| `ucc-lighting` | Библиотека | Поклавишная RGB-подсветка клавиатуры, физическая калибровка LED Mechrevo, контроллер Lightbar и 6 анимаций уведомлений, ограничитель мощности `048D:7001` (10–100%, по умолчанию 39%), `TriggerLightbarNotification`, прямые `O_NOFOLLOW` транспорты USB `hidraw` и Windows HID (`048D:600B`, `CE00`, `7001`, `7000`) |
+| `ucc-dbus` | Библиотека | Интерфейс `zbus` 5.5 (`com.uniwill.uccd` + `de.uniwill.uccd`, **137 методов / 7 сигналов**, лимит IPC `256 KiB`), клиентские прокси, Named Pipe IPC (Windows), авторизация Polkit |
 | `uccd` | Бинарники | `uccd`, `ucc-hardware`, `ucc-sleep`, `ucc-import-check` |
 | `ucc-cli` | Биб. + Бин. | `ucc-cli`, генерация автодополнений shell и man-страницы |
 | `ucc-desktop` | Биб. + Бин. | Настольные утилиты и `ucc-desktop-tray` |
 | `ucc-session-agent` | Биб. + Бин. | Интеграция с сессией и `ucc-session-agent` |
 | `xtask` | Автоматизация | Сборка, установка runtime, проверка версий, `O_NOFOLLOW | O_NONBLOCK` staging развёртывания и релизные задачи (`install-runtime`, `check-versions`, `parser-check`, `arch-check`, `baseline-check`, `phase2-check`, `phase3-check`, `wiring-check`, `semantic-check`, `release`, `dist`, `dist-cli`, `build-fixtures`, `capture-gallery`) |
+
+Изолированный workspace `tools/` содержит **9 дополнительных крейтов** для симуляции, цифрового двойника, интерактивной инспекции и постквантовой аттестации: `ucc-sim-runtime`, `ucc-spec-gen`, `ucc-safety-contract`, `ucc-cleanroom-sim`, `ucc-sim-verify`, `ucc-sim-cal`, `ucc-sim-periph`, `ucc-e6-registry` (E6 PQC `ML-DSA-87 + Ed25519`, **`40/47` верифицировано**, **`7/47` `open`**) и `ucc-stand-ui`.
 
 ---
 
@@ -280,9 +282,9 @@ ucc-session-agent               # Запуск сессионного агент
 
 ## Проверка и тестирование
 
-Репозиторий включает расширенный набор Rust-тестов по **12 крейтам workspace** (**1 440+** workspace-тестов + **23** host-теста `no_std` в `kernel/uwcc-rs/src/`, итого **1 460+** тестов Rust), а также **28 целей CTest** (3 C++ unit-теста, 6 Python-тестов, 4 теста GNOME Shell, 12 Qt6 GUI-тестов включая 5 шардов `test_gui_audit_*`, `libucc_dbus_async`, `test_rust_uccd_interop` и `test_gui_ldd_invariants` — отсутствие `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth` и `libucc-dbus.so` по `M12.7` / `ADR-01`).
+Подтверждённые метрики CI для **`v1.2.0-rc.2`** (**`946` non-merge коммитов с `v1.1.3`**): **2 281 release-тест workspace** (`0` failed, `2` skipped) по 12 корневым крейтам, **414 тестов `sim-mode-a`**, **24 host-теста `no_std`** в `kernel/uwcc-rs/src/`, **12 offline tarball smoke-проверок**, Qt6 `ucc-gui` **RelWithDebInfo + Preview `ldd`/CTest** (28 целей CTest: 3 C++ unit-теста, 6 Python-тестов, 4 теста GNOME Shell, 12 Qt6 GUI-тестов, `libucc_dbus_async`, `test_rust_uccd_interop` и `test_gui_ldd_invariants` — отсутствие `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth` и `libucc-dbus.so` по `M12.7` / `ADR-01`), а также нативный **`windows-2022` MSVC clippy + tests** (плюс кросс-проверка GNU) для **11 крейтов**. Постквантовая аттестация E6 (`ML-DSA-87 + Ed25519`): **`40/47` верифицировано**, **`7/47` `open`**; проверки `STAND.DRIVER` и `STAND.TIER2` пройдены.
 
-В CI (на закреплённом toolchain `1.99.1` с отдельной проверкой реального MSRV `1.89.0`) также выполняются `cargo-audit`, `cargo deny --locked check` по [`deny.toml`](deny.toml), строгий 100% контроль SPDX (отслеживается бейджем CI), воспроизводимый `make dist` + CycloneDX SBOM и проверки Windows L1/L2 (`windows-check.yml`).
+В CI (на закреплённом toolchain `1.99.1` с отдельной проверкой реального MSRV `1.89.0`) также выполняются `cargo-audit`, `cargo deny --locked check` по [`deny.toml`](deny.toml), строгий 100% контроль SPDX (отслеживается бейджем CI) и воспроизводимый `make dist` + CycloneDX SBOM.
 
 ```bash
 export CARGO_TARGET_DIR=/tmp/ucc-cargo-target
@@ -307,8 +309,8 @@ dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
 ### Разделение привилегий, udev и изоляция systemd
 
 - **Граница прав**: привилегированные операции с оборудованием выполняются только в `uccd` (и служебных root-утилитах `ucc-hardware`, `ucc-sleep`). `ucc-gui`, `ucc-cli`, `ucc-desktop-tray` и `ucc-session-agent` работают от имени обычного пользователя.
-- **Правила udev (`kernel/uwcc-rs/udev/99-uwcc.rules`)**: `/dev/uwcc` и USB HID-устройства подсветки (`048d:600b`, `048d:600c`, `048d:ce00`, `048d:7001`, `048d:7000`) ограничены правами `OWNER="root", GROUP="root", MODE="0600"`.
-- **Авторизация Polkit**: вызовы D-Bus контролируются действиями `com.uniwill.uccd.read`, `com.uniwill.uccd.control` и `com.uniwill.uccd.manage-hardware` (с резервной проверкой `de.uniwill.uccd.*`), с единой классификацией между D-Bus и Named Pipe IPC и раздельными квотами чтения per-UID / per-sender. Активным локальным сессиям разрешено штатное управление.
+- **Правила udev (`kernel/uwcc-rs/udev/99-uwcc.rules`)**: `/dev/uwcc` и USB HID-устройства подсветки (`048d:600b`, `048d:ce00`, `048d:7001`, `048d:7000`) ограничены правами `OWNER="root", GROUP="root", MODE="0600"`.
+- **Авторизация Polkit и лимит IPC**: вызовы D-Bus контролируются действиями `com.uniwill.uccd.read`, `com.uniwill.uccd.control` и `com.uniwill.uccd.manage-hardware` (с резервной проверкой `de.uniwill.uccd.*`), с единой классификацией между D-Bus и Named Pipe IPC, раздельными квотами чтения per-UID / per-sender и лимитом IPC **`256 KiB`**. Активным локальным сессиям разрешено штатное управление.
 - **Завершение процессов**: `ucc-desktop-tray` и `ucc-gui` завершают только NVIDIA-процессы текущего пользователя через `pidfd` после подтверждения (с повторной проверкой `start_time` и дескрипторов NVIDIA после `pidfd_open`). Привилегированный D-Bus API для завершения процессов в `uccd` отсутствует.
 - **Ограничения `uccd.service` и `uccd-sleep.service`**: включены `ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=true`, `ProtectControlGroups=yes`, `RestrictNamespaces=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware -/usr/lib/modules` (`ProtectKernelModules=yes` в `uccd-sleep.service`, `SystemCallFilter=~...@module...` в `uccd.service`), `RestrictAddressFamilies=AF_UNIX AF_NETLINK` (`AF_UNIX` в `uccd-sleep.service`) и `CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_LINUX_IMMUTABLE` (`CAP_SYS_ADMIN` в `uccd-sleep.service`, синхронизировано с `nix/nixos-module.nix`).
 
@@ -317,11 +319,11 @@ dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
 - **Единственный контроллер оборудования**: `uccd.service` задаёт `Conflicts=tccd.service tuxedo-power.service`. Одновременно должен работать только один аппаратный демон.
 - **Аварийный возврат вентиляторов**: `uccd.service` выполняет `ExecStopPost=-/usr/lib/ucc/ucc-hardware --fan-auto`, возвращая управление вентиляторами прошивке даже при аварийном завершении демона. При сбое любого активного датчика температуры `FanController` переходит в fail-closed режим `set_fans_auto()`.
 - **Защита dGPU от пробуждения (`D3cold`)**: опрос NVIDIA (NVML/NvAPI) и AMD dGPU гейтирован fail-closed проверкой `power/runtime_status == "active"` с инвалидацией кэшей по `CLOCK_BOOTTIME` при выходе из сна.
-- **Поведение кривых охлаждения и водянки**: при включённом `sameSpeed` оба внутренних вентилятора используют `max(cpu_fan_duty, gpu_fan_duty)`. Состояние временных кривых доступно клиентам через read-only D-Bus метод `HasTemporaryFanCurves`. Ручные значения Fan/Pump для водянки применяются немедленно и сохраняются в системном профиле; режим `Auto` возвращает управление температурным кривым; `PumpVoltage::V12` строго запрещён на всех уровнях.
-- **Раздельное управление вентиляторами.** Если снять галку `Same fan speed for all fans` и применить профиль, UCC рассчитывает скорость по отдельной кривой для каждого вентилятора. На платах `0x1A` с RamFan 1.5 при целях CPU 100 % и GPU 30 % вентилятор GPU сохраняет цель 30 %. Включённый вручную Fan Boost выводит оба вентилятора на максимум. [Условия автоматического Boost и защиты](docs/HARDWARE_MATRIX.md#ramfan-control).
-- **График в Qt.** `Target` показывает значение выбранной кривой при текущей температуре. Фактическая скорость может отличаться из-за сглаживания и температурной защиты. Вкладки `Profiles` и `Cooler Settings` распознают старые ссылки на кривые по уникальному имени. При сообщении `Fan profile unavailable` на вкладке `Profiles` можно менять другие настройки. Исходная ссылка и таблицы в профиле останутся без изменений.
+- **Поведение кривых охлаждения и водянки**: при включённом `sameSpeed` оба внутренних вентилятора используют `max(cpu_fan_duty, gpu_fan_duty)`. Состояние временных кривых доступно клиентам через read-only D-Bus метод `HasTemporaryFanCurves`, состояние dead-man lease — через `is_deadman_lease_claimed`. Ручные значения Fan/Pump для водянки применяются немедленно и сохраняются в системном профиле; режим `Auto` возвращает управление температурным кривым; `PumpVoltage::V12` строго запрещён на всех уровнях.
+- **Раздельное управление вентиляторами.** Если снять галку `Same fan speed for all fans` и применить профиль, UCC рассчитывает скорость по отдельной кривой для каждого вентилятора. На платах `0x1A` с RamFan 1.5 (`0–100%`) при целях CPU 100 % и GPU 30 % вентилятор GPU сохраняет цель 30 % без активации общего Boost (изоляция Boost). Включённый вручную Fan Boost выводит оба вентилятора на максимум. [Условия автоматического Boost и защиты](docs/HARDWARE_MATRIX.md#ramfan-control).
+- **Display MUX и график в Qt.** Управление EFI MUX через `OemMagicVariable` использует смещение `offset 0x62`. В Qt `Target` показывает значение выбранной кривой при текущей температуре; фактическая скорость может отличаться из-за сглаживания и температурной защиты. Вкладки `Profiles` и `Cooler Settings` распознают старые ссылки на кривые по уникальному имени. При сообщении `Fan profile unavailable` на вкладке `Profiles` можно менять другие настройки; исходная ссылка и таблицы в профиле останутся без изменений.
 - **Приоритет политик питания**: ручной режим питания (`AC` / `Type-C` / `Battery`) имеет приоритет над автоматическим определением физического источника. Запросы D-Bus-приложений привязаны к соединению, могут повышать эффективный режим и автоматически снимаются при отключении клиента. При включённом управлении политиками устройств его параметры CPU имеют приоритет над активным профилем.
-- **Приватность и режимы Lightbar**: режим `Flash (stays off)` удерживает Lightbar выключенным между уведомлениями после Save, смены питания и запуска демона. Режим `Silent` подавляет обычные анимации; `Test` обходит `Silent` и использует сохранённые параметры эффективного режима питания. Текст уведомлений в `uccd` не передаётся.
+- **Приватность, уведомления и ограничитель мощности Lightbar**: устройство `048D:7001` поддерживает ограничитель мощности (`10–100%`, по умолчанию `39%`) и запуск анимаций через `TriggerLightbarNotification`. Режим `Flash (stays off)` удерживает Lightbar выключенным между уведомлениями после Save, смены питания и запуска демона. Режим `Silent` подавляет обычные анимации; `Test` обходит `Silent` и использует сохранённые параметры эффективного режима питания. Текст уведомлений в `uccd` не передаётся.
 
 ---
 
@@ -338,16 +340,18 @@ dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
 | [`docs/DBUS_API.md`](docs/DBUS_API.md) | Полный справочник `com.uniwill.uccd` / `de.uniwill.uccd` (137 методов включая `HasTemporaryFanCurves`, 7 сигналов, действия Polkit) |
 | [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) | Подкоманды `ucc-cli`, флаги, схемы JSON-вывода, коды возврата |
 | [`docs/BUILDING.md`](docs/BUILDING.md) | Зависимости сборки, параметры CMake/Cargo, упаковка (Arch/DEB/RPM/Nix), режим предпросмотра |
-| [`docs/TESTING.md`](docs/TESTING.md) | Тесты workspace (12 крейтов Rust / 28 CTest), `ldd`-инварианты `ucc-gui`, D-Bus interop, фикстуры аудита GUI |
+| [`docs/TESTING.md`](docs/TESTING.md) | Тесты workspace (2 281 workspace / 414 sim-mode-a / 24 kernel Rust / 12 tarball smoke / 28 CTest), `ldd`-инварианты `ucc-gui`, D-Bus interop, фикстуры аудита GUI |
 | [`docs/MIGRATION_AND_RECOVERY.md`](docs/MIGRATION_AND_RECOVERY.md) | Автономная миграция настроек, резервное копирование, откат, восстановление драйвера ядра |
 | [`docs/COMPARISON.md`](docs/COMPARISON.md) | Функциональное и архитектурное сравнение с `0.3.0`, upstream UCC Revorked (`eb98bfa`) и 6 утилитами |
+| [`docs/releases/1.2.0-rc.3.ru.md`](docs/releases/1.2.0-rc.3.ru.md) | Заметки о canary пре-релизе `v1.2.0-rc.3` ([EN](docs/releases/1.2.0-rc.3.md)) |
+| [`docs/releases/1.2.0-rc.2.ru.md`](docs/releases/1.2.0-rc.2.ru.md) | Заметки о canary пре-релизе `v1.2.0-rc.2` ([EN](docs/releases/1.2.0-rc.2.md)) |
 | [`docs/releases/1.2.0.ru.md`](docs/releases/1.2.0.ru.md) | Заметки о релизе `v1.2.0` ([EN](docs/releases/1.2.0.md)) |
 | [`docs/releases/1.1.3.ru.md`](docs/releases/1.1.3.ru.md) | Заметки о релизе `v1.1.3` ([EN](docs/releases/1.1.3.md)) |
 | [`docs/releases/1.0.1.ru.md`](docs/releases/1.0.1.ru.md) | Заметки о хотфикс-релизе `v1.0.1` ([EN](docs/releases/1.0.1.md)) |
 | [`docs/releases/1.0.0.ru.md`](docs/releases/1.0.0.ru.md) | Заметки о релизе `v1.0.0` GA ([EN](docs/releases/1.0.0.md)) |
 | [`docs/releases/1.0.0-rc2.ru.md`](docs/releases/1.0.0-rc2.ru.md) | Заметки о пре-релизе `v1.0.0-rc2` и сравнение `rc1` vs `rc2` ([EN](docs/releases/1.0.0-rc2.md)) |
 | [`docs/releases/1.0.0-rc1.ru.md`](docs/releases/1.0.0-rc1.ru.md) | Заметки о пре-релизе `v1.0.0-rc1` и сравнение `main (0.3.0)` vs `1.0.0-rc1` ([EN](docs/releases/1.0.0-rc1.md)) |
-| [`CHANGELOG.md`](CHANGELOG.md) | История релизов (`1.2.0`, `1.1.3`, `1.0.1`, `1.0.0`, `1.0.0-rc2`, `1.0.0-rc1`, `0.3.0`, upstream `0.2.0`) |
+| [`CHANGELOG.md`](CHANGELOG.md) | История релизов (`1.2.0-rc.3`, `1.2.0-rc.2`, `1.2.0-rc.1`, `1.2.0`, `1.1.3`, `1.0.1`, `1.0.0`, `1.0.0-rc2`, `1.0.0-rc1`, `0.3.0`, upstream `0.2.0`) |
 | [`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md) | Навигация по кодовой базе, тестовые стенды и ограничения для автоматизированных агентов |
 | [`AGENTS.md`](AGENTS.md) | Правила коммитов, обязательные проверки Cargo, требования к фикстурам и привилегиям |
 

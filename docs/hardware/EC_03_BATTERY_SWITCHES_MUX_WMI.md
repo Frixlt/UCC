@@ -116,9 +116,11 @@
 2. Однако **`EC_ADDR_BIOS_BYTE` (`0x07A4`) и `FN_LOCK_SWITCH` (`BIT(3)`) ни разу не используются в коде `uniwill-acpi.c`** (нет ни в `uniwill_readable_reg`, ни в `uniwill_writeable_reg`, ни в `fn_lock_show`/`fn_lock_store`). Это справочный дефайн BIOS-байта конфигурации (`ApBiosByte`, где `BIT(7)` — наличие СЖО, а `BIT(3)` — флаг/настройка BIOS для переключателя Fn Lock).
 3. Все без исключения операции чтения, записи и восстановления Fn Lock во всех поддерживаемых поколениях Uniwill — как в [uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c) (включая ветку `gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor`, покрывающую `X6AR55xY`), так и в [open-uniwill-cc](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md) — работают **исключительно через `0x074E BIT(4)`**.
 
-### 2.3 Display MUX (ACPI `MXDS` / `MXDM`)
+### 2.3 Display MUX (`OemMagicVariable` EFI и ACPI `MXDS` / `MXDM`)
 
-Переключение видеовыхода на Uniwill с NVIDIA DDS / Parade PS8461E выполняется **не через регистры EC**, а через методы ACPI на узле ЖК-панели (типовой путь `\_SB.PC00.RP09.PXSX.LCD0` либо поиск по пространству имён ACPI устройства, имеющего оба метода `MXDS` и `MXDM`; локальная реализация в `kernel/uwcc-rs/src/acpi_shim.c` и `kernel/uwcc-rs/include/uapi/uwcc.h`):
+В `v1.2.0-rc.2` приоритетным механизмом переключения режима загрузки Display MUX на Uniwill/AMI (`MECHREVO YAOSHI Series-X6AR55xY`, `BIOS N.1.33MRO62`) является запись переменной UEFI **`OemMagicVariable`** (`crates/ucc-hardware/src/efi_mux.rs`, GUID `9f33f85c-13ca-4fd1-9c4a-96217722c593`, файл `/sys/firmware/efi/efivars/OemMagicVariable-9f33f85c-13ca-4fd1-9c4a-96217722c593`, 184 байта = 4B атрибутов `07 00 00 00` + 180B payload, целевой байт на смещении `0x62` payload / `0x66` файла) с fail-closed проверками (`O_NOFOLLOW`, `is_file()`, кросс-чек с `bootMode`), снятием/восстановлением `FS_IMMUTABLE_FL`, readback-проверкой и откатом при несовпадении.
+
+Fallback-путь и чтение состояния выполняются через ACPI-методы на узле ЖК-панели (типовой путь `\_SB.PC00.RP09.PXSX.LCD0` либо поиск устройства с обоими методами `MXDS` и `MXDM`; в `dGPU-only` на AMI `N.1.33MRO62` — через корневую DSDT-область `TPNV`):
 
 | ACPI-метод | Аргумент | Маска возврата | Значения и поведение |
 |---|---|---|---|
@@ -202,7 +204,7 @@
 
 | # | Статус | Строки | Актуальное состояние |
 |---|---|---|---|
-| 1 | **Исправлено** | `L251–252`, `L1693–1705` | `FN_LOCK` переведён на `0x074E BIT(4)` (RMW, с ядерной маской `0x10` в `validation.rs:141`). |
+| 1 | **Исправлено** | `L251–252`, `L1693–1705` | `FN_LOCK` переведён на `0x074E BIT(4)` (RMW, с ядерной маской `0x10` в `validation.rs:141`). `HIL PASS v1.2.0-rc.2`: подтверждены roundtrip Fn Lock и отключение/включение USB веб-камеры на `MECHREVO YAOSHI Series-X6AR55xY` (`0x1A`). |
 | 2 | **Исправлено** *(с оговоркой)* | `L258–259`, `L1725–1747` | `USB_SLEEP_CHARGING` переведён на `0x0767 BIT(4)` (RMW). **Остаётся:** нет проверки флага наличия `0x0766 BIT(1)`. |
 | 3 | **Исправлено** | `L262–265`, `L1749–1802` | Реализованы `0x07D0` (`CHARGE_LIMIT_DOWN`), санитизация `0 -> 100` и запись `end & 0x7F` без возврата `BIT(7)` (`CHARGE_CTRL_REACHED`), дополнительно принудительно очищаемого в ядре (`validation.rs:157`). |
 | 4 | **Остаётся (P1)** | `L570`, `L1562–1572` | `UwccBackend` всё ещё одновременно выставляет `charging_thresholds = has_ec` и возвращает профили `0x07A6` в `charging_profiles_available()` — `ChassisProfile::uses_charge_modes` (`detection.rs:511`) не подключён к `UwccBackend`. |
