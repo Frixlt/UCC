@@ -22,12 +22,16 @@ pub struct CpuTopologyCoreDto {
     pub core_type: String,
     pub l2_id: Option<u64>,
     pub l2_cache_id: Option<u64>,
+    pub cluster_id: Option<u64>,
+    pub cluster_cpus: Option<String>,
+    pub die_id: Option<u64>,
+    pub package_id: Option<u64>,
     pub hotpluggable: bool,
 }
 
 impl CpuTopologyCoreDto {
     pub fn resolved_l2_id(&self) -> Option<u64> {
-        self.l2_id.or(self.l2_cache_id)
+        self.l2_id.or(self.l2_cache_id).or(self.cluster_id)
     }
 }
 

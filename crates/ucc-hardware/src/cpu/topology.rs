@@ -24,6 +24,18 @@ pub struct CpuInfo {
     /// L2 cache ID from sysfs cache/index*/id (or first CPU in shared_cpu_list)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub l2_id: Option<u32>,
+    /// Cluster ID from topology/cluster_id (when exposed by kernel)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<u32>,
+    /// Cluster CPU range list from topology/cluster_cpus_list (or L2 shared_cpu_list fallback)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_cpus: Option<String>,
+    /// Die ID from topology/die_id
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub die_id: Option<u32>,
+    /// Physical package ID from topology/physical_package_id
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_id: Option<u32>,
 }
 
 /// Discovers and tracks CPU topology from sysfs.
@@ -47,6 +59,10 @@ struct CachedCoreInfo {
     physical_core: Option<u32>,
     siblings: String,
     l2_id: Option<u32>,
+    cluster_id: Option<u32>,
+    cluster_cpus: Option<String>,
+    die_id: Option<u32>,
+    package_id: Option<u32>,
     probed: bool,
 }
 
@@ -84,6 +100,10 @@ impl CpuTopology {
         }
     }
 
+    fn read_u32_node(&self, rel: &str) -> Option<u32> {
+        self.read_node(rel).ok()?.trim().parse::<u32>().ok()
+    }
+
     /// Root path of the sysfs cpu directory.
     pub fn root_path(&self) -> &Path {
         &self.root_path
@@ -119,23 +139,45 @@ impl CpuTopology {
             } else {
                 None
             };
-            let need_l2 = online && self.cache.get(&id).is_none_or(|c| c.l2_id.is_none());
-            let probed_l2 = if need_l2 { self.probe_l2_id(id) } else { None };
+            let need_l2 = online
+                && self
+                    .cache
+                    .get(&id)
+                    .is_none_or(|c| c.l2_id.is_none() || c.cluster_cpus.is_none());
+            let (probed_l2, l2_shared) = if need_l2 {
+                self.probe_l2_info(id)
+            } else {
+                (None, None)
+            };
 
-            let core_id_val = if online {
-                self.read_node(&format!("cpu{id}/topology/core_id"))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-            } else {
-                None
-            };
-            let siblings_val = if online {
-                self.read_node(&format!("cpu{id}/topology/thread_siblings_list"))
-                    .ok()
-                    .map(|s| s.trim().to_string())
-            } else {
-                None
-            };
+            let core_id_val = online
+                .then(|| self.read_u32_node(&format!("cpu{id}/topology/core_id")))
+                .flatten();
+            let siblings_val = online
+                .then(|| {
+                    self.read_node(&format!("cpu{id}/topology/thread_siblings_list"))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                })
+                .flatten();
+            let cluster_id_val = online
+                .then(|| self.read_u32_node(&format!("cpu{id}/topology/cluster_id")))
+                .flatten();
+            let cluster_cpus_val = online
+                .then(|| {
+                    self.read_node(&format!("cpu{id}/topology/cluster_cpus_list"))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or(l2_shared)
+                })
+                .flatten();
+            let die_id_val = online
+                .then(|| self.read_u32_node(&format!("cpu{id}/topology/die_id")))
+                .flatten();
+            let pkg_id_val = online
+                .then(|| self.read_u32_node(&format!("cpu{id}/topology/physical_package_id")))
+                .flatten();
 
             let cached = self.cache.entry(id).or_default();
 
@@ -156,6 +198,18 @@ impl CpuTopology {
                 }
                 if let Some(l2) = probed_l2 {
                     cached.l2_id = Some(l2);
+                }
+                if let Some(cid) = cluster_id_val {
+                    cached.cluster_id = Some(cid);
+                }
+                if let Some(cc) = cluster_cpus_val {
+                    cached.cluster_cpus = Some(cc);
+                }
+                if let Some(die) = die_id_val {
+                    cached.die_id = Some(die);
+                }
+                if let Some(pkg) = pkg_id_val {
+                    cached.package_id = Some(pkg);
                 }
             }
 
@@ -181,6 +235,10 @@ impl CpuTopology {
                 physical_core,
                 siblings,
                 l2_id: cached.l2_id,
+                cluster_id: cached.cluster_id,
+                cluster_cpus: cached.cluster_cpus.clone(),
+                die_id: cached.die_id,
+                package_id: cached.package_id,
             });
         }
 
@@ -193,7 +251,7 @@ impl CpuTopology {
         Some(parse_cpu_range_list(&content))
     }
 
-    fn probe_l2_id(&self, id: u32) -> Option<u32> {
+    fn probe_l2_info(&self, id: u32) -> (Option<u32>, Option<String>) {
         for index in 0..=6 {
             let Ok(level) = self.read_node(&format!("cpu{id}/cache/index{index}/level")) else {
                 continue;
@@ -201,20 +259,21 @@ impl CpuTopology {
             if level.trim() != "2" {
                 continue;
             }
-            if let Ok(raw_id) = self.read_node(&format!("cpu{id}/cache/index{index}/id")) {
-                if let Ok(parsed) = raw_id.trim().parse::<u32>() {
-                    return Some(parsed);
-                }
-            }
-            if let Ok(shared) =
-                self.read_node(&format!("cpu{id}/cache/index{index}/shared_cpu_list"))
-            {
-                if let Some(first) = parse_cpu_range_list(&shared).into_iter().next() {
-                    return Some(first);
-                }
-            }
+            let shared = self
+                .read_node(&format!("cpu{id}/cache/index{index}/shared_cpu_list"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let l2_id = self
+                .read_u32_node(&format!("cpu{id}/cache/index{index}/id"))
+                .or_else(|| {
+                    shared
+                        .as_deref()
+                        .and_then(|s| parse_cpu_range_list(s).into_iter().next())
+                });
+            return (l2_id, shared);
         }
-        None
+        (None, None)
     }
 
     /// Probe core type (P or E) for an online core using CPUID leaf 0x1A with an affinity guard.

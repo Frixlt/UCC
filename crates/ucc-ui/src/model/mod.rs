@@ -86,6 +86,7 @@ pub fn groups(topology: &Value) -> Vec<(String, Vec<u32>)> {
         let l2 = row
             .get("l2Id")
             .or_else(|| row.get("l2CacheId"))
+            .or_else(|| row.get("clusterId"))
             .and_then(Value::as_u64);
         let (bucket, key) = match l2 {
             Some(cache) => (cache, format!("{kind} · L2 {cache}")),
