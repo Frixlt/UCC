@@ -97,7 +97,7 @@ start = 0x0767
 end = 0x0767
 manual_fan = false
 evidence = "E5"
-description = "USB sleep charging and WinLock trigger"
+description = "USB sleep charging, Touchpad toggle, and WinLock trigger"
 
 [[ec_write_range]]
 start = 0x0769
@@ -205,6 +205,13 @@ evidence = "E5"
 description = "AC-replug shadow of CUME (RMW BIT(5))"
 
 [[ec_write_range]]
+start = 0x07F4
+end = 0x07F6
+manual_fan = false
+evidence = "E5"
+description = "Battery storage drain countdown timer (0x07F4..=0x07F5) and target percent (0x07F6)"
+
+[[ec_write_range]]
 start = 0x0F00
 end = 0x0F5F
 manual_fan = true
@@ -275,11 +282,11 @@ notes = "ONLY BIT(7..4) UFME/BOOST/HIGH/TBME; preserve BIT(3..0)"
 
 [[ec_rmw_rule]]
 addr = 0x0767
-write_mask = 0x11
+write_mask = 0x13
 force_clear_mask = 0x00
-forbidden_bits = 0xEE
+forbidden_bits = 0xEC
 evidence = "E5"
-notes = "ONLY BIT(4) USB Sleep Charging + BIT(0) WinLock trigger"
+notes = "ONLY BIT(4) USB Sleep Charging + BIT(1) Touchpad toggle + BIT(0) WinLock trigger"
 
 [[ec_rmw_rule]]
 addr = 0x078C
@@ -490,12 +497,6 @@ start = 0x07C3
 end = 0x07C3
 evidence = "E6"
 reason = "Read-only OEM and platform brand identifier"
-
-[[forbidden_register]]
-start = 0x07F4
-end = 0x07F6
-evidence = "E6"
-reason = "Dangerous N133MRO62 storage drain and charge hold timer/target registers"
 
 [[forbidden_register]]
 start = 0x07F8

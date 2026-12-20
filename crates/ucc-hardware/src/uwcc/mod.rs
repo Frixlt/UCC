@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native Rust `/dev/uwcc` platform backend (`M14` / `ADR-05`).
-//!
-//! Provides clean-room userspace EC/ACPI control for Uniwill chassis (specifically
-//! `0x1A` / MECHREVO YAOSHI X6AR55xY): `SMRW` limits parsing, tear-free tachometer RPM,
-//! `PL1`/`PL2`/`PL4` (including `0x0727 BIT(7)` `pl4_doubled` scaling) & `TCC` offset
-//! (`0x0786`/`0x0463`), `cTGP`/`Dynamic Boost` (`0x0743..=0x0746`, live `0x0788`/`0x07D5`),
-//! `PWUP`, `RamFan 1.5` 96-byte curves (`0x0F00..=0x0F5F`), charging thresholds (`0x07D0`/`0x07B9`)
-//! & battery profiles (`0x07A6`), EC switches (`Fn Lock` `0x074E BIT(4)`, `Win Lock`,
-//! lightbar AC control `0x0748`, USB sleep charging `0x0767 BIT(4)`), USB RGB+IR UVC webcam
-//! toggle over [`Sysfs`], and WMI-to-uinput hotkey event translation.
+//! Native Rust `/dev/uwcc` platform backend (`M14` / `ADR-05`) for Uniwill `0x1A` chassis.
 
+pub mod ec_features;
+#[cfg(test)]
+mod ec_features_tests;
 pub mod ramfan;
 pub mod uapi;
 pub mod webcam;
 pub mod wmi_events;
-
+pub use ec_features::{
+    EcDiagnosticsTelemetry, FactoryPowerPreset, LightbarBatteryState, StorageDrainState,
+    TypeCPowerPriority,
+};
 pub use ramfan::{
     ec_duty_to_percent, encode_fan_table, percent_to_ec_duty, EncodedRamFanTable, RamFanController,
     RamFanCurve, RamFanPoint, RamFanTableMode, RAMFAN_BASE, RAMFAN_END, RAMFAN_HYSTERESIS_C,

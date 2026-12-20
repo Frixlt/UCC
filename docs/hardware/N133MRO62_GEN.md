@@ -30,7 +30,7 @@
 | `0x074E` | `false` | `E5` | Fn Lock register (RMW BIT(4)) |
 | `0x0751` | `true` | `E6` | Manual fan boost (BIT(6), dead-man gated per F-14) and performance control (BIT(7,5,4) UFME/HIGH/TBME) |
 | `0x0752` | `false` | `E5` | Performance profile control (excludes dangerous 0x0753 VRM limit) |
-| `0x0767` | `false` | `E5` | USB sleep charging and WinLock trigger |
+| `0x0767` | `false` | `E5` | USB sleep charging, Touchpad toggle, and WinLock trigger |
 | `0x0769..=0x076B` | `false` | `E5` | Lid logo RGB registers |
 | `0x0783..=0x0785` | `false` | `E6` | Upstream Uniwill TDP limits (PL1/PL2/PL4) |
 | `0x0786` | `false` | `E5` | TCC/fan default (0x0786) |
@@ -46,6 +46,7 @@
 | `0x07D0` | `false` | `E5` | Lower battery charge threshold CHARGE_LIMIT_DOWN |
 | `0x07E2..=0x07E5` | `false` | `E5` | Battery-mode lightbar control and RGB registers |
 | `0x07E8` | `false` | `E5` | AC-replug shadow of CUME (RMW BIT(5)) |
+| `0x07F4..=0x07F6` | `false` | `E5` | Battery storage drain countdown timer (0x07F4..=0x07F5) and target percent (0x07F6) |
 | `0x0F00..=0x0F5F` | `true` | `E6` | RamFan 1.5 96-byte 16-point CPU/GPU curve tables and factory handshake |
 | `0x1804` | `true` | `E6` | Legacy Uniwill CPU fan PWM duty register (IT5571 DCR2) |
 | `0x1809` | `true` | `E6` | Legacy Uniwill GPU fan PWM duty register (IT5571 DCR7) |
@@ -60,7 +61,7 @@
 | `0x0743` | `0x07` | `0x00` | `0xF8` | `E6` | ONLY BIT(2..0) cTGP/DB enable flags |
 | `0x074E` | `0x10` | `0x00` | `0xEF` | `E5` | ONLY BIT(4) Fn Lock |
 | `0x0751` | `0xF0` | `0x00` | `0x0F` | `E6` | ONLY BIT(7..4) UFME/BOOST/HIGH/TBME; preserve BIT(3..0) |
-| `0x0767` | `0x11` | `0x00` | `0xEE` | `E5` | ONLY BIT(4) USB Sleep Charging + BIT(0) WinLock trigger |
+| `0x0767` | `0x13` | `0x00` | `0xEC` | `E5` | ONLY BIT(4) USB Sleep Charging + BIT(1) Touchpad toggle + BIT(0) WinLock trigger |
 | `0x078C` | `0x10` | `0x00` | `0xEF` | `E5` | ONLY BIT(4) lid logo commit trigger |
 | `0x07A6` | `0x30` | `0x00` | `0x4B` | `E6` | ONLY BIT(5..4) battery charging profile; preserve BIT(6) EC inhibit, BIT(3) touchpad LED, BIT(1), and BIT(0) SCI 0xB0 |
 | `0x07AB` | `0xE1` | `0x00` | `0x1E` | `E5` | BIT(7..5) lid logo brightness + BIT(0) logo exists |
@@ -103,7 +104,6 @@
 | `0x0781` | `E6` | Dangerous N133MRO62 ecBypassLimits power and fan override register |
 | `0x07A4..=0x07A5` | `E6` | Dangerous RO BIOS (0x07A4) and OEM_3 (0x07A5) registers |
 | `0x07C3` | `E6` | Read-only OEM and platform brand identifier |
-| `0x07F4..=0x07F6` | `E6` | Dangerous N133MRO62 storage drain and charge hold timer/target registers |
 | `0x07F8` | `E6` | Dangerous N133MRO62 direct PWM5 override register |
 | `0x07FD..=0x07FF` | `E6` | Dangerous N133MRO62 EC flash/reset magic registers |
 | `0x0800..=0x0AFF` | `E6` | Dangerous N133MRO62 internal EC XRAM (PL1/PL2 rails, SMBus/WMI FIFO, Keil C51 overlay) |
