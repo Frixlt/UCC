@@ -2,6 +2,10 @@
 
 ## В разработке
 
+## 1.2.0-rc.2 — 2026-12-20
+
+- В `.github/workflows/release.yml` (джоб `verify`) отключён `ThinLTO` для компиляции `--release`-тестов (`CARGO_PROFILE_RELEASE_LTO: "off"` только на шаге `Run workspace tests`; релизные бинарники по-прежнему собираются с `lto = "thin"`) и увеличен `timeout-minutes` с `30` до `60`, чтобы исключить таймаут линковки 230 тестовых бинарников на `ubuntu-24.04`.
+
 ## 1.2.0-rc.1 — 2026-12-20
 
 Кандидат-релиз (canary) **ucc-rusted `1.2.0-rc.1`** поверх `1.2.0`: комплексный аудит и исправления Wave 1–12 (демон, ядро `uwcc-rs`, аппаратный слой, Windows-порт, Qt6 GUI, desktop/session-agent/CLI, `xtask` и скрипты проверок), живая аппаратная приёмка на `MECHREVO YAOSHI Series-X6AR55xY` (`0x1A`), а также гибридная постквантовая аттестация (`Ed25519 + ML-DSA-87`) **`40/47`** требований `1.2.0` (`7/47` остаются `open` до завершения 7-дневного canary и кросс-ОС HIL: `STAND.CANARY`, `STAND.MODE-C`, `STAND.PERIPH`, `STAND.INPUT`, `STAND.PLANT`, `STAND.CAL`, `STAND.ENVELOPE`).
