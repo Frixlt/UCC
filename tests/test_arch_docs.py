@@ -2247,7 +2247,7 @@ acceptance_tests = ["test_x"]
         data = self._load_live_toml()
         errs_v2 = check_arch_docs.check_release_evidence_gate(data, "2.0.0", repo_root=REPO_ROOT)
         self.assertTrue(any("BLOCKED [2.0.0]" in e and "V2.THERMAL.PID" in e for e in errs_v2), errs_v2[:5])
-        self.assertTrue(any("BLOCKED [2.0.0]" in e and "M16.CORE" in e for e in errs_v2), errs_v2[:5])
+        self.assertTrue(any("BLOCKED [2.0.0]" in e and "STAND.MODE-C" in e for e in errs_v2), errs_v2[:5])
 
         # 2. ValueError from badge_stats.parse_dbus_interface produces diagnostic error, not exception
         with tempfile.TemporaryDirectory() as tmp:
@@ -5936,7 +5936,7 @@ UNBLOCKED only here
 
             ev_rec = {
                 "schema_version": 3,
-                "requirement_id": "M16.CORE",
+                "requirement_id": "STAND.MODE-C",
                 "target_release": "1.2.0",
                 "workflow": ".github/workflows/release.yml",
                 "status": "passed",
@@ -5952,7 +5952,7 @@ UNBLOCKED only here
             )
             ev_rec["ed25519_signature_hex"] = sig["ed25519_signature_hex"]
             ev_rec["ml_dsa_87_signature_hex"] = sig["ml_dsa_87_signature_hex"]
-            (root / "evidence" / "M16.CORE.evidence.json").write_text(
+            (root / "evidence" / "STAND.MODE-C.evidence.json").write_text(
                 json.dumps(ev_rec, indent=2), encoding="utf-8"
             )
 
@@ -5985,7 +5985,7 @@ UNBLOCKED only here
                     }
                 ],
                 "suite_report_path": "verify-suite-counts.json",
-                "evidence_refs": ["evidence/M16.CORE.evidence.json"],
+                "evidence_refs": ["evidence/STAND.MODE-C.evidence.json"],
             }
             manifest_path = art_dir / "candidate-manifest.json"
             manifest_path.write_text(json.dumps(rc_manifest, indent=2), encoding="utf-8")
@@ -6067,7 +6067,7 @@ UNBLOCKED only here
             with self.subTest("rc_gate_rejects_bad_evidence_signature"):
                 bad_ev = copy.deepcopy(ev_rec)
                 bad_ev["ed25519_signature_hex"] = "00" * 64
-                (root / "evidence" / "M16.CORE.evidence.json").write_text(json.dumps(bad_ev), encoding="utf-8")
+                (root / "evidence" / "STAND.MODE-C.evidence.json").write_text(json.dumps(bad_ev), encoding="utf-8")
                 try:
                     errs = check_arch_docs.check_candidate_manifest(
                         root, manifest_path, artifacts_dir=art_dir, release_version="1.2.0-rc.1",
@@ -6076,7 +6076,7 @@ UNBLOCKED only here
                     )
                     self.assertTrue(any("signature verification failed" in e for e in errs), errs)
                 finally:
-                    (root / "evidence" / "M16.CORE.evidence.json").write_text(json.dumps(ev_rec), encoding="utf-8")
+                    (root / "evidence" / "STAND.MODE-C.evidence.json").write_text(json.dumps(ev_rec), encoding="utf-8")
 
     def test_round17_r6_r10_and_round16_hardening_regressions(self) -> None:
         ed_pk = "aa" * 32
