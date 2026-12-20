@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use ucc_core::{FanProfile, UccProfile};
 
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Draft {
     pub fields: BTreeMap<String, String>,
     pub original_profile: Option<UccProfile>,

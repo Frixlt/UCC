@@ -277,11 +277,33 @@ fn renderer_change_and_dgpu_battery_trigger_restart_prompt() {
     assert_eq!(v.pending_renderer_restart(), Some(("iGPU", true)));
     assert!(v.should_auto_respawn_for_battery_eco());
 
-    // Unsaved draft edits suppress silent auto-respawn so user work is never lost.
-    v.draft.dirty.insert(0);
-    assert!(!v.should_auto_respawn_for_battery_eco());
-    v.draft.dirty.clear();
+    // Even with unsaved draft edits, battery eco auto-respawn stays enabled because
+    // RespawnSnapshot restores the dirty draft intact without saving/applying it to uccd.
+    v.change(Route(1, 0));
+    v.edit("name", "Unsaved Gaming".into());
+    v.draft.mark(1);
+    assert!(v.draft.dirty.contains(&1));
     assert!(v.should_auto_respawn_for_battery_eco());
+
+    let encoded = serde_json::to_vec(&v.snapshot_for_respawn()).expect("serialize respawn snap");
+    let decoded: crate::model::RespawnSnapshot =
+        serde_json::from_slice(&encoded).expect("deserialize respawn snap");
+    let mut restored = vm(0, 0);
+    restored.restore_respawn_snapshot(decoded);
+    assert_eq!(restored.route, Route(1, 0));
+    assert!(restored.draft.dirty.contains(&1));
+    assert_eq!(restored.draft.value("name"), "Unsaved Gaming");
+    // Incoming daemon sync must NOT clobber restored unsaved edits.
+    let mut sync = crate::ipc::Data::new();
+    sync.insert("GetPowerPolicyJSON", json!({"real_power_source": "bat"}));
+    restored.apply(Update {
+        connected: true,
+        data: sync,
+        version: restored.draft.revision,
+        ..Default::default()
+    });
+    assert!(restored.draft.dirty.contains(&1));
+    assert_eq!(restored.draft.value("name"), "Unsaved Gaming");
 
     let mut ac = crate::ipc::Data::new();
     ac.insert("GetPowerPolicyJSON", json!({"real_power_source": "ac"}));

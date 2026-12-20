@@ -233,8 +233,8 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     vm_init.system_dark = system_dark;
     vm_init.has_igpu = has_igpu;
     vm_init.active_renderer = active_renderer;
-    if let Some(route) = system::take_restored_route() {
-        vm_init.change(route);
+    if let Some(snap) = system::take_respawn_snapshot() {
+        vm_init.restore_respawn_snapshot(snap);
     }
     let controller = Rc::new(Desktop {
         vm: RefCell::new(vm_init),
@@ -267,11 +267,11 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
             if !c.refresh.get() {
                 c.power_stale.set(false);
             }
-            let auto_respawn_route = if prev != crate::settings::PowerSource::Battery
+            let auto_respawn_snap = if prev != crate::settings::PowerSource::Battery
                 && vm.should_auto_respawn_for_battery_eco()
             {
                 let _ = vm.pref.save();
-                Some(vm.route)
+                Some(vm.snapshot_for_respawn())
             } else {
                 None
             };
@@ -279,8 +279,8 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
                 redraw || chart_changed || prev != vm.power || vm.queued_water_speed.is_some();
             let water = vm.take_water_request();
             drop(vm);
-            if let Some(route) = auto_respawn_route {
-                if system::respawn_process(route).is_ok() {
+            if let Some(snap) = auto_respawn_snap {
+                if system::respawn_process(&snap).is_ok() {
                     let _ = slint::quit_event_loop();
                     return;
                 }

@@ -203,14 +203,42 @@ impl Vm {
     }
 
     /// True when the window is running on dGPU, laptop switched to battery with eco mode enabled,
-    /// target renderer is no longer dGPU, and there are no unsaved draft edits that would be lost.
+    /// and target renderer is no longer dGPU. Unsaved draft edits are preserved across respawn.
     pub fn should_auto_respawn_for_battery_eco(&self) -> bool {
         self.active_renderer == "dGPU"
             && self.power == PowerSource::Battery
             && self.pref.renderer_battery_eco
             && self.desired_renderer() != "dGPU"
-            && self.draft.dirty.is_empty()
     }
+
+    pub fn snapshot_for_respawn(&self) -> RespawnSnapshot {
+        RespawnSnapshot {
+            hub: self.route.0,
+            tab: self.route.1,
+            selected: self.selected,
+            channel: self.channel,
+            draft: self.draft.clone(),
+        }
+    }
+
+    pub fn restore_respawn_snapshot(&mut self, snap: RespawnSnapshot) {
+        self.change(Route(snap.hub, snap.tab));
+        self.selected = snap.selected;
+        self.channel = snap.channel;
+        self.draft = snap.draft;
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct RespawnSnapshot {
+    pub hub: usize,
+    pub tab: usize,
+    pub selected: usize,
+    pub channel: usize,
+    pub draft: Draft,
+}
+
+impl Vm {
 
     pub fn lang(&self) -> Language {
         if self.pref.english {

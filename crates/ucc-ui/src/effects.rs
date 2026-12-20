@@ -185,7 +185,7 @@ pub fn preset_rgb(n: usize, label: &str, x: f32, y: f32) -> Rgb {
         }
     }
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Scene {
     pub code: u8,
     pub speed: usize,
@@ -194,7 +194,9 @@ pub struct Scene {
     pub cycle: bool,
     pub focus: Option<usize>,
     pub origin: (f32, f32),
+    #[serde(skip, default = "monotonic_now")]
     start: Instant,
+    #[serde(skip)]
     pub flash: Option<Instant>,
 }
 pub(crate) fn monotonic_now() -> Instant {

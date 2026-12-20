@@ -87,15 +87,48 @@ pub(super) fn apply_gpu_env(active_label: &str) {
     }
 }
 
-pub(super) fn take_restored_route() -> Option<crate::ipc::Route> {
-    let raw = std::env::var("UCC_RESTORE_ROUTE").ok()?;
-    std::env::remove_var("UCC_RESTORE_ROUTE");
-    let (hub, tab) = raw.split_once(':')?;
-    Some(crate::ipc::Route(hub.parse().ok()?, tab.parse().ok()?))
+const RESPAWN_STATE_ENV: &str = "UCC_RESPAWN_STATE";
+
+fn write_respawn_snapshot(
+    snap: &crate::model::RespawnSnapshot,
+) -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let path = dir.join(format!(
+        "ucc-ui-respawn-{}-{}.json",
+        std::process::id(),
+        unix_millis()
+    ));
+    let payload = serde_json::to_vec(snap)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    use std::io::Write;
+    file.write_all(&payload)?;
+    Ok(path)
 }
 
-pub(super) fn respawn_process(route: crate::ipc::Route) -> std::io::Result<std::process::Child> {
-    std::env::current_exe().and_then(|exe| {
+pub(super) fn take_respawn_snapshot() -> Option<crate::model::RespawnSnapshot> {
+    let path = std::env::var_os(RESPAWN_STATE_ENV)?;
+    std::env::remove_var(RESPAWN_STATE_ENV);
+    let bytes = std::fs::read(&path).ok();
+    let _ = std::fs::remove_file(&path);
+    bytes.and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+pub(super) fn respawn_process(
+    snap: &crate::model::RespawnSnapshot,
+) -> std::io::Result<std::process::Child> {
+    let snap_path = write_respawn_snapshot(snap)?;
+    let spawned = std::env::current_exe().and_then(|exe| {
         let mut child = std::process::Command::new(exe);
         child.args(std::env::args_os().skip(1));
         for key in [
@@ -106,7 +139,11 @@ pub(super) fn respawn_process(route: crate::ipc::Route) -> std::io::Result<std::
         ] {
             child.env_remove(key);
         }
-        child.env("UCC_RESTORE_ROUTE", format!("{}:{}", route.0, route.1));
+        child.env(RESPAWN_STATE_ENV, &snap_path);
         child.spawn()
-    })
+    });
+    if spawned.is_err() {
+        let _ = std::fs::remove_file(&snap_path);
+    }
+    spawned
 }
