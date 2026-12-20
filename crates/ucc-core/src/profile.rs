@@ -339,7 +339,7 @@ where
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_fan_profile))
 }
 
-/// Keyboard backlight references within a profile.
+/// Keyboard backlight references and per-profile brightness within a profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileKeyboard {
@@ -349,6 +349,10 @@ pub struct ProfileKeyboard {
     pub keyboard_profile_id: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub keyboard_profile_data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<u8>,
+    #[serde(default)]
+    pub use_brightness: bool,
     #[serde(
         flatten,
         default,
@@ -748,30 +752,9 @@ impl UccProfile {
             }
         }
         if !self.extra.is_empty() {
-            const RESERVED_PROFILE_KEYS: &[&str] = &[
-                "id",
-                "name",
-                "description",
-                "display",
-                "cpu",
-                "webcam",
-                "fan",
-                "keyboard",
-                "lid",
-                "odmProfile",
-                "odmPowerLimits",
-                "nvidiaCTGPOffset",
-                "nvidiaDynamicBoostW",
-                "selectedKeyboardProfile",
-                "charging",
-                "chargingProfile",
-                "chargingPriority",
-                "chargeType",
-                "chargeStartThreshold",
-                "chargeEndThreshold",
-            ];
-            for reserved in RESERVED_PROFILE_KEYS {
-                if self.extra.contains_key(*reserved) {
+            const RESERVED_PROFILE_KEYS: &str = "id name description display cpu webcam fan keyboard lid odmProfile odmPowerLimits nvidiaCTGPOffset nvidiaDynamicBoostW selectedKeyboardProfile charging chargingProfile chargingPriority chargeType chargeStartThreshold chargeEndThreshold";
+            for reserved in RESERVED_PROFILE_KEYS.split_whitespace() {
+                if self.extra.contains_key(reserved) {
                     return Err(ValidationError::Custom(format!(
                         "profile.extra must not shadow known key '{reserved}'"
                     )));
@@ -783,12 +766,21 @@ impl UccProfile {
                 "keyboardProfileName",
                 "keyboardProfileId",
                 "keyboardProfileData",
+                "brightness",
+                "useBrightness",
             ] {
                 if self.keyboard.extra.contains_key(reserved) {
                     return Err(ValidationError::Custom(format!(
                         "profile.keyboard.extra must not shadow known key '{reserved}'"
                     )));
                 }
+            }
+        }
+        if let Some(kb) = self.keyboard.brightness {
+            if kb > 100 {
+                return Err(ValidationError::Custom(format!(
+                    "keyboard brightness {kb} out of range 0..=100"
+                )));
             }
         }
         self.display.validate()?;

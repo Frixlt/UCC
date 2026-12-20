@@ -634,9 +634,9 @@ impl LiveUccdBackend {
             .selected_keyboard_profile
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some_and(|_| true)
+            .is_some_and(|s| !s.is_empty())
             || !profile.keyboard.keyboard_profile_id.trim().is_empty()
+            || super::keyboard_brightness::profile_keyboard_brightness_pct(profile).is_some()
     }
 
     pub(super) fn snapshot_keyboard_rollback(&self) -> Option<KeyboardRollbackSnapshot> {
@@ -818,42 +818,46 @@ impl LiveUccdBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(profile.keyboard.keyboard_profile_id.trim());
-        if kb_id.is_empty() {
+        let brightness_pct = super::keyboard_brightness::profile_keyboard_brightness_pct(profile);
+        if kb_id.is_empty() && brightness_pct.is_none() {
             return Ok((false, None));
         }
-        let saved_json = {
+        let (linked_states, saved_states) = {
             let settings = self.read_rw(&self.settings);
-            settings.custom_keyboard_profiles.as_ref().and_then(|map| {
-                map.get(kb_id)
-                    .or_else(|| map.values().find(|e| e.name.eq_ignore_ascii_case(kb_id)))
-                    .map(|e| e.json.clone())
-            })
+            let linked = (!kb_id.is_empty())
+                .then(|| {
+                    settings.custom_keyboard_profiles.as_ref().and_then(|map| {
+                        map.get(kb_id)
+                            .or_else(|| map.values().find(|e| e.name.eq_ignore_ascii_case(kb_id)))
+                            .and_then(|e| Self::parse_keyboard_states_value(&e.json))
+                            .map(|(st, _)| st)
+                    })
+                })
+                .flatten();
+            (linked, settings.keyboard_backlight_states.clone())
         };
-        let Some(val) = saved_json else {
+        if linked_states.is_none() && brightness_pct.is_none() {
             return Ok((false, None));
-        };
-        let Some((states, _)) = Self::parse_keyboard_states_value(&val) else {
-            return Ok((false, None));
-        };
+        }
         let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy_for(profile);
-        let (captured_snap, blanked_under_lid, hw_res) = {
-            let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            let lifecycle_blocked = if allow_during_shutdown_rollback {
+        let is_blocked = || {
+            if allow_during_shutdown_rollback {
                 self.rollback_aborted() || self.is_hid_lighting_poisoned() || self.is_ec_poisoned()
-            } else if allow_during_resume {
-                self.write_aborted_by_shutdown()
-                    || self.is_ec_poisoned()
-                    || self.is_hid_lighting_poisoned()
-                    || self.cooler_suspending.load(Ordering::SeqCst)
-                    || !self.allows_runtime_resume_reconcile()
             } else {
                 self.write_aborted_by_shutdown()
                     || self.is_ec_poisoned()
                     || self.is_hid_lighting_poisoned()
                     || self.cooler_suspending.load(Ordering::SeqCst)
-                    || !self.allows_runtime_mutation()
-            };
-            if lifecycle_blocked {
+                    || if allow_during_resume {
+                        !self.allows_runtime_resume_reconcile()
+                    } else {
+                        !self.allows_runtime_mutation()
+                    }
+            }
+        };
+        let (captured_snap, blanked_under_lid, hw_res) = {
+            let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+            if is_blocked() {
                 return Err((false, None));
             }
             if !ctrl.is_available() {
@@ -870,8 +874,6 @@ impl LiveUccdBackend {
             if !ctrl.is_available() {
                 return Ok((false, None));
             }
-            // Capture rollback snapshot atomically under the same `keyboard_ctrl` lock
-            // immediately before mutating hardware state (`REV4 P1-1`).
             let captured_snap = in_flight_tx_id
                 .and_then(|tx_id| self.lookup_other_in_flight_kb(tx_id))
                 .or_else(|| {
@@ -880,6 +882,16 @@ impl LiveUccdBackend {
                         (hw, lid_saved)
                     })
                 });
+            let max_b = ctrl.capabilities().map_or(255, |c| c.max_brightness);
+            let Some(states) = super::keyboard_brightness::resolve_effective_keyboard_states(
+                linked_states,
+                brightness_pct,
+                max_b,
+                captured_snap.as_ref(),
+                saved_states.as_deref(),
+            ) else {
+                return Ok((false, None));
+            };
             if let (Some(tx_id), Some(ref snap)) = (in_flight_tx_id, &captured_snap) {
                 self.record_in_flight_kb_baseline(tx_id, snap);
             }
@@ -895,11 +907,8 @@ impl LiveUccdBackend {
                 if in_flight_tx_id.is_none() {
                     self.kb_settings_commit_seq.fetch_add(1, Ordering::SeqCst);
                 }
-                if blanked_under_lid {
-                    *self.lock_mutex(&self.lid_saved_keyboard_states) = Some(states);
-                } else {
-                    *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
-                }
+                *self.lock_mutex(&self.lid_saved_keyboard_states) =
+                    blanked_under_lid.then_some(states);
             }
             self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
             self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst);
@@ -910,22 +919,7 @@ impl LiveUccdBackend {
         }
         if !blanked_under_lid {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            let lb_blocked = if allow_during_shutdown_rollback {
-                self.rollback_aborted() || self.is_hid_lighting_poisoned() || self.is_ec_poisoned()
-            } else if allow_during_resume {
-                self.write_aborted_by_shutdown()
-                    || self.cooler_suspending.load(Ordering::SeqCst)
-                    || self.is_ec_poisoned()
-                    || self.is_hid_lighting_poisoned()
-                    || !self.allows_runtime_resume_reconcile()
-            } else {
-                self.write_aborted_by_shutdown()
-                    || self.cooler_suspending.load(Ordering::SeqCst)
-                    || self.is_ec_poisoned()
-                    || self.is_hid_lighting_poisoned()
-                    || !self.allows_runtime_mutation()
-            };
-            if !lb_blocked {
+            if !is_blocked() {
                 lb.keyboard_changed();
             }
         }

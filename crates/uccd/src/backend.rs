@@ -8,13 +8,13 @@ mod cooling;
 mod cpu;
 mod dbus_impl;
 mod display_mux;
+mod keyboard_brightness;
 mod lighting_power;
 mod nvml_cache;
 mod profile_readback;
 mod profile_rollback;
 mod profile_tx;
 mod system_info;
-
 pub(super) const MAX_CUSTOM_PROFILES: usize = 64;
 
 pub use crate::facade::DbusWatcherState;

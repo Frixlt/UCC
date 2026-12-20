@@ -84,6 +84,8 @@ impl Draft {
         }
         if !self.value("keys").is_empty() {
             let level = self.value("keys").parse::<u8>().ok()?;
+            p.keyboard.use_brightness = true;
+            p.keyboard.brightness = Some(((u32::from(level) * 100 + 127) / 255).min(100) as u8);
             if profile_brightness(&p) != Some(level) {
                 let mut data = if p.keyboard.keyboard_profile_data.is_empty() {
                     json!({})
@@ -102,6 +104,12 @@ impl Draft {
                 data.as_object_mut()?
                     .insert("brightness".into(), json!(level));
                 p.keyboard.keyboard_profile_data = data.to_string();
+            }
+        } else {
+            p.keyboard.use_brightness = false;
+            p.keyboard.brightness = None;
+            if !p.keyboard.keyboard_profile_data.is_empty() {
+                p.keyboard.keyboard_profile_data.clear();
             }
         }
         p.odm_power_limits.clear();
@@ -129,10 +137,20 @@ impl Draft {
 }
 
 pub fn profile_brightness(p: &UccProfile) -> Option<u8> {
-    let v: Value = serde_json::from_str(&p.keyboard.keyboard_profile_data).ok()?;
-    v["brightness"]
-        .as_u64()
-        .or_else(|| v["states"][0]["brightness"].as_u64())
-        .or_else(|| v[0]["brightness"].as_u64())
-        .and_then(|i| i.try_into().ok())
+    if let Ok(v) = serde_json::from_str::<Value>(&p.keyboard.keyboard_profile_data) {
+        if let Some(raw) = v["brightness"]
+            .as_u64()
+            .or_else(|| v["states"][0]["brightness"].as_u64())
+            .or_else(|| v[0]["brightness"].as_u64())
+            .and_then(|i| i.try_into().ok())
+        {
+            return Some(raw);
+        }
+    }
+    if p.keyboard.use_brightness {
+        if let Some(pct) = p.keyboard.brightness {
+            return Some(((u32::from(pct.min(100)) * 255 + 50) / 100).min(255) as u8);
+        }
+    }
+    None
 }

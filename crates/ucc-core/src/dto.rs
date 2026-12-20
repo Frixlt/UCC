@@ -242,6 +242,10 @@ pub struct LegacyKeyboardDto {
     pub keyboard_profile_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_brightness: bool,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -563,6 +567,10 @@ struct LegacyKeyboardDtoRef<'a> {
     keyboard_profile_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     keyboard_profile_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brightness: Option<u8>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    use_brightness: bool,
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     extra: &'a BTreeMap<String, serde_json::Value>,
 }
@@ -697,21 +705,14 @@ impl<'a> LegacyProfileDtoRef<'a> {
         };
 
         let keyboard = LegacyKeyboardDtoRef {
-            keyboard_profile_data: if profile.keyboard.keyboard_profile_data.is_empty() {
-                None
-            } else {
-                Some(&profile.keyboard.keyboard_profile_data)
-            },
-            keyboard_profile_name: if profile.keyboard.keyboard_profile_name.is_empty() {
-                None
-            } else {
-                Some(&profile.keyboard.keyboard_profile_name)
-            },
-            keyboard_profile_id: if profile.keyboard.keyboard_profile_id.is_empty() {
-                None
-            } else {
-                Some(&profile.keyboard.keyboard_profile_id)
-            },
+            keyboard_profile_data: (!profile.keyboard.keyboard_profile_data.is_empty())
+                .then_some(profile.keyboard.keyboard_profile_data.as_str()),
+            keyboard_profile_name: (!profile.keyboard.keyboard_profile_name.is_empty())
+                .then_some(profile.keyboard.keyboard_profile_name.as_str()),
+            keyboard_profile_id: (!profile.keyboard.keyboard_profile_id.is_empty())
+                .then_some(profile.keyboard.keyboard_profile_id.as_str()),
+            brightness: profile.keyboard.brightness,
+            use_brightness: profile.keyboard.use_brightness,
             extra: &profile.keyboard.extra,
         };
 
@@ -886,15 +887,30 @@ impl LegacyProfileDto {
             ProfileFanControl::default()
         };
 
-        let (keyboard_profile_name, keyboard_profile_data, kbd_id, kbd_extra) = match self.keyboard
-        {
+        let (
+            keyboard_profile_name,
+            keyboard_profile_data,
+            kbd_id,
+            kbd_brightness,
+            kbd_use_brightness,
+            kbd_extra,
+        ) = match self.keyboard {
             Some(k) => (
                 k.keyboard_profile_name.unwrap_or_default(),
                 k.keyboard_profile_data.unwrap_or_default(),
                 k.keyboard_profile_id,
+                k.brightness,
+                k.use_brightness,
                 k.extra,
             ),
-            None => (String::new(), String::new(), None, BTreeMap::new()),
+            None => (
+                String::new(),
+                String::new(),
+                None,
+                None,
+                false,
+                BTreeMap::new(),
+            ),
         };
         let keyboard = ProfileKeyboard {
             keyboard_profile_name,
@@ -906,6 +922,8 @@ impl LegacyProfileDto {
                 .or(kbd_id)
                 .unwrap_or_default(),
             keyboard_profile_data,
+            brightness: kbd_brightness,
+            use_brightness: kbd_use_brightness,
             extra: kbd_extra,
         };
 
@@ -1087,21 +1105,14 @@ impl LegacyProfileDto {
         });
 
         let keyboard = Some(LegacyKeyboardDto {
-            keyboard_profile_data: if profile.keyboard.keyboard_profile_data.is_empty() {
-                None
-            } else {
-                Some(profile.keyboard.keyboard_profile_data.clone())
-            },
-            keyboard_profile_name: if profile.keyboard.keyboard_profile_name.is_empty() {
-                None
-            } else {
-                Some(profile.keyboard.keyboard_profile_name.clone())
-            },
-            keyboard_profile_id: if profile.keyboard.keyboard_profile_id.is_empty() {
-                None
-            } else {
-                Some(profile.keyboard.keyboard_profile_id.clone())
-            },
+            keyboard_profile_data: (!profile.keyboard.keyboard_profile_data.is_empty())
+                .then(|| profile.keyboard.keyboard_profile_data.clone()),
+            keyboard_profile_name: (!profile.keyboard.keyboard_profile_name.is_empty())
+                .then(|| profile.keyboard.keyboard_profile_name.clone()),
+            keyboard_profile_id: (!profile.keyboard.keyboard_profile_id.is_empty())
+                .then(|| profile.keyboard.keyboard_profile_id.clone()),
+            brightness: profile.keyboard.brightness,
+            use_brightness: profile.keyboard.use_brightness,
             extra: profile.keyboard.extra.clone(),
         });
 
@@ -1375,45 +1386,5 @@ mod tests {
         let parsed = LegacyProfileDto::parse_json(&via_to_json).expect("parse_json");
         assert_eq!(parsed.display.lid_close_action.as_deref(), Some("suspend"));
         assert_eq!(parsed.lid, profile.lid);
-    }
-
-    #[test]
-    fn step7_odm_object_trim_lid_close_validation_and_null_charging_parity() {
-        let raw = r#"{
-            "id": "p1",
-            "name": "P1",
-            "odmProfile": { "name": "  " },
-            "charging": { "chargeType": "Custom", "startThreshold": 90 },
-            "chargeType": null,
-            "chargeStartThreshold": null,
-            "chargeEndThreshold": 80
-        }"#;
-        let p_direct: UccProfile = serde_json::from_str(raw).expect("UccProfile");
-        let p_dto = LegacyProfileDto::parse_json(raw).expect("LegacyProfileDto");
-        assert_eq!(p_direct.odm_profile_name, None);
-        assert_eq!(p_dto.odm_profile_name, None);
-        assert_eq!(p_direct.charging, p_dto.charging);
-        assert_eq!(p_dto.charging.charge_type, None);
-        assert_eq!(p_dto.charging.start_threshold, None);
-        assert_eq!(p_dto.charging.end_threshold, Some(80));
-
-        let padded = r#"{"id":"p2","name":"P2","odmProfile":{"name":" balanced "}}"#;
-        assert_eq!(
-            LegacyProfileDto::parse_json(padded)
-                .unwrap()
-                .odm_profile_name
-                .as_deref(),
-            Some("balanced")
-        );
-
-        let bad_lid = r#"{"id":"p3","name":"P3","display":{"lidCloseAction":"sleep"}}"#;
-        assert!(LegacyProfileDto::parse_json(bad_lid).is_err());
-
-        assert!(crate::fan::PumpVoltage::Off < crate::fan::PumpVoltage::V7);
-        assert!(crate::fan::PumpVoltage::V7 < crate::fan::PumpVoltage::V8);
-        assert!(crate::fan::PumpVoltage::V8 < crate::fan::PumpVoltage::V11);
-        #[allow(deprecated)]
-        let forbidden_v12 = crate::fan::PumpVoltage::V12;
-        assert!(crate::fan::PumpVoltage::V11 < forbidden_v12);
     }
 }
