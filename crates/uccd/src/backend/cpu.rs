@@ -653,10 +653,7 @@ impl LiveUccdBackend {
             });
         }
 
-        let mode_name = self.current_decision().effective.mode_name();
-        let mut overlaid = profile.clone();
-        self.power_devices.overlay_cpu(&mut overlaid, mode_name);
-        let cpu = &overlaid.cpu;
+        let cpu = &profile.cpu;
 
         let all_cpus = self.discover_all_cpu_dirs();
         if all_cpus.is_empty() {
@@ -1469,13 +1466,8 @@ impl LiveUccdBackend {
             return;
         }
         let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
-        let mut overlaid = self.read_rw(&self.active_profile).clone();
-        let mode_name = self
-            .current_decision_state_for(self.detect_physical_power_source())
-            .effective
-            .mode_name();
-        self.power_devices.overlay_cpu(&mut overlaid, mode_name);
-        let cpu = &overlaid.cpu;
+        let active = self.read_rw(&self.active_profile).clone();
+        let cpu = &active.cpu;
         if cpu.governor.is_empty()
             && cpu.min_freq_khz.is_none()
             && cpu.max_freq_khz.is_none()

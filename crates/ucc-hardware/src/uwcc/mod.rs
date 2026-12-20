@@ -9,10 +9,7 @@ pub mod ramfan;
 pub mod uapi;
 pub mod webcam;
 pub mod wmi_events;
-pub use ec_features::{
-    EcDiagnosticsTelemetry, FactoryPowerPreset, LightbarBatteryState, StorageDrainState,
-    TypeCPowerPriority,
-};
+pub use ec_features::*;
 pub use ramfan::{
     ec_duty_to_percent, encode_fan_table, percent_to_ec_duty, EncodedRamFanTable, RamFanController,
     RamFanCurve, RamFanPoint, RamFanTableMode, RAMFAN_BASE, RAMFAN_END, RAMFAN_HYSTERESIS_C,
@@ -3841,6 +3838,9 @@ impl PlatformBackend for UwccBackend {
 
     fn reset_deadman_lease(&self) {
         self.invalidate_deadman_lease();
+    }
+    fn ec_extended(&self) -> Option<&dyn crate::ec_ext::EcExtendedFeatures> {
+        Some(self)
     }
 }
 

@@ -14,7 +14,7 @@ use ucc_config::{
     default_quiet_profile,
 };
 use ucc_core::{ProfileState, UccProfile, VALID_MODE_BUTTON_ACTIONS};
-use ucc_daemon_core::{ArbiterPriority, HardwareDomain, HardwareHealth};
+use ucc_daemon_core::{ArbiterPriority, HardwareDomain};
 use ucc_dbus::interface::MAX_DBUS_JSON_PAYLOAD_BYTES;
 use ucc_dbus::UccdBackend;
 use ucc_hardware::{CoolerMode, CoolerState, DeviceVendor, MetricsHistoryStore};
@@ -24,101 +24,11 @@ const MAX_STATE_MAP_JSON_BYTES: usize = 64 * 1024;
 pub(super) const ARBITER_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 thread_local! {
-    static IN_ARBITED_WRITE: std::cell::Cell<Option<(HardwareDomain, Option<u64>)>> =
+    pub(super) static IN_ARBITED_WRITE: std::cell::Cell<Option<(HardwareDomain, Option<u64>)>> =
         const { std::cell::Cell::new(None) };
 }
 
 impl LiveUccdBackend {
-    /// Admits and executes a synchronous hardware mutation through `HardwareArbiter::execute_sync`
-    /// as a non-blocking admission gate (`OwnershipState`, `HardwareHealth::Poisoned`,
-    /// `StaleEpoch`, `P0` latch, and `PhysicalConflictSet` bus quiescence) without holding the
-    /// arbiter slot in `TASK_STARTED` across software locks (`hw_reconcile_lock`,
-    /// `cooler_controller`) or slow BLE I/O (`R10-A2-01`, `UCC-24`).
-    ///
-    /// Because `op` runs only after `execute_sync` admits an active claimed epoch and the
-    /// post-admission check confirms the same `(OwnershipState::Claimed(_), admitted_epoch)` with
-    /// `!p0_latch_active()`, an arbiter rejection, fence, epoch change, or `TimedOut` never
-    /// executes `op`. Once hardware has been activated (`was_hardware_activated()`), `Free`
-    /// ownership never bypasses `execute_sync` and fails closed with `None`.
-    pub(super) fn run_arbited_write<T>(
-        &self,
-        domain: HardwareDomain,
-        priority: ArbiterPriority,
-        op: impl FnOnce() -> T,
-    ) -> Option<T> {
-        let prev_slot = IN_ARBITED_WRITE.with(std::cell::Cell::get);
-        if let Some((active_domain, admitted_epoch)) = prev_slot {
-            if active_domain == domain {
-                if self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned {
-                    return None;
-                }
-                let still_admitted = match admitted_epoch {
-                    Some(epoch) => {
-                        if self.was_hardware_activated() {
-                            self.facade.allows_claimed_runtime_mutation() == Some(epoch)
-                        } else {
-                            matches!(
-                                self.facade.arbiter().ownership_and_epoch(),
-                                (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == epoch
-                            ) && !self.facade.arbiter().p0_latch_active()
-                                && self.facade.allows_mutation()
-                        }
-                    }
-                    None => !self.was_hardware_activated() && self.facade.allows_mutation(),
-                };
-                return still_admitted.then(op);
-            }
-        }
-
-        struct ReentrancyGuard(Option<(HardwareDomain, Option<u64>)>);
-        impl Drop for ReentrancyGuard {
-            fn drop(&mut self) {
-                IN_ARBITED_WRITE.with(|slot| slot.set(self.0));
-            }
-        }
-
-        if self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned {
-            return None;
-        }
-        if !self.was_hardware_activated()
-            && matches!(
-                self.facade.arbiter().ownership(),
-                ucc_contracts::OwnershipState::Free
-            )
-        {
-            IN_ARBITED_WRITE.with(|slot| slot.set(Some((domain, None))));
-            let _reentrancy_guard = ReentrancyGuard(prev_slot);
-            return self.allows_runtime_mutation().then(op);
-        }
-
-        match self.facade.arbiter().execute_sync(
-            domain,
-            priority,
-            None,
-            ARBITER_WRITE_TIMEOUT,
-            |token| (!token.is_cancelled()).then(|| token.issued_epoch()),
-        ) {
-            Ok(Some(admitted_epoch)) => {
-                let still_admitted = if self.was_hardware_activated() {
-                    self.facade.allows_claimed_runtime_mutation() == Some(admitted_epoch)
-                } else {
-                    matches!(
-                        self.facade.arbiter().ownership_and_epoch(),
-                        (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == admitted_epoch
-                    ) && !self.facade.arbiter().p0_latch_active()
-                        && self.facade.allows_mutation()
-                };
-                if !still_admitted {
-                    return None;
-                }
-                IN_ARBITED_WRITE.with(|slot| slot.set(Some((domain, Some(admitted_epoch)))));
-                let _reentrancy_guard = ReentrancyGuard(prev_slot);
-                Some(op())
-            }
-            _ => None,
-        }
-    }
-
     /// Selects the `HardwareArbiter` domain matching `set_nvidia_power_offset_impl`
     /// (`sysfs` -> EC `read_ctgp_limits()` -> `Nvml`, `R3-W4-1`).
     pub fn nvidia_power_offset_domain(&self) -> HardwareDomain {
@@ -4504,6 +4414,69 @@ impl UccdBackend for LiveUccdBackend {
             }
         }
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+    fn get_ec_extended_status_json(&self) -> String {
+        self.ec_ext_status_json_impl()
+    }
+    fn get_ec_diagnostics_json(&self) -> String {
+        self.ec_diagnostics_json_impl()
+    }
+    fn get_cpu_load_l2_json(&self) -> String {
+        self.sample_cpu_load_l2_json()
+    }
+    fn get_has_discrete_gpu_ec(&self) -> bool {
+        self.ec_has_discrete_gpu_impl()
+    }
+    fn get_win_key_lock(&self) -> bool {
+        self.ec_get_win_key_lock_impl()
+    }
+    fn set_win_key_lock(&self, locked: bool) -> bool {
+        self.ec_set_win_key_lock_impl(locked)
+    }
+    fn get_touchpad_locked(&self) -> bool {
+        self.ec_get_touchpad_locked_impl()
+    }
+    fn set_touchpad_locked(&self, locked: bool) -> bool {
+        self.ec_set_touchpad_locked_impl(locked)
+    }
+    fn get_type_c_power_priority(&self) -> String {
+        self.ec_get_type_c_priority_impl()
+    }
+    fn set_type_c_power_priority(&self, p: &str) -> bool {
+        self.ec_set_type_c_priority_impl(p)
+    }
+    fn get_ac_auto_boot(&self) -> bool {
+        self.ec_get_ac_auto_boot_impl()
+    }
+    fn set_ac_auto_boot(&self, en: bool) -> bool {
+        self.ec_set_ac_auto_boot_impl(en)
+    }
+    fn get_lightbar_battery_state_json(&self) -> String {
+        self.ec_get_lightbar_battery_json_impl()
+    }
+    fn set_lightbar_battery_state_json(&self, j: &str) -> bool {
+        self.ec_set_lightbar_battery_json_impl(j)
+    }
+    fn get_storage_drain_json(&self) -> String {
+        self.ec_get_storage_drain_json_impl()
+    }
+    fn set_storage_drain_json(&self, j: &str) -> bool {
+        self.ec_set_storage_drain_json_impl(j)
+    }
+    fn get_fan_switch_speed_json(&self) -> String {
+        self.ec_get_fan_switch_speed_json_impl()
+    }
+    fn set_fan_switch_speed(&self, en: bool, lvl: u8) -> bool {
+        self.ec_set_fan_switch_speed_impl(en, lvl)
+    }
+    fn get_tcc_target_temp_amd(&self) -> i32 {
+        self.ec_get_tcc_target_temp_amd_impl()
+    }
+    fn set_tcc_target_temp_amd(&self, t: i32) -> bool {
+        self.ec_set_tcc_target_temp_amd_impl(t)
+    }
+    fn set_turbo_mode_0x1a(&self) -> bool {
+        self.ec_set_turbo_mode_0x1a_impl()
     }
 }
 

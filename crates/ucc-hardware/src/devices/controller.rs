@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use ucc_core::UccProfile;
 
 pub type ProcessRunner = Arc<dyn Fn(&str, &[&str]) -> bool + Send + Sync>;
 
@@ -326,49 +325,6 @@ impl PowerDeviceController {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         runner(program, args)
-    }
-
-    /// Overlay mode-specific CPU governor, EPP, and noTurbo parameters onto a UccProfile.
-    pub fn overlay_cpu(&self, profile: &mut UccProfile, mode: &str) {
-        let config = self.settings_snapshot();
-        if !config
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            return;
-        }
-
-        if let Some(cpu_mode) = config.get("cpu").and_then(|c| c.get(mode)) {
-            if let Some(gov) = cpu_mode.get("governor").and_then(|g| g.as_str()) {
-                if !gov.is_empty() {
-                    profile.cpu.governor = gov.to_string();
-                }
-            }
-            if let Some(epp) = cpu_mode.get("epp").and_then(|e| e.as_str()) {
-                if !epp.is_empty() {
-                    profile.cpu.energy_performance_preference = epp.to_string();
-                }
-            }
-            if let Some(no_turbo) = cpu_mode.get("noTurbo").and_then(|n| n.as_bool()) {
-                profile.cpu.no_turbo = no_turbo;
-            }
-        }
-
-        if let Some(key) = mode_key(mode) {
-            if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
-                for dev in devices {
-                    if dev.get("path").and_then(|p| p.as_str())
-                        == Some("/sys/devices/system/cpu/intel_pstate/no_turbo")
-                    {
-                        if let Some(val) = dev.get(key).and_then(|v| v.as_str()) {
-                            profile.cpu.no_turbo = val.parse::<u32>() == Ok(1);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
     }
 
     /// Apply device, ASPM, Wi-Fi, and service policies for the given operational mode.
@@ -1007,48 +963,5 @@ mod tests {
             1,
             "scan must not duplicate a PCI device already saved with uppercase BDF"
         );
-    }
-
-    #[test]
-    fn overlay_cpu_parses_no_turbo_device_value_numerically() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let sys = tmp.path().join("sys");
-        let proc = tmp.path().join("proc");
-        let bins = tmp.path().join("bin");
-        fs::create_dir_all(&sys).unwrap();
-        fs::create_dir_all(&proc).unwrap();
-        fs::create_dir_all(&bins).unwrap();
-
-        let runner: ProcessRunner = Arc::new(|_prog: &str, _args: &[&str]| true);
-        let controller = PowerDeviceController::new(&sys, &proc, runner, &bins);
-
-        // Inject a legacy config containing leading-zero "01" directly into settings.
-        *controller.settings.write().unwrap() = Arc::new(json!({
-            "enabled": true,
-            "keepNvidiaAwake": false,
-            "cpu": {},
-            "devices": [{
-                "type": "sys",
-                "path": "/sys/devices/system/cpu/intel_pstate/no_turbo",
-                "name": "CPU Turbo Boost (1 = disabled)",
-                "ac_val": "0",
-                "type_c_val": "01",
-                "bat_val": "1"
-            }]
-        }));
-
-        let mut profile = UccProfile::new("test", "Test");
-        controller.overlay_cpu(&mut profile, "ac");
-        assert!(!profile.cpu.no_turbo);
-
-        controller.overlay_cpu(&mut profile, "type_c");
-        assert!(
-            profile.cpu.no_turbo,
-            "numeric parse must treat legacy \"01\" as no_turbo = true"
-        );
-
-        profile.cpu.no_turbo = false;
-        controller.overlay_cpu(&mut profile, "bat");
-        assert!(profile.cpu.no_turbo);
     }
 }

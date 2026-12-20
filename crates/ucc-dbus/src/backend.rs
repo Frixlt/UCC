@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Backend trait defining the business logic for UCC D-Bus methods.
 
+pub use crate::default_backend::DefaultUccdBackend;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::RwLock;
 use zbus::zvariant::OwnedValue;
 
-/// Backend trait covering all 135 D-Bus methods.
+/// Backend trait covering all 137 legacy/M16 D-Bus methods + Phase 2 EC extended endpoints.
 pub trait UccdBackend: Send + Sync + 'static {
     fn get_device_name(&self) -> String {
         "ucc-rusted Laptop".to_string()
@@ -558,71 +557,69 @@ pub trait UccdBackend: Send + Sync + 'static {
         };
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
-}
 
-/// Default mock/in-memory backend for UccdInterface.
-#[derive(Debug)]
-pub struct DefaultUccdBackend {
-    brightness: AtomicI32,
-    active_profile_json: RwLock<Option<String>>,
-}
-
-impl DefaultUccdBackend {
-    pub fn new() -> Self {
-        Self {
-            brightness: AtomicI32::new(100),
-            active_profile_json: RwLock::new(None),
-        }
+    // Phase 2 `EcExtendedFeatures` + `cpu_load_l2` endpoints (`com.uniwill.uccd` only).
+    fn get_ec_extended_status_json(&self) -> String {
+        "{}".to_string()
     }
-}
-
-impl Default for DefaultUccdBackend {
-    fn default() -> Self {
-        Self::new()
+    fn get_ec_diagnostics_json(&self) -> String {
+        "{}".to_string()
     }
-}
-
-impl UccdBackend for DefaultUccdBackend {
-    fn get_display_brightness(&self) -> i32 {
-        self.brightness.load(Ordering::SeqCst)
+    fn get_cpu_load_l2_json(&self) -> String {
+        "{}".to_string()
     }
-
-    fn set_display_brightness(&self, brightness: i32) -> bool {
-        if !(0..=100).contains(&brightness) {
-            return false;
-        }
-        self.brightness.store(brightness, Ordering::SeqCst);
-        true
+    fn get_has_discrete_gpu_ec(&self) -> bool {
+        false
     }
-
-    fn apply_profile(&self, profile_json: &str) -> bool {
-        let Ok(profile) = serde_json::from_str::<ucc_core::profile::UccProfile>(profile_json)
-        else {
-            return false;
-        };
-        if profile.validate().is_err() {
-            return false;
-        }
-        match self.active_profile_json.write() {
-            Ok(mut lock) => {
-                *lock = Some(profile_json.to_string());
-                true
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "active_profile_json lock poisoned in DefaultUccdBackend::apply_profile: {e}"
-                );
-                false
-            }
-        }
+    fn get_win_key_lock(&self) -> bool {
+        false
     }
-
-    fn get_active_profile_json(&self) -> String {
-        if let Ok(lock) = self.active_profile_json.read() {
-            if let Some(ref p) = *lock {
-                return p.clone();
-            }
-        }
-        r#"{"id":"High Performance [Built-in]","name":"High Performance"}"#.to_string()
+    fn set_win_key_lock(&self, _locked: bool) -> bool {
+        false
+    }
+    fn get_touchpad_locked(&self) -> bool {
+        false
+    }
+    fn set_touchpad_locked(&self, _locked: bool) -> bool {
+        false
+    }
+    fn get_type_c_power_priority(&self) -> String {
+        "unsupported".to_string()
+    }
+    fn set_type_c_power_priority(&self, _priority: &str) -> bool {
+        false
+    }
+    fn get_ac_auto_boot(&self) -> bool {
+        false
+    }
+    fn set_ac_auto_boot(&self, _enabled: bool) -> bool {
+        false
+    }
+    fn get_lightbar_battery_state_json(&self) -> String {
+        "{}".to_string()
+    }
+    fn set_lightbar_battery_state_json(&self, _json: &str) -> bool {
+        false
+    }
+    fn get_storage_drain_json(&self) -> String {
+        "{}".to_string()
+    }
+    fn set_storage_drain_json(&self, _json: &str) -> bool {
+        false
+    }
+    fn get_fan_switch_speed_json(&self) -> String {
+        "{}".to_string()
+    }
+    fn set_fan_switch_speed(&self, _enabled: bool, _level: u8) -> bool {
+        false
+    }
+    fn get_tcc_target_temp_amd(&self) -> i32 {
+        -1
+    }
+    fn set_tcc_target_temp_amd(&self, _temp_c: i32) -> bool {
+        false
+    }
+    fn set_turbo_mode_0x1a(&self) -> bool {
+        false
     }
 }

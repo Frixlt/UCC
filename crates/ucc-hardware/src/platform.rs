@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Domain-level platform backend seam decoupling control logic from `/dev/tuxedo_io`.
-//!
-//! Defines [`PlatformBackend`] covering core EC fan, TDP, and performance profile operations
-//! (`M4.9`), currently backed by [`TuxedoIoBackend`] (`/dev/tuxedo_io`),
-//! [`crate::uwcc::UwccBackend`] (`/dev/uwcc`, `M14` / `ADR-05`),
-//! [`crate::windows_wmi::WindowsWmiEcBackend`], and [`MockPlatformBackend`].
+//! Domain-level platform backend seam decoupling control logic from `/dev/tuxedo_io` (`M4.9`, `M14`).
 
 use crate::detection::{
     detect_device_capabilities_with_tdp, DeviceCapabilities, DeviceVendor, DmiInfo,
@@ -385,6 +380,10 @@ pub trait PlatformBackend: Send + Sync {
 
     /// Invalidates cached dead-man watchdog ownership (e.g. after system resume).
     fn reset_deadman_lease(&self) {}
+    /// Extended Uniwill EC features when supported by this backend.
+    fn ec_extended(&self) -> Option<&dyn crate::ec_ext::EcExtendedFeatures> {
+        None
+    }
 }
 
 /// Linear, single-use proof of a verified fresh thermal control cycle (`A1-RC-004`).

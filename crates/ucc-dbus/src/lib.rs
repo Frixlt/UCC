@@ -10,7 +10,10 @@
 pub mod auth;
 pub mod backend;
 pub mod clock;
+mod default_backend;
+pub mod ec_ext_dbus;
 pub mod interface;
+mod interface_offload;
 pub mod ipc;
 pub mod named_pipe;
 pub mod proxy;
@@ -22,6 +25,7 @@ pub use auth::{
 };
 pub use backend::{DefaultUccdBackend, UccdBackend};
 pub use clock::{default_clock, MonotonicClock, RealDbusClock};
+pub use ec_ext_dbus::UccdEcExtClient;
 pub use interface::{UccdInterface, UccdLegacyInterface};
 pub use ipc::{
     decode_frame, decode_frame_bounded, decode_response_frame, dispatch_json_rpc_authorized,

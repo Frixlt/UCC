@@ -142,8 +142,8 @@ pub(crate) struct OffloadLanes {
     cooler: Arc<Semaphore>,
     display: Arc<Semaphore>,
     misc: Arc<Semaphore>,
-    pool: Arc<OffloadWorkerPool>,
-    clock: Arc<dyn MonotonicClock>,
+    pub(crate) pool: Arc<OffloadWorkerPool>,
+    pub(crate) clock: Arc<dyn MonotonicClock>,
 }
 
 impl OffloadLanes {
@@ -176,7 +176,7 @@ impl OffloadLanes {
     }
 }
 
-async fn acquire_lane_permit(
+pub(crate) async fn acquire_lane_permit(
     lanes: &OffloadLanes,
     lane: OffloadLane,
     label: &'static str,
@@ -445,382 +445,10 @@ fn sanitize_log_arg(s: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SenderLiveness {
-    Alive,
-    Disconnected,
-    TimedOut,
-}
-
-async fn sender_is_alive_with_timeout(
-    conn: &zbus::Connection,
-    sender: &str,
-    timeout: Duration,
-) -> SenderLiveness {
-    if sender.is_empty() {
-        return SenderLiveness::Disconnected;
-    }
-    if !sender.starts_with(':') {
-        return SenderLiveness::Alive;
-    }
-    let Ok(unique) = zbus::names::BusName::try_from(sender) else {
-        return SenderLiveness::Disconnected;
-    };
-    match tokio::time::timeout(timeout, async {
-        let proxy = match crate::auth::get_or_create_dbus_proxy(conn).await {
-            Ok(p) => p,
-            Err(_) => {
-                crate::auth::invalidate_dbus_proxy(conn);
-                return SenderLiveness::TimedOut;
-            }
-        };
-        match proxy.name_has_owner(unique).await {
-            Ok(true) => SenderLiveness::Alive,
-            Ok(false) => SenderLiveness::Disconnected,
-            Err(e) => {
-                if matches!(e, zbus::fdo::Error::ZBus(ref ze) if !matches!(ze, zbus::Error::MethodError(..)))
-                {
-                    crate::auth::invalidate_dbus_proxy(conn);
-                }
-                SenderLiveness::TimedOut
-            }
-        }
-    })
-    .await
-    {
-        Ok(liveness) => liveness,
-        Err(_) => {
-            if timeout >= Duration::from_secs(4) {
-                crate::auth::invalidate_dbus_proxy(conn);
-            }
-            SenderLiveness::TimedOut
-        }
-    }
-}
-
-const MAX_OFFLOAD_WORKERS: usize = 48;
-const OFFLOAD_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-
-struct OffloadPoolState {
-    queue: std::collections::VecDeque<Box<dyn FnOnce() + Send + 'static>>,
-    idle_workers: usize,
-    total_workers: usize,
-}
-
-struct OffloadWorkerPool {
-    state: std::sync::Mutex<OffloadPoolState>,
-    cvar: std::sync::Condvar,
-}
-
-impl OffloadWorkerPool {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: std::sync::Mutex::new(OffloadPoolState {
-                queue: std::collections::VecDeque::new(),
-                idle_workers: 0,
-                total_workers: 0,
-            }),
-            cvar: std::sync::Condvar::new(),
-        })
-    }
-
-    fn execute(self: &Arc<Self>, job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.queue.push_back(job);
-        if st.idle_workers >= st.queue.len() {
-            drop(st);
-            self.cvar.notify_one();
-            return Ok(());
-        }
-        if st.total_workers < MAX_OFFLOAD_WORKERS {
-            st.total_workers += 1;
-            drop(st);
-            let pool = Arc::clone(self);
-            if let Err(err) = std::thread::Builder::new()
-                .name("uccd-dbus-io".to_string())
-                .spawn(move || pool.worker_loop())
-            {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.total_workers = st.total_workers.saturating_sub(1);
-                if st.total_workers == 0 {
-                    // Drain under the lock and drop outside it so captured oneshot senders
-                    // close immediately (failing callers fast) without holding the pool mutex.
-                    let dropped = std::mem::take(&mut st.queue);
-                    let dropped_jobs = dropped.len();
-                    drop(st);
-                    tracing::error!(
-                        error = %err,
-                        dropped_jobs,
-                        "Failed to spawn uccd-dbus-io worker; draining pending queue"
-                    );
-                    drop(dropped);
-                    return Err(err);
-                }
-                tracing::warn!(
-                    error = %err,
-                    remaining_workers = st.total_workers,
-                    "Failed to spawn additional uccd-dbus-io worker; falling back to existing pool"
-                );
-                drop(st);
-                self.cvar.notify_one();
-            }
-            return Ok(());
-        }
-        drop(st);
-        self.cvar.notify_one();
-        Ok(())
-    }
-
-    fn worker_loop(self: Arc<Self>) {
-        struct WorkerGuard {
-            pool: Arc<OffloadWorkerPool>,
-            exited_cleanly: bool,
-        }
-        impl Drop for WorkerGuard {
-            fn drop(&mut self) {
-                if self.exited_cleanly {
-                    return;
-                }
-                let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.total_workers = st.total_workers.saturating_sub(1);
-                if st.total_workers == 0 && !st.queue.is_empty() {
-                    st.total_workers += 1;
-                    drop(st);
-                    let pool = Arc::clone(&self.pool);
-                    if let Err(err) = std::thread::Builder::new()
-                        .name("uccd-dbus-io".to_string())
-                        .spawn(move || pool.worker_loop())
-                    {
-                        let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.total_workers = st.total_workers.saturating_sub(1);
-                        if st.total_workers == 0 {
-                            // Drain under the lock and drop outside it so captured oneshot senders
-                            // close immediately (failing callers fast) without holding the pool mutex.
-                            let dropped = std::mem::take(&mut st.queue);
-                            let dropped_jobs = dropped.len();
-                            drop(st);
-                            tracing::error!(
-                                error = %err,
-                                dropped_jobs,
-                                "Failed to spawn replacement uccd-dbus-io worker; draining pending queue"
-                            );
-                            drop(dropped);
-                        } else {
-                            tracing::warn!(
-                                error = %err,
-                                remaining_workers = st.total_workers,
-                                "Failed to spawn replacement uccd-dbus-io worker"
-                            );
-                            drop(st);
-                            self.pool.cvar.notify_one();
-                        }
-                    }
-                } else if !st.queue.is_empty() {
-                    drop(st);
-                    self.pool.cvar.notify_one();
-                }
-            }
-        }
-        let mut worker_guard = WorkerGuard {
-            pool: Arc::clone(&self),
-            exited_cleanly: false,
-        };
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if let Some(job) = st.queue.pop_front() {
-                drop(st);
-                job();
-                st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            } else {
-                st.idle_workers += 1;
-                let (guard, timeout_res) = self
-                    .cvar
-                    .wait_timeout(st, OFFLOAD_WORKER_IDLE_TIMEOUT)
-                    .unwrap_or_else(|e| e.into_inner());
-                st = guard;
-                st.idle_workers = st.idle_workers.saturating_sub(1);
-                if timeout_res.timed_out() && st.queue.is_empty() {
-                    st.total_workers = st.total_workers.saturating_sub(1);
-                    worker_guard.exited_cleanly = true;
-                    break;
-                }
-            }
-        }
-    }
-}
-
-use crate::format_panic_payload;
-
-async fn offload_or_impl<B, F, G, R>(
-    backend: &Arc<B>,
-    lanes: &OffloadLanes,
-    lane: OffloadLane,
-    label: &'static str,
-    live_check: Option<(&zbus::Connection, Option<&str>)>,
-    fallback: G,
-    f: F,
-) -> R
-where
-    B: UccdBackend,
-    F: FnOnce(&B) -> R + Send + 'static,
-    G: FnOnce() -> R,
-    R: Send + 'static,
-{
-    let permit = match acquire_lane_permit(lanes, lane, label, live_check, None).await {
-        Ok(permit) => permit,
-        Err(reason) => {
-            tracing::warn!("{reason}");
-            return fallback();
-        }
-    };
-    let backend = Arc::clone(backend);
-    let (tx, rx) = tokio::sync::oneshot::channel::<Result<R, String>>();
-    match lanes.pool.execute(Box::new(move || {
-        let _permit = permit;
-        if tx.is_closed() {
-            tracing::debug!("{label} offload job cancelled before execution ({lane:?})");
-            return;
-        }
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&backend)))
-            .map_err(format_panic_payload);
-        let _ = tx.send(outcome);
-    })) {
-        Ok(()) => match tokio::time::timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(Ok(val))) => val,
-            Ok(Ok(Err(panic_msg))) => {
-                tracing::error!("{label} offload worker panicked: {panic_msg}");
-                fallback()
-            }
-            Ok(Err(_)) => {
-                tracing::error!("{label} offload worker closed channel unexpectedly");
-                fallback()
-            }
-            Err(_) => {
-                tracing::error!("{label} offload worker timed out after 30s ({lane:?})");
-                fallback()
-            }
-        },
-        Err(err) => {
-            tracing::error!("Failed to dispatch {label} offload job: {err}");
-            fallback()
-        }
-    }
-}
-
-async fn offload_try_impl<B, F, R>(
-    backend: &Arc<B>,
-    lanes: &OffloadLanes,
-    lane: OffloadLane,
-    label: &'static str,
-    live_check: Option<(&zbus::Connection, Option<&str>)>,
-    deadline: Option<std::time::Instant>,
-    f: F,
-) -> Result<R, String>
-where
-    B: UccdBackend + 'static,
-    F: FnOnce(&B) -> R + Send + 'static,
-    R: Send + 'static,
-{
-    let permit = acquire_lane_permit(lanes, lane, label, live_check, deadline).await?;
-    let exec_timeout = deadline
-        .map(|dl| dl.saturating_duration_since(lanes.clock.now()))
-        .unwrap_or_else(|| Duration::from_secs(30));
-    if exec_timeout.is_zero() {
-        return Err(format!("{label} offload lane {lane:?} busy after deadline"));
-    }
-    let backend = Arc::clone(backend);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    lanes
-        .pool
-        .execute(Box::new(move || {
-            let _permit = permit;
-            if tx.is_closed() {
-                tracing::debug!("{label} offload job cancelled before execution ({lane:?})");
-                return;
-            }
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&backend)));
-            let _ = tx.send(res);
-        }))
-        .map_err(|err| {
-            tracing::error!(label, ?lane, %err, "D-Bus offload worker rejected task");
-            format!("{label} offload worker unavailable ({lane:?})")
-        })?;
-    match tokio::time::timeout(exec_timeout, rx).await {
-        Ok(Ok(Ok(val))) => Ok(val),
-        Ok(Ok(Err(payload))) => {
-            let reason = crate::panic_payload_str(payload.as_ref());
-            tracing::error!(label, ?lane, reason, "D-Bus offload worker panicked");
-            Err(format!("{label} offload worker panicked ({lane:?})"))
-        }
-        Ok(Err(_)) => Err(format!("{label} offload worker dropped channel ({lane:?})")),
-        Err(_) => {
-            tracing::error!(label, ?lane, "D-Bus offload worker timed out");
-            Err(format!("{label} offload worker timed out ({lane:?})"))
-        }
-    }
-}
-
-async fn offload_fdo_result_impl<B, F>(
-    backend: &Arc<B>,
-    lanes: &OffloadLanes,
-    lane: OffloadLane,
-    label: &'static str,
-    live_check: Option<(&zbus::Connection, Option<&str>)>,
-    f: F,
-) -> zbus::fdo::Result<()>
-where
-    B: UccdBackend,
-    F: FnOnce(&B) -> Result<(), String> + Send + 'static,
-{
-    let permit = match acquire_lane_permit(lanes, lane, label, live_check, None).await {
-        Ok(permit) => permit,
-        Err(reason) => {
-            tracing::warn!("{reason}");
-            return Err(zbus::fdo::Error::Failed(reason));
-        }
-    };
-    let backend = Arc::clone(backend);
-    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Result<(), String>, String>>();
-    match lanes.pool.execute(Box::new(move || {
-        let _permit = permit;
-        if tx.is_closed() {
-            tracing::debug!("{label} offload job cancelled before execution ({lane:?})");
-            return;
-        }
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&backend)))
-            .map_err(format_panic_payload);
-        let _ = tx.send(outcome);
-    })) {
-        Ok(()) => match tokio::time::timeout(Duration::from_secs(30), rx).await {
-            Ok(Ok(Ok(Ok(())))) => Ok(()),
-            Ok(Ok(Ok(Err(msg)))) => Err(zbus::fdo::Error::Failed(msg)),
-            Ok(Ok(Err(panic_msg))) => {
-                tracing::error!("{label} offload worker panicked: {panic_msg}");
-                Err(zbus::fdo::Error::Failed(format!(
-                    "{label} offload worker panicked ({lane:?})"
-                )))
-            }
-            Ok(Err(_)) => {
-                tracing::error!("{label} offload worker closed channel unexpectedly");
-                Err(zbus::fdo::Error::Failed(format!(
-                    "{label} offload worker terminated unexpectedly ({lane:?})"
-                )))
-            }
-            Err(_) => {
-                tracing::error!("{label} offload worker timed out after 30s ({lane:?})");
-                Err(zbus::fdo::Error::Timeout(format!(
-                    "{label} offload worker timed out ({lane:?})"
-                )))
-            }
-        },
-        Err(err) => {
-            tracing::error!("Failed to dispatch {label} offload job: {err}");
-            Err(zbus::fdo::Error::Failed(format!(
-                "{label} offload worker unavailable ({lane:?})"
-            )))
-        }
-    }
-}
+use crate::interface_offload::{
+    offload_fdo_result_impl, offload_or_impl, offload_try_impl, sender_is_alive_with_timeout,
+    OffloadWorkerPool, SenderLiveness,
+};
 
 /// D-Bus interface handler for primary service `com.uniwill.uccd`.
 pub struct UccdInterface<B: UccdBackend = DefaultUccdBackend> {
@@ -1144,7 +772,7 @@ impl Default for UccdLegacyInterface<DefaultUccdBackend> {
 }
 
 macro_rules! impl_uccd_methods {
-    ($struct_name:ident, $iface_name:literal) => {
+    ($struct_name:ident, $iface_name:literal $(, { $($v2:tt)* })?) => {
         #[zbus::interface(name = $iface_name)]
         impl<B: UccdBackend> $struct_name<B> {
             // Signals
@@ -4939,89 +4567,460 @@ macro_rules! impl_uccd_methods {
                     .await
                     .map_err(zbus::fdo::Error::Failed)
             }
+            $( $($v2)* )?
         }
     };
 }
 
-impl_uccd_methods!(UccdInterface, "com.uniwill.uccd");
+impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
+    #[zbus(name = "GetEcExtendedStatusJSON")]
+    pub async fn get_ec_extended_status_json(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<String> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| b.get_ec_extended_status_json())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "GetEcDiagnosticsJSON")]
+    pub async fn get_ec_diagnostics_json(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<String> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| b.get_ec_diagnostics_json())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "GetCpuLoadL2JSON")]
+    pub async fn get_cpu_load_l2_json(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<String> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| b.get_cpu_load_l2_json())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "GetHasDiscreteGpuEc")]
+    pub async fn get_has_discrete_gpu_ec(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| b.get_has_discrete_gpu_ec())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "GetWinKeyLock")]
+    pub async fn get_win_key_lock(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| b.get_win_key_lock())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "SetWinKeyLock")]
+    pub async fn set_win_key_lock(
+        &self,
+        locked: bool,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Misc, None, move |b| b.set_win_key_lock(locked))
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "GetTouchpadLocked")]
+    pub async fn get_touchpad_locked(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| b.get_touchpad_locked())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "SetTouchpadLocked")]
+    pub async fn set_touchpad_locked(
+        &self,
+        locked: bool,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Misc, None, move |b| {
+            b.set_touchpad_locked(locked)
+        })
+        .await
+        .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "GetTypeCPowerPriority")]
+    pub async fn get_type_c_power_priority(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<String> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| b.get_type_c_power_priority())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "SetTypeCPowerPriority")]
+    pub async fn set_type_c_power_priority(
+        &self,
+        priority: String,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if !crate::ec_ext_dbus::is_valid_type_c_power_priority(&priority) {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "expected charging or performance".into(),
+            ));
+        }
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Charging, None, move |b| {
+            b.set_type_c_power_priority(&priority)
+        })
+        .await
+        .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "GetAcAutoBoot")]
+    pub async fn get_ac_auto_boot(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| b.get_ac_auto_boot())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "SetAcAutoBoot")]
+    pub async fn set_ac_auto_boot(
+        &self,
+        enabled: bool,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Misc, None, move |b| {
+            b.set_ac_auto_boot(enabled)
+        })
+        .await
+        .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "GetLightbarBatteryStateJSON")]
+    pub async fn get_lightbar_battery_state_json(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<String> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| {
+            b.get_lightbar_battery_state_json()
+        })
+        .await
+        .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "SetLightbarBatteryStateJSON")]
+    pub async fn set_lightbar_battery_state_json(
+        &self,
+        json: String,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if let Err(msg) = crate::ec_ext_dbus::parse_lightbar_battery_patch(&json) {
+            return Err(zbus::fdo::Error::InvalidArgs(msg.into()));
+        }
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Lighting, None, move |b| {
+            b.set_lightbar_battery_state_json(&json)
+        })
+        .await
+        .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "GetStorageDrainJSON")]
+    pub async fn get_storage_drain_json(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<String> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| b.get_storage_drain_json())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "SetStorageDrainJSON")]
+    pub async fn set_storage_drain_json(
+        &self,
+        json: String,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if let Err(msg) = crate::ec_ext_dbus::parse_storage_drain_command(&json) {
+            return Err(zbus::fdo::Error::InvalidArgs(msg.into()));
+        }
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Charging, None, move |b| {
+            b.set_storage_drain_json(&json)
+        })
+        .await
+        .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "GetFanSwitchSpeedJSON")]
+    pub async fn get_fan_switch_speed_json(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<String> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| b.get_fan_switch_speed_json())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "SetFanSwitchSpeed")]
+    pub async fn set_fan_switch_speed(
+        &self,
+        enabled: bool,
+        level: u8,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if !crate::ec_ext_dbus::is_valid_fan_switch_speed(level) {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "level must be 0..=127".into(),
+            ));
+        }
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::PowerGpu, None, move |b| {
+            b.set_fan_switch_speed(enabled, level)
+        })
+        .await
+        .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "GetTccTargetTempAmd")]
+    pub async fn get_tcc_target_temp_amd(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<i32> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| b.get_tcc_target_temp_amd())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "SetTccTargetTempAmd")]
+    pub async fn set_tcc_target_temp_amd(
+        &self,
+        temp_c: i32,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if !crate::ec_ext_dbus::is_valid_amd_tcc_temp(temp_c) {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "temp_c must be 80..=120".into(),
+            ));
+        }
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::PowerGpu, None, move |b| {
+            b.set_tcc_target_temp_amd(temp_c)
+        })
+        .await
+        .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "SetTurboMode0x1A")]
+    pub async fn set_turbo_mode_0x1a(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::PowerGpu, None, |b| b.set_turbo_mode_0x1a())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+});
 impl_uccd_methods!(UccdLegacyInterface, "de.uniwill.uccd");
 
 #[cfg(test)]
-mod p2_power_device_auth_tests {
-    use crate::ipc::{
-        power_device_settings_requires_manage_hardware,
-        validate_and_classify_power_device_settings_json,
-    };
-
-    #[test]
-    fn escalates_kernel_sysctl_service_aspm_and_no_turbo_to_manage_hardware() {
-        assert!(power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"devices":[{"type":"sys","path":"/proc/sys/kernel/nmi_watchdog","name":"NMI","ac_val":"0","type_c_val":"0","bat_val":"0"}]}"#
-        ));
-        assert!(power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"devices":[{"type":"service","path":"nvidia-powerd.service","name":"NV","ac_val":"active","type_c_val":"active","bat_val":"inactive"}]}"#
-        ));
-        assert!(power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"cpu":{"bat":{"governor":"powersave","aspm":"powersupersave"}}}"#
-        ));
-        assert!(power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"cpu":{"bat":{"noTurbo":true}}}"#
-        ));
-        assert!(power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"cpu":{"ac":{"governor":"schedutil","epp":"balance_performance","aspm":""}},"devices":[{"type":"pci","path":"/sys/bus/pci/devices/0000:00:00.0/power/control","name":"PCI","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
-        ));
-        assert!(power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"devices":[{"type":"wifi","path":"wlan0","name":"WiFi","ac_val":"off","type_c_val":"on","bat_val":"on"}]}"#
-        ));
-        assert!(!power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"cpu":{"ac":{"governor":"schedutil","epp":"balance_performance","aspm":""}},"devices":[{"type":"usb","path":"/sys/bus/usb/devices/1-1/power/control","name":"USB","ac_val":"on","type_c_val":"auto","bat_val":"auto"}]}"#
-        ));
-        // P1-1: lid wakeup & system-power actions escalate to ManageHardware.
-        assert!(power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"lid":{"wakeOnlyLidAndKeyboard":true}}"#
-        ));
-        assert!(power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"lid":{"wakeOnlyLidAndKeyboard":false}}"#
-        ));
-        assert!(power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"lid":{"ac":"poweroff"}}"#
-        ));
-        assert!(power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"lid":{"bat":"hibernate"}}"#
-        ));
-        assert!(power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"lid":{"type_c":"suspend"}}"#
-        ));
-        assert!(!power_device_settings_requires_manage_hardware(
-            r#"{"enabled":true,"lid":{"ac":"ignore","bat":"lock","turnOffKeyboardBacklightOnLidClose":true}}"#
-        ));
-        // Malformed, non-object, oversized, or deeply nested JSON is rejected before Polkit
-        // and fails closed to ManageHardware.
-        let deep = format!(
-            "{}1{}",
-            "{\"a\":".repeat(ucc_contracts::MAX_ACTION_JSON_DEPTH + 4),
-            "}".repeat(ucc_contracts::MAX_ACTION_JSON_DEPTH + 4)
-        );
-        let oversized = format!(
-            "{{\"pad\":\"{}\"}}",
-            "x".repeat(crate::ipc::MAX_IPC_FRAME_BYTES + 1)
-        );
-        for bad in [
-            "{bad",
-            "[]",
-            "null",
-            "123",
-            deep.as_str(),
-            oversized.as_str(),
-        ] {
-            assert!(
-                validate_and_classify_power_device_settings_json(bad).is_err(),
-                "expected Err for invalid/oversized/deep JSON payload"
-            );
-            assert!(
-                power_device_settings_requires_manage_hardware(bad),
-                "expected fail-closed ManageHardware for payload"
-            );
-        }
-    }
-}
+#[path = "interface_tests.rs"]
+mod p2_power_device_auth_tests;

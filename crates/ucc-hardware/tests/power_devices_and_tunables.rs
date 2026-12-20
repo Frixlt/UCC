@@ -268,11 +268,6 @@ fn test_cpu_overlay_and_nvidia_blackwell_guard() {
 
     assert!(controller.set_settings(config).is_ok());
 
-    let mut profile = UccProfile::new("default", "Default");
-    controller.overlay_cpu(&mut profile, "bat");
-    assert_eq!(profile.cpu.governor, "powersave");
-    assert!(profile.cpu.no_turbo);
-
     // In battery mode, keepNvidiaAwake forces GPU power control to "on" and marks guarded = true
     controller.apply("bat");
     assert_eq!(read_file(&gpu_base.join("power/control")), "on");

@@ -8,6 +8,7 @@ mod cpu;
 pub(crate) mod cpu_load_l2;
 mod dbus_impl;
 mod display_mux;
+mod ec_ext_backend;
 mod keyboard_brightness;
 mod lighting_power;
 mod nvml_cache;
@@ -48,10 +49,8 @@ use ucc_hardware::{
 use ucc_hardware::{TuxedoIoBackend, TuxedoIoDevice, UwccBackend, UwccDevice, UWCC_DEVICE_PATH};
 use ucc_lighting::{KeyboardBacklightController, LightbarController, LightingTransport};
 use zbus::zvariant::{OwnedValue, Value as ZValue};
-
 /// Environment variable overriding `settings.platformBackend` (`"auto"`, `"uwcc"`, `"tuxedo_io"`).
 pub const ENV_PLATFORM_BACKEND: &str = "UCC_PLATFORM_BACKEND";
-
 /// Linux `<linux/input-event-codes.h>` keycode for `KEY_F14`.
 pub const LINUX_KEY_F14: u16 = 184;
 
@@ -2044,6 +2043,7 @@ impl LiveUccdBackend {
                 );
                 if self.allows_runtime_mutation() && !self.is_tx_journal_blocked() {
                     self.restore_usb_sleep_charging_from_settings_arbited();
+                    self.reapply_volatile_ec_state_best_effort();
                 }
                 self.invalidate_power_supply_cache();
                 let applied_profile = self.reconcile_power_state_checked(true, false);
@@ -3547,6 +3547,7 @@ impl LiveUccdBackend {
         self.hardware_activated.store(true, Ordering::SeqCst);
         self.capture_initial_cpu_defaults();
         self.capture_initial_tdp_defaults();
+        self.activate_ec_handshake_best_effort();
         if should_abort() {
             return;
         }
@@ -5121,12 +5122,12 @@ impl LiveUccdBackend {
             self.resume_deferred_cooler_replay
                 .store(true, Ordering::SeqCst);
         }
-        if !self.write_aborted_by_shutdown()
-            && self.sleep_epoch.load(Ordering::SeqCst) == epoch
-            && !self.restore_usb_sleep_charging_from_settings_try_arbited()
-        {
-            self.resume_deferred_usb_sleep_charging
-                .store(true, Ordering::SeqCst);
+        if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
+            self.reapply_volatile_ec_state_best_effort();
+            if !self.restore_usb_sleep_charging_from_settings_try_arbited() {
+                self.resume_deferred_usb_sleep_charging
+                    .store(true, Ordering::SeqCst);
+            }
         }
         if !self.write_aborted_by_shutdown()
             && self.sleep_epoch.load(Ordering::SeqCst) == epoch

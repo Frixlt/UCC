@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `/proc/stat` CPU load delta sampler and sysfs L2 cache topology helpers for `uccd`.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::BTreeMap;
 use std::io::Read;
