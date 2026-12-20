@@ -1,0 +1,27 @@
+{
+  "commit_sha": "0ca44ce18047f6ff76d32476adb2824e33b0d26d",
+  "commit_timestamp": 1797745171,
+  "run_id": "50587040173",
+  "run_number": 966,
+  "rust": {
+    "passed": 2281,
+    "failed": 0,
+    "ignored": 2,
+    "suites": 230
+  },
+  "ctest": {
+    "passed": 28,
+    "failed": 0,
+    "skipped": 0,
+    "total": 28
+  },
+  "dbus": {
+    "methods": 137,
+    "signals": 7
+  },
+  "spdx": {
+    "covered": 611,
+    "total": 611,
+    "percent": 100.0
+  }
+}
