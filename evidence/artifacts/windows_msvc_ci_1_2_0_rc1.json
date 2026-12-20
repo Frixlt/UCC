@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "artifact_id": "windows_msvc_ci_1_2_0_rc1",
+  "target_release": "1.2.0",
+  "canary_tag": "v1.2.0-rc.1",
+  "git_revision": "94cfb6d59b954af27bbaaecf994b9a061ad60c7d",
+  "status": "passed",
+  "linux_windows_seam_contract_tests": {
+    "suites": 9,
+    "passed": 88,
+    "failed": 0,
+    "ignored": 0
+  },
+  "prior_github_actions_windows_ci": {
+    "run_id": 50554604145,
+    "head_sha": "29d890a5576446d3546ece80f1bddf0872c4b440",
+    "conclusion": "success",
+    "jobs": [
+      "Cross-check (x86_64-pc-windows-gnu)",
+      "Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)"
+    ]
+  },
+  "requirements_covered": [
+    "M16.WIN-PREVIEW-SAFETY",
+    "STAND.WINDOWS"
+  ]
+}

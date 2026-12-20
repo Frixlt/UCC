@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "artifact_id": "e6_release_audit_1_2_0_rc1",
+  "target_release": "1.2.0",
+  "canary_tag": "v1.2.0-rc.1",
+  "git_revision": "94cfb6d59b954af27bbaaecf994b9a061ad60c7d",
+  "status": "passed",
+  "xtask_gates": {
+    "check-versions": "passed",
+    "arch-check": "passed",
+    "baseline-check": "passed",
+    "phase2-check": "passed",
+    "phase3-check": "passed",
+    "parser-check": "passed",
+    "semantic-check --inventory-only": "passed"
+  },
+  "uwcc_no_std_tests": {
+    "ring_buffer": {
+      "suites": 1,
+      "passed": 7,
+      "failed": 0,
+      "ignored": 0
+    },
+    "validation": {
+      "suites": 1,
+      "passed": 17,
+      "failed": 0,
+      "ignored": 0
+    }
+  },
+  "tools_sim_mode_a_passed": 414,
+  "requirements_covered": [
+    "STAND.INGEST",
+    "STAND.ANALYZE",
+    "STAND.VERIFY",
+    "STAND.SPEC",
+    "STAND.EVIDENCE",
+    "STAND.TRUSTED-E6",
+    "STAND.GRAPH",
+    "STAND.TOOLS"
+  ]
+}
