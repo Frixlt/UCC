@@ -356,8 +356,14 @@ fn handle_inner(vm: &mut Vm, k: &str, arg: &str, call: &mut Option<Call>) -> Opt
             vm.draft.mark(1);
         }
         "set-fan" => {
+            let resolved = vm
+                .fan_entry(arg)
+                .and_then(|f| f["id"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(arg)
+                .to_string();
             let p = vm.draft.profile.as_mut()?;
-            p.fan.fan_profile = arg.to_string();
+            p.fan.fan_profile = resolved;
             vm.draft.mark(1);
         }
         "save-profile" | "export" => {
@@ -417,37 +423,56 @@ fn handle_inner(vm: &mut Vm, k: &str, arg: &str, call: &mut Option<Call>) -> Opt
         }
         "core" => vm.select_cores(arg)?,
         "choose-fan" => {
-            let fans: Vec<_> = vm
+            let entries: Vec<(String, String)> = vm
                 .fan_catalog()
-                .filter_map(|f| f["name"].as_str().map(String::from))
+                .filter_map(|f| {
+                    let id = f["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| f["name"].as_str())?
+                        .to_string();
+                    let name = f["name"].as_str().unwrap_or(&id).to_string();
+                    Some((id, name))
+                })
                 .collect();
-            if fans.is_empty() {
+            if entries.is_empty() {
                 return None;
             }
             let p = vm.draft.profile.as_mut()?;
-            let i = fans
+            let i = entries
                 .iter()
-                .position(|s| *s == p.fan.fan_profile)
-                .map_or(0, |i| (i + 1) % fans.len());
-            p.fan.fan_profile = fans[i].clone();
+                .position(|(id, _)| id == &p.fan.fan_profile)
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .position(|(_, name)| name == &p.fan.fan_profile)
+                })
+                .map_or(0, |i| (i + 1) % entries.len());
+            p.fan.fan_profile = entries[i].0.clone();
             vm.draft.mark(1);
         }
         "state" => {
             let (a, b) = idx()?;
-            *call = Some(Call::Pair("SetStateMap", a.into(), b.into()))
+            let key = parse_power_slot(a)
+                .map(daemon_state_key)
+                .unwrap_or(a)
+                .to_string();
+            *call = Some(Call::Pair("SetStateMap", key, b.into()))
         }
         "cycle-state" => {
             let profiles = array(vm.get("GetProfilesJSON"));
             if profiles.is_empty() {
                 return None;
             }
-            let cur = &vm.get("GetSettingsJSON")["stateMap"][arg];
+            let slot = parse_power_slot(arg)?;
+            let key = daemon_state_key(slot).to_string();
+            let cur = read_state_map_entry(&vm.get("GetSettingsJSON")["stateMap"], slot);
             let pos = profiles
                 .iter()
                 .position(|p| p["id"] == *cur)
                 .map_or(0, |i| (i + 1) % profiles.len());
             let next_id = profiles[pos]["id"].as_str()?.to_string();
-            *call = Some(Call::Pair("SetStateMap", arg.into(), next_id));
+            *call = Some(Call::Pair("SetStateMap", key, next_id));
         }
         _ => return Some(Dispatch::Skip),
     }

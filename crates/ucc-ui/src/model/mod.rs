@@ -7,15 +7,19 @@ mod state;
 mod telemetry;
 
 #[cfg(test)]
-pub use self::curves::fan_floor;
+pub use self::curves::{fan_floor, MAX_EC_CURVE_POINTS, MAX_WATERCOOLER_CURVE_POINTS};
 pub use self::{
-    curves::{hw_fan_floor, thermal_floor, CurvePointOp, CurvePointPrompt},
+    curves::{
+        hw_fan_floor, max_curve_points_for_channel, thermal_floor, CurvePointOp, CurvePointPrompt,
+        CURVE_TEMP_MAX, CURVE_TEMP_MIN,
+    },
     draft::{profile_brightness, Draft},
     state::Vm,
 };
 
 use serde_json::Value;
 use std::collections::BTreeMap;
+pub use ucc_core::schema_v2::PowerSlot;
 use ucc_core::SafePumpVoltage as Pump;
 
 pub const FAN_ALPHA: f32 = 0.45;
@@ -25,6 +29,46 @@ pub const MODES: [&str; 3] = [
     ucc_core::ProfileState::TypeC.mode_name(),
     ucc_core::ProfileState::Bat.mode_name(),
 ];
+
+/// Parses any legacy or canonical `stateMap` key into a [`PowerSlot`].
+pub fn parse_power_slot(key: &str) -> Option<PowerSlot> {
+    match key {
+        "power_ac" | "ac" => Some(PowerSlot::Ac),
+        "power_type_c" | "type_c" | "power_typec" | "typec" => Some(PowerSlot::TypeC),
+        "power_bat" | "bat" | "power_battery" | "battery" => Some(PowerSlot::Battery),
+        "power_wc" | "wc" | "power_water_cooler" | "water_cooler" => Some(PowerSlot::WaterCooler),
+        _ => None,
+    }
+}
+
+/// Returns the canonical `stateMap` wire key expected by `uccd` (`ProfileState::as_str`).
+pub const fn daemon_state_key(slot: PowerSlot) -> &'static str {
+    match slot {
+        PowerSlot::Ac => ucc_core::ProfileState::Ac.as_str(),
+        PowerSlot::TypeC => ucc_core::ProfileState::TypeC.as_str(),
+        PowerSlot::Battery => ucc_core::ProfileState::Bat.as_str(),
+        PowerSlot::WaterCooler => ucc_core::ProfileState::Wc.as_str(),
+    }
+}
+
+/// Reads a `stateMap` entry accepting canonical `uccd` (`power_*`), `PowerSlot` (`battery`/`water_cooler`),
+/// and legacy short (`bat`/`wc`) keys.
+pub fn read_state_map_entry<'a>(state_map: &'a Value, slot: PowerSlot) -> &'a Value {
+    let candidates: &[&str] = match slot {
+        PowerSlot::Ac => &["power_ac", "ac"],
+        PowerSlot::TypeC => &["power_type_c", "type_c", "power_typec", "typec"],
+        PowerSlot::Battery => &["power_bat", "battery", "bat"],
+        PowerSlot::WaterCooler => &["power_wc", "water_cooler", "wc"],
+    };
+    for &key in candidates {
+        if let Some(v) = state_map.get(key) {
+            if !v.is_null() {
+                return v;
+            }
+        }
+    }
+    &Value::Null
+}
 
 #[derive(Copy, Clone)]
 pub enum Feature {

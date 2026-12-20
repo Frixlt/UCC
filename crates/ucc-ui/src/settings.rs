@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#[path = "preferences/import_qsettings.rs"]
+pub mod import_qsettings;
+
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 use ucc_i18n::Message;
@@ -60,6 +63,12 @@ pub struct Preferences {
     pub hidden_builtin_profiles: Vec<String>,
     pub hidden_builtin_fan_profiles: Vec<String>,
     pub hidden_builtin_lighting_presets: Vec<String>,
+    pub tray_enabled: bool,
+    pub start_minimized: bool,
+    pub fahrenheit: bool,
+    pub window_size: Option<[i32; 2]>,
+    pub window_pos: Option<[i32; 2]>,
+    pub qsettings_imported: bool,
 }
 
 // IDs 0..6 are persisted in appearance.json. Split the old sensor group
@@ -143,6 +152,12 @@ impl Default for Preferences {
             hidden_builtin_profiles: Vec::new(),
             hidden_builtin_fan_profiles: Vec::new(),
             hidden_builtin_lighting_presets: Vec::new(),
+            tray_enabled: true,
+            start_minimized: false,
+            fahrenheit: false,
+            window_size: None,
+            window_pos: None,
+            qsettings_imported: false,
         }
     }
 }
@@ -249,10 +264,13 @@ impl Preferences {
     }
 
     pub fn load() -> Self {
-        let mut v = Self::file()
+        let path = Self::file();
+        let appearance_exists = path.as_ref().is_some_and(|p| p.exists());
+        let mut v = path
             .and_then(|p| fs::read(p).ok())
             .and_then(|s| serde_json::from_slice::<Self>(&s).ok())
             .unwrap_or_default();
+        let migrated = import_qsettings::import_qsettings_if_needed(&mut v, appearance_exists);
         v.theme = v.theme.clamp(0, 3);
         v.renderer_mode = v.renderer_mode.clamp(0, 2);
         v.motion = v.motion.clamp(0, 2);
@@ -263,6 +281,9 @@ impl Preferences {
         v.blur_mode = v.blur_mode.clamp(0, 2);
         v.interval = v.interval.min(INTERVALS.len() - 1);
         v.normalize_home();
+        if migrated {
+            let _ = v.save();
+        }
         v
     }
 
@@ -282,38 +303,7 @@ impl Preferences {
     }
 
     pub fn import_qt(&mut self, contents: &str) -> bool {
-        let mut changed = false;
-        for line in contents.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let value = value.trim().to_ascii_lowercase();
-            match (
-                key.trim()
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                value.as_str(),
-            ) {
-                ("language" | "locale", "ru" | "ru_ru" | "en" | "en_us" | "en_gb") => {
-                    self.english = value.starts_with("en")
-                }
-                ("theme", "dark" | "light" | "hcdark" | "hclight") => {
-                    self.theme = ["dark", "light", "hcdark", "hclight"]
-                        .iter()
-                        .position(|v| *v == value)
-                        .unwrap_or_default() as i32
-                }
-                ("animations" | "animationsenabled", "true" | "false") => {
-                    self.motion = if value == "false" { 0 } else { 2 }
-                }
-                _ => continue,
-            }
-            changed = true;
-        }
-        changed
+        import_qsettings::apply_qsettings(self, contents)
     }
 }
 

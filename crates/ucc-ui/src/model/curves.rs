@@ -2,6 +2,25 @@
 use super::Vm;
 use ucc_core::{FanProfile, ThermalSafetyPolicy};
 
+/// Maximum control points for EC-managed CPU/GPU fan curves (RamFan 1.5 limit).
+pub const MAX_EC_CURVE_POINTS: usize = 16;
+/// Maximum control points for BLE watercooler curves (LCT22002 fan & pump).
+pub const MAX_WATERCOOLER_CURVE_POINTS: usize = 64;
+/// Minimum allowed temperature on curve editors (°C).
+pub const CURVE_TEMP_MIN: i32 = 0;
+/// Maximum allowed temperature on curve editors (°C).
+pub const CURVE_TEMP_MAX: i32 = 115;
+
+/// Returns the maximum allowed point count for the given curve channel:
+/// `0`/`1` = CPU/GPU EC fans (`16`), `2`/`3` = BLE watercooler fan/pump (`64`).
+pub const fn max_curve_points_for_channel(channel: usize) -> usize {
+    if channel >= 2 {
+        MAX_WATERCOOLER_CURVE_POINTS
+    } else {
+        MAX_EC_CURVE_POINTS
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CurvePointOp {
     Add { temp: i32, speed: u8 },

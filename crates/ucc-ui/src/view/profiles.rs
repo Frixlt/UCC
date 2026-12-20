@@ -130,10 +130,14 @@ pub(super) fn update_profiles(ui: &Shell, v: &Vm) {
         let mut fan_choices: Vec<Choice> = v
             .visible_builtins()
             .filter_map(|f| {
-                let name = f["name"].as_str()?;
+                let id = f["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| f["name"].as_str())?;
+                let name = f["name"].as_str().unwrap_or(id);
                 Some(choice(
                     name,
-                    format!("set-fan:{name}"),
+                    format!("set-fan:{id}"),
                     v.fan_same(f, &p.fan.fan_profile),
                 ))
             })
@@ -142,10 +146,14 @@ pub(super) fn update_profiles(ui: &Shell, v: &Vm) {
             array(v.get("GetCustomFanProfilesJSON"))
                 .iter()
                 .filter_map(|f| {
-                    let name = f["name"].as_str()?;
+                    let id = f["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| f["name"].as_str())?;
+                    let name = f["name"].as_str().unwrap_or(id);
                     Some(choice(
                         name,
-                        format!("set-fan:{name}"),
+                        format!("set-fan:{id}"),
                         v.fan_same(f, &p.fan.fan_profile),
                     ))
                 }),
@@ -321,7 +329,7 @@ pub(super) fn update_profiles(ui: &Shell, v: &Vm) {
         set_model(ui.get_e_clusters(), |m| ui.set_e_clusters(m), e_clusters);
     }
 
-    // Auto switching
+    // Auto switching (canonical PowerSlot / uccd ProfileState keys with legacy read fallback)
     let state_map = &v.get("GetSettingsJSON")["stateMap"];
     let name_for_id = |id: &Value| -> SharedString {
         if id.is_null() || id.as_str().is_some_and(str::is_empty) {
@@ -333,8 +341,9 @@ pub(super) fn update_profiles(ui: &Shell, v: &Vm) {
             .map(|p| string(&p["name"]).into())
             .unwrap_or_else(|| string(id).into())
     };
-    let assign_choices_for = |key: &str| -> Vec<Choice> {
-        let cur = state_map[key].as_str().unwrap_or("");
+    let assign_choices_for = |slot: PowerSlot| -> Vec<Choice> {
+        let key = daemon_state_key(slot);
+        let cur = read_state_map_entry(state_map, slot).as_str().unwrap_or("");
         let mut opts = vec![choice(
             t(DefaultOpt),
             format!("state:{key}:"),
@@ -351,29 +360,38 @@ pub(super) fn update_profiles(ui: &Shell, v: &Vm) {
         }
         opts
     };
-    ui.set_assign_ac(name_for_id(&state_map["ac"]));
-    ui.set_assign_tc(name_for_id(&state_map["type_c"]));
-    ui.set_assign_bat(name_for_id(&state_map["bat"]));
-    ui.set_assign_wc(name_for_id(&state_map["wc"]));
+    ui.set_assign_ac(name_for_id(read_state_map_entry(state_map, PowerSlot::Ac)));
+    ui.set_assign_tc(name_for_id(read_state_map_entry(
+        state_map,
+        PowerSlot::TypeC,
+    )));
+    ui.set_assign_bat(name_for_id(read_state_map_entry(
+        state_map,
+        PowerSlot::Battery,
+    )));
+    ui.set_assign_wc(name_for_id(read_state_map_entry(
+        state_map,
+        PowerSlot::WaterCooler,
+    )));
     set_model(
         ui.get_assign_ac_choices(),
         |m| ui.set_assign_ac_choices(m),
-        assign_choices_for("ac"),
+        assign_choices_for(PowerSlot::Ac),
     );
     set_model(
         ui.get_assign_tc_choices(),
         |m| ui.set_assign_tc_choices(m),
-        assign_choices_for("type_c"),
+        assign_choices_for(PowerSlot::TypeC),
     );
     set_model(
         ui.get_assign_bat_choices(),
         |m| ui.set_assign_bat_choices(m),
-        assign_choices_for("bat"),
+        assign_choices_for(PowerSlot::Battery),
     );
     set_model(
         ui.get_assign_wc_choices(),
         |m| ui.set_assign_wc_choices(m),
-        assign_choices_for("wc"),
+        assign_choices_for(PowerSlot::WaterCooler),
     );
     ui.set_assign_now_source(ui.get_power());
     ui.set_assign_now_profile(active["name"].as_str().unwrap_or("—").into());
@@ -383,8 +401,12 @@ pub(super) fn update_profiles(ui: &Shell, v: &Vm) {
     let mut cmp_e = Vec::new();
     let mut cmp_f = Vec::new();
     let mut cmp_d = Vec::new();
-    for (label, key) in [("AC", "ac"), ("Type-C", "type_c"), (t(Battery), "bat")] {
-        let target_id = &state_map[key];
+    for (label, slot) in [
+        ("AC", PowerSlot::Ac),
+        ("Type-C", PowerSlot::TypeC),
+        (t(Battery), PowerSlot::Battery),
+    ] {
+        let target_id = read_state_map_entry(state_map, slot);
         if let Some(prof) = all_profiles
             .iter()
             .find(|p| p["id"] == *target_id)

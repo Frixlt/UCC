@@ -165,15 +165,15 @@ fn hardware_limits_ctgp_wheel_snap_dashboard_and_hsv_popover() -> Result<()> {
         ("software", "CPU")
     );
 
-    // Auto-switching dropdown dispatch (SetStateMap with empty or profile id)
+    // Auto-switching dropdown dispatch (SetStateMap with canonical uccd key and empty or profile id)
     let mut va = vm(1, 2);
     assert!(matches!(
         va.command("state:bat:office"),
-        Some(Call::Pair("SetStateMap", k, v)) if k == "bat" && v == "office"
+        Some(Call::Pair("SetStateMap", k, v)) if k == "power_bat" && v == "office"
     ));
     assert!(matches!(
         va.command("state:bat:"),
-        Some(Call::Pair("SetStateMap", k, v)) if k == "bat" && v.is_empty()
+        Some(Call::Pair("SetStateMap", k, v)) if k == "power_bat" && v.is_empty()
     ));
 
     // About Cargo.lock package inventory & search filter + Markdown doc parser

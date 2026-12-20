@@ -170,3 +170,93 @@ fn curve_endpoints_cannot_be_deleted_on_fan_curves() -> Result<()> {
     assert_eq!(v.points().len(), len);
     Ok(())
 }
+
+#[test]
+fn curve_point_limits_split_ec_16_and_watercooler_64() {
+    use crate::model::{
+        max_curve_points_for_channel, CURVE_TEMP_MAX, CURVE_TEMP_MIN, MAX_EC_CURVE_POINTS,
+        MAX_WATERCOOLER_CURVE_POINTS,
+    };
+
+    assert_eq!(MAX_EC_CURVE_POINTS, 16);
+    assert_eq!(MAX_WATERCOOLER_CURVE_POINTS, 64);
+    assert_eq!(CURVE_TEMP_MIN, 0);
+    assert_eq!(CURVE_TEMP_MAX, 115);
+    assert_eq!(max_curve_points_for_channel(0), 16);
+    assert_eq!(max_curve_points_for_channel(1), 16);
+    assert_eq!(max_curve_points_for_channel(2), 64);
+    assert_eq!(max_curve_points_for_channel(3), 64);
+
+    // EC CPU/GPU channels reject adding a 17th point.
+    let mut v = vm(2, 0);
+    let fans = v.draft.fans.as_mut().expect("missing fan draft");
+    fans.table_cpu = (0..16)
+        .map(|i| {
+            let t = 20 + i * 5;
+            let s = if t >= 90 {
+                100
+            } else if t >= 80 {
+                80
+            } else {
+                (i as u8 * 4).min(70)
+            };
+            ucc_core::FanPoint::new(t, s)
+        })
+        .collect();
+    assert_eq!(v.points().len(), 16);
+    assert!(!v.prompt_add_curve_point(0.03, 100.0, 200.0, 800.0, 300.0));
+    v.curve_prompt = Some(CurvePointPrompt {
+        op: CurvePointOp::Add {
+            temp: 22,
+            speed: 10,
+        },
+        anchor_x: 120.0,
+        anchor_y: 250.0,
+    });
+    assert!(!v.confirm_curve_point());
+    assert_eq!(v.points().len(), 16);
+
+    // BLE watercooler fan channel (2) allows > 16 points up to 64, and rejects the 65th.
+    v.command("channel:2");
+    let fans = v.draft.fans.as_mut().expect("missing fan draft");
+    fans.table_water_cooler_fan = (0..20)
+        .map(|i| ucc_core::FanPoint::new(20 + i * 2, (i as u8 * 3).min(100)))
+        .collect();
+    assert_eq!(v.points().len(), 20);
+    v.curve_prompt = Some(CurvePointPrompt {
+        op: CurvePointOp::Add { temp: 21, speed: 1 },
+        anchor_x: 120.0,
+        anchor_y: 250.0,
+    });
+    assert!(v.confirm_curve_point());
+    assert_eq!(v.points().len(), 21);
+
+    let fans = v.draft.fans.as_mut().expect("missing fan draft");
+    fans.table_water_cooler_fan = (0..64)
+        .map(|i| ucc_core::FanPoint::new(i, (i as u8).min(100)))
+        .collect();
+    assert_eq!(v.points().len(), 64);
+    v.curve_prompt = Some(CurvePointPrompt {
+        op: CurvePointOp::Add {
+            temp: 64,
+            speed: 64,
+        },
+        anchor_x: 500.0,
+        anchor_y: 250.0,
+    });
+    assert!(!v.confirm_curve_point());
+    assert_eq!(v.points().len(), 64);
+
+    // Out-of-range temperature (> 115 °C) is rejected.
+    let fans = v.draft.fans.as_mut().expect("missing fan draft");
+    fans.table_water_cooler_fan.pop();
+    v.curve_prompt = Some(CurvePointPrompt {
+        op: CurvePointOp::Add {
+            temp: 116,
+            speed: 100,
+        },
+        anchor_x: 500.0,
+        anchor_y: 250.0,
+    });
+    assert!(!v.confirm_curve_point());
+}

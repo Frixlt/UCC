@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 mod cooling;
 mod curve_bounds;
 mod curves;
+mod import_qsettings;
 mod ipc_wire;
 mod layout;
 mod lighting;

@@ -24,19 +24,32 @@ impl Client for Mock {
         p.fan.fan_profile = "Quiet".into();
         p.display.brightness = 65;
         p.keyboard.keyboard_profile_data = json!({"brightness":120}).to_string();
-        for (i, speed) in [
-            0, 0, 0, 0, 0, 0, 25, 29, 34, 41, 52, 68, 80, 89, 100, 100, 100,
+        for (i, (temp, speed)) in [
+            (20, 0),
+            (25, 0),
+            (30, 0),
+            (35, 0),
+            (40, 0),
+            (45, 0),
+            (50, 25),
+            (55, 29),
+            (60, 34),
+            (65, 41),
+            (70, 52),
+            (75, 68),
+            (80, 80),
+            (90, 100),
+            (100, 100),
         ]
-        .iter()
+        .into_iter()
         .enumerate()
         {
-            let temp = 20 + i as i32 * 5;
-            let point = ucc_core::FanPoint::new(temp, *speed);
+            let point = ucc_core::FanPoint::new(temp, speed);
             p.fan.table_cpu.push(point);
             p.fan.table_gpu.push(point);
             p.fan
                 .table_water_cooler_fan
-                .push(ucc_core::FanPoint::new(temp, *speed / 2));
+                .push(ucc_core::FanPoint::new(temp, speed / 2));
             p.fan
                 .table_pump
                 .push(ucc_core::PumpPoint::new(temp, ((i / 4) as u8).min(3)));
@@ -80,7 +93,7 @@ impl Client for Mock {
                     }
                 }
                 "GetSettingsJSON" => json!({
-                    "stateMap": {"ac": "office", "type_c": "quiet", "bat": "quiet", "wc": "turbo"}
+                    "stateMap": {"power_ac": "office", "power_type_c": "quiet", "power_bat": "quiet", "power_wc": "turbo"}
                 }),
                 "GetCpuTopologyJSON" => json!((0..24)
                     .map(|id| json!({"id":id,"type":if id<8{"P"}else{"E"},"l2Id":if id<8{id}else{8+(id-8)/4},"hotpluggable":id!=0}))

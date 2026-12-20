@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{fresh_id, thermal_floor, CurvePointOp, CurvePointPrompt, Vm};
+use super::{
+    fresh_id, max_curve_points_for_channel, thermal_floor, CurvePointOp, CurvePointPrompt, Vm,
+    CURVE_TEMP_MAX, CURVE_TEMP_MIN,
+};
 use crate::ipc::{Call, Route};
 use serde_json::json;
 
@@ -26,8 +29,13 @@ impl Vm {
             return false;
         }
         let temp = (20.0 + 80.0 * frac_x.clamp(0.0, 1.0)).round() as i32;
+        if !(CURVE_TEMP_MIN..=CURVE_TEMP_MAX).contains(&temp) {
+            return false;
+        }
         let points = self.points();
-        if points.is_empty() || points.iter().any(|(t, _)| *t == temp) {
+        let max_points = max_curve_points_for_channel(self.channel);
+        if points.is_empty() || points.len() >= max_points || points.iter().any(|(t, _)| *t == temp)
+        {
             return false;
         }
         let speed = if self.channel == 3 {
@@ -125,8 +133,14 @@ impl Vm {
         self.curve_drag = None;
         match prompt.op {
             CurvePointOp::Add { temp, speed } => {
+                if !(CURVE_TEMP_MIN..=CURVE_TEMP_MAX).contains(&temp) {
+                    return false;
+                }
+                let max_points = max_curve_points_for_channel(self.channel);
                 if self.channel == 3 {
-                    if f.table_pump.iter().any(|p| p.temp == temp) {
+                    if f.table_pump.len() >= max_points
+                        || f.table_pump.iter().any(|p| p.temp == temp)
+                    {
                         return false;
                     }
                     let pos = f.table_pump.partition_point(|p| p.temp < temp);
@@ -154,7 +168,7 @@ impl Vm {
                         1 => &mut f.table_gpu,
                         _ => &mut f.table_water_cooler_fan,
                     };
-                    if table.iter().any(|p| p.temp == temp) {
+                    if table.len() >= max_points || table.iter().any(|p| p.temp == temp) {
                         return false;
                     }
                     let pos = table.partition_point(|p| p.temp < temp);

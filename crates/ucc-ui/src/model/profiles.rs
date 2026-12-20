@@ -82,7 +82,11 @@ impl Vm {
 
     pub fn fan_base(&self) -> Option<&Value> {
         self.fan_templates()
-            .find(|f| f["name"] == self.new_fan_base || f["id"] == self.new_fan_base)
+            .find(|f| f["id"] == self.new_fan_base)
+            .or_else(|| {
+                self.fan_templates()
+                    .find(|f| f["name"] == self.new_fan_base)
+            })
             .or_else(|| self.fan_templates().find(|f| f["id"] == "fan-balanced"))
             .or_else(|| self.fan_templates().next())
     }
@@ -94,7 +98,13 @@ impl Vm {
         array(self.get("GetCustomFanProfilesJSON"))
             .iter()
             .chain(array(self.get("GetFanProfileNames")))
-            .find(|f| f["id"] == key || f["name"] == key)
+            .find(|f| f["id"] == key)
+            .or_else(|| {
+                array(self.get("GetCustomFanProfilesJSON"))
+                    .iter()
+                    .chain(array(self.get("GetFanProfileNames")))
+                    .find(|f| f["name"] == key)
+            })
     }
 
     pub fn fan_label<'a>(&'a self, key: &'a str) -> &'a str {
@@ -105,12 +115,15 @@ impl Vm {
     }
 
     pub fn fan_same(&self, entry: &Value, key: &str) -> bool {
-        !key.is_empty()
-            && (entry["id"] == key
-                || entry["name"] == key
-                || self
-                    .fan_entry(key)
-                    .is_some_and(|e| !e["id"].is_null() && e["id"] == entry["id"]))
+        if key.is_empty() {
+            return false;
+        }
+        if !entry["id"].is_null() && entry["id"] == key {
+            return true;
+        }
+        self.fan_entry(key)
+            .is_some_and(|e| !e["id"].is_null() && e["id"] == entry["id"])
+            || entry["name"] == key
     }
 
     pub fn select_cores(&mut self, key: &str) -> Option<()> {
