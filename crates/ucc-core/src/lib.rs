@@ -21,6 +21,7 @@ mod kani_proofs;
 pub mod led;
 pub mod power;
 pub mod profile;
+pub mod schema_v2;
 pub mod settings;
 
 // Re-exports for convenient access
