@@ -53,6 +53,8 @@ pub struct DeviceEntry {
     pub ac_val: String,
     pub type_c_val: String,
     pub bat_val: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pci_id: Option<String>,
 }
 
 /// Mode-specific CPU and ASPM tunables.
@@ -96,6 +98,19 @@ pub fn is_valid_epp(epp: &str) -> bool {
 
 pub fn is_valid_aspm(aspm: &str) -> bool {
     VALID_ASPM.contains(&aspm)
+}
+
+/// Validates a PCI `vendor:device` identifier (`0xHHHH:0xHHHH`).
+pub fn is_valid_pci_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 13
+        && b[0] == b'0'
+        && (b[1] == b'x' || b[1] == b'X')
+        && b[2..6].iter().all(|c| c.is_ascii_hexdigit())
+        && b[6] == b':'
+        && b[7] == b'0'
+        && (b[8] == b'x' || b[8] == b'X')
+        && b[9..13].iter().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Normalizes a device path to its canonical form.
@@ -342,6 +357,20 @@ pub fn validate_settings_json(settings: &Value) -> Result<(), String> {
                 .ok_or("Invalid device name")?;
             if name.len() > 512 {
                 return Err("Invalid device name".to_string());
+            }
+
+            if let Some(pci_id_val) = dev_obj.get("pci_id") {
+                if !pci_id_val.is_null() {
+                    if dev_type != "pci" {
+                        return Err(format!("pci_id is only allowed for pci devices: {}", path));
+                    }
+                    let pci_id = pci_id_val
+                        .as_str()
+                        .ok_or_else(|| format!("Invalid pci_id for {}", path))?;
+                    if !is_valid_pci_id(pci_id) {
+                        return Err(format!("Invalid pci_id for {}", path));
+                    }
+                }
             }
 
             for key in MODE_VAL_KEYS {

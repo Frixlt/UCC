@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::whitelist::{is_valid_path, normalize_device_path, validate_settings_json};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -279,9 +279,23 @@ impl PowerDeviceController {
         None
     }
 
-    fn path_exists(&self, path: &str) -> bool {
+    pub(super) fn sys_path(&self) -> &Path {
+        &self.sys_path
+    }
+
+    pub(super) fn path_exists(&self, path: &str) -> bool {
         self.resolve_root_and_rel(path)
             .is_some_and(|(root, rel)| root.exists(rel))
+    }
+
+    pub(super) fn list_bus_device_names(&self, bus: &str) -> Vec<String> {
+        let bus_virtual = format!("/sys/bus/{bus}/devices");
+        self.resolve_root_and_rel(&bus_virtual)
+            .and_then(|(root, rel)| root.read_dir(rel).ok())
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect()
     }
 
     pub fn read_file(&self, path: &str) -> String {
@@ -393,51 +407,8 @@ impl PowerDeviceController {
                 .get("keepNvidiaAwake")
                 .and_then(|k| k.as_bool())
                 .unwrap_or(false);
-            let mut nvidia_gpus: HashMap<String, Option<bool>> = HashMap::new();
-            let mut nvidia_pm_targets: Vec<(String, bool, bool)> = Vec::new();
-
-            if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
-                for dev in devices {
-                    if dev.get("type").and_then(|t| t.as_str()) == Some("pci") {
-                        if let Some(raw_path) = dev.get("path").and_then(|p| p.as_str()) {
-                            let path = normalize_device_path("pci", raw_path);
-                            let p = Path::new(path.as_ref());
-                            if let Some(parent) = p.parent().and_then(|p| p.parent()) {
-                                let vendor =
-                                    self.read_file(&parent.join("vendor").to_string_lossy());
-                                let class = self.read_file(&parent.join("class").to_string_lossy());
-                                if vendor.trim().eq_ignore_ascii_case("0x10de")
-                                    && class.trim().to_ascii_lowercase().starts_with("0x03")
-                                {
-                                    let rt_status = self.read_file(
-                                        &parent.join("power/runtime_status").to_string_lossy(),
-                                    );
-                                    let is_active =
-                                        matches!(rt_status.trim(), "active" | "unsupported");
-                                    let mode_val =
-                                        dev.get(m_key).and_then(|v| v.as_str()).unwrap_or("auto");
-                                    let should_wake = keep_awake || mode_val == "on";
-                                    let wake_res = if should_wake {
-                                        let ok = self.write_file(path.as_ref(), "on");
-                                        Some(ok)
-                                    } else {
-                                        None
-                                    };
-                                    let is_awake = is_active || wake_res == Some(true);
-                                    if let Some(bdf) = parent.file_name().and_then(|n| n.to_str()) {
-                                        nvidia_pm_targets.push((
-                                            bdf.to_string(),
-                                            should_wake,
-                                            is_awake,
-                                        ));
-                                    }
-                                    nvidia_gpus.insert(path.into_owned(), wake_res);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let nv = super::pci_guard::collect_nvidia_pci_targets(self, &config, m_key, keep_awake);
+            let (nvidia_gpus, nvidia_pm_targets) = (nv.gpus, nv.pm_targets);
 
             // Never invoke nvidia-smi -pm on an NVIDIA dGPU already suspended in D3cold (`ISSUE-21`).
             // Scope every invocation with `-i <bdf>` so sibling suspended GPUs stay in D3cold.
@@ -450,8 +421,7 @@ impl PowerDeviceController {
                         any_invoked = true;
                         any_enabled |= *should_wake;
                         let pm_val = if *should_wake { "1" } else { "0" };
-                        let ok = self.run_command("nvidia-smi", &["-i", bdf, "-pm", pm_val]);
-                        all_applied &= ok;
+                        all_applied &= self.run_command("nvidia-smi", &["-i", bdf, "-pm", pm_val]);
                     }
                 }
                 if any_invoked {
@@ -461,6 +431,7 @@ impl PowerDeviceController {
             }
 
             // 3. Apply individual device policies (bounded count & subprocess budget)
+            let explicit_pci_paths = super::pci_guard::collect_explicit_pci_paths(&config);
             let mut device_results = Vec::new();
             const MAX_SUBPROCESS_CALLS: usize = 16;
             let mut subprocess_calls: usize = 0;
@@ -473,15 +444,32 @@ impl PowerDeviceController {
                     let path_str = path.as_ref();
                     let mut value = dev.get(m_key).and_then(|v| v.as_str()).unwrap_or("auto");
 
-                    let mut guarded = false;
+                    if dev_type == "pci"
+                        && !super::pci_guard::pci_id_matches_live(self, dev, path_str)
+                    {
+                        device_results.push(json!({
+                            "path": path_str, "value": value, "ok": false,
+                            "guarded": true, "reason": "pci_id_mismatch"
+                        }));
+                        continue;
+                    }
 
+                    let mut guarded = false;
+                    let mut wifi_pci_coord = None;
                     let ok = if dev_type == "wifi" {
-                        if subprocess_calls >= MAX_SUBPROCESS_CALLS {
+                        let iw_ok = if subprocess_calls >= MAX_SUBPROCESS_CALLS {
                             false
                         } else {
                             subprocess_calls += 1;
                             self.run_command("iw", &["dev", path_str, "set", "power_save", value])
-                        }
+                        };
+                        wifi_pci_coord = super::pci_guard::coordinate_wifi_pci_pm(
+                            self,
+                            path_str,
+                            value,
+                            &explicit_pci_paths,
+                        );
+                        iw_ok
                     } else if dev_type == "service" {
                         if subprocess_calls >= MAX_SUBPROCESS_CALLS {
                             false
@@ -498,21 +486,20 @@ impl PowerDeviceController {
                             value = "on";
                             guarded = true;
                         }
-                        if let Some(ok) = wake_res {
-                            ok
-                        } else {
-                            self.write_file(path_str, value)
-                        }
+                        wake_res.unwrap_or_else(|| self.write_file(path_str, value))
                     } else {
                         self.write_file(path_str, value)
                     };
 
-                    device_results.push(json!({
-                        "path": path_str,
-                        "value": value,
-                        "ok": ok,
-                        "guarded": guarded
-                    }));
+                    let mut entry = json!({
+                        "path": path_str, "value": value, "ok": ok, "guarded": guarded
+                    });
+                    if let Some((pci_ctrl, pci_val, pci_ok)) = wifi_pci_coord {
+                        entry["pciControlPath"] = json!(pci_ctrl);
+                        entry["pciControlValue"] = json!(pci_val);
+                        entry["pciControlOk"] = json!(pci_ok);
+                    }
+                    device_results.push(entry);
                 }
             }
 
@@ -550,6 +537,7 @@ impl PowerDeviceController {
                 existing.insert(normalize_device_path(dev_type, p).into_owned());
             }
         }
+        super::pci_guard::migrate_and_stamp_saved_pci_devices(self, &mut devices, &mut existing);
 
         fn append_device(
             existing: &mut HashSet<String>,
@@ -557,126 +545,100 @@ impl PowerDeviceController {
             dev_type: &str,
             path: &str,
             name: &str,
-            ac: &str,
-            bat: &str,
+            modes: (&str, &str),
+            pci_id: Option<String>,
         ) {
+            let (ac, bat) = modes;
             let normalized = normalize_device_path(dev_type, path);
             if existing.insert(normalized.clone().into_owned()) {
                 let mut end = name.len().min(512);
                 while !name.is_char_boundary(end) {
                     end -= 1;
                 }
-                let truncated_name = &name[..end];
-                devices.push(json!({
-                    "type": dev_type,
-                    "path": normalized.as_ref(),
-                    "name": truncated_name,
-                    "ac_val": ac,
-                    "type_c_val": bat,
-                    "bat_val": bat
-                }));
+                let mut entry = json!({
+                    "type": dev_type, "path": normalized.as_ref(), "name": &name[..end],
+                    "ac_val": ac, "type_c_val": bat, "bat_val": bat
+                });
+                if let Some(id) = pci_id {
+                    entry["pci_id"] = json!(id);
+                }
+                devices.push(entry);
             }
         }
 
         // 1. Enumerate PCI and USB devices
         for bus in &["pci", "usb"] {
-            let bus_virtual = format!("/sys/bus/{}/devices", bus);
-            let entries = self
-                .resolve_root_and_rel(&bus_virtual)
-                .and_then(|(root, rel)| root.read_dir(rel).ok());
-            if let Some(entries) = entries {
-                for entry in entries {
-                    let Some(file_name) = entry.file_name() else {
-                        continue;
-                    };
-                    let id = file_name.to_string_lossy().to_string();
-                    let dev_prefix = format!("/sys/bus/{}/devices/{}", bus, id);
-                    let sysfs_path = format!("{}/power/control", dev_prefix);
-                    let normalized_path = normalize_device_path(bus, &sysfs_path);
-
-                    if existing.contains(normalized_path.as_ref())
-                        || !is_valid_path(bus, &sysfs_path)
-                    {
-                        continue;
-                    }
-
-                    if !self.path_exists(&sysfs_path) {
-                        continue;
-                    }
-
-                    let name = if *bus == "usb" {
-                        let mfg = self
-                            .read_file(&format!("{}/manufacturer", dev_prefix))
-                            .trim()
-                            .to_string();
-                        let prod = self
-                            .read_file(&format!("{}/product", dev_prefix))
-                            .trim()
-                            .to_string();
-                        let combined = format!("{} {}", mfg, prod).trim().to_string();
-                        if !combined.is_empty() {
-                            combined
-                        } else {
-                            format!("usb {}", id)
-                        }
-                    } else {
-                        let vendor = self
-                            .read_file(&format!("{}/vendor", dev_prefix))
-                            .trim()
-                            .to_string();
-                        let device = self
-                            .read_file(&format!("{}/device", dev_prefix))
-                            .trim()
-                            .to_string();
-                        format!("pci {} ({}:{})", id, vendor, device)
-                    };
-
-                    let critical = if *bus == "usb" {
-                        let lower = name.to_lowercase();
-                        lower.contains("keyboard")
-                            || lower.contains("mouse")
-                            || lower.contains("bluetooth")
-                            || lower.contains("receiver")
-                            || lower.contains("controller")
-                    } else {
-                        false
-                    };
-
-                    append_device(
-                        &mut existing,
-                        &mut devices,
-                        bus,
-                        &sysfs_path,
-                        &name,
-                        "on",
-                        if critical { "on" } else { "auto" },
-                    );
+            for id in self.list_bus_device_names(bus) {
+                let dev_prefix = format!("/sys/bus/{bus}/devices/{id}");
+                let sysfs_path = format!("{dev_prefix}/power/control");
+                let normalized_path = normalize_device_path(bus, &sysfs_path);
+                if existing.contains(normalized_path.as_ref())
+                    || !is_valid_path(bus, &sysfs_path)
+                    || !self.path_exists(&sysfs_path)
+                {
+                    continue;
                 }
+
+                let (name, pci_id) = if *bus == "usb" {
+                    let mfg = self.read_file(&format!("{dev_prefix}/manufacturer"));
+                    let prod = self.read_file(&format!("{dev_prefix}/product"));
+                    let combined = format!("{} {}", mfg.trim(), prod.trim()).trim().to_string();
+                    let label = if combined.is_empty() {
+                        format!("usb {id}")
+                    } else {
+                        combined
+                    };
+                    (label, None)
+                } else {
+                    let vendor = self.read_file(&format!("{dev_prefix}/vendor"));
+                    let device = self.read_file(&format!("{dev_prefix}/device"));
+                    let pid = super::pci_guard::read_pci_id(self, &dev_prefix);
+                    (
+                        format!("pci {id} ({}:{})", vendor.trim(), device.trim()),
+                        pid,
+                    )
+                };
+
+                let critical = *bus == "usb" && {
+                    let lower = name.to_lowercase();
+                    ["keyboard", "mouse", "bluetooth", "receiver", "controller"]
+                        .iter()
+                        .any(|k| lower.contains(k))
+                };
+
+                append_device(
+                    &mut existing,
+                    &mut devices,
+                    bus,
+                    &sysfs_path,
+                    &name,
+                    ("on", if critical { "on" } else { "auto" }),
+                    pci_id,
+                );
             }
         }
 
         // 2. Enumerate Wi-Fi devices (validate against allowlist before inserting)
-        let net_entries = self
+        if let Some(entries) = self
             .resolve_root_and_rel("/sys/class/net")
-            .and_then(|(root, rel)| root.read_dir(rel).ok());
-        if let Some(entries) = net_entries {
-            for entry in entries {
-                let Some(file_name) = entry.file_name() else {
-                    continue;
-                };
-                let iface = file_name.to_string_lossy().to_string();
-                if self.path_exists(&format!("/sys/class/net/{}/wireless", iface))
+            .and_then(|(root, rel)| root.read_dir(rel).ok())
+        {
+            for iface in entries
+                .into_iter()
+                .filter_map(|e| e.file_name().map(|n| n.to_string_lossy().into_owned()))
+            {
+                if self.path_exists(&format!("/sys/class/net/{iface}/wireless"))
                     && is_valid_path("wifi", &iface)
                 {
-                    let name = format!("Wi-Fi power save ({})", iface);
+                    let name = format!("Wi-Fi power save ({iface})");
                     append_device(
                         &mut existing,
                         &mut devices,
                         "wifi",
                         &iface,
                         &name,
-                        "off",
-                        "on",
+                        ("off", "on"),
+                        None,
                     );
                 }
             }
@@ -693,8 +655,8 @@ impl PowerDeviceController {
                 "service",
                 "nvidia-powerd",
                 "NVIDIA Dynamic Boost",
-                "active",
-                "inactive",
+                ("active", "inactive"),
+                None,
             );
         }
 
@@ -723,7 +685,15 @@ impl PowerDeviceController {
 
         for (name, path, ac, bat) in system_tunables {
             if self.path_exists(path) {
-                append_device(&mut existing, &mut devices, "sys", path, name, ac, bat);
+                append_device(
+                    &mut existing,
+                    &mut devices,
+                    "sys",
+                    path,
+                    name,
+                    (ac, bat),
+                    None,
+                );
             }
         }
 
