@@ -4,6 +4,7 @@ pub mod arch_check;
 pub mod arch_docs;
 pub mod coverage_check;
 pub mod formal_check;
+pub mod layer_freeze;
 pub mod maintenance;
 pub mod phase3_check;
 pub mod release;

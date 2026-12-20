@@ -30,6 +30,7 @@ pub mod odm_tdp;
 pub mod ports;
 pub mod state;
 pub mod telemetry;
+pub mod thermal_pid;
 pub mod tx;
 
 pub use arbiter::{
