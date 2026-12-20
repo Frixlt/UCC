@@ -7,8 +7,11 @@
 //! EC activation handshake & volatile state re-apply (`0x00AB`/resume), and extended RO telemetry.
 
 use super::{uwcc_ec_reg, UwccBackend};
+pub use crate::ec_ext::{
+    EcDiagnosticsTelemetry, FactoryPowerPreset, LightbarBatteryState, StorageDrainState,
+    TypeCPowerPriority,
+};
 use crate::platform::{PlatformBackend, PlatformError};
-use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 
 pub(crate) mod ext_reg {
@@ -47,57 +50,6 @@ pub(crate) mod ext_reg {
     pub const AMD_TCC_MIN_C: u8 = 80;
     pub const AMD_TCC_MAX_C: u8 = 120;
     pub const BAT_PRESENT_HEALTHY_MASK: u8 = 0x06;
-}
-
-/// USB Type-C power delivery priority (`0x07CC BIT(7)`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TypeCPowerPriority {
-    Charging,
-    Performance,
-}
-
-/// Battery-mode RGB lightbar state (`0x07E2..=0x07E5`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LightbarBatteryState {
-    pub enabled: bool,
-    pub red: u8,
-    pub green: u8,
-    pub blue: u8,
-}
-
-/// Hardware battery storage drain / calibration timer (`0x07F4..=0x07F6`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StorageDrainState {
-    pub remaining_minutes: u16,
-    pub target_percent: u8,
-}
-
-/// Factory EC power preset triplet (`PL1`/`PL2`/`PL4`, W) + optional D-state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FactoryPowerPreset {
-    pub pl1_w: u16,
-    pub pl2_w: u16,
-    pub pl4_w: u16,
-    pub dstate: u8,
-}
-
-/// Extended read-only EC diagnostic telemetry (`0x06E6`, `0x0730..0x0738`, `0x0753..0x0754`,
-/// `0x078B`, `0x07A7..0x07AA`, `0x07D1`, `0x07D8..0x07DA`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct EcDiagnosticsTelemetry {
-    pub ec_run_state: Option<u8>,
-    pub cpu_vrm_current_limit_a: Option<u8>,
-    pub cpu_vrm_current_max_a: Option<u8>,
-    pub ssd_temp_c: Option<u8>,
-    pub gpu_dstate: Option<u8>,
-    pub factory_tau_sec: Option<u8>,
-    pub factory_gaming: Option<FactoryPowerPreset>,
-    pub factory_office: Option<FactoryPowerPreset>,
-    pub factory_turbo: Option<FactoryPowerPreset>,
-    pub factory_tcc_gaming_raw: Option<u8>,
-    pub factory_tcc_office_raw: Option<u8>,
-    pub factory_tcc_turbo_raw: Option<u8>,
 }
 
 fn read_opt_ec(backend: &UwccBackend, addr: u16) -> Option<u8> {

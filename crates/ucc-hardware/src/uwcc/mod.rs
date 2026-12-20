@@ -2,6 +2,7 @@
 //! Native Rust `/dev/uwcc` platform backend (`M14` / `ADR-05`) for Uniwill `0x1A` chassis.
 
 pub mod ec_features;
+mod ec_features_impl;
 #[cfg(test)]
 mod ec_features_tests;
 pub mod ramfan;

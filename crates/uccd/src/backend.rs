@@ -5,6 +5,7 @@ mod adaptive_telemetry;
 mod charging;
 mod cooling;
 mod cpu;
+pub(crate) mod cpu_load_l2;
 mod dbus_impl;
 mod display_mux;
 mod keyboard_brightness;
@@ -789,7 +790,6 @@ pub struct LiveUccdBackend {
     pub(super) custom_fan_profiles: RwLock<BTreeMap<String, FanProfile>>,
     pub(super) custom_fan_profile_cache:
         Mutex<HashMap<String, (String, serde_json::Value, FanProfile)>>,
-
     pub(super) history: Arc<MetricsHistoryStore>,
     pub(super) telemetry: Arc<Mutex<TelemetryCollector>>,
     pub(super) latest_telemetry: RwLock<Option<Arc<TelemetrySnapshot>>>,
