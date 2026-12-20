@@ -176,6 +176,32 @@ export component TimeSeriesChart inherits Card {
                     background: Style.p.strong;
                 }
 
+                if root.hovering: Rectangle {
+                    x: 0px;
+                    y: clamp(plot-area.mouse-y, 0px, parent.height - 1px);
+                    width: 100%;
+                    height: 1px;
+                    background: Style.p.strong.with-alpha(0.45);
+                }
+
+                if root.hovering && root.chart.series.length > 0: Rectangle {
+                    property <float> y-frac: clamp(1 - plot-area.mouse-y / max(1px, parent.height), 0, 1);
+                    x: -38px;
+                    y: clamp(plot-area.mouse-y - 9px, 0px, parent.height - 18px);
+                    width: 36px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: Style.p.accent;
+                    Text {
+                        text: round(root.chart.series[0].scale-max * parent.y-frac) + "";
+                        font-size: 10px;
+                        font-weight: 700;
+                        color: Style.p.solid;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
                 for s in root.chart.series: Rectangle {
                     property <ChartSample> point: root.hovering ? Style.sample-at(s.samples, root.cursor-ms) : {offset-ms: 0, value: -1};
                     visible: root.hovering && point.value >= 0;
@@ -275,7 +301,7 @@ export component TimeSeriesChart inherits Card {
 
         // Interior labels are centred on the grid, with edge labels kept inside.
         Rectangle {
-            height: 15px;
+            height: 18px;
             for i in 5: Text {
                 text: [root.chart.x0, root.chart.x1, root.chart.x2, root.chart.x3, root.chart.x4][i];
                 width: 52px;
@@ -283,6 +309,23 @@ export component TimeSeriesChart inherits Card {
                 horizontal-alignment: i == 0 ? left : i == 4 ? right : center;
                 font-size: 11px;
                 color: Style.p.mut-fg;
+                vertical-alignment: center;
+                height: 100%;
+            }
+            if root.hovering: Rectangle {
+                width: 60px;
+                height: 18px;
+                x: clamp(42px + root.hover-frac * (parent.width - 42px) - self.width / 2, 42px, max(42px, parent.width - self.width));
+                border-radius: 4px;
+                background: Style.p.accent;
+                Text {
+                    text: Style.clock-at(root.chart.start-ms + root.cursor-ms);
+                    font-size: 10px;
+                    font-weight: 700;
+                    color: Style.p.solid;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
             }
         }
     }
