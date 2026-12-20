@@ -3,7 +3,7 @@
   "artifact_id": "workspace_verification_1_2_0_rc1",
   "target_release": "1.2.0",
   "canary_tag": "v1.2.0-rc.1",
-  "git_revision": "94cfb6d59b954af27bbaaecf994b9a061ad60c7d",
+  "git_revision": "f5a419a02e505ffbe2aa5bac486e89626ef9ddb8",
   "status": "passed",
   "root_workspace_tests": {
     "suites": 230,
