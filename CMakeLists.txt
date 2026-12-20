@@ -9,7 +9,7 @@ project( ucc
 )
 
 # Optional SemVer prerelease suffix (empty for stable releases, e.g. "rc1" for 1.0.0-rc1).
-set( UCC_PRERELEASE "rc.1" )
+set( UCC_PRERELEASE "rc.2" )
 
 # ---------- Version / release tag -------------------------------------------
 # Detect short git commit hash; used as the RELEASE component in version.h.

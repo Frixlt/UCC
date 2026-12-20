@@ -2,8 +2,8 @@
   "schema_version": 1,
   "artifact_id": "linux_hil_x6ar55xy_1_2_0_rc1",
   "target_release": "1.2.0",
-  "canary_tag": "v1.2.0-rc.1",
-  "git_revision": "f5a419a02e505ffbe2aa5bac486e89626ef9ddb8",
+  "canary_tag": "v1.2.0-rc.2",
+  "git_revision": "bffffe9dd7b19aff56b87fd79e8d92afa162bc64",
   "status": "passed",
   "host": {
     "model": "MECHREVO YAOSHI Series-X6AR55xY",
