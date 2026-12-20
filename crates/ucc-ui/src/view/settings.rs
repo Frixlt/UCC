@@ -243,4 +243,9 @@ pub(super) fn update_settings(ui: &Shell, v: &Vm, backend: &str, opaque: bool, s
         |m| ui.set_ec_rows(m),
         super::ec_controls::build_ec_control_rows(v),
     );
+    set_model(
+        ui.get_ec_actions(),
+        |m| ui.set_ec_actions(m),
+        super::ec_controls::build_ec_quick_actions(v),
+    );
 }

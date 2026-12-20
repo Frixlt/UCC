@@ -8,8 +8,6 @@ mod state;
 mod telemetry;
 
 #[cfg(test)]
-pub use self::ec_controls::EcControlsState;
-#[cfg(test)]
 pub use self::curves::{fan_floor, MAX_EC_CURVE_POINTS, MAX_WATERCOOLER_CURVE_POINTS};
 pub use self::{
     curves::{

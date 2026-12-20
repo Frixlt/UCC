@@ -54,6 +54,7 @@ export component SettingsPage inherits VerticalLayout {
     in property <string> mux-confirm-mode;
     in property <[PolicyTripleRow]> hotkey-rows;
     in property <[DiagPair]> ec-rows;
+    in property <[Choice]> ec-actions;
 
     callback action(string);
     callback edit(string, string);
@@ -161,7 +162,10 @@ export component SettingsPage inherits VerticalLayout {
 
         if root.ec-rows.length > 0: EcControlsCard {
             title: "Extended EC controls";
+            online: root.online;
             rows: root.ec-rows;
+            quick-actions: root.ec-actions;
+            action(a) => { root.action(a); }
         }
     }
 }

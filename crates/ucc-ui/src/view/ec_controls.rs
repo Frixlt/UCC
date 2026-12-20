@@ -87,3 +87,52 @@ pub(crate) fn build_ec_control_rows(v: &Vm) -> Vec<DiagPair> {
         },
     ]
 }
+
+/// Builds interactive quick-toggle commands for v2 EC controls.
+pub(crate) fn build_ec_quick_actions(v: &Vm) -> Vec<ucc_ui::Choice> {
+    let t = |m| v.t(m);
+    let ec = v.ec_state();
+    let next_tc = if ec.type_c_priority == "performance" {
+        "charging"
+    } else {
+        "performance"
+    };
+    let next_drain_cmd = if ec.storage_drain_active {
+        "ec-drain-stop:".to_owned()
+    } else {
+        "ec-drain-start:60:50".to_owned()
+    };
+    let item = |label: &str, cmd: String, active: bool| ucc_ui::Choice {
+        id: cmd.into(),
+        title: label.into(),
+        active,
+        ..Default::default()
+    };
+    vec![
+        item(
+            t(EcWinKeyLock),
+            format!("ec-win-lock:{}", u8::from(!ec.win_key_lock)),
+            ec.win_key_lock,
+        ),
+        item(
+            t(EcTouchpadLock),
+            format!("ec-touchpad-lock:{}", u8::from(!ec.touchpad_locked)),
+            ec.touchpad_locked,
+        ),
+        item(
+            t(EcTypeCPriority),
+            format!("ec-type-c-priority:{next_tc}"),
+            ec.type_c_priority == "performance",
+        ),
+        item(
+            t(EcAcAutoBoot),
+            format!("ec-ac-auto-boot:{}", u8::from(!ec.ac_auto_boot)),
+            ec.ac_auto_boot,
+        ),
+        item(
+            t(EcStorageDrain),
+            next_drain_cmd,
+            ec.storage_drain_active,
+        ),
+    ]
+}

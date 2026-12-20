@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { DiagPair, Style } from "../../theme.slint";
-import { Badge, Card } from "../../widgets.slint";
+import { Choice, DiagPair, Style } from "../../theme.slint";
+import { ActionButton, Badge, Card } from "../../widgets.slint";
 
 export component EcControlsCard inherits Card {
     in property <string> title: "EC v2";
+    in property <bool> online: true;
     in property <[DiagPair]> rows;
+    in property <[Choice]> quick-actions;
+    callback action(string);
 
     dense: true;
     VerticalLayout {
         padding: 18px;
-        spacing: 8px;
+        spacing: 10px;
         Text {
             text: root.title;
             font-size: 15px;
@@ -30,6 +33,16 @@ export component EcControlsCard inherits Card {
                 text: row.value;
                 tone: row.tone;
                 compact: true;
+            }
+        }
+        if root.quick-actions.length > 0: HorizontalLayout {
+            spacing: 8px;
+            for act in root.quick-actions: ActionButton {
+                text: act.title;
+                primary: act.active;
+                compact: true;
+                disabled: !root.online;
+                clicked => { root.action(act.id); }
             }
         }
     }
