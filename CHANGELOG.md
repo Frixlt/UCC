@@ -2,9 +2,15 @@
 
 ## В разработке
 
+## 1.2.0-rc.1 — 2026-12-20
+
+Кандидат-релиз (canary) **ucc-rusted `1.2.0-rc.1`** поверх `1.2.0`: комплексный аудит и исправления Wave 1–12 (демон, ядро `uwcc-rs`, аппаратный слой, Windows-порт, Qt6 GUI, desktop/session-agent/CLI, `xtask` и скрипты проверок), живая аппаратная приёмка на `MECHREVO YAOSHI Series-X6AR55xY` (`0x1A`), а также гибридная постквантовая аттестация (`Ed25519 + ML-DSA-87`) **`40/47`** требований `1.2.0` (`7/47` остаются `open` до завершения 7-дневного canary и кросс-ОС HIL: `STAND.CANARY`, `STAND.MODE-C`, `STAND.PERIPH`, `STAND.INPUT`, `STAND.PLANT`, `STAND.CAL`, `STAND.ENVELOPE`).
+
 - Исправлен периодический сброс управления вентиляторами при длительной нагрузке и подтверждённом охлаждении через `uwcc-rs`.
 - На платах `0x1A` с RamFan 1.5 выход одного вентилятора на 100 % больше не включает общий Boost при низкой цели второго.
 - В Qt исправлен выбор профиля охлаждения по старому имени. Если связанная кривая недоступна, сохранение других настроек оставляет исходную ссылку и таблицы без изменений.
+- Wave 1–12: доменные IO-блокировки для 20 команд `ActionExecutor`, защита `suspend`-fallback и rollback в `uccd`, fail-closed обработка ошибок чтения Win32 power API и bounded `Drop`-гарды BLE-кулера, ограничение `0x0786` (`TCC <= 40°C`) и валидация `hwmon` RPM в `uwcc-rs`, усиление парсинга кривых и защиты несохранённых правок в `ucc-gui`, оффлоад блокирующих RPC в `ucc-session-agent` и защита `/proc/<pid>` от TOCTOU (`openat` + `fstat` + `O_NOFOLLOW`), fail-closed `rollback`/JUnit/SHA в `xtask`, исправление гонки `zbus` в тестах (`Builder::serve_at`) и пропуска `if( NOT _ucc_dbus_ver )` в `xtask release`.
+- Аппаратная приёмка `M14.9` на `X6AR55xY` (`Linux 7.3.9-1-cachyos` / `6.18.68-1-cachyos-lts`, `uwcc_rs` `srcversion=9A919418AC1B4AC1A425704`): DKMS под оба ядра, UAPI `38/38`, `hwmon5` `20/20`, `SMRW(0, 12)`, `--audit`, `--fan-auto` (`0x0751: 0x80 -> 0x00`), `LCT22002` и запрет `V12` (`1`), 126-zone RGB + Lightbar, Fn Lock/Webcam, цикл `s2idle` suspend/resume (`825 ms`), clean-room QEMU/KVM `STAND.DRIVER` и `STAND.TIER2` (`N133MRO62`).
 
 ## 1.2.0 — 2026-12-07
 

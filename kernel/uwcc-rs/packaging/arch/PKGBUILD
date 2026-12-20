@@ -2,9 +2,9 @@
 # Arch Linux DKMS package for the uwcc-rs freestanding Rust kernel driver.
 
 pkgname=uwcc-dkms
-pkgver=1.2.0
-_dkms_ver=1.2.0
-pkgrel=2
+pkgver=1.2.0rc1
+_dkms_ver=1.2.0-rc.1
+pkgrel=1
 pkgdesc="Freestanding Rust DKMS driver for Uniwill INOU0000 EC, WMI events, and D3cold-safe hwmon (/dev/uwcc)"
 arch=('x86_64')
 url="https://github.com/Frixlt/UCC"

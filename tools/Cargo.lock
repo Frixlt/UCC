@@ -525,11 +525,11 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ucc-cleanroom-sim"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 
 [[package]]
 name = "ucc-config"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "nix",
  "serde",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-contracts"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-core"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-daemon-core"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "arc-swap",
  "libc",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-e6-registry"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-hardware"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "libc",
  "libloading",
@@ -604,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-safety-contract"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-sim-cal"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-sim-periph"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-sim-runtime"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-sim-verify"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "ucc-config",
  "ucc-contracts",
@@ -655,11 +655,11 @@ dependencies = [
 
 [[package]]
 name = "ucc-spec-gen"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 
 [[package]]
 name = "ucc-stand-ui"
-version = "1.2.0"
+version = "1.2.0-rc.1"
 dependencies = [
  "serde",
  "serde_json",

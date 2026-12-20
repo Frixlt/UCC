@@ -234,7 +234,7 @@ fn rewrite_manifest(rel: &str, text: &str, ver: &str) -> Result<String, String> 
         }
         "libucc-dbus/CMakeLists.txt" => set_q(
             &mut ls,
-            |l| l.contains("_ucc_dbus_ver") && !l.contains("${"),
+            |l| l.contains("_ucc_dbus_ver") && !l.contains("${") && l.contains('"'),
             base,
         ),
         "PKGBUILD" | "kernel/uwcc-rs/packaging/arch/PKGBUILD" => {
@@ -466,5 +466,22 @@ mod tests {
             "all-zero placeholder SHA-256 must be rejected"
         );
         assert!(validate_sha256_hex(SHA_A).is_ok());
+    }
+
+    #[test]
+    fn rewrite_libucc_dbus_skips_not_guard_line() {
+        let sample = concat!(
+            "set( _ucc_dbus_ver \"${CMAKE_PROJECT_VERSION}\" )\n",
+            "if( NOT _ucc_dbus_ver )\n",
+            "  set( _ucc_dbus_ver \"1.2.0\" )\n",
+            "endif()\n",
+        );
+        let rewritten = rewrite_manifest("libucc-dbus/CMakeLists.txt", sample, "1.2.0-rc.1")
+            .expect("rewrite_manifest should skip if( NOT _ucc_dbus_ver )");
+        assert!(rewritten.contains("if( NOT _ucc_dbus_ver )"));
+        assert!(rewritten.contains("set( _ucc_dbus_ver \"1.2.0\" )"));
+        let bumped = rewrite_manifest("libucc-dbus/CMakeLists.txt", sample, "1.2.1-rc.1")
+            .expect("rewrite_manifest should bump quoted _ucc_dbus_ver");
+        assert!(bumped.contains("set( _ucc_dbus_ver \"1.2.1\" )"));
     }
 }
