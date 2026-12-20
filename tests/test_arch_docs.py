@@ -250,11 +250,16 @@ class ArchDocsConsistencyTests(unittest.TestCase):
                             REPO_ROOT, mode="release-gate", target_release=rel
                         )
                 req_id = req["id"]
-                req_errs = [e for e in errors_by_release[rel] if f"`{req_id}`" in e]
+                req_errs = [
+                    e
+                    for e in errors_by_release[rel]
+                    if f"`{req_id}`" in e
+                    and "!= Git HEAD (exact HEAD or evidence-only ancestor required)." not in e
+                ]
                 self.assertEqual(
                     req_errs,
                     [],
-                    f"Live verified requirement `{req_id}` must have zero release-gate errors: {req_errs}",
+                    f"Live verified requirement `{req_id}` must have zero non-revision release-gate errors: {req_errs}",
                 )
 
     def test_cli_design_mode_rejects_target_release(self) -> None:

@@ -3,8 +3,8 @@
 # shellcheck disable=SC2034,SC2154
 # ucc-rusted release; no private settings or kernel driver bundled.
 pkgname=ucc-rusted
-pkgver=1.2.0rc2
-_distver=1.2.0-rc.2
+pkgver=1.2.0rc3
+_distver=1.2.0-rc.3
 pkgrel=1
 epoch=1
 pkgdesc='ucc-rusted: Rust system control daemon, CLI, tray, and Qt6 GUI for Uniwill/Clevo/TUXEDO laptops'
@@ -138,7 +138,7 @@ check() {
   local encoded_rustflags cargo_jobs
   encoded_rustflags=$(_encoded_rustflags "$source_root")
   cargo_jobs=$(_cargo_build_jobs)
-  (cd "$source_root" || exit 1; unset RUSTFLAGS; CARGO_BUILD_JOBS="$cargo_jobs" CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" dbus-run-session -- cargo test --workspace --exclude xtask --release --locked --offline --target-dir "$srcdir/rust")
+  (cd "$source_root" || exit 1; unset RUSTFLAGS; CARGO_BUILD_JOBS="$cargo_jobs" CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" CARGO_PROFILE_RELEASE_LTO=off dbus-run-session -- cargo test --workspace --exclude xtask --release --locked --offline --target-dir "$srcdir/rust")
   bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"
 }
 

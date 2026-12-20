@@ -1,6 +1,6 @@
 # AGENTS.md (`ucc-rusted`)
 
-Hybrid Linux laptop control center (`v1.2.0-rc.2`): 12 root workspace crates (`crates/`, MSRV `1.89`, CI toolchain `1.99.1` in `rust-toolchain.toml`, Edition `2021`) + 9 simulation-stand crates (`tools/Cargo.toml`) + Linux kernel driver `kernel/uwcc-rs` (`no_std` Rust + `acpi_shim.c`) + transitional standalone C++20/Qt6 GUI (`ucc-gui/`, scheduled for replacement per `ADR-14` by `v2.0.0 GA`). License: `GPL-3.0-or-later`.
+Hybrid Linux laptop control center (`v1.2.0-rc.3`): 12 root workspace crates (`crates/`, MSRV `1.89`, CI toolchain `1.99.1` in `rust-toolchain.toml`, Edition `2021`) + 9 simulation-stand crates (`tools/Cargo.toml`) + Linux kernel driver `kernel/uwcc-rs` (`no_std` Rust + `acpi_shim.c`) + transitional standalone C++20/Qt6 GUI (`ucc-gui/`, scheduled for replacement per `ADR-14` by `v2.0.0 GA`). License: `GPL-3.0-or-later`.
 
 ## 1. Task → File Map (jump directly, avoid repo-wide scans)
 

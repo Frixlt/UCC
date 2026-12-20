@@ -1009,7 +1009,7 @@ jobs:
     name: Build Arch Linux binary packages (unsigned staging)
     needs: [dist]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     outputs:
       packages_sha256: ${{ steps.build.outputs.packages_sha256 }}
     steps:

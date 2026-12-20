@@ -2,6 +2,15 @@
 
 ## В разработке
 
+## 1.2.0-rc.3 — 2026-12-20
+
+Кандидат-релиз (canary) **ucc-rusted `1.2.0-rc.3`**: полная синхронизация документации репозитория под `v1.2.0`, исправление таймаута сборки Arch-пакетов в `PKGBUILD` `check()`, отвязка PR-теста `tests/test_arch_docs.py` от дрейфа `Git HEAD` при сохранении полной проверки PQC-подписей и переподписанная гибридная аттестация (`ML-DSA-87 + Ed25519`) **`40/47`** требований (`7/47` остаются `open`). Подробные заметки о релизе:
+[English](docs/releases/1.2.0-rc.3.md) | [Русский](docs/releases/1.2.0-rc.3.ru.md).
+
+- **Arch Linux `PKGBUILD` и `release.yml`:** в `PKGBUILD` (`check()`) добавлен `CARGO_PROFILE_RELEASE_LTO=off` для компиляции `--release`-тестов (релизные бинарники в `build()` сохраняют `lto = "thin"`), а для джоба `arch-packages` в `.github/workflows/release.yml` увеличен `timeout-minutes` с `45` до `60`.
+- **Тесты PQC-аттестации:** в `tests/test_arch_docs.py` (`test_live_repo_release_gate_is_blocked_until_evidence_verified`) отфильтрована только ошибка дрейфа `Git HEAD` для пост-аттестационных PR; проверки подписей, ключей, схем и SHA-256 артефактов, а также строгий `scripts/check_arch_docs.py` (`--mode rc-gate` / `--mode release-gate`) сохранены без ослаблений.
+- **Документация:** синхронизированы `README`, `CHANGELOG`, `DBUS_API`, `CLI_REFERENCE`, `MIGRATION_AND_RECOVERY`, `ARCHITECTURE`, `UWCC_DRIVER`, `HARDWARE_MATRIX`, `BUILDING`, `TESTING`, `WINDOWS_PORT`, `COMPARISON`, `docs/releases/1.2.0-rc.3.{md,ru.md}` и `uccd/uccd.8`.
+
 ## 1.2.0-rc.2 — 2026-12-20
 
 Кандидат-релиз (canary) **ucc-rusted `1.2.0-rc.2`** (**`946` non-merge коммитов с `v1.1.3`**): объединяет архитектуру **Phase 3 / `1.2.0`**, исправления Wave 1–12, живую аппаратную приёмку на `MECHREVO YAOSHI Series-X6AR55xY` (`0x1A`), гибридную постквантовую аттестацию (`ML-DSA-87 + Ed25519`) **`40/47`** требований (`7/47` остаются `open` до завершения 7-дневного canary и кросс-ОС HIL) и фикс таймаута `Release Staging`. Подробные заметки о релизе:
