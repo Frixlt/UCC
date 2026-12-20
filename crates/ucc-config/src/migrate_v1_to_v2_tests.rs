@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Unit and integration tests for `migrate_v1_to_v2`.
+
+use crate::migrate_v1_to_v2::{
+    migrate_v1_json_to_v2, rollback_migration, run_auto_migration, MigrationError,
+    MigrationOutcome, MigrationPaths,
+};
+use serde_json::json;
+use std::fs;
+use tempfile::tempdir;
+use ucc_core::schema_v2::{ConfigV2, FanBinding, FanPresetId, PowerSlot, ProfileId};
+
+fn sample_v1_17pt_fan_table() -> serde_json::Value {
+    let pts: Vec<_> = (0..17)
+        .map(|i| {
+            json!({
+                "temp": 30 + i * 4,
+                "speed": ((i * 6).min(100))
+            })
+        })
+        .collect();
+    json!(pts)
+}
+
+fn sample_v1_20pt_wc_table() -> serde_json::Value {
+    let pts: Vec<_> = (0..20)
+        .map(|i| {
+            json!({
+                "temp": 30 + i * 3,
+                "speed": (i * 5).min(100)
+            })
+        })
+        .collect();
+    json!(pts)
+}
+
+fn sample_v1_20pt_pump_table() -> serde_json::Value {
+    let pts: Vec<_> = (0..20)
+        .map(|i| {
+            json!({
+                "temp": 30 + i * 3,
+                "speed": (i / 5).min(3)
+            })
+        })
+        .collect();
+    json!(pts)
+}
+
+fn minimal_v1_settings() -> serde_json::Value {
+    json!({
+        "schemaVersion": "1.2",
+        "stateMap": {
+            "power_ac": "__high_performance__",
+            "power_type_c": "__office__",
+            "power_bat": "__high_performance__",
+            "power_wc": "__high_performance__"
+        },
+        "profiles": {
+            "__quiet__": {
+                "id": "__quiet__",
+                "name": "Quiet",
+                "description": "Quiet profile",
+                "cpu": { "governor": "powersave", "epp": "power", "noTurbo": true },
+                "fan": { "fanProfile": "quiet" }
+            },
+            "__office__": {
+                "id": "__office__",
+                "name": "Office",
+                "description": "Office profile",
+                "cpu": { "governor": "powersave", "epp": "balance_performance", "noTurbo": false },
+                "fan": { "fanProfile": "balanced" }
+            },
+            "__high_performance__": {
+                "id": "__high_performance__",
+                "name": "High Performance",
+                "description": "HP profile",
+                "cpu": { "governor": "performance", "epp": "performance", "noTurbo": false },
+                "fan": { "fanProfile": "performance" }
+            }
+        }
+    })
+}
+
+#[test]
+fn idempotent_v2_json_and_auto_migration() {
+    let v2 = ConfigV2::default_v2();
+    let v2_json = serde_json::to_string_pretty(&v2).expect("serialize v2");
+
+    let out = migrate_v1_json_to_v2(&v2_json).expect("migrate v2 must be idempotent");
+    assert_eq!(out.config, v2);
+    assert_eq!(out.report.from_version, "2");
+    assert_eq!(out.report.to_version, 2);
+
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings");
+    let log_path = dir.path().join("migration-1.3.log");
+    fs::write(&settings_path, &v2_json).expect("write v2");
+
+    let paths = MigrationPaths {
+        settings_path,
+        backup_dir: dir.path().to_path_buf(),
+        log_path,
+    };
+    let outcome = run_auto_migration(&paths, false).expect("auto migrate v2");
+    assert_eq!(outcome, MigrationOutcome::AlreadyV2);
+}
+
+#[test]
+fn state_map_normalization_and_battery_default_autofix() {
+    let raw = minimal_v1_settings().to_string();
+    let out = migrate_v1_json_to_v2(&raw).expect("migrate");
+
+    let sm = &out.config.power_routing.state_map;
+    assert_eq!(
+        sm.get(&PowerSlot::Ac),
+        Some(&ProfileId::new("__high_performance__"))
+    );
+    assert_eq!(
+        sm.get(&PowerSlot::TypeC),
+        Some(&ProfileId::new("__office__"))
+    );
+    assert_eq!(
+        sm.get(&PowerSlot::Battery),
+        Some(&ProfileId::new("__quiet__"))
+    );
+    assert_eq!(
+        sm.get(&PowerSlot::WaterCooler),
+        Some(&ProfileId::new("__high_performance__"))
+    );
+    assert!(out.report.stats.battery_default_fixed);
+    assert_eq!(out.report.stats.state_map_normalized, 4);
+    assert!(out
+        .report
+        .resolved_conflicts
+        .iter()
+        .any(|c| c.contains("power_bat")));
+}
+
+#[test]
+fn state_map_alias_keys_preserve_custom_battery_assignment() {
+    let v1 = json!({
+        "stateMap": {
+            "ac": "__quiet__",
+            "type_c": "__office__",
+            "battery": "__high_performance__",
+            "water_cooler": "__high_performance__"
+        },
+        "profiles": minimal_v1_settings()["profiles"].clone()
+    });
+    let out = migrate_v1_json_to_v2(&v1.to_string()).expect("migrate");
+    // Because ac != High Performance, user customized stateMap; battery must be preserved.
+    assert_eq!(
+        out.config.power_routing.state_map.get(&PowerSlot::Battery),
+        Some(&ProfileId::new("__high_performance__"))
+    );
+    assert!(!out.report.stats.battery_default_fixed);
+}
+
+#[test]
+fn ec_curve_17_to_16_downsample_and_wc_curve_preserved() {
+    let mut v1 = minimal_v1_settings();
+    v1["profiles"]["custom_wc"] = json!({
+        "id": "custom_wc",
+        "name": "Custom WC",
+        "fan": {
+            "fanProfile": "nonexistent_inline",
+            "sameSpeed": false,
+            "autoControlWC": true,
+            "tableCPU": sample_v1_17pt_fan_table(),
+            "tableGPU": sample_v1_17pt_fan_table(),
+            "tableWaterCoolerFan": sample_v1_20pt_wc_table(),
+            "tablePump": sample_v1_20pt_pump_table()
+        }
+    });
+
+    let out = migrate_v1_json_to_v2(&v1.to_string()).expect("migrate");
+    let prof = out
+        .config
+        .profiles
+        .get(&ProfileId::new("custom_wc"))
+        .expect("custom_wc profile");
+    match &prof.fan {
+        FanBinding::Inline(curves) => {
+            assert_eq!(curves.cpu.len(), 16, "EC CPU curve must downsample to 16");
+            assert_eq!(curves.gpu.len(), 16, "EC GPU curve must downsample to 16");
+            assert_eq!(curves.cpu.points().first().unwrap().temp_c, 30);
+            assert_eq!(curves.cpu.points().last().unwrap().temp_c, 94);
+            assert_eq!(curves.cpu.points().last().unwrap().duty_pct, 96);
+
+            let wc_fan = curves.wc_fan.as_ref().expect("wc_fan preserved");
+            let wc_pump = curves.wc_pump.as_ref().expect("wc_pump preserved");
+            assert_eq!(wc_fan.len(), 20, "WC fan curve must NOT be capped at 16");
+            assert_eq!(wc_pump.len(), 20, "WC pump curve must NOT be capped at 16");
+        }
+        other => panic!("expected Inline fan binding, got {other:?}"),
+    }
+    assert_eq!(out.report.stats.curves_downsampled, 2);
+    assert_eq!(out.report.stats.wc_curves_preserved, 2);
+    assert_eq!(out.report.downsampled_curves.len(), 2);
+}
+
+#[test]
+fn power_devices_cpu_conflict_logged_and_deduplicated() {
+    let mut v1 = minimal_v1_settings();
+    v1["powerDevices"] = json!({
+        "cpu": {
+            "governor": "powersave",
+            "noTurbo": true,
+            "aspm": "powersupersave"
+        },
+        "devices": [
+            { "kind": "pci", "bdf": "0000:01:00.0", "enabled": true },
+            { "kind": "wifi", "id": "wlan0", "enabled": false }
+        ]
+    });
+
+    let out = migrate_v1_json_to_v2(&v1.to_string()).expect("migrate");
+    let hp = out
+        .config
+        .profiles
+        .get(&ProfileId::new("__high_performance__"))
+        .expect("HP profile");
+    assert_eq!(hp.cpu.governor.as_deref(), Some("performance"));
+    assert_eq!(hp.cpu.turbo_enabled, Some(true));
+
+    assert!(out
+        .report
+        .resolved_conflicts
+        .iter()
+        .any(|c| c.contains("powerDevices.cpu.governor")));
+    assert!(out
+        .report
+        .resolved_conflicts
+        .iter()
+        .any(|c| c.contains("powerDevices.cpu.noTurbo")));
+    assert!(out
+        .report
+        .resolved_conflicts
+        .iter()
+        .any(|c| c.contains("powerDevices.cpu.aspm")));
+    assert_eq!(out.report.stats.device_rules_migrated, 2);
+}
+
+#[test]
+fn fan_profile_name_resolution_and_ambiguous_fail_closed() {
+    let mut v1 = minimal_v1_settings();
+    v1["customFanProfiles"] = json!({
+        "preset_a": { "id": "preset_a", "name": "My Silent", "json": {} },
+        "preset_b": { "id": "preset_b", "name": "My Silent", "json": {} }
+    });
+    v1["profiles"]["__quiet__"]["fan"]["fanProfile"] = json!("My Silent");
+
+    let err = migrate_v1_json_to_v2(&v1.to_string()).expect_err("ambiguous name must fail closed");
+    match err {
+        MigrationError::AmbiguousFanPresetName {
+            profile_id,
+            name,
+            candidates,
+        } => {
+            assert_eq!(profile_id, "__quiet__");
+            assert_eq!(name, "My Silent");
+            assert_eq!(candidates.len(), 2);
+        }
+        other => panic!("expected AmbiguousFanPresetName, got {other:?}"),
+    }
+
+    // Unique name resolves cleanly to FanPresetId.
+    v1["customFanProfiles"] = json!({
+        "preset_unique": { "id": "preset_unique", "name": "Unique Curve", "json": {} }
+    });
+    v1["profiles"]["__quiet__"]["fan"]["fanProfile"] = json!("Unique Curve");
+    let out = migrate_v1_json_to_v2(&v1.to_string()).expect("unique name resolves");
+    let quiet = out
+        .config
+        .profiles
+        .get(&ProfileId::new("__quiet__"))
+        .unwrap();
+    assert_eq!(
+        quiet.fan,
+        FanBinding::Preset(FanPresetId::new("preset_unique"))
+    );
+}
+
+#[test]
+fn auto_migration_backup_log_dry_run_and_rollback() {
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings");
+    let backup_dir = dir.path().join("backups");
+    let log_path = dir.path().join("logs").join("migration-1.3.log");
+    fs::create_dir_all(&backup_dir).expect("mkdir backups");
+
+    let original_v1 = serde_json::to_string_pretty(&minimal_v1_settings()).unwrap();
+    fs::write(&settings_path, &original_v1).expect("write v1");
+
+    let paths = MigrationPaths {
+        settings_path: settings_path.clone(),
+        backup_dir: backup_dir.clone(),
+        log_path: log_path.clone(),
+    };
+
+    // Dry run must not write backup or alter settings.
+    let dry = run_auto_migration(&paths, true).expect("dry run");
+    assert!(matches!(dry, MigrationOutcome::DryRun(_)));
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), original_v1);
+    assert!(!log_path.exists());
+
+    // Real migration creates backup, writes v2, logs report.
+    let (backup_path, report) = match run_auto_migration(&paths, false).expect("migrate") {
+        MigrationOutcome::Migrated {
+            backup_path,
+            report,
+        } => (backup_path, report),
+        other => panic!("expected Migrated, got {other:?}"),
+    };
+    assert!(backup_path.exists());
+    assert!(report.stats.battery_default_fixed);
+    assert_eq!(fs::read_to_string(&backup_path).unwrap(), original_v1);
+    assert!(log_path.exists());
+    let log_text = fs::read_to_string(&log_path).unwrap();
+    assert!(log_text.contains("migrated"));
+
+    // Second run is idempotent.
+    assert_eq!(
+        run_auto_migration(&paths, false).expect("second run"),
+        MigrationOutcome::AlreadyV2
+    );
+
+    // Rollback restores original v1 settings verbatim.
+    let restored = rollback_migration(&paths).expect("rollback");
+    assert_eq!(restored, backup_path);
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), original_v1);
+    assert!(fs::read_to_string(&log_path).unwrap().contains("rollback"));
+}

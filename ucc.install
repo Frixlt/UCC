@@ -4,6 +4,16 @@
 
 post_install() {
   ucc_restore_settings
+  if [ -n "$old_ver" ] && command -v vercmp >/dev/null 2>&1; then
+    if [ "$(vercmp "$old_ver" "1.3.0")" -lt 0 ] 2>/dev/null; then
+      echo ":: Upgrading from ${old_ver} (< 1.3.0): Schema v2 configuration migration applies."
+      if [ -x /usr/bin/ucc-cli ]; then
+        /usr/bin/ucc-cli migrate --auto --dry-run || echo ":: Warning: migration dry-run reported issues; review before restarting uccd."
+      fi
+      echo ":: A backup will be saved to /etc/ucc/settings.v1.backup-<UTC>.json on daemon restart."
+      echo ":: To roll back after migrating: sudo ucc-cli migrate --rollback"
+    fi
+  fi
   if [ -d /run/systemd/system ]; then
     ucc_migrate_sleep_hook
     systemctl daemon-reload 2>/dev/null || true

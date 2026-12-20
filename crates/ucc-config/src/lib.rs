@@ -16,6 +16,10 @@ pub mod error;
 pub mod import;
 pub mod legacy;
 pub mod manager;
+pub mod migrate_v1_to_v2;
+mod migrate_v1_to_v2_helpers;
+#[cfg(test)]
+mod migrate_v1_to_v2_tests;
 pub mod migration;
 pub mod persistence;
 pub mod platform_paths;
