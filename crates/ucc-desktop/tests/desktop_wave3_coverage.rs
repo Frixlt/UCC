@@ -744,7 +744,7 @@ async fn tray_select_profile_resyncs_when_removed_mid_flight_and_open_gui_error_
         .map(|(id, _)| *id)
         .expect("Open Control Center menu item");
     click_menu_item(&client_conn, &sni_name, open_id).await;
-    wait_for_log(&mut log_rx, "Failed to activate or launch ucc-gui").await;
+    wait_for_log(&mut log_rx, "Failed to activate or launch ucc-ui").await;
 
     // Tray must remain responsive after OpenGui failure.
     let after_items = get_visible_tray_menu_items(&client_conn, &sni_name).await;

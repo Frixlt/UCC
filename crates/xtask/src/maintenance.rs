@@ -431,7 +431,7 @@ pub fn prepare_deployment_cli(
         if !bs.contains("--allow-runtime-only-pkg") {
             return Err(
                 "building a full Arch package requires a prebuilt makepkg artifact via --package <path.pkg.tar.zst>; \
-                 prepare-deployment staging only contains Rust runtime binaries (missing ucc-gui, .desktop, icons, GNOME extension, and docs). \
+                 prepare-deployment staging only contains Rust runtime binaries (missing ucc-ui, .desktop, icons, GNOME extension, and docs). \
                  Pass --allow-runtime-only-pkg only for an intentional runtime-only archive"
                     .to_string(),
             );
@@ -670,7 +670,7 @@ impl<'a> DesktopTransition<'a> {
         let ps = preferences.to_string_lossy();
         run_ok(
             self.runner,
-            "ucc-gui",
+            "ucc-ui",
             &["--import-preferences", &ps, "--preferences-only"],
             &[],
         )?;
@@ -1271,16 +1271,13 @@ optdepends=('uwcc-dkms>=1.1.3: driver (/dev/uwcc, dead-man UAPI)' # inline comme
             .unwrap();
         let real_pkgbuild = fs::read_to_string(repo_root.join("PKGBUILD")).unwrap();
         let real_optdepends = parse_pkgbuild_array(&real_pkgbuild, "optdepends");
-        assert_eq!(real_optdepends.len(), 5, "{real_optdepends:?}");
+        assert_eq!(real_optdepends.len(), 4, "{real_optdepends:?}");
         assert!(real_optdepends[0].contains("(/dev/uwcc, protected dead-man UAPI)"));
         assert!(real_optdepends
             .iter()
             .any(|s| s.starts_with("tuxedo-drivers:")));
         assert!(real_optdepends.iter().any(|s| s.starts_with("bluez:")));
         assert!(real_optdepends.iter().any(|s| s.starts_with("kscreen:")));
-        assert!(real_optdepends
-            .iter()
-            .any(|s| s.starts_with("qt6-wayland:")));
     }
 
     #[test]

@@ -101,19 +101,19 @@ fn find_binary_named(env_var: &str, name: &str, fallbacks: &[&str]) -> Option<Pa
 
 pub fn find_gui_binary() -> Option<PathBuf> {
     #[cfg(unix)]
-    const FALLBACKS: &[&str] = &["/usr/bin/ucc-gui", "/usr/local/bin/ucc-gui"];
+    const FALLBACKS: &[&str] = &["/usr/bin/ucc-ui", "/usr/local/bin/ucc-ui"];
     #[cfg(windows)]
     const FALLBACKS: &[&str] = &[
-        r"C:\Program Files\UCC\ucc-gui.exe",
-        r"C:\Program Files (x86)\UCC\ucc-gui.exe",
+        r"C:\Program Files\UCC\ucc-ui.exe",
+        r"C:\Program Files (x86)\UCC\ucc-ui.exe",
     ];
     #[cfg(not(any(unix, windows)))]
     const FALLBACKS: &[&str] = &[];
-    find_binary_named("UCC_GUI_BIN", "ucc-gui", FALLBACKS)
+    find_binary_named("UCC_GUI_BIN", "ucc-ui", FALLBACKS)
 }
 
 pub fn find_preview_gui_binary() -> Option<PathBuf> {
-    find_binary_named("UCC_GUI_PREVIEW_BIN", "ucc-gui-preview", &[])
+    find_binary_named("UCC_GUI_PREVIEW_BIN", "ucc-ui-preview", &[])
 }
 
 pub const GUI_DBUS_SERVICE: &str = "com.uniwill.UccGui";
@@ -206,14 +206,14 @@ fn spawn_gui_binary(bin: &Path, activation_token: Option<&str>) -> std::io::Resu
     let _ = activation_token;
     let mut child = cmd.spawn()?;
     if let Err(err) = std::thread::Builder::new()
-        .name("ucc-gui-reaper".to_string())
+        .name("ucc-ui-reaper".to_string())
         .spawn(move || {
             if let Err(wait_err) = child.wait() {
                 tracing::debug!("Failed to reap spawned GUI process: {wait_err}");
             }
         })
     {
-        tracing::warn!("Spawned ucc-gui but failed to start reaper thread: {err}");
+        tracing::warn!("Spawned ucc-ui but failed to start reaper thread: {err}");
     }
     Ok(())
 }
@@ -222,7 +222,7 @@ pub fn launch_gui(activation_token: Option<&str>) -> std::io::Result<()> {
     let bin = find_gui_binary().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "ucc-gui executable not found in UCC_GUI_BIN, sibling directory, or PATH",
+            "ucc-ui executable not found in UCC_GUI_BIN, sibling directory, or PATH",
         )
     })?;
     spawn_gui_binary(&bin, activation_token)
@@ -297,7 +297,7 @@ pub async fn activate_or_launch_gui(
             .ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,
-                    "Preview ucc-gui instance not running and no preview binary available",
+                    "Preview ucc-ui instance not running and no preview binary available",
                 )
             })?;
         spawn_gui_binary_tokio(&handle, &bin, activation_token, true)
@@ -308,7 +308,7 @@ pub async fn activate_or_launch_gui(
             .ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,
-                    "ucc-gui executable not found in UCC_GUI_BIN, sibling directory, or PATH",
+                    "ucc-ui executable not found in UCC_GUI_BIN, sibling directory, or PATH",
                 )
             })?;
         spawn_gui_binary_tokio(&handle, &bin, activation_token, false)

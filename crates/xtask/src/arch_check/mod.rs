@@ -43,9 +43,8 @@ pub const PERF_BASELINE_SPEC_REL_PATH: &str = "specs/perf-baseline-v1.0.json";
 pub const MIN_WORKSPACE_CRATES: usize = 10;
 #[rustfmt::skip]
 pub const VERSIONED_MANIFEST_REL_PATHS: &[&str] = &[
-    "Cargo.toml", "tools/Cargo.toml", "CMakeLists.txt", "libucc-dbus/CMakeLists.txt", "PKGBUILD",
-    "ucc.spec", "package.nix", "debian/changelog", "kernel/uwcc-rs/dkms.conf",
-    "kernel/uwcc-rs/packaging/arch/PKGBUILD",
+    "Cargo.toml", "tools/Cargo.toml", "PKGBUILD", "ucc.spec", "package.nix",
+    "debian/changelog", "kernel/uwcc-rs/dkms.conf", "kernel/uwcc-rs/packaging/arch/PKGBUILD",
 ];
 #[rustfmt::skip]
 pub const FORBIDDEN_SAFETY_CONTRACT_DEPS: &[&str] = &[

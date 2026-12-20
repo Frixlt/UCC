@@ -920,6 +920,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "ucc-config",
  "ucc-contracts",

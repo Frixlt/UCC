@@ -2443,10 +2443,10 @@ async fn main() {
                             match res {
                                 Ok(Ok(())) => {}
                                 Ok(Err(err)) => {
-                                    warn!("Failed to activate or launch ucc-gui: {err}");
+                                    warn!("Failed to activate or launch ucc-ui: {err}");
                                 }
                                 Err(_) => {
-                                    warn!("Timed out activating or launching ucc-gui");
+                                    warn!("Timed out activating or launching ucc-ui");
                                 }
                             }
                         }));

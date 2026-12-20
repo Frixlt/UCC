@@ -123,17 +123,17 @@ async fn t_desk_03_pidfd_terminator_and_launcher_handle_edge_cases() {
     std::fs::create_dir_all(&non_exec_dir).expect("create non-exec fake bin dir");
     std::fs::create_dir_all(&valid_exec_dir).expect("create valid exec fake bin dir");
 
-    let rel_exec = rel_bin_dir.join("ucc-gui");
+    let rel_exec = rel_bin_dir.join("ucc-ui");
     std::fs::write(&rel_exec, b"#!/bin/sh\nexit 0\n").expect("write relative fake binary");
     std::fs::set_permissions(&rel_exec, std::fs::Permissions::from_mode(0o755))
         .expect("chmod 0755 on relative fake binary");
 
-    let non_exec_fake = non_exec_dir.join("ucc-gui");
+    let non_exec_fake = non_exec_dir.join("ucc-ui");
     std::fs::write(&non_exec_fake, b"#!/bin/sh\nexit 0\n").expect("write non-exec fake binary");
     std::fs::set_permissions(&non_exec_fake, std::fs::Permissions::from_mode(0o644))
         .expect("chmod 0644 on non-exec fake binary");
 
-    let valid_exec = valid_exec_dir.join("ucc-gui");
+    let valid_exec = valid_exec_dir.join("ucc-ui");
     std::fs::write(&valid_exec, b"#!/bin/sh\nexit 0\n").expect("write valid fake binary");
     std::fs::set_permissions(&valid_exec, std::fs::Permissions::from_mode(0o755))
         .expect("chmod 0755 on valid fake binary");

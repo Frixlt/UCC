@@ -120,35 +120,6 @@ fn read_manifest(rel: &str, text: &str) -> Result<String, String> {
                 .map(str::to_string)
                 .ok_or_else(|| e("missing version"))
         }
-        "CMakeLists.txt" => {
-            let (mut in_p, mut base, mut pre) = (false, None, "");
-            for l in text.lines().map(str::trim) {
-                in_p |= l.starts_with("project(") && l.contains("ucc");
-                if in_p {
-                    base = l
-                        .strip_prefix("VERSION ")
-                        .and_then(|r| r.split_whitespace().next())
-                        .or(base);
-                    in_p = !l.contains(')');
-                }
-                if l.starts_with("set(") && l.contains("UCC_PRERELEASE") && !l.contains("${") {
-                    pre = quoted(l).unwrap_or("");
-                }
-            }
-            let b = base.ok_or_else(|| e("missing VERSION"))?;
-            Ok(if pre.is_empty() {
-                b.into()
-            } else {
-                format!("{b}-{pre}")
-            })
-        }
-        "libucc-dbus/CMakeLists.txt" => text
-            .lines()
-            .filter(|l| l.contains("_ucc_dbus_ver"))
-            .filter_map(quoted)
-            .find(|x| !x.starts_with('$'))
-            .map(str::to_string)
-            .ok_or_else(|| e("no ver")),
         "PKGBUILD" | "kernel/uwcc-rs/packaging/arch/PKGBUILD" => {
             validate_bash_syntax(text).map_err(|m| e(&m))?;
             let k = if rel == "PKGBUILD" {
@@ -192,7 +163,6 @@ fn read_manifest(rel: &str, text: &str) -> Result<String, String> {
 }
 fn rewrite_manifest(rel: &str, text: &str, ver: &str) -> Result<String, String> {
     let e = |m: &str| format!("{rel}: {m}");
-    let (base, pre) = ver.split_once('-').map_or((ver, ""), |(b, p)| (b, p));
     let mut ls: Vec<String> = text.lines().map(str::to_string).collect();
     let ok = match rel {
         r if r.ends_with("Cargo.toml") => {
@@ -215,28 +185,6 @@ fn rewrite_manifest(rel: &str, text: &str, ver: &str) -> Result<String, String> 
             }
             hit
         }
-        "CMakeLists.txt" => {
-            let (mut in_p, mut hv) = (false, false);
-            for l in &mut ls {
-                let t = l.trim();
-                in_p |= t.starts_with("project(") && t.contains("ucc");
-                if in_p && t.starts_with("VERSION ") {
-                    let ind = &l[..l.len() - l.trim_start().len()];
-                    (*l, hv) = (format!("{ind}VERSION {base}"), true);
-                }
-                in_p &= !l.contains(')');
-            }
-            let p = |l: &str| {
-                let t = l.trim_start();
-                t.starts_with("set(") && t.contains("UCC_PRERELEASE") && !t.contains("${")
-            };
-            hv && set_q(&mut ls, p, pre)
-        }
-        "libucc-dbus/CMakeLists.txt" => set_q(
-            &mut ls,
-            |l| l.contains("_ucc_dbus_ver") && !l.contains("${") && l.contains('"'),
-            base,
-        ),
         "PKGBUILD" | "kernel/uwcc-rs/packaging/arch/PKGBUILD" => {
             let k = if rel == "PKGBUILD" {
                 "_distver="
@@ -302,10 +250,9 @@ pub fn check_versions_in_root(root: &Path) -> Result<Vec<(String, String)>, Stri
         validate_semver(v).map_err(|e| format!("{rel}: {e}"))?;
     }
     let exp = versions[0].1.clone();
-    let base = exp.split_once('-').map_or(exp.as_str(), |(b, _)| b);
     #[rustfmt::skip]
     let bad: Vec<_> = versions.iter()
-        .filter(|(r, v)| v != &exp && !(r == "libucc-dbus/CMakeLists.txt" && v == base))
+        .filter(|(_, v)| v != &exp)
         .map(|(r, v)| format!("{r}={v}")).collect();
     let err = || format!("Version mismatch ({exp}): {}", bad.join(", "));
     bad.is_empty().then_some(versions).ok_or_else(err)
@@ -364,15 +311,10 @@ mod tests {
     }
 
     #[test]
-    fn check_and_bump_all_ten_manifests() {
+    fn check_and_bump_all_manifests() {
         let dir = tempfile::tempdir().unwrap();
         let r = dir.path();
-        for d in [
-            "tools",
-            "libucc-dbus",
-            "kernel/uwcc-rs/packaging/arch",
-            "debian",
-        ] {
+        for d in ["tools", "kernel/uwcc-rs/packaging/arch", "debian"] {
             fs::create_dir_all(r.join(d)).unwrap();
         }
         fs::write(
@@ -383,16 +325,6 @@ mod tests {
         fs::write(
             r.join("tools/Cargo.toml"),
             "[workspace.package]\nversion = \"1.2.0\"\n",
-        )
-        .unwrap();
-        fs::write(
-            r.join("CMakeLists.txt"),
-            "project( ucc\n  VERSION 1.2.0\n)\nset( UCC_PRERELEASE \"\" )\n",
-        )
-        .unwrap();
-        fs::write(
-            r.join("libucc-dbus/CMakeLists.txt"),
-            "set( _ucc_dbus_ver \"${CMAKE_PROJECT_VERSION}\" )\nset( _ucc_dbus_ver \"1.2.0\" )\n",
         )
         .unwrap();
         fs::write(r.join("PKGBUILD"), "pkgver=1.2.0\n_distver=1.2.0\npkgrel=2\n_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n").unwrap();
@@ -413,7 +345,7 @@ mod tests {
             "PACKAGE_VERSION=\"1.2.0\"\n",
         )
         .unwrap();
-        assert_eq!(check_versions_in_root(r).unwrap().len(), 10);
+        assert_eq!(check_versions_in_root(r).unwrap().len(), 8);
         // Same-version SHA-256 stamp must preserve pkgrel=2 and report zero version changes.
         let (changed_same, sha_updated_same) =
             execute_release(r, "1.2.0", false, Some(SHA_A)).unwrap();
@@ -440,7 +372,7 @@ mod tests {
         );
         // Version bump must reset pkgrel=1 across both PKGBUILDs.
         let (changed, sha_updated) = execute_release(r, "1.3.0", false, Some(SHA_A)).unwrap();
-        assert_eq!(changed.len(), 10);
+        assert_eq!(changed.len(), 8);
         assert!(!sha_updated);
         assert!(check_versions_in_root(r)
             .unwrap()
@@ -466,22 +398,5 @@ mod tests {
             "all-zero placeholder SHA-256 must be rejected"
         );
         assert!(validate_sha256_hex(SHA_A).is_ok());
-    }
-
-    #[test]
-    fn rewrite_libucc_dbus_skips_not_guard_line() {
-        let sample = concat!(
-            "set( _ucc_dbus_ver \"${CMAKE_PROJECT_VERSION}\" )\n",
-            "if( NOT _ucc_dbus_ver )\n",
-            "  set( _ucc_dbus_ver \"1.2.0\" )\n",
-            "endif()\n",
-        );
-        let rewritten = rewrite_manifest("libucc-dbus/CMakeLists.txt", sample, "1.2.0-rc.1")
-            .expect("rewrite_manifest should skip if( NOT _ucc_dbus_ver )");
-        assert!(rewritten.contains("if( NOT _ucc_dbus_ver )"));
-        assert!(rewritten.contains("set( _ucc_dbus_ver \"1.2.0\" )"));
-        let bumped = rewrite_manifest("libucc-dbus/CMakeLists.txt", sample, "1.2.1-rc.1")
-            .expect("rewrite_manifest should bump quoted _ucc_dbus_ver");
-        assert!(bumped.contains("set( _ucc_dbus_ver \"1.2.1\" )"));
     }
 }
