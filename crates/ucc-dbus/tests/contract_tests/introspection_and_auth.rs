@@ -278,6 +278,41 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
         "expected exactly 137 D-Bus methods (130 legacy + 4 additive M16 + 1 notification DND + 2 lightbar power limit)"
     );
 
+    let v2_ec_methods: std::collections::BTreeSet<String> = [
+        "GetEcExtendedStatusJSON",
+        "GetEcDiagnosticsJSON",
+        "GetCpuLoadL2JSON",
+        "GetHasDiscreteGpuEc",
+        "GetWinKeyLock",
+        "SetWinKeyLock",
+        "GetTouchpadLocked",
+        "SetTouchpadLocked",
+        "GetTypeCPowerPriority",
+        "SetTypeCPowerPriority",
+        "GetAcAutoBoot",
+        "SetAcAutoBoot",
+        "GetLightbarBatteryStateJSON",
+        "SetLightbarBatteryStateJSON",
+        "GetStorageDrainJSON",
+        "SetStorageDrainJSON",
+        "GetFanSwitchSpeedJSON",
+        "SetFanSwitchSpeed",
+        "GetTccTargetTempAmd",
+        "SetTccTargetTempAmd",
+        "SetTurboMode0x1A",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let expected_primary_methods: std::collections::BTreeSet<String> =
+        expected_methods.union(&v2_ec_methods).cloned().collect();
+    assert_eq!(
+        expected_primary_methods.len(),
+        158,
+        "expected exactly 158 primary D-Bus methods (137 legacy + 21 v2 EC)"
+    );
+
+    let mut actual_by_iface = std::collections::BTreeMap::new();
     for iface in ["com.uniwill.uccd", "de.uniwill.uccd"] {
         let block = extract_interface_block(&xml, iface);
         let actual_signals = extract_tag_names(block, "signal");
@@ -286,11 +321,21 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
             "{iface} introspection signals mismatch"
         );
         let actual_methods = extract_tag_names(block, "method");
+        let expected = if iface == "com.uniwill.uccd" {
+            &expected_primary_methods
+        } else {
+            &expected_methods
+        };
         assert_eq!(
-            actual_methods, expected_methods,
+            actual_methods, *expected,
             "{iface} introspection methods mismatch"
         );
+        actual_by_iface.insert(iface, actual_methods);
     }
+    assert!(
+        actual_by_iface["de.uniwill.uccd"].is_subset(&actual_by_iface["com.uniwill.uccd"]),
+        "legacy (de.uniwill.uccd) must be a subset of primary (com.uniwill.uccd)"
+    );
 }
 
 #[tokio::test]

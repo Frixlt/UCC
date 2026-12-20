@@ -34,6 +34,31 @@ const GOLDEN_ADDITIVE_M16_METHODS: &[&str] = &[
 ];
 
 #[cfg(unix)]
+const GOLDEN_V2_EC_METHODS: &[&str] = &[
+    "GetEcExtendedStatusJSON",
+    "GetEcDiagnosticsJSON",
+    "GetCpuLoadL2JSON",
+    "GetHasDiscreteGpuEc",
+    "GetWinKeyLock",
+    "SetWinKeyLock",
+    "GetTouchpadLocked",
+    "SetTouchpadLocked",
+    "GetTypeCPowerPriority",
+    "SetTypeCPowerPriority",
+    "GetAcAutoBoot",
+    "SetAcAutoBoot",
+    "GetLightbarBatteryStateJSON",
+    "SetLightbarBatteryStateJSON",
+    "GetStorageDrainJSON",
+    "SetStorageDrainJSON",
+    "GetFanSwitchSpeedJSON",
+    "SetFanSwitchSpeed",
+    "GetTccTargetTempAmd",
+    "SetTccTargetTempAmd",
+    "SetTurboMode0x1A",
+];
+
+#[cfg(unix)]
 const GOLDEN_SIGNALS: &[&str] = &[
     "ProfileChanged",
     "ModeReapplyPendingChanged",
@@ -80,6 +105,7 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
             .unwrap();
         let xml = intro.introspect().await.unwrap();
 
+        let mut iface_methods = std::collections::BTreeMap::new();
         for iface in ["com.uniwill.uccd", "de.uniwill.uccd"] {
             let start_tag = format!("<interface name=\"{iface}\">");
             let start = xml.find(&start_tag).expect("interface present");
@@ -105,19 +131,37 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
                 cursor = &cursor[q + 1..];
             }
 
+            let expected_len = if iface == "com.uniwill.uccd" {
+                158
+            } else {
+                137
+            };
             assert_eq!(
                 methods.len(),
-                137,
-                "{path} {iface} must expose 130+4+1+2 methods"
+                expected_len,
+                "{path} {iface} method count mismatch"
             );
             for m in GOLDEN_ADDITIVE_M16_METHODS {
                 assert!(methods.contains(*m), "{path} {iface} missing {m}");
+            }
+            for m in GOLDEN_V2_EC_METHODS {
+                let expected_present = iface == "com.uniwill.uccd";
+                assert_eq!(
+                    methods.contains(*m),
+                    expected_present,
+                    "{path} {iface} v2 EC method {m} presence mismatch"
+                );
             }
             assert_eq!(signals.len(), 7, "{path} {iface} must expose 7 signals");
             for s in GOLDEN_SIGNALS {
                 assert!(signals.contains(*s), "{path} {iface} missing signal {s}");
             }
+            iface_methods.insert(iface, methods);
         }
+        assert!(
+            iface_methods["de.uniwill.uccd"].is_subset(&iface_methods["com.uniwill.uccd"]),
+            "{path} legacy (de.uniwill.uccd) must be a subset of primary (com.uniwill.uccd)"
+        );
     }
 
     // Exercise all 4 additive methods over primary and legacy proxies.

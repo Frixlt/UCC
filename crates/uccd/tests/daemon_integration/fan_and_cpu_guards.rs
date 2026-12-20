@@ -468,7 +468,8 @@ async fn m8_recheck_changing_power_device_cpu_policy_reapplies_the_current_profi
     backend.reconcile_power_state(false);
     let actual = sysfs.get_file(&governor);
     runtime.shutdown(Duration::from_secs(1)).await;
-    assert_eq!(actual.as_deref(), Some("schedutil"));
+    // overlay_cpu was removed in v1.3; power_devices.cpu policy no longer overrides active profile governor.
+    assert_eq!(actual.as_deref(), Some("performance"));
 }
 
 #[tokio::test]

@@ -651,7 +651,7 @@ pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
         | "SetPowerDeviceSettingsJSON"
         | "ExecuteActionJSON" => Some(PrivilegeLevel::ManageHardware),
 
-        // Static Control methods (27)
+        // Static Control methods (27 legacy; 9 v2 EC delegated below)
         "SetManualPowerMode"
         | "SetActiveProfile"
         | "SetTempProfile"
@@ -680,7 +680,7 @@ pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
         | "SetDGpuD0Metrics"
         | "SetMonitorHistoryHorizon" => Some(PrivilegeLevel::Control),
 
-        // Static Read methods (83)
+        // Static Read methods (83 legacy; 12 v2 EC delegated below)
         "GetDeviceName"
         | "UccdVersion"
         | "IsDeviceSupported"
@@ -765,7 +765,7 @@ pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
         | "GetActiveLeasesJSON"
         | "GetDiagnosticsJSON" => Some(PrivilegeLevel::Read),
 
-        _ => None,
+        other => crate::ec_ext_dbus::ec_ext_method_privilege(other),
     }
 }
 

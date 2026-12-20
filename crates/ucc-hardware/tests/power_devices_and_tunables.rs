@@ -3,9 +3,9 @@
 use serde_json::json;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
-use ucc_core::UccProfile;
 use ucc_hardware::devices::PowerDeviceController;
 
 fn write_file(path: &Path, content: &str) {
@@ -34,10 +34,22 @@ fn test_power_devices_apply_every_mode_without_real_sysfs() {
 
     let commands: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let cmd_log = Arc::clone(&commands);
+    let nvidia_powerd_active = Arc::new(AtomicBool::new(false));
+    let active_flag = Arc::clone(&nvidia_powerd_active);
 
     let runner = Arc::new(move |program: &str, args: &[&str]| {
         let mut log = cmd_log.lock().unwrap();
         log.push(format!("{}:{}", program, args.join(" ")));
+        if program == "systemctl" && args.get(2) == Some(&"nvidia-powerd.service") {
+            return active_flag.load(Ordering::SeqCst);
+        }
+        if program == "systemctl" && args.get(1) == Some(&"nvidia-powerd.service") {
+            match args.first().copied() {
+                Some("start") => active_flag.store(true, Ordering::SeqCst),
+                Some("stop") => active_flag.store(false, Ordering::SeqCst),
+                _ => {}
+            }
+        }
         true
     });
 

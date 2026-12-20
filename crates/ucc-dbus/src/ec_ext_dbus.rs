@@ -89,6 +89,36 @@ pub fn is_valid_amd_tcc_temp(temp_c: i32) -> bool {
     (80..=120).contains(&temp_c)
 }
 
+/// Returns the SSOT [`crate::PrivilegeLevel`] for the 21 v2 `EcExtendedFeatures` + `cpu_load_l2`
+/// methods exposed exclusively on `com.uniwill.uccd`.
+#[must_use]
+pub(crate) fn ec_ext_method_privilege(method: &str) -> Option<crate::PrivilegeLevel> {
+    match method {
+        "SetWinKeyLock"
+        | "SetTouchpadLocked"
+        | "SetTypeCPowerPriority"
+        | "SetAcAutoBoot"
+        | "SetLightbarBatteryStateJSON"
+        | "SetStorageDrainJSON"
+        | "SetFanSwitchSpeed"
+        | "SetTccTargetTempAmd"
+        | "SetTurboMode0x1A" => Some(crate::PrivilegeLevel::Control),
+        "GetEcExtendedStatusJSON"
+        | "GetEcDiagnosticsJSON"
+        | "GetCpuLoadL2JSON"
+        | "GetHasDiscreteGpuEc"
+        | "GetWinKeyLock"
+        | "GetTouchpadLocked"
+        | "GetTypeCPowerPriority"
+        | "GetAcAutoBoot"
+        | "GetLightbarBatteryStateJSON"
+        | "GetStorageDrainJSON"
+        | "GetFanSwitchSpeedJSON"
+        | "GetTccTargetTempAmd" => Some(crate::PrivilegeLevel::Read),
+        _ => None,
+    }
+}
+
 /// Typed client wrapper for `com.uniwill.uccd` Phase 2 `EcExtendedFeatures` + `cpu_load_l2` methods.
 pub struct UccdEcExtClient<'a> {
     proxy: zbus::Proxy<'a>,

@@ -74,10 +74,41 @@ async fn export_introspection() {
         let legacy_methods = extract_names(legacy_block, "method");
         let primary_signals = extract_names(primary_block, "signal");
         let legacy_signals = extract_names(legacy_block, "signal");
+        let v2_ec_methods: std::collections::BTreeSet<String> = [
+            "GetEcExtendedStatusJSON",
+            "GetEcDiagnosticsJSON",
+            "GetCpuLoadL2JSON",
+            "GetHasDiscreteGpuEc",
+            "GetWinKeyLock",
+            "SetWinKeyLock",
+            "GetTouchpadLocked",
+            "SetTouchpadLocked",
+            "GetTypeCPowerPriority",
+            "SetTypeCPowerPriority",
+            "GetAcAutoBoot",
+            "SetAcAutoBoot",
+            "GetLightbarBatteryStateJSON",
+            "SetLightbarBatteryStateJSON",
+            "GetStorageDrainJSON",
+            "SetStorageDrainJSON",
+            "GetFanSwitchSpeedJSON",
+            "SetFanSwitchSpeed",
+            "GetTccTargetTempAmd",
+            "SetTccTargetTempAmd",
+            "SetTurboMode0x1A",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            legacy_methods.len(),
+            137,
+            "{path} de.uniwill.uccd must expose 130 legacy + 4 additive M16 + 1 notification DND + 2 lightbar power limit methods (137 total)"
+        );
         assert_eq!(
             primary_methods.len(),
-            137,
-            "{path} com.uniwill.uccd must expose 130 legacy + 4 additive M16 + 1 notification DND + 2 lightbar power limit methods (137 total)"
+            158,
+            "{path} com.uniwill.uccd must expose 137 legacy + 21 v2 EC methods (158 total)"
         );
         for additive in [
             "GetCapabilitiesJSON",
@@ -89,8 +120,8 @@ async fn export_introspection() {
             "SetLightbarPowerLimitPercent",
         ] {
             assert!(
-                primary_methods.contains(additive),
-                "{path} com.uniwill.uccd missing additive M16 method {additive}"
+                legacy_methods.contains(additive) && primary_methods.contains(additive),
+                "{path} missing additive M16/v1 method {additive} on primary or legacy"
             );
         }
         assert_eq!(
@@ -98,9 +129,17 @@ async fn export_introspection() {
             7,
             "{path} com.uniwill.uccd must expose 7 signals"
         );
+        assert!(
+            legacy_methods.is_subset(&primary_methods),
+            "{path} legacy (de.uniwill.uccd) must be a subset of primary (com.uniwill.uccd)"
+        );
+        let only_primary: std::collections::BTreeSet<String> = primary_methods
+            .difference(&legacy_methods)
+            .cloned()
+            .collect();
         assert_eq!(
-            primary_methods, legacy_methods,
-            "{path} com.uniwill.uccd and de.uniwill.uccd methods must match 1-to-1"
+            only_primary, v2_ec_methods,
+            "{path} only the 21 v2 EC methods may be exclusive to com.uniwill.uccd"
         );
         assert_eq!(
             primary_signals, legacy_signals,
@@ -163,7 +202,7 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
     let xml = proxy.introspect().await.unwrap();
     let primary_block = extract_iface(&xml, "com.uniwill.uccd");
     let primary_methods = extract_names(primary_block, "method");
-    assert_eq!(primary_methods.len(), 137);
+    assert_eq!(primary_methods.len(), 158);
 
     for method in &primary_methods {
         let priv_level = method_privilege(method).unwrap_or_else(|| {

@@ -602,10 +602,11 @@ async fn m8_prod_cpu_overlay_retries_after_transient_sysfs_write_failure() {
     backend.reconcile_power_state(false);
     let actual = sysfs.get_file(&governor);
     runtime.shutdown(Duration::from_secs(1)).await;
+    // overlay_cpu was removed in v1.3; power_devices.cpu policy no longer overrides active profile governor.
     assert_eq!(
         actual.as_deref(),
-        Some("powersave"),
-        "a newly available overlay is never retried"
+        Some("performance"),
+        "power_devices.cpu policy must not override active profile governor"
     );
 }
 
