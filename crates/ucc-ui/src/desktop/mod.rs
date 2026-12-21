@@ -288,9 +288,19 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
             let water = vm.take_water_request();
             drop(vm);
             if let Some(snap) = auto_respawn_snap {
-                if system::respawn_process(&snap).is_ok() {
-                    let _ = slint::quit_event_loop();
-                    return;
+                match system::respawn_process(&snap) {
+                    Ok(_) => {
+                        let _ = slint::quit_event_loop();
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("auto-respawn aborted: {err}");
+                        let mut vm = c.vm.borrow_mut();
+                        vm.failure = err.to_string().chars().take(100).collect();
+                        vm.message = Some(Message::Failed);
+                        drop(vm);
+                        c.paint(&ui);
+                    }
                 }
             }
             if water.is_some() {

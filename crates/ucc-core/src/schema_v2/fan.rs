@@ -385,6 +385,7 @@ impl FanCurvesV2 {
 
 /// Reusable catalog entry for fan/cooling curves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "super::raw_de::RawFanPresetV2")]
 pub struct FanPresetV2 {
     pub id: FanPresetId,
     pub name: String,
@@ -459,7 +460,12 @@ impl FanPresetV2 {
 
 /// Explicit fan binding on a [`super::profile::ProfileV2`] (no hidden merges).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    try_from = "super::raw_de::RawFanBinding"
+)]
 pub enum FanBinding {
     Preset(FanPresetId),
     Inline(FanCurvesV2),

@@ -462,24 +462,25 @@ pub fn rollback_migration(paths: &MigrationPaths) -> Result<PathBuf, MigrationEr
     let raw =
         std::str::from_utf8(&bytes).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
     check_depth(raw)?;
-    let val: Value =
-        serde_json::from_str(raw).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
+    let j = |e: serde_json::Error| MigrationError::InvalidJson(e.to_string());
+    let val: Value = serde_json::from_str(raw).map_err(j)?;
     if !val.is_object() {
         return Err(MigrationError::ExpectedJsonObject);
     }
-    let _: UccSettings =
-        serde_json::from_value(val).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
+    let _: UccSettings = serde_json::from_value(val).map_err(j)?;
     let stamp = format_utc_stamp(SystemTime::now());
-    if let Ok((cur_bytes, _)) =
-        read_bounded_nofollow_with_limit(&paths.settings_path, MAX_SETTINGS_BYTES)
-    {
-        write_unique_backup_nofollow(
-            &paths.backup_dir,
-            PRE_ROLLBACK_PREFIX,
-            &stamp,
-            BACKUP_SUFFIX,
-            &cur_bytes,
-        )?;
+    match read_bounded_nofollow_with_limit(&paths.settings_path, MAX_SETTINGS_BYTES) {
+        Ok((cur_bytes, _)) => {
+            write_unique_backup_nofollow(
+                &paths.backup_dir,
+                PRE_ROLLBACK_PREFIX,
+                &stamp,
+                BACKUP_SUFFIX,
+                &cur_bytes,
+            )?;
+        }
+        Err(crate::ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(MigrationError::Config(e.to_string())),
     }
     atomic_write_bytes_nofollow(&paths.settings_path, &bytes, Some(0o600)).map_err(|source| {
         MigrationError::Io {

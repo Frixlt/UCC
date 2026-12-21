@@ -322,6 +322,12 @@ fn write_respawn_snapshot(
     snap: &crate::model::RespawnSnapshot,
 ) -> std::io::Result<Option<PathBuf>> {
     let Some(dir) = expected_runtime_dir() else {
+        if !snap.draft.dirty.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "private XDG_RUNTIME_DIR unavailable; refusing to discard unsaved draft on respawn",
+            ));
+        }
         return Ok(None);
     };
     let seq = RESPAWN_SEQ.fetch_add(1, Ordering::Relaxed);

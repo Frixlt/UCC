@@ -2114,16 +2114,22 @@ impl LightingTransport for UniwillHidTransport {
             match self.keyboard_kind_for(state, dev) {
                 IteKeyboardKind::FourZone => {
                     // Per EC_04_LIGHTING_AND_HID.md §3.1: 4-zone 048D:CE00 (0xFF12) requires
-                    // stop (0x08 0x05), reset (0x08 0x01), and a 30 ms delay before updating
-                    // palette slots and applying the static effect.
+                    // stop (0x08 0x05), reset (0x08 0x01), and a 30 ms delay before applying.
                     let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                     let reset_fx = [0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                    let apply = [0x08, 0x02, 0x01, 0x00, level, 0x08, 0x00, 0x00];
                     self.hid.send_feature_report(&dev.path, &stop_fx)?;
-                    if let Err(err) = self.hid.send_feature_report(&dev.path, &reset_fx) {
+                    let rollback = || {
                         if level > 0 {
-                            let apply = [0x08, 0x02, 0x01, 0x00, level, 0x08, 0x00, 0x00];
-                            let _ = self.hid.send_feature_report(&dev.path, &apply);
+                            if let Err(rb_err) = self.hid.send_feature_report(&dev.path, &apply) {
+                                eprintln!(
+                                    "ucc-lighting: 048D:CE00 rollback feature report failed: {rb_err}"
+                                );
+                            }
                         }
+                    };
+                    if let Err(err) = self.hid.send_feature_report(&dev.path, &reset_fx) {
+                        rollback();
                         state.cached_colors.clear();
                         return Err(err);
                     }
@@ -2131,18 +2137,12 @@ impl LightingTransport for UniwillHidTransport {
                     for (idx, c) in effective.iter().take(4).enumerate() {
                         let pkt = [0x14, 0x00, (idx + 1) as u8, c.r, c.g, c.b, 0x00, 0x00];
                         if let Err(err) = self.hid.send_feature_report(&dev.path, &pkt) {
-                            // Best-effort recovery: re-apply static effect so keyboard is not left dark
-                            // after stop_fx + reset_fx if a palette report fails mid-update.
-                            if level > 0 {
-                                let apply = [0x08, 0x02, 0x01, 0x00, level, 0x08, 0x00, 0x00];
-                                let _ = self.hid.send_feature_report(&dev.path, &apply);
-                            }
+                            rollback();
                             state.cached_colors.clear();
                             return Err(err);
                         }
                     }
                     if level > 0 {
-                        let apply = [0x08, 0x02, 0x01, 0x00, level, 0x08, 0x00, 0x00];
                         if let Err(err) = self.hid.send_feature_report(&dev.path, &apply) {
                             state.cached_colors.clear();
                             return Err(err);

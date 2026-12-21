@@ -622,7 +622,7 @@ impl<'a> DeploymentManager<'a> {
 pub fn install_user_systemd_units(repo_root: &Path, dest: &Path) -> Res<()> {
     let dir = dest.join("lib/systemd/user");
     fs::create_dir_all(&dir).map_err(err)?;
-    for (src, name) in USER_SYSTEMD_UNITS { crate::atomic_write_bytes(&dir.join(name), &fs::read(repo_root.join(src)).map_err(err)?, Some(0o644)).map_err(err)?; }
+    for (src, name) in USER_SYSTEMD_UNITS { crate::atomic_write_bytes(&dir.join(name), &crate::read_regular_bytes_nofollow(&repo_root.join(src), None).map_err(err)?, Some(0o644)).map_err(err)?; }
     Ok(())
 }
 pub struct DesktopTransition<'a> {
@@ -850,7 +850,7 @@ fn write_arch_pkginfo(stage: &Path, repo_root: &Path) -> Res<()> {
         None => format!("{pkgver}-{pkgrel}"),
     };
     let pkgdesc = parse_pkgbuild_scalar(&pkgbuild_text, "pkgdesc").unwrap_or_else(|| {
-        "Uniwill Control Center (Rust daemon, CLI, Qt GUI, and desktop tray)".to_string()
+        "Uniwill Control Center (Rust daemon, CLI, Rust/Slint GUI, and desktop tray)".to_string()
     });
     let url = parse_pkgbuild_scalar(&pkgbuild_text, "url")
         .unwrap_or_else(|| "https://github.com/Frixlt/UCC".to_string());

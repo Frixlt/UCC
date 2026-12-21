@@ -617,7 +617,7 @@ impl LiveUccdBackend {
                     ok = false;
                 }
             } else {
-                warn!("Missing previous NVIDIA Dynamic Boost baseline during rollback");
+                warn!("Webcam rollback skipped: no baseline captured");
                 ok = false;
             }
         }
@@ -631,7 +631,7 @@ impl LiveUccdBackend {
                     ok = false;
                 }
             } else {
-                warn!("Dynamic Boost rollback skipped: no baseline captured");
+                warn!("Brightness rollback skipped: no baseline captured");
                 ok = false;
             }
         }
@@ -669,7 +669,6 @@ impl LiveUccdBackend {
         }
 
         let mut ok = true;
-
         // 1. Keyboard
         if undo.wrote_kb {
             if self.rollback_aborted() {
@@ -692,10 +691,10 @@ impl LiveUccdBackend {
                     ok = false;
                 }
             } else {
+                warn!("Keyboard rollback skipped: no baseline captured");
                 ok = false;
             }
         }
-
         // 2. NVIDIA Dynamic Boost
         if undo.wrote_dynamic_boost {
             if self.rollback_aborted() {
@@ -715,10 +714,10 @@ impl LiveUccdBackend {
                     }
                 }
             } else {
+                warn!("Dynamic Boost rollback skipped: no baseline captured");
                 ok = false;
             }
         }
-
         // 3. cTGP
         if undo.wrote_ctgp {
             if self.rollback_aborted() {
@@ -740,7 +739,6 @@ impl LiveUccdBackend {
                 ok = false;
             }
         }
-
         // 4. Charging
         if let Some(ref rb) = undo.charging_rb {
             if self.rollback_aborted() {
@@ -752,7 +750,6 @@ impl LiveUccdBackend {
                 ok = false;
             }
         }
-
         // 5. Webcam & Display brightness
         let direct_webcam_committed = self.webcam_direct_commit_seq.load(Ordering::SeqCst)
             != undo.pre_webcam_direct_commit_seq;
@@ -793,7 +790,6 @@ impl LiveUccdBackend {
             }
             ok = false;
         }
-
         // 6. CPU TCC offset
         if undo.wrote_tcc {
             if self.rollback_aborted() {
@@ -813,10 +809,10 @@ impl LiveUccdBackend {
                     }
                 }
             } else {
+                warn!("CPU TCC offset rollback skipped: no baseline captured");
                 ok = false;
             }
         }
-
         // 7. ODM performance profile
         let tdp_count = if undo.wrote_odm {
             undo.prev_tdps.len()
@@ -845,10 +841,10 @@ impl LiveUccdBackend {
                     }
                 }
             } else {
+                warn!("ODM profile rollback skipped: no baseline captured");
                 ok = false;
             }
         }
-
         // 8. TDPs (reverse channel order)
         for rb_idx in (0..tdp_count).rev() {
             if self.rollback_aborted() {
@@ -856,6 +852,10 @@ impl LiveUccdBackend {
                 return false;
             }
             let Some(prev_w) = undo.prev_tdps.get(rb_idx).copied().flatten() else {
+                warn!(
+                    channel = rb_idx,
+                    "TDP channel rollback skipped: no baseline captured"
+                );
                 ok = false;
                 continue;
             };
@@ -887,7 +887,6 @@ impl LiveUccdBackend {
                 }
             }
         }
-
         // 9. CPU sysfs writes
         if self.rollback_aborted() {
             self.mark_rollback_dirty_if_live_abort_locked();
@@ -1005,9 +1004,7 @@ impl LiveUccdBackend {
         let Some(latest) = latest else {
             return ApplyOutcome::Failed;
         };
-
         let mut repair_ok = true;
-
         let raw_cpu_rb = std::mem::take(&mut undo.cpu_rollback);
         let latest_manages_freq = latest.profile.cpu.min_freq_khz.is_some()
             || latest.profile.cpu.max_freq_khz.is_some()
@@ -1023,6 +1020,7 @@ impl LiveUccdBackend {
             .collect();
         if self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsCpu) {
             if !raw_cpu_rb.is_empty() {
+                warn!("SysfsCpu domain poisoned; skipping CPU rollback during reconcile");
                 repair_ok = false;
             }
         } else {
@@ -1094,6 +1092,7 @@ impl LiveUccdBackend {
                         }
                     }
                 } else {
+                    warn!(odm_name, "Unknown ODM profile code during reconcile");
                     repair_ok = false;
                 }
             }
@@ -1117,13 +1116,13 @@ impl LiveUccdBackend {
                     }
                 }
             } else {
+                warn!("ODM profile reconcile skipped: no baseline code captured");
                 repair_ok = false;
             }
         }
         if aborted() {
             return self.abort_reconcile();
         }
-
         let undo_tdp_count = if undo.wrote_odm {
             undo.prev_tdps.len()
         } else {

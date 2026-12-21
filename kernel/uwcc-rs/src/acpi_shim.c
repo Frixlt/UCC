@@ -2659,7 +2659,7 @@ static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, v
 		}
 
 		cancel_delayed_work(&uwcc_deadman_work);
-		/* Use a larger bounded budget on reboot/poweroff to minimize latched manual fan risk. */
+		/* Use the same 200 ms (20-step) bounded budget as uwcc_pm_notify on reboot/poweroff to minimize latched manual fan risk. */
 		uwcc_deadman_trigger_restore_bounded(20);
 
 		if (action == SYS_RESTART && atomic_read(&uwcc_mux_cold_reboot_pending)) {

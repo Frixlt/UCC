@@ -490,11 +490,8 @@ impl LightingTransport for SysfsLedTransport {
         if paths.is_empty() {
             return Err(LightingError::Unavailable);
         }
-        let prev_val = prev_cached.or_else(|| {
-            paths
-                .first()
-                .and_then(|first| self.read_u32(&first.brightness))
-        });
+        let prev_val =
+            prev_cached.or_else(|| paths.first().and_then(|f| self.read_u32(&f.brightness)));
         let val = brightness.to_string();
         for (idx, p) in paths.iter().enumerate() {
             if let Err(err) = self.sysfs.write(&p.brightness, &val) {
@@ -502,7 +499,9 @@ impl LightingTransport for SysfsLedTransport {
                     if let Some(prev_b) = prev_val {
                         let prev_str = prev_b.to_string();
                         for prev_p in &paths[..idx] {
-                            let _ = self.sysfs.write(&prev_p.brightness, &prev_str);
+                            if let Err(e) = self.sysfs.write(&prev_p.brightness, &prev_str) {
+                                eprintln!("ucc-lighting: sysfs brightness rollback failed: {e}");
+                            }
                         }
                     }
                     let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -535,11 +534,8 @@ impl LightingTransport for SysfsLedTransport {
         if !is_rgb {
             return Ok(());
         }
-        let commit_brightness = last_brightness.or_else(|| {
-            paths
-                .first()
-                .and_then(|first| self.read_u32(&first.brightness))
-        });
+        let commit_brightness =
+            last_brightness.or_else(|| paths.first().and_then(|f| self.read_u32(&f.brightness)));
         if paths
             .iter()
             .zip(colors.iter())
@@ -562,9 +558,13 @@ impl LightingTransport for SysfsLedTransport {
         let rollback_zones = |count: usize| {
             for idx in (0..count).rev() {
                 if let Some(ref prev_payload) = prev_colors[idx] {
-                    let _ = self.sysfs.write(&paths[idx].multi_intensity, prev_payload);
+                    if let Err(e) = self.sysfs.write(&paths[idx].multi_intensity, prev_payload) {
+                        eprintln!("ucc-lighting: sysfs multi_intensity rollback failed: {e}");
+                    }
                     if let Some(ref b_val) = commit_brightness_str {
-                        let _ = self.sysfs.write(&paths[idx].brightness, b_val);
+                        if let Err(e) = self.sysfs.write(&paths[idx].brightness, b_val) {
+                            eprintln!("ucc-lighting: sysfs brightness rollback failed: {e}");
+                        }
                     }
                 }
             }

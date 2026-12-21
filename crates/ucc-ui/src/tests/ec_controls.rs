@@ -54,6 +54,17 @@ fn parse_cpu_load_l2_json_preserves_null_avg_and_cores() -> Result<()> {
     assert!(load["cores"]["2"].is_null());
     assert_eq!(l2_map.get(&0), Some(&0));
     assert_eq!(l2_map.get(&1), Some(&0));
+
+    let float_raw = r#"{
+        "avg_percent": 42.6,
+        "cores": { "0": 55.4, "1": 100.4 },
+        "l2_cache_map": {}
+    }"#;
+    let (float_load, _) =
+        ipc::parse_cpu_load_l2_json(float_raw, 10_000).ok_or("expected valid float json")?;
+    assert_eq!(float_load["avg"], 43);
+    assert_eq!(float_load["cores"]["0"], 55);
+    assert_eq!(float_load["cores"]["1"], 100);
     Ok(())
 }
 

@@ -3,66 +3,69 @@
 //! Child process reaper queue for non-Tokio GUI launches.
 
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-static REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
-
-fn pending_reapers() -> &'static Mutex<Vec<Child>> {
-    static QUEUE: OnceLock<Mutex<Vec<Child>>> = OnceLock::new();
-    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+struct ReaperState {
+    running: bool,
+    children: Vec<Child>,
 }
 
-fn pending_queue_empty() -> bool {
-    pending_reapers()
-        .lock()
-        .map(|queue| queue.is_empty())
-        .unwrap_or(true)
+fn reaper_state() -> &'static Mutex<ReaperState> {
+    static STATE: OnceLock<Mutex<ReaperState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(ReaperState {
+            running: false,
+            children: Vec::new(),
+        })
+    })
+}
+
+fn lock_state() -> std::sync::MutexGuard<'static, ReaperState> {
+    reaper_state().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn retain_active_children(children: &mut Vec<Child>) {
+    children.retain_mut(|c| match c.try_wait() {
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(err) => {
+            tracing::debug!("Failed to poll queued GUI child process: {err}");
+            false
+        }
+    });
 }
 
 pub(crate) fn drain_finished_children() {
-    if let Ok(mut queue) = pending_reapers().lock() {
-        queue.retain_mut(|c| match c.try_wait() {
-            Ok(Some(_)) => false,
-            Ok(None) => true,
-            Err(err) => {
-                tracing::debug!("Failed to poll queued GUI child process: {err}");
-                false
-            }
-        });
-    }
+    let mut state = lock_state();
+    retain_active_children(&mut state.children);
 }
 
 pub(crate) fn enqueue_and_reap(child: Child) {
-    if let Ok(mut queue) = pending_reapers().lock() {
-        queue.push(child);
-    }
-    if REAPER_RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
     {
-        return;
+        let mut state = lock_state();
+        state.children.push(child);
+        if state.running {
+            return;
+        }
+        state.running = true;
     }
     if let Err(err) = std::thread::Builder::new()
         .name("ucc-ui-reaper".to_string())
         .spawn(|| loop {
-            drain_finished_children();
-            if pending_queue_empty() {
-                REAPER_RUNNING.store(false, Ordering::Release);
-                if !pending_queue_empty()
-                    && REAPER_RUNNING
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    continue;
+            {
+                let mut state = lock_state();
+                retain_active_children(&mut state.children);
+                if state.children.is_empty() {
+                    state.running = false;
+                    break;
                 }
-                break;
             }
             std::thread::sleep(Duration::from_millis(100));
         })
     {
-        REAPER_RUNNING.store(false, Ordering::Release);
+        let mut state = lock_state();
+        state.running = false;
         tracing::warn!("Spawned ucc-ui; reaper thread unavailable (queued for later reap): {err}");
     }
 }

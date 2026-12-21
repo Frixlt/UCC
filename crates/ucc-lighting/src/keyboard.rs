@@ -292,16 +292,8 @@ impl KeyboardBacklightController {
                     Ok(())
                 };
                 if let Err(err) = zones_res {
-                    if snapshot.brightness.is_some() {
-                        if let Some(prev_b) = prev_brightness {
-                            let _ = self
-                                .transport
-                                .write_keyboard_brightness(prev_b.min(max_brightness));
-                        }
-                    }
-                    if let Some(ref prev_z) = prev_colors {
-                        let _ = self.transport.write_keyboard_zones(prev_z);
-                    }
+                    let prev_b = snapshot.brightness.and(prev_brightness);
+                    self.rollback_hw(prev_b, max_brightness, prev_colors.as_deref());
                     return Err(err);
                 }
             }
@@ -454,14 +446,7 @@ impl KeyboardBacklightController {
             if caps.max_red > 0 {
                 let zone_colors = map_states_by_led_id(caps, &clamped_states);
                 if let Err(err) = self.transport.write_keyboard_zones(&zone_colors) {
-                    if let Some(prev_b) = prev_brightness {
-                        let _ = self
-                            .transport
-                            .write_keyboard_brightness(prev_b.min(caps.max_brightness));
-                    }
-                    if let Some(ref prev_z) = prev_colors {
-                        let _ = self.transport.write_keyboard_zones(prev_z);
-                    }
+                    self.rollback_hw(prev_brightness, caps.max_brightness, prev_colors.as_deref());
                     return Err(err);
                 }
             }
@@ -573,6 +558,19 @@ impl KeyboardBacklightController {
         }
         let states = self.current_states.clone();
         self.apply_states(&states)
+    }
+
+    fn rollback_hw(&self, b: Option<u32>, max: u32, z: Option<&[RgbColor]>) {
+        if let Some(b) = b {
+            if let Err(e) = self.transport.write_keyboard_brightness(b.min(max)) {
+                eprintln!("ucc-lighting: keyboard brightness rollback failed: {e}");
+            }
+        }
+        if let Some(z) = z {
+            if let Err(e) = self.transport.write_keyboard_zones(z) {
+                eprintln!("ucc-lighting: keyboard zones rollback failed: {e}");
+            }
+        }
     }
 }
 

@@ -4659,19 +4659,7 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<bool> {
-        if !self
-            .authorizer
-            .check_auth(
-                conn,
-                hdr.sender().map(|s| s.as_str()),
-                AuthAction::ManageHardware,
-            )
-            .await
-        {
-            return Err(zbus::fdo::Error::AccessDenied(
-                "Polkit authorization denied".into(),
-            ));
-        }
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         self.offload_try(OffloadLane::Misc, None, move |b| b.set_win_key_lock(locked))
             .await
             .map_err(zbus::fdo::Error::Failed)

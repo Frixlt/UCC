@@ -35,6 +35,48 @@ impl TryFrom<RawChargingConfigV2> for ChargingConfigV2 {
 }
 
 #[derive(Deserialize)]
+pub(super) struct RawFanPresetV2 {
+    id: FanPresetId,
+    name: String,
+    #[serde(default)]
+    builtin: bool,
+    curves: FanCurvesV2,
+}
+
+impl TryFrom<RawFanPresetV2> for FanPresetV2 {
+    type Error = String;
+    fn try_from(r: RawFanPresetV2) -> Result<Self, Self::Error> {
+        let s = Self {
+            id: r.id,
+            name: r.name,
+            builtin: r.builtin,
+            curves: r.curves,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub(super) enum RawFanBinding {
+    Preset(FanPresetId),
+    Inline(FanCurvesV2),
+}
+
+impl TryFrom<RawFanBinding> for FanBinding {
+    type Error = String;
+    fn try_from(r: RawFanBinding) -> Result<Self, Self::Error> {
+        let s = match r {
+            RawFanBinding::Preset(id) => Self::Preset(id),
+            RawFanBinding::Inline(curves) => Self::Inline(curves),
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct RawHardwareConfigV2 {
     #[serde(default)]
     ac_auto_boot: Option<bool>,

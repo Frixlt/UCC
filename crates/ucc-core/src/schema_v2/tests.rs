@@ -380,4 +380,24 @@ fn deserialize_rejects_invalid_composite_policy_json() {
         r#"{"lease_id":"","owner":"ui","priority":"ui_preview","lifetime":{"kind":"until_released"},"target":{"kind":"profile","value":"quiet"}}"#
     )
     .is_err());
+    // FanPresetV2 & FanBinding
+    assert!(serde_json::from_str::<FanPresetV2>(
+        r#"{"id":"","name":"Bad","curves":{"cpu":[{"temp_c":50,"duty_pct":50}],"gpu":[{"temp_c":50,"duty_pct":50}]}}"#
+    )
+    .is_err());
+    assert!(serde_json::from_str::<FanPresetV2>(
+        r#"{"id":"bad","name":"","curves":{"cpu":[{"temp_c":50,"duty_pct":50}],"gpu":[{"temp_c":50,"duty_pct":50}]}}"#
+    )
+    .is_err());
+    assert!(serde_json::from_str::<FanBinding>(r#"{"kind":"preset","value":""}"#).is_err());
+    let q = FanPresetV2::default_quiet();
+    assert_eq!(
+        serde_json::from_str::<FanPresetV2>(&serde_json::to_string(&q).unwrap()).unwrap(),
+        q
+    );
+    let b = FanBinding::Preset(FanPresetId::new("quiet"));
+    assert_eq!(
+        serde_json::from_str::<FanBinding>(&serde_json::to_string(&b).unwrap()).unwrap(),
+        b
+    );
 }

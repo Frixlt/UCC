@@ -1330,23 +1330,23 @@ impl LightbarController {
         } else {
             RgbColor::BLACK
         };
-        let saved_front_err = self.front_error.clone();
-        let saved_ok = self.last_ok;
+        let (saved_front_err, saved_ok) = (self.front_error.clone(), self.last_ok);
         let saved_err = std::mem::take(&mut self.last_error);
         self.last_written_color = None;
         self.last_written_brightness = None;
-        if !prof.enabled || prof.brightness_val == 0 {
-            let _ = self.write_brightness_result(0);
-        } else if idle_color == RgbColor::BLACK {
-            let _ = self.write_color_result(RgbColor::BLACK);
-            let _ = self.write_brightness_result(prof.brightness_val);
+        let (b, blk) = (prof.brightness_val, RgbColor::BLACK);
+        let eb = |e| eprintln!("ucc-lighting: lightbar idle restore brightness failed: {e}");
+        let ec = |e| eprintln!("ucc-lighting: lightbar idle restore color failed: {e}");
+        if !prof.enabled || b == 0 {
+            self.write_brightness_result(0).unwrap_or_else(eb);
+        } else if idle_color == blk {
+            self.write_color_result(blk).unwrap_or_else(ec);
+            self.write_brightness_result(b).unwrap_or_else(eb);
         } else {
-            let _ = self.write_brightness_result(prof.brightness_val);
-            let _ = self.write_color_result(idle_color);
+            self.write_brightness_result(b).unwrap_or_else(eb);
+            self.write_color_result(idle_color).unwrap_or_else(ec);
         }
-        self.front_error = saved_front_err;
-        self.last_ok = saved_ok;
-        self.last_error = saved_err;
+        (self.front_error, self.last_ok, self.last_error) = (saved_front_err, saved_ok, saved_err);
     }
 
     /// Triggers a desktop notification animation on the lightbar and/or lid logo, respecting

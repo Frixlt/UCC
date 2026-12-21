@@ -376,23 +376,33 @@ pub fn create_dir_all_no_reparse(dir: &Path, unix_mode: u32) -> Result<(), Confi
             }
             Component::Normal(_) => {
                 cur.push(comp);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                            return Err(ConfigError::PermissionDenied(format!(
-                                "Refusing to traverse symlink/reparse-point or non-directory ancestor {}",
-                                cur.display()
-                            )));
-                        }
+                let check_dir = |meta: &fs::Metadata| -> Result<(), ConfigError> {
+                    if is_reparse_point_or_symlink(meta) || !meta.is_dir() {
+                        return Err(ConfigError::PermissionDenied(format!(
+                            "Refusing to traverse symlink/reparse-point or non-directory {}",
+                            cur.display()
+                        )));
                     }
+                    #[cfg(unix)]
+                    if cur == dir
+                        && unix_mode == 0o700
+                        && (std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077)
+                            != 0
+                    {
+                        let d = unix_io::open_dir_nofollow(&cur)?;
+                        nix::sys::stat::fchmod(&d, nix::sys::stat::Mode::from_bits_truncate(0o700))
+                            .map_err(|e| ConfigError::Io(e.into()))?;
+                    }
+                    Ok(())
+                };
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => check_dir(&meta)?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         let res = {
                             #[cfg(unix)]
                             {
                                 use std::os::unix::fs::DirBuilderExt;
-                                let mut builder = fs::DirBuilder::new();
-                                builder.mode(unix_mode);
-                                builder.create(&cur)
+                                fs::DirBuilder::new().mode(unix_mode).create(&cur)
                             }
                             #[cfg(not(unix))]
                             {
@@ -400,33 +410,26 @@ pub fn create_dir_all_no_reparse(dir: &Path, unix_mode: u32) -> Result<(), Confi
                                 fs::create_dir(&cur)
                             }
                         };
+                        let map_perm = |lbl: &str, e: std::io::Error| {
+                            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                                ConfigError::PermissionDenied(format!(
+                                    "{lbl} {}: {e}",
+                                    cur.display()
+                                ))
+                            } else {
+                                ConfigError::Io(e)
+                            }
+                        };
                         match res {
                             Ok(()) => {}
                             Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
-                                let meta = fs::symlink_metadata(&cur).map_err(|me| {
-                                    if me.kind() == std::io::ErrorKind::PermissionDenied {
-                                        ConfigError::PermissionDenied(format!(
-                                            "Permission denied inspecting directory {}: {me}",
-                                            cur.display()
-                                        ))
-                                    } else {
-                                        ConfigError::Io(me)
-                                    }
-                                })?;
-                                if is_reparse_point_or_symlink(&meta) || !meta.is_dir() {
-                                    return Err(ConfigError::PermissionDenied(format!(
-                                        "Refusing to traverse symlink/reparse-point or non-directory {}",
-                                        cur.display()
-                                    )));
-                                }
+                                let meta = fs::symlink_metadata(&cur)
+                                    .map_err(|me| map_perm("Permission denied inspecting", me))?;
+                                check_dir(&meta)?;
                             }
-                            Err(ce) if ce.kind() == std::io::ErrorKind::PermissionDenied => {
-                                return Err(ConfigError::PermissionDenied(format!(
-                                    "Cannot create configuration directory {}: {ce}",
-                                    cur.display()
-                                )));
+                            Err(ce) => {
+                                return Err(map_perm("Cannot create configuration directory", ce))
                             }
-                            Err(ce) => return Err(ConfigError::Io(ce)),
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {

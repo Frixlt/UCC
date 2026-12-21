@@ -85,6 +85,16 @@ pub fn compute_cpu_load_json(
     (snap, val)
 }
 
+fn parse_pct(v: &Value) -> Value {
+    v.as_i64()
+        .or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f.round() as i64)
+        })
+        .map_or(Value::Null, |pct| json!(pct.clamp(0, 100)))
+}
+
 /// Parses `GetCpuLoadL2JSON()` payload from `com.uniwill.uccd` into normalized
 /// `cpuLoad` JSON (`{"t", "avg", "cores"}`) and a `logical_cpu_id -> l2_cache_id` map.
 ///
@@ -95,15 +105,11 @@ pub fn parse_cpu_load_l2_json(raw: &str, now_ms: i64) -> Option<(Value, BTreeMap
     let avg = obj
         .get("avg_percent")
         .or_else(|| obj.get("avg"))
-        .and_then(Value::as_i64)
-        .map_or(Value::Null, |pct| json!(pct.clamp(0, 100)));
+        .map_or(Value::Null, parse_pct);
     let mut core_map = serde_json::Map::new();
     if let Some(cores) = obj.get("cores").and_then(Value::as_object) {
         for (k, v) in cores {
-            let val = v
-                .as_i64()
-                .map_or(Value::Null, |pct| json!(pct.clamp(0, 100)));
-            core_map.insert(k.clone(), val);
+            core_map.insert(k.clone(), parse_pct(v));
         }
     }
     let mut l2_map = BTreeMap::new();
