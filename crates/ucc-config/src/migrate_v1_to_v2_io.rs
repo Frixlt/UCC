@@ -2,15 +2,18 @@
 //! Hardened, symlink-safe I/O helpers for `migrate_v1_to_v2`.
 
 use crate::migrate_v1_to_v2::MigrationError;
-#[cfg(not(unix))]
-use crate::persistence::atomic_write_bytes_nofollow;
 use crate::persistence::create_dir_all_no_reparse;
-use std::fs::{self, File};
+#[cfg(not(unix))]
+use std::fs;
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// RAII lockfile guard preventing concurrent migrations or rollbacks in the same directory.
 pub(crate) struct MigrationLock {
+    #[cfg(unix)]
+    _flock: nix::fcntl::Flock<File>,
+    #[cfg(not(unix))]
     lock_path: PathBuf,
 }
 
@@ -21,7 +24,7 @@ impl MigrationLock {
         let lock_path = backup_dir.join(".ucc-migration.lock");
         #[cfg(unix)]
         {
-            use nix::fcntl::{openat, OFlag};
+            use nix::fcntl::{openat, Flock, FlockArg, OFlag};
             use nix::sys::stat::Mode;
             use std::os::fd::AsFd;
             let dir = crate::persistence::unix_io::open_dir_nofollow(backup_dir)
@@ -29,20 +32,21 @@ impl MigrationLock {
             let fd = openat(
                 dir.as_fd(),
                 ".ucc-migration.lock",
-                OFlag::O_WRONLY
-                    | OFlag::O_CREAT
-                    | OFlag::O_EXCL
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_CLOEXEC,
+                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                 Mode::from_bits_truncate(0o600),
             )
             .map_err(|e| MigrationError::Io {
                 path: lock_path.clone(),
                 source: std::io::Error::from_raw_os_error(e as i32),
             })?;
-            let mut file = File::from(fd);
-            let _ = writeln!(file, "{}", std::process::id());
-            let _ = file.sync_all();
+            let file = File::from(fd);
+            let flock = Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| {
+                MigrationError::Io {
+                    path: lock_path.clone(),
+                    source: std::io::Error::from_raw_os_error(e as i32),
+                }
+            })?;
+            Ok(Self { _flock: flock })
         }
         #[cfg(not(unix))]
         {
@@ -54,13 +58,20 @@ impl MigrationLock {
                     path: lock_path.clone(),
                     source,
                 })?;
-            let _ = writeln!(file, "{}", std::process::id());
-            let _ = file.sync_all();
+            writeln!(file, "{}", std::process::id()).map_err(|source| MigrationError::Io {
+                path: lock_path.clone(),
+                source,
+            })?;
+            file.sync_all().map_err(|source| MigrationError::Io {
+                path: lock_path.clone(),
+                source,
+            })?;
+            Ok(Self { lock_path })
         }
-        Ok(Self { lock_path })
     }
 }
 
+#[cfg(not(unix))]
 impl Drop for MigrationLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.lock_path);
@@ -203,16 +214,30 @@ pub(crate) fn write_unique_backup_nofollow(
         }
         #[cfg(not(unix))]
         {
-            if candidate.exists() {
-                continue;
-            }
-            atomic_write_bytes_nofollow(&candidate, bytes, Some(0o600)).map_err(|source| {
-                MigrationError::Io {
-                    path: candidate.clone(),
-                    source,
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut f) => {
+                    f.write_all(bytes).map_err(|source| MigrationError::Io {
+                        path: candidate.clone(),
+                        source,
+                    })?;
+                    f.sync_all().map_err(|source| MigrationError::Io {
+                        path: candidate.clone(),
+                        source,
+                    })?;
+                    return Ok(candidate);
                 }
-            })?;
-            return Ok(candidate);
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(MigrationError::Io {
+                        path: candidate,
+                        source,
+                    });
+                }
+            }
         }
     }
     Err(MigrationError::Io {

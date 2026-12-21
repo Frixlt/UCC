@@ -1271,13 +1271,16 @@ optdepends=('uwcc-dkms>=1.1.3: driver (/dev/uwcc, dead-man UAPI)' # inline comme
             .unwrap();
         let real_pkgbuild = fs::read_to_string(repo_root.join("PKGBUILD")).unwrap();
         let real_optdepends = parse_pkgbuild_array(&real_pkgbuild, "optdepends");
-        assert_eq!(real_optdepends.len(), 4, "{real_optdepends:?}");
+        assert_eq!(real_optdepends.len(), 5, "{real_optdepends:?}");
         assert!(real_optdepends[0].contains("(/dev/uwcc, protected dead-man UAPI)"));
         assert!(real_optdepends
             .iter()
             .any(|s| s.starts_with("tuxedo-drivers:")));
         assert!(real_optdepends.iter().any(|s| s.starts_with("bluez:")));
-        assert!(real_optdepends.iter().any(|s| s.starts_with("kscreen:")));
+        assert!(
+            real_optdepends.iter().any(|s| s.starts_with("mesa:"))
+                && real_optdepends.iter().any(|s| s.starts_with("kscreen:"))
+        );
     }
 
     #[test]

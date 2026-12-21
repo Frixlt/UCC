@@ -12,6 +12,7 @@
 pub mod dto;
 pub mod fan;
 pub mod profile;
+mod raw_de;
 
 #[cfg(test)]
 mod tests;
@@ -126,6 +127,7 @@ pub enum TypeCPowerPriority {
 
 /// Battery charging and power-delivery configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(try_from = "raw_de::RawChargingConfigV2")]
 pub struct ChargingConfigV2 {
     #[serde(default)]
     pub start_threshold_pct: Option<u8>,
@@ -198,6 +200,7 @@ impl<'de> Deserialize<'de> for LightbarBatteryStateV2 {
 
 /// Chassis hardware toggles and EC behavioral settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "raw_de::RawHardwareConfigV2")]
 pub struct HardwareConfigV2 {
     #[serde(default)]
     pub ac_auto_boot: Option<bool>,
@@ -219,11 +222,11 @@ pub struct HardwareConfigV2 {
     pub reapply_volatile_ec_on_resume: bool,
 }
 
-const fn default_lightbar_power_limit() -> u8 {
+pub(super) const fn default_lightbar_power_limit() -> u8 {
     DEFAULT_LIGHTBAR_POWER_LIMIT_PERCENT
 }
 
-const fn default_true() -> bool {
+pub(super) const fn default_true() -> bool {
     true
 }
 
@@ -316,6 +319,7 @@ pub struct UiPreferencesV2 {
 
 /// Root `Schema v2` configuration structure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "raw_de::RawConfigV2")]
 pub struct ConfigV2 {
     pub schema_version: u32,
     #[serde(default)]

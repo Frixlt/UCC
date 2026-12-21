@@ -341,6 +341,7 @@ pub fn downsample_to_ec_16(points: &[FanPointV2]) -> Result<EcFanCurve16, String
 
 /// Complete set of fan and water-cooler curves for a preset or inline binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "super::raw_de::RawFanCurvesV2")]
 pub struct FanCurvesV2 {
     #[serde(default)]
     pub sync_cpu_gpu: bool,

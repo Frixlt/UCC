@@ -18,7 +18,12 @@ pub const AMD_TCC_DIRECT_MAX_C: u8 = 120;
 
 /// Platform-specific Thermal Control Circuit target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    try_from = "super::raw_de::RawTccTargetV2"
+)]
 pub enum TccTargetV2 {
     /// Intel offset subtracted from TjMax (`0..=40 °C`).
     IntelOffsetC(u8),
@@ -49,6 +54,7 @@ impl TccTargetV2 {
 
 /// CPU package power limits in Watts (`PL1` / `PL2` / `PL4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(try_from = "super::raw_de::RawCpuPowerLimitsW")]
 pub struct CpuPowerLimitsW {
     #[serde(default)]
     pub pl1_w: Option<u16>,
@@ -76,6 +82,7 @@ impl CpuPowerLimitsW {
 
 /// Complete CPU policy stored exclusively in [`ProfileV2::cpu`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(try_from = "super::raw_de::RawCpuPolicyV2")]
 pub struct CpuPolicyV2 {
     #[serde(default)]
     pub factory_turbo_0x1a: bool,
@@ -131,6 +138,7 @@ impl CpuPolicyV2 {
 
 /// Discrete GPU power policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(try_from = "super::raw_de::RawGpuPolicyV2")]
 pub struct GpuPolicyV2 {
     #[serde(default)]
     pub ctgp_offset_w: Option<i16>,
@@ -154,6 +162,7 @@ impl GpuPolicyV2 {
 
 /// Internal display policy associated with a profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(try_from = "super::raw_de::RawDisplayPolicyV2")]
 pub struct DisplayPolicyV2 {
     #[serde(default)]
     pub brightness_pct: Option<u8>,
@@ -199,6 +208,7 @@ pub struct LidPolicyV2 {
 
 /// Profile-level keyboard lighting reference.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(try_from = "super::raw_de::RawProfileKeyboardV2")]
 pub struct ProfileKeyboardV2 {
     #[serde(default)]
     pub preset_id: Option<KeyboardPresetId>,
@@ -221,6 +231,7 @@ impl ProfileKeyboardV2 {
 
 /// Canonical `Schema v2` performance/power profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "super::raw_de::RawProfileV2")]
 pub struct ProfileV2 {
     pub id: ProfileId,
     pub name: String,
@@ -304,7 +315,12 @@ pub enum DeviceRuleKind {
 
 /// Stable device selector key for a [`DeviceRuleV2`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    try_from = "super::raw_de::RawDeviceMatchKey"
+)]
 pub enum DeviceMatchKey {
     PciBdf(String),
     UsbVidPid { vid: String, pid: String },
@@ -367,6 +383,7 @@ impl DeviceMatchKey {
 
 /// Single peripheral power-management rule inside a [`DevicePolicyV2`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "super::raw_de::RawDeviceRuleV2")]
 pub struct DeviceRuleV2 {
     pub id: String,
     pub kind: DeviceRuleKind,
@@ -388,6 +405,7 @@ impl DeviceRuleV2 {
 
 /// Catalog entry for PCI/USB/Wi-Fi/service power rules (strictly no CPU fields).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "super::raw_de::RawDevicePolicyV2")]
 pub struct DevicePolicyV2 {
     pub id: DevicePolicyId,
     pub name: String,
@@ -443,6 +461,7 @@ pub enum LeaseTarget {
 
 /// Unified temporary override lease replacing legacy ad-hoc temp fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "super::raw_de::RawLeaseV2")]
 pub struct LeaseV2 {
     pub lease_id: String,
     pub owner: String,

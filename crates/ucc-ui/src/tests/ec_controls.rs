@@ -23,7 +23,7 @@ fn parse_cpu_load_l2_json_and_topology_enrichment_without_sysfs() -> Result<()> 
     assert!(ipc::parse_cpu_load_l2_json("not-json", 1).is_none());
     let (empty_load, empty_map) =
         ipc::parse_cpu_load_l2_json("{}", 2_000).ok_or("expected empty object fallback")?;
-    assert_eq!(empty_load["avg"], 0);
+    assert!(empty_load["avg"].is_null());
     assert!(empty_map.is_empty());
 
     let topo = r#"[{"id":0,"type":"P"},{"id":8,"type":"E"},{"id":9,"type":"E","l2Id":99}]"#;
@@ -35,6 +35,25 @@ fn parse_cpu_load_l2_json_and_topology_enrichment_without_sysfs() -> Result<()> 
     assert_eq!(parsed[2]["l2Id"], 99);
     // Already enriched -> returns None (no-op).
     assert!(ipc::apply_l2_cache_map_to_topology(&enriched, &l2_map).is_none());
+    Ok(())
+}
+
+#[test]
+fn parse_cpu_load_l2_json_preserves_null_avg_and_cores() -> Result<()> {
+    let raw = r#"{
+        "avg_percent": null,
+        "cores": { "0": null, "1": 37, "2": null },
+        "l2_cache_map": { "0": 0, "1": 0 }
+    }"#;
+    let (load, l2_map) =
+        ipc::parse_cpu_load_l2_json(raw, 9_000).ok_or("expected valid cpu load l2 json")?;
+    assert_eq!(load["t"], 9_000);
+    assert!(load["avg"].is_null());
+    assert!(load["cores"]["0"].is_null());
+    assert_eq!(load["cores"]["1"], 37);
+    assert!(load["cores"]["2"].is_null());
+    assert_eq!(l2_map.get(&0), Some(&0));
+    assert_eq!(l2_map.get(&1), Some(&0));
     Ok(())
 }
 

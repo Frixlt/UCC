@@ -225,6 +225,27 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
             }
             clamped as u8
         });
+        let ctgp_offset_w = p.nvidia_ctgp_offset.and_then(|v| {
+            i16::try_from(v).ok().or_else(|| {
+                report.warnings.push(format!(
+                    "profile '{id}' dropped out-of-range nvidia_ctgp_offset={v}"
+                ));
+                None
+            })
+        });
+        let refresh_rate_hz = p
+            .display
+            .use_ref_rate
+            .then(|| {
+                u16::try_from(p.display.refresh_rate).ok().or_else(|| {
+                    report.warnings.push(format!(
+                        "profile '{id}' dropped out-of-range display.refresh_rate={}",
+                        p.display.refresh_rate
+                    ));
+                    None
+                })
+            })
+            .flatten();
         profiles.insert(
             id.clone(),
             ProfileV2 {
@@ -250,17 +271,13 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
                     tcc,
                 },
                 gpu: GpuPolicyV2 {
-                    ctgp_offset_w: p.nvidia_ctgp_offset.and_then(|v| i16::try_from(v).ok()),
+                    ctgp_offset_w,
                     dynamic_boost_w: p.nvidia_dynamic_boost_w.map(u16::from),
                 },
                 fan,
                 display: DisplayPolicyV2 {
                     brightness_pct,
-                    refresh_rate_hz: p
-                        .display
-                        .use_ref_rate
-                        .then(|| u16::try_from(p.display.refresh_rate).ok())
-                        .flatten(),
+                    refresh_rate_hz,
                 },
                 lid: LidPolicyV2 {
                     action,
@@ -338,7 +355,12 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
             type_c_power_priority: v1.charging_priority.as_deref().and_then(|s| match s {
                 "charging" => Some(TypeCPowerPriority::Charging),
                 "performance" => Some(TypeCPowerPriority::Performance),
-                _ => None,
+                other => {
+                    report
+                        .warnings
+                        .push(format!("unknown charging_priority '{other}' ignored"));
+                    None
+                }
             }),
             storage_drain_default_target_pct: None,
         },
@@ -359,9 +381,6 @@ pub fn run_auto_migration(
     paths: &MigrationPaths,
     dry_run: bool,
 ) -> Result<MigrationOutcome, MigrationError> {
-    if !paths.settings_path.exists() {
-        return Ok(MigrationOutcome::SkippedMissing);
-    }
     let _lock = if dry_run {
         None
     } else {
@@ -454,13 +473,13 @@ pub fn rollback_migration(paths: &MigrationPaths) -> Result<PathBuf, MigrationEr
     if let Ok((cur_bytes, _)) =
         read_bounded_nofollow_with_limit(&paths.settings_path, MAX_SETTINGS_BYTES)
     {
-        let _ = write_unique_backup_nofollow(
+        write_unique_backup_nofollow(
             &paths.backup_dir,
             PRE_ROLLBACK_PREFIX,
             &stamp,
             BACKUP_SUFFIX,
             &cur_bytes,
-        );
+        )?;
     }
     atomic_write_bytes_nofollow(&paths.settings_path, &bytes, Some(0o600)).map_err(|source| {
         MigrationError::Io {

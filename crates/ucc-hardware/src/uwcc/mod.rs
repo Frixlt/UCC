@@ -2972,11 +2972,10 @@ impl PlatformBackend for UwccBackend {
                         })
                 }
                 // 3 = Enthusiast / Custom (white LED, full user TDP & fan control)
-                3 => {
-                    let ec_guard = self.lock_ec_rmw();
-                    self.enable_custom_mode_0x1a_locked(&ec_guard)
-                }
-                _ => unreachable!(),
+                3 => self.enable_custom_mode_0x1a_locked(&self.lock_ec_rmw()),
+                _ => Err(PlatformError::InvalidArgument(
+                    "unsupported Uniwill performance profile code",
+                )),
             };
         }
         self.transport

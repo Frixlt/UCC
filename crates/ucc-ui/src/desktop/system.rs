@@ -78,7 +78,8 @@ pub(super) fn read_regular_bounded(path: &Path, max_bytes: u64) -> std::io::Resu
         ));
     }
     let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
-    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -90,18 +91,23 @@ pub(super) fn read_regular_bounded(path: &Path, max_bytes: u64) -> std::io::Resu
 
 #[cfg(unix)]
 fn current_euid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(meta) = std::fs::metadata("/proc/self") {
-        return Some(meta.uid());
-    }
-    let bytes = read_regular_bounded(Path::new("/proc/self/status"), 64 * 1024).ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            return rest.split_whitespace().nth(1)?.parse::<u32>().ok();
+    if let Ok(bytes) = read_regular_bounded(Path::new("/proc/self/status"), 64 * 1024) {
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    if let Some(euid) = rest
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        return Some(euid);
+                    }
+                }
+            }
         }
     }
-    None
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
 }
 
 pub(super) fn parse_kde_color_scheme_dark(text: &str) -> Option<bool> {
@@ -209,7 +215,9 @@ pub(super) fn classify_dgpu_vendor(cards: &[DrmCardInfo]) -> Option<GpuVendor> {
     if cards.iter().any(|c| c.vendor == GpuVendor::Nvidia) {
         return Some(GpuVendor::Nvidia);
     }
-    if cards.iter().any(|c| c.vendor == GpuVendor::Amd && !c.boot_vga)
+    if cards
+        .iter()
+        .any(|c| c.vendor == GpuVendor::Amd && !c.boot_vga)
         || cards.iter().filter(|c| c.vendor == GpuVendor::Amd).count() > 1
     {
         return Some(GpuVendor::Amd);
@@ -270,11 +278,23 @@ pub(super) fn apply_gpu_env(active_label: &str) {
     }
 }
 
-fn expected_runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
+fn expected_runtime_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.is_dir())
-        .unwrap_or_else(std::env::temp_dir)
+        .filter(|p| p.is_absolute())?;
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = current_euid()?;
+        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+            return None;
+        }
+    }
+    Some(dir)
 }
 
 fn is_respawn_filename(name: &str) -> bool {
@@ -298,8 +318,12 @@ fn is_in_expected_dir(path: &Path, expected_dir: &Path) -> bool {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn write_respawn_snapshot(snap: &crate::model::RespawnSnapshot) -> std::io::Result<PathBuf> {
-    let dir = expected_runtime_dir();
+fn write_respawn_snapshot(
+    snap: &crate::model::RespawnSnapshot,
+) -> std::io::Result<Option<PathBuf>> {
+    let Some(dir) = expected_runtime_dir() else {
+        return Ok(None);
+    };
     let seq = RESPAWN_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = dir.join(format!(
         "{RESPAWN_FILE_PREFIX}{}-{}-{seq}{RESPAWN_FILE_SUFFIX}",
@@ -325,7 +349,7 @@ fn write_respawn_snapshot(snap: &crate::model::RespawnSnapshot) -> std::io::Resu
     let mut file = opts.open(&path)?;
     use std::io::Write;
     file.write_all(&payload)?;
-    Ok(path)
+    Ok(Some(path))
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -367,13 +391,16 @@ fn read_and_validate_respawn_file(path: &Path, expected_dir: &Path) -> Option<Ve
 pub(super) fn take_respawn_snapshot() -> Option<crate::model::RespawnSnapshot> {
     let raw = std::env::var_os(RESPAWN_STATE_ENV)?;
     std::env::remove_var(RESPAWN_STATE_ENV);
+    let expected_dir = expected_runtime_dir()?;
     let path = PathBuf::from(raw);
-    let bytes = read_and_validate_respawn_file(&path, &expected_runtime_dir())?;
+    let bytes = read_and_validate_respawn_file(&path, &expected_dir)?;
     serde_json::from_slice(&bytes).ok()
 }
 
 pub(super) fn sweep_stale_respawn_snapshots() {
-    let dir = expected_runtime_dir();
+    let Some(dir) = expected_runtime_dir() else {
+        return;
+    };
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
@@ -432,11 +459,17 @@ pub(super) fn respawn_process(
         ] {
             child.env_remove(key);
         }
-        child.env(RESPAWN_STATE_ENV, &snap_path);
+        if let Some(ref path) = snap_path {
+            child.env(RESPAWN_STATE_ENV, path);
+        } else {
+            child.env_remove(RESPAWN_STATE_ENV);
+        }
         child.spawn()
     });
     if spawned.is_err() {
-        let _ = std::fs::remove_file(&snap_path);
+        if let Some(ref path) = snap_path {
+            let _ = std::fs::remove_file(path);
+        }
     }
     spawned
 }

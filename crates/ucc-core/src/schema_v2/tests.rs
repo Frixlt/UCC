@@ -323,3 +323,61 @@ fn deserialize_enforces_bounded_invariants_and_string_validation() {
         .validate()
         .is_err());
 }
+
+#[test]
+fn deserialize_rejects_invalid_composite_policy_json() {
+    // ChargingConfigV2
+    assert!(serde_json::from_str::<ChargingConfigV2>(
+        r#"{"start_threshold_pct":80,"end_threshold_pct":70}"#
+    )
+    .is_err());
+    assert!(
+        serde_json::from_str::<ChargingConfigV2>(r#"{"storage_drain_default_target_pct":15}"#)
+            .is_err()
+    );
+    // HardwareConfigV2
+    assert!(serde_json::from_str::<HardwareConfigV2>(r#"{"lightbar_power_limit_pct":5}"#).is_err());
+    // ConfigV2
+    assert!(serde_json::from_str::<ConfigV2>(r#"{"schema_version":1}"#).is_err());
+    assert!(serde_json::from_str::<ConfigV2>(r#"{"schema_version":2,"profiles":{}}"#).is_err());
+    // FanCurvesV2
+    assert!(serde_json::from_str::<FanCurvesV2>(
+        r#"{"cpu":[{"temp_c":50,"duty_pct":50}],"gpu":[{"temp_c":50,"duty_pct":50}],"manual_speed_pct":101}"#
+    )
+    .is_err());
+    // TccTargetV2
+    assert!(
+        serde_json::from_str::<TccTargetV2>(r#"{"kind":"intel_offset_c","value":41}"#).is_err()
+    );
+    assert!(serde_json::from_str::<TccTargetV2>(r#"{"kind":"amd_direct_c","value":79}"#).is_err());
+    // CpuPowerLimitsW & CpuPolicyV2
+    assert!(serde_json::from_str::<CpuPowerLimitsW>(r#"{"pl1_w":80,"pl2_w":65}"#).is_err());
+    assert!(
+        serde_json::from_str::<CpuPolicyV2>(r#"{"min_freq_khz":3000,"max_freq_khz":2000}"#)
+            .is_err()
+    );
+    assert!(serde_json::from_str::<CpuPolicyV2>(r#"{"enabled_cores":[]}"#).is_err());
+    // GpuPolicyV2, DisplayPolicyV2, ProfileKeyboardV2
+    assert!(serde_json::from_str::<GpuPolicyV2>(r#"{"ctgp_offset_w":999}"#).is_err());
+    assert!(serde_json::from_str::<DisplayPolicyV2>(r#"{"brightness_pct":101}"#).is_err());
+    assert!(serde_json::from_str::<ProfileKeyboardV2>(r#"{"brightness_pct":101}"#).is_err());
+    // ProfileV2
+    assert!(serde_json::from_str::<ProfileV2>(
+        r#"{"id":"","name":"Bad","fan":{"kind":"preset","value":"quiet"}}"#
+    )
+    .is_err());
+    // DeviceMatchKey, DeviceRuleV2, DevicePolicyV2
+    assert!(serde_json::from_str::<DeviceMatchKey>(r#"{"kind":"pci_bdf","value":"bad"}"#).is_err());
+    assert!(serde_json::from_str::<DeviceRuleV2>(
+        r#"{"id":"","kind":"pci_runtime_pm","match_key":{"kind":"pci_bdf","value":"0000:01:00.0"},"enabled":true}"#
+    )
+    .is_err());
+    assert!(
+        serde_json::from_str::<DevicePolicyV2>(r#"{"id":"","name":"Bad","rules":[]}"#).is_err()
+    );
+    // LeaseV2
+    assert!(serde_json::from_str::<LeaseV2>(
+        r#"{"lease_id":"","owner":"ui","priority":"ui_preview","lifetime":{"kind":"until_released"},"target":{"kind":"profile","value":"quiet"}}"#
+    )
+    .is_err());
+}

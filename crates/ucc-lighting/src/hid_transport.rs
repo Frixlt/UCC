@@ -1009,6 +1009,11 @@ impl UniwillHidTransport {
         }
         Ok(())
     }
+    fn rollback_ec_power(&self, state: &mut LightbarHidState) {
+        if let Err(e) = self.set_lightbar_ec_power_locked(state, false) {
+            eprintln!("ucc-lighting: EC lightbar power rollback (0x0748) failed: {e}");
+        }
+    }
     fn ensure_lightbar_ec_power_on(
         &self,
         state: &mut LightbarHidState,
@@ -1018,7 +1023,6 @@ impl UniwillHidTransport {
         }
         Ok(())
     }
-
     fn ensure_7001_zone2_power_on(
         &self,
         state: &mut LightbarHidState,
@@ -1443,9 +1447,7 @@ impl UniwillHidTransport {
                 && (state.lightbar_7000_active_zones | saved_7000_active_zones) == 0
                 && state.cached_brightness.or(saved_brightness).unwrap_or(0) == 0
             {
-                if let Err(e) = self.set_lightbar_ec_power_locked(state, false) {
-                    eprintln!("ucc-lighting: EC lightbar power rollback (0x0748) failed: {e}");
-                }
+                self.rollback_ec_power(state);
             }
             return Err(err);
         }
@@ -1576,7 +1578,7 @@ impl UniwillHidTransport {
                             && (state.lightbar_7000_active_zones | saved_7000_active_zones) == 0
                             && state.cached_brightness.or(saved_brightness).unwrap_or(0) == 0
                         {
-                            let _ = self.set_lightbar_ec_power_locked(state, false);
+                            self.rollback_ec_power(state);
                         }
                         return Err(err);
                     }
@@ -1637,7 +1639,7 @@ impl UniwillHidTransport {
                         && !(state.lightbar_7001_powered || saved_z2_powered)
                         && !(state.lightbar_7001_zone2_active || saved_z2_active)
                     {
-                        let _ = self.set_lightbar_ec_power_locked(state, false);
+                        self.rollback_ec_power(state);
                     }
                     return Err(err);
                 }
@@ -1729,7 +1731,7 @@ impl UniwillHidTransport {
                                 })();
                                 if let Err(err) = z2_res {
                                     state.lightbar_7001_powered = false;
-                                    let _ = self.set_lightbar_ec_power_locked(state, false);
+                                    self.rollback_ec_power(state);
                                     let primary = z3_off_err.unwrap_or(err);
                                     return Err(match hook_err {
                                         Some(h_err) => attach_hook_err(primary, h_err),
@@ -1835,7 +1837,7 @@ impl UniwillHidTransport {
                         && !(was_7001_powered || saved_7001_powered)
                         && effective_brightness.unwrap_or(0) == 0
                     {
-                        let _ = self.set_lightbar_ec_power_locked(state, false);
+                        self.rollback_ec_power(state);
                     }
                     return Err(err);
                 }
@@ -1958,7 +1960,7 @@ impl UniwillHidTransport {
                     && (state.lightbar_7000_active_zones | saved_7000_active_zones) == 0
                     && state.cached_brightness.or(saved_brightness).unwrap_or(0) == 0
                 {
-                    let _ = self.set_lightbar_ec_power_locked(state, false);
+                    self.rollback_ec_power(state);
                 }
                 return Err(err);
             }
@@ -2335,7 +2337,7 @@ impl LightingTransport for UniwillHidTransport {
                             && !(was_7001_powered || saved_7001_powered)
                             && state.cached_brightness.or(saved_brightness).unwrap_or(0) == 0
                         {
-                            let _ = self.set_lightbar_ec_power_locked(state, false);
+                            self.rollback_ec_power(state);
                         }
                         return Err(err);
                     }
@@ -2416,7 +2418,7 @@ impl LightingTransport for UniwillHidTransport {
                             && (state.lightbar_7000_active_zones | saved_7000_active_zones) == 0
                             && state.cached_brightness.or(saved_brightness).unwrap_or(0) == 0
                         {
-                            let _ = self.set_lightbar_ec_power_locked(state, false);
+                            self.rollback_ec_power(state);
                         }
                         return Err(err);
                     }
@@ -2598,7 +2600,7 @@ impl LightingTransport for UniwillHidTransport {
                     && (state.lightbar_7000_active_zones | saved_7000_active_zones) == 0
                     && state.cached_brightness.or(saved_brightness).unwrap_or(0) == 0
                 {
-                    let _ = self.set_lightbar_ec_power_locked(state, false);
+                    self.rollback_ec_power(state);
                 }
                 return Err(err);
             }

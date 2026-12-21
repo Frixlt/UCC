@@ -96,14 +96,14 @@ pub fn parse_cpu_load_l2_json(raw: &str, now_ms: i64) -> Option<(Value, BTreeMap
         .get("avg_percent")
         .or_else(|| obj.get("avg"))
         .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .clamp(0, 100);
+        .map_or(Value::Null, |pct| json!(pct.clamp(0, 100)));
     let mut core_map = serde_json::Map::new();
     if let Some(cores) = obj.get("cores").and_then(Value::as_object) {
         for (k, v) in cores {
-            if let Some(pct) = v.as_i64() {
-                core_map.insert(k.clone(), json!(pct.clamp(0, 100)));
-            }
+            let val = v
+                .as_i64()
+                .map_or(Value::Null, |pct| json!(pct.clamp(0, 100)));
+            core_map.insert(k.clone(), val);
         }
     }
     let mut l2_map = BTreeMap::new();

@@ -883,7 +883,8 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 			epoch = uwcc_deadman.restore_epoch;
 		}
 		still_valid = uwcc_deadman.restore_pending &&
-			      uwcc_deadman.restore_epoch == epoch;
+			      uwcc_deadman.restore_epoch == epoch &&
+			      !uwcc_bounded_restore_cancel;
 		spin_unlock(&uwcc_deadman_lock);
 	}
 
@@ -2595,7 +2596,7 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 		}
 
 		cancel_delayed_work(&uwcc_deadman_work);
-		/* Use a larger bounded budget on reboot/poweroff to minimize latched manual fan risk. */
+		/* Use a bounded budget on suspend/hibernation to minimize latched manual fan risk. */
 		uwcc_deadman_trigger_restore_bounded(20);
 		break;
 	case PM_POST_SUSPEND:
@@ -2658,7 +2659,8 @@ static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, v
 		}
 
 		cancel_delayed_work(&uwcc_deadman_work);
-		uwcc_deadman_trigger_restore_bounded(5);
+		/* Use a larger bounded budget on reboot/poweroff to minimize latched manual fan risk. */
+		uwcc_deadman_trigger_restore_bounded(20);
 
 		if (action == SYS_RESTART && atomic_read(&uwcc_mux_cold_reboot_pending)) {
 			reboot_mode = REBOOT_COLD;

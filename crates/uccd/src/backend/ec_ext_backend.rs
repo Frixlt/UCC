@@ -9,14 +9,13 @@ use super::dbus_impl::{ARBITER_WRITE_TIMEOUT, IN_ARBITED_WRITE};
 use super::LiveUccdBackend;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{OnceLock, RwLock};
 use ucc_daemon_core::{ArbiterPriority, HardwareDomain, HardwareHealth};
 use ucc_dbus::ec_ext_dbus::{
     parse_lightbar_battery_patch, parse_storage_drain_command, StorageDrainCommand,
 };
 use ucc_hardware::{PlatformError, TypeCPowerPriority};
 
-static CPU_LOAD_SAMPLER: OnceLock<Mutex<CpuLoadSampler>> = OnceLock::new();
 static CPU_L2_CACHE_MAP: OnceLock<RwLock<(Vec<u32>, BTreeMap<u32, u32>)>> = OnceLock::new();
 
 impl LiveUccdBackend {
@@ -100,6 +99,13 @@ impl LiveUccdBackend {
         }
     }
 
+    fn hydrate_type_c_priority(&self, prio: TypeCPowerPriority) {
+        let mut slot = self.lock_mutex(&self.desired_type_c_priority);
+        if slot.is_none() {
+            *slot = Some(prio);
+        }
+    }
+
     /// Executes a v2 EC extended write under poison check, `enter_worker_hw_op()`, and `HardwareArbiter`.
     fn run_ec_ext_write(&self, priority: ArbiterPriority, op: impl FnOnce() -> bool) -> bool {
         if self.is_ec_poisoned() {
@@ -143,6 +149,9 @@ impl LiveUccdBackend {
             None => {
                 tracing::warn!("EC activation handshake skipped by HardwareArbiter");
             }
+        }
+        if let Ok(prio) = ec.read_type_c_power_priority() {
+            self.hydrate_type_c_priority(prio);
         }
     }
 
@@ -198,10 +207,8 @@ impl LiveUccdBackend {
         };
         let curr = CpuLoadSampler::parse_proc_stat(&text);
         let online_ids: Vec<u32> = curr.cores.keys().copied().collect();
-        let sampler = CPU_LOAD_SAMPLER.get_or_init(|| Mutex::new(CpuLoadSampler::new()));
-        let sample = sampler
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let sample = self
+            .lock_mutex(&self.cpu_load_sampler)
             .sample_snapshot(curr);
 
         let cache = CPU_L2_CACHE_MAP.get_or_init(|| RwLock::new((Vec::new(), BTreeMap::new())));
@@ -238,9 +245,12 @@ impl LiveUccdBackend {
             return json!({ "supported": false }).to_string();
         };
         let type_c_supported = ec.supports_type_c_power_priority();
-        let type_c_prio = ec.read_type_c_power_priority().ok().map(|p| match p {
-            TypeCPowerPriority::Charging => "charging",
-            TypeCPowerPriority::Performance => "performance",
+        let type_c_prio = ec.read_type_c_power_priority().ok().map(|p| {
+            self.hydrate_type_c_priority(p);
+            match p {
+                TypeCPowerPriority::Charging => "charging",
+                TypeCPowerPriority::Performance => "performance",
+            }
         });
         let fan_switch = ec
             .read_fan_switch_speed()
@@ -311,9 +321,12 @@ impl LiveUccdBackend {
         self.platform
             .ec_extended()
             .and_then(|ec| ec.read_type_c_power_priority().ok())
-            .map(|p| match p {
-                TypeCPowerPriority::Charging => "charging",
-                TypeCPowerPriority::Performance => "performance",
+            .map(|p| {
+                self.hydrate_type_c_priority(p);
+                match p {
+                    TypeCPowerPriority::Charging => "charging",
+                    TypeCPowerPriority::Performance => "performance",
+                }
             })
             .unwrap_or("unsupported")
             .to_string()
@@ -328,13 +341,13 @@ impl LiveUccdBackend {
         let Some(ec) = self.platform.ec_extended() else {
             return false;
         };
-        let ok = self.run_ec_ext_write(ArbiterPriority::P2Interactive, || {
-            ec.set_type_c_power_priority(prio).is_ok()
-        });
-        if ok {
-            *self.lock_mutex(&self.desired_type_c_priority) = Some(prio);
-        }
-        ok
+        self.run_ec_ext_write(ArbiterPriority::P2Interactive, || {
+            let ok = ec.set_type_c_power_priority(prio).is_ok();
+            if ok {
+                *self.lock_mutex(&self.desired_type_c_priority) = Some(prio);
+            }
+            ok
+        })
     }
 
     pub(super) fn ec_get_ac_auto_boot_impl(&self) -> bool {
@@ -380,8 +393,15 @@ impl LiveUccdBackend {
             }
             if let Some((r, g, b)) = rgb {
                 if ec.set_lightbar_battery_rgb(r, g, b).is_err() {
-                    if let Some(prev) = prev_enabled {
-                        let _ = ec.set_lightbar_battery_power(prev);
+                    match prev_enabled {
+                        Some(prev) => {
+                            if let Err(rb_err) = ec.set_lightbar_battery_power(prev) {
+                                tracing::warn!(prev, err = %rb_err, "Failed rolling back lightbar battery power");
+                            }
+                        }
+                        None => {
+                            tracing::warn!("Cannot roll back lightbar battery power: previous state unavailable");
+                        }
                     }
                     return false;
                 }

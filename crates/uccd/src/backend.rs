@@ -53,10 +53,8 @@ use zbus::zvariant::{OwnedValue, Value as ZValue};
 pub const ENV_PLATFORM_BACKEND: &str = "UCC_PLATFORM_BACKEND";
 /// Linux `<linux/input-event-codes.h>` keycode for `KEY_F14`.
 pub const LINUX_KEY_F14: u16 = 184;
-
 /// Drains a bounded stdout reader thread up to `timeout`, logging panics or timeouts.
 pub(crate) const READER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
-
 pub(crate) fn drain_reader_thread(
     label: &str,
     reader: Option<(
@@ -940,6 +938,7 @@ pub struct LiveUccdBackend {
     pub(super) charging_commit_state: Mutex<ChargingCommittedState>,
     pub(super) disconnected_senders: Mutex<DisconnectedSendersState>,
     pub(super) cpu_policy_applied_rev: Mutex<Option<ProfileState>>,
+    pub(super) cpu_load_sampler: Mutex<cpu_load_l2::CpuLoadSampler>,
     pub(super) desired_type_c_priority: Mutex<Option<ucc_hardware::TypeCPowerPriority>>,
     pub(super) last_physical_power_source: Mutex<ProfileState>,
     pub(super) last_power_state: Mutex<Option<String>>,
@@ -1433,6 +1432,7 @@ impl LiveUccdBackend {
             charging_commit_state: Mutex::new(ChargingCommittedState::default()),
             disconnected_senders: Mutex::new(DisconnectedSendersState::default()),
             cpu_policy_applied_rev: Mutex::new(None),
+            cpu_load_sampler: Mutex::new(cpu_load_l2::CpuLoadSampler::new()),
             desired_type_c_priority: Mutex::new(None),
             last_physical_power_source: Mutex::new(initial_phys),
             last_power_state: Mutex::new(None),

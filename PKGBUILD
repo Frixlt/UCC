@@ -11,10 +11,11 @@ pkgdesc='ucc-rusted: Rust system control daemon, CLI, tray, and Slint GUI for Un
 arch=('x86_64')
 url='https://github.com/Frixlt/UCC'
 license=('GPL-3.0-or-later')
-depends=('systemd-libs' 'dbus' 'polkit' 'hicolor-icon-theme' 'libxcb' 'libxkbcommon' 'wayland' 'fontconfig')
-makedepends=('pkgconf' 'rust>=1.89')
+depends=('systemd-libs' 'dbus' 'polkit' 'hicolor-icon-theme' 'libxcb' 'libxkbcommon' 'wayland' 'fontconfig' 'libglvnd')
+makedepends=('pkgconf' 'rust>=1.95')
 optdepends=('uwcc-dkms>=1.1.3: freestanding Rust Uniwill EC/WMI/hwmon driver (/dev/uwcc, protected dead-man UAPI)'
             'tuxedo-drivers: legacy TUXEDO hardware interface'
+            'mesa: hardware OpenGL/EGL acceleration for ucc-ui'
             'bluez: Bluetooth water cooler'
             'kscreen: KDE refresh-rate offers')
 provides=("uniwill-control-center=$epoch:$pkgver" "frixit-control-center=$epoch:$pkgver")

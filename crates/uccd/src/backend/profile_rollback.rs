@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-
 //! Profile transaction undo state, in-flight hardware baseline tracking, rollback, and commit reconciliation (`ISSUE-01`, `ISSUE-08`, `ISSUE-24`).
 
 use super::{ApplyOutcome, LiveUccdBackend};
@@ -632,6 +631,7 @@ impl LiveUccdBackend {
                     ok = false;
                 }
             } else {
+                warn!("Dynamic Boost rollback skipped: no baseline captured");
                 ok = false;
             }
         }

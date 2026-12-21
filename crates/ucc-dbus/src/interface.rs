@@ -4702,15 +4702,7 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<bool> {
-        if !self
-            .authorizer
-            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
-            .await
-        {
-            return Err(zbus::fdo::Error::AccessDenied(
-                "Polkit authorization denied".into(),
-            ));
-        }
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         self.offload_try(OffloadLane::Misc, None, move |b| {
             b.set_touchpad_locked(locked)
         })
@@ -4748,15 +4740,7 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
                 "expected charging or performance".into(),
             ));
         }
-        if !self
-            .authorizer
-            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
-            .await
-        {
-            return Err(zbus::fdo::Error::AccessDenied(
-                "Polkit authorization denied".into(),
-            ));
-        }
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         self.offload_try(OffloadLane::Charging, None, move |b| {
             b.set_type_c_power_priority(&priority)
         })
@@ -4789,15 +4773,7 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<bool> {
-        if !self
-            .authorizer
-            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
-            .await
-        {
-            return Err(zbus::fdo::Error::AccessDenied(
-                "Polkit authorization denied".into(),
-            ));
-        }
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         self.offload_try(OffloadLane::Misc, None, move |b| {
             b.set_ac_auto_boot(enabled)
         })
@@ -4835,15 +4811,7 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
         if let Err(msg) = crate::ec_ext_dbus::parse_lightbar_battery_patch(&json) {
             return Err(zbus::fdo::Error::InvalidArgs(msg.into()));
         }
-        if !self
-            .authorizer
-            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
-            .await
-        {
-            return Err(zbus::fdo::Error::AccessDenied(
-                "Polkit authorization denied".into(),
-            ));
-        }
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         self.offload_try(OffloadLane::Lighting, None, move |b| {
             b.set_lightbar_battery_state_json(&json)
         })
@@ -4879,15 +4847,7 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
         if let Err(msg) = crate::ec_ext_dbus::parse_storage_drain_command(&json) {
             return Err(zbus::fdo::Error::InvalidArgs(msg.into()));
         }
-        if !self
-            .authorizer
-            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
-            .await
-        {
-            return Err(zbus::fdo::Error::AccessDenied(
-                "Polkit authorization denied".into(),
-            ));
-        }
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         self.offload_try(OffloadLane::Charging, None, move |b| {
             b.set_storage_drain_json(&json)
         })
@@ -4926,15 +4886,7 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
                 "level must be 0..=127".into(),
             ));
         }
-        if !self
-            .authorizer
-            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
-            .await
-        {
-            return Err(zbus::fdo::Error::AccessDenied(
-                "Polkit authorization denied".into(),
-            ));
-        }
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         self.offload_try(OffloadLane::PowerGpu, None, move |b| {
             b.set_fan_switch_speed(enabled, level)
         })
@@ -4972,15 +4924,7 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
                 "temp_c must be 80..=120".into(),
             ));
         }
-        if !self
-            .authorizer
-            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
-            .await
-        {
-            return Err(zbus::fdo::Error::AccessDenied(
-                "Polkit authorization denied".into(),
-            ));
-        }
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         self.offload_try(OffloadLane::PowerGpu, None, move |b| {
             b.set_tcc_target_temp_amd(temp_c)
         })
@@ -4993,21 +4937,32 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<bool> {
-        if !self
-            .authorizer
-            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
-            .await
-        {
-            return Err(zbus::fdo::Error::AccessDenied(
-                "Polkit authorization denied".into(),
-            ));
-        }
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         self.offload_try(OffloadLane::PowerGpu, None, |b| b.set_turbo_mode_0x1a())
             .await
             .map_err(zbus::fdo::Error::Failed)
     }
 });
 impl_uccd_methods!(UccdLegacyInterface, "de.uniwill.uccd");
+async fn require_manage_hardware(
+    authorizer: &dyn Authorizer,
+    conn: &zbus::Connection,
+    hdr: &zbus::message::Header<'_>,
+) -> zbus::fdo::Result<()> {
+    if !authorizer
+        .check_auth(
+            conn,
+            hdr.sender().map(|s| s.as_str()),
+            AuthAction::ManageHardware,
+        )
+        .await
+    {
+        return Err(zbus::fdo::Error::AccessDenied(
+            "Polkit authorization denied".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 #[path = "interface_tests.rs"]
