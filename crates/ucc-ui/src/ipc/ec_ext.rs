@@ -83,10 +83,8 @@ pub(super) fn validate_call(call: &Call) -> Result<(), String> {
                 return Err("AMD TCC target temp must be 80..=120".into());
             }
         }
-        Call::FanSwitch(_, level) => {
-            if !ec::is_valid_fan_switch_speed(*level) {
-                return Err("fan switch speed level must be 0..=127".into());
-            }
+        Call::FanSwitch(_, level) if !ec::is_valid_fan_switch_speed(*level) => {
+            return Err("fan switch speed level must be 0..=127".into());
         }
         _ => {}
     }

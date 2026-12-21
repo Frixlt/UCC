@@ -250,7 +250,6 @@ pub struct RespawnSnapshot {
 }
 
 impl Vm {
-
     pub fn lang(&self) -> Language {
         if self.pref.english {
             Language::En

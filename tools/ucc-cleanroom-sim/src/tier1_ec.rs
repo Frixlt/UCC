@@ -70,6 +70,8 @@ pub mod ec_reg {
     pub const LIGHTBAR_BAT_G: u16 = 0x07E4;
     pub const LIGHTBAR_BAT_B: u16 = 0x07E5;
     pub const CUSTOM_MODE_AC_SHADOW: u16 = 0x07E8;
+    pub const STORAGE_DRAIN_TIMER_LO: u16 = 0x07F4;
+    pub const STORAGE_DRAIN_TARGET: u16 = 0x07F6;
 
     pub const RAMFAN_CPU_UP_BASE: u16 = 0x0F00;
     pub const RAMFAN_CPU_DOWN_BASE: u16 = 0x0F10;
@@ -124,8 +126,8 @@ pub mod ec_bits {
     pub const LC_PWUP_MASK: u8 = 0x07;
     /// `0x074E`: `BIT(4)` Fn Lock.
     pub const FN_LOCK_MASK: u8 = 0x10;
-    /// `0x0767`: `BIT(4)` USB Sleep Charging + `BIT(0)` WinLock trigger.
-    pub const USB_SLEEP_WINLOCK_MASK: u8 = 0x11;
+    /// `0x0767`: `BIT(4)` USB Sleep Charging + `BIT(1)` Touchpad toggle + `BIT(0)` WinLock trigger.
+    pub const USB_SLEEP_WINLOCK_MASK: u8 = 0x13;
     /// `0x078C`: `BIT(4)` lid logo EC commit trigger.
     pub const LID_LOGO_COMMIT_MASK: u8 = 0x10;
     /// `0x07AB`: `BIT(7..5)` lid logo brightness + `BIT(0)` logo exists.
@@ -168,6 +170,7 @@ pub const fn host_register_masks(addr: u16) -> Option<(u8, u8)> {
         ec_reg::CHARGE_LIMIT_DOWN => Some((0xFF, 0x00)),
         ec_reg::LIGHTBAR_BAT_CTRL..=ec_reg::LIGHTBAR_BAT_B => Some((0xFF, 0x00)),
         ec_reg::CUSTOM_MODE_AC_SHADOW => Some((ec_bits::CUSTOM_AC_SHADOW_MASK, 0x00)),
+        ec_reg::STORAGE_DRAIN_TIMER_LO..=ec_reg::STORAGE_DRAIN_TARGET => Some((0xFF, 0x00)),
         XRAM_REG_FAN_TARGET_DUTY => Some((0xFF, 0x00)),
         ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END => Some((0xFF, 0x00)),
         _ => None,
@@ -1488,7 +1491,7 @@ mod tests {
                 0x0743 => Some((0x07, 0x00)),
                 0x074E => Some((0x10, 0x00)),
                 0x0751 => Some((0xF0, 0x00)),
-                0x0767 => Some((0x11, 0x00)),
+                0x0767 => Some((0x13, 0x00)),
                 0x078C => Some((0x10, 0x00)),
                 0x07A6 => Some((0x30, 0x00)),
                 0x07AB => Some((0xE1, 0x00)),
@@ -1508,6 +1511,7 @@ mod tests {
                 | 0x0783..=0x0787
                 | 0x07D0
                 | 0x07E2..=0x07E5
+                | 0x07F4..=0x07F6
                 | 0x0F00..=0x0F5F => Some((0xFF, 0x00)),
                 _ => None,
             };
@@ -1635,8 +1639,8 @@ mod tests {
         for forbidden in [
             0x043E, 0x044F, 0x0454, 0x0464, 0x0465, 0x046C, 0x046D, 0x047D, 0x0740, 0x0753, 0x0759,
             0x075A, 0x075B, 0x075C, 0x0762, 0x0765, 0x0766, 0x0768, 0x0770, 0x077D, 0x077E, 0x077F,
-            0x0780, 0x0781, 0x07A4, 0x07A5, 0x07C3, 0x07F4, 0x07F6, 0x07F8, 0x07FD, 0x07FF, 0x0800,
-            0x0AFF, 0x0DFF, 0x0F60, 0x0FA0,
+            0x0780, 0x0781, 0x07A4, 0x07A5, 0x07C3, 0x07F8, 0x07FD, 0x07FF, 0x0800, 0x0AFF, 0x0DFF,
+            0x0F60, 0x0FA0,
         ] {
             assert_eq!(
                 ec.write_host_reg(forbidden, 0xFF, 1_000),

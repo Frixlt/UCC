@@ -271,7 +271,8 @@ fn read_qsettings_bounded(path: &std::path::Path, max_bytes: u64) -> std::io::Re
         ));
     }
     let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
-    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

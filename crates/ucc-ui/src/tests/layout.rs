@@ -362,9 +362,11 @@ fn battery_eco_auto_respawn_terminates_after_cap_and_resets_on_ac() {
         model::{RespawnSnapshot, Vm},
         settings::{PowerSource, Preferences},
     };
-    let mut pref = Preferences::default();
-    pref.renderer_mode = 0; // Auto
-    pref.renderer_battery_eco = true;
+    let pref = Preferences {
+        renderer_mode: 0, // Auto
+        renderer_battery_eco: true,
+        ..Preferences::default()
+    };
     let mut vm = Vm::new(pref);
     vm.active_renderer = "dGPU";
     vm.has_igpu = true;
@@ -397,8 +399,10 @@ fn battery_eco_auto_respawn_terminates_after_cap_and_resets_on_ac() {
     assert!(vm.pending_renderer_restart().is_some());
 
     // Returning cleanly to AC resets respawn_count to 0
-    let mut update = Update::default();
-    update.connected = true;
+    let mut update = Update {
+        connected: true,
+        ..Update::default()
+    };
     update.data.insert(
         "GetPowerPolicyJSON",
         serde_json::json!({"real_power_source": "ac"}),

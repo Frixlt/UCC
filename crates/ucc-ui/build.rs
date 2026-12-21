@@ -15,6 +15,8 @@ fn git_stdout(repo_root: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+// RATIONALE: Build script probes .git/HEAD and ref paths solely for cargo:rerun-if-changed metadata.
+#[allow(clippy::disallowed_methods)]
 fn emit_git_metadata() {
     println!("cargo:rerun-if-env-changed=UCC_OFFICIAL_RELEASE");
     let official = env::var("UCC_OFFICIAL_RELEASE").is_ok_and(|v| v.trim() == "1");

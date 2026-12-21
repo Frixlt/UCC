@@ -3,8 +3,8 @@
 # shellcheck disable=SC2034,SC2154
 # ucc-rusted v1.3 release; pure Rust + Slint stack (no Qt6/CMake dependencies).
 pkgname=ucc-rusted
-pkgver=1.3.0
-_distver=1.3.0
+pkgver=1.3.0rc1
+_distver=1.3.0-rc.1
 pkgrel=1
 epoch=1
 pkgdesc='ucc-rusted: Rust system control daemon, CLI, tray, and Slint GUI for Uniwill/Clevo/TUXEDO laptops'

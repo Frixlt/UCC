@@ -64,7 +64,7 @@ impl LiveUccdBackend {
         {
             return Err(None);
         }
-        Err(Some(prev.unwrap_or((dom, None))).filter(|_| prev.is_some()))
+        Err(prev)
     }
 
     /// Admits and executes a synchronous hardware mutation through `HardwareArbiter::execute_sync`.

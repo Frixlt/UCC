@@ -26,7 +26,10 @@ pub(crate) fn build_ec_control_rows(v: &Vm) -> Vec<DiagPair> {
     let [r, g, b] = ec.lightbar_battery_rgb;
     let on_off = |b: bool| t(if b { On } else { Off });
     let drain_val = if ec.storage_drain_active {
-        format!("{} min → {}%", ec.storage_drain_minutes, ec.storage_drain_target_pct)
+        format!(
+            "{} min → {}%",
+            ec.storage_drain_minutes, ec.storage_drain_target_pct
+        )
     } else {
         t(Off).to_owned()
     };

@@ -1,6 +1,6 @@
 # AGENTS.md (`ucc-rusted`)
 
-Hybrid Linux laptop control center (`v1.2.0-rc.3`): 12 root workspace crates (`crates/`, MSRV `1.89`, CI toolchain `1.99.1` in `rust-toolchain.toml`, Edition `2021`) + 9 simulation-stand crates (`tools/Cargo.toml`) + Linux kernel driver `kernel/uwcc-rs` (`no_std` Rust + `acpi_shim.c`) + transitional standalone C++20/Qt6 GUI (`ucc-gui/`, scheduled for replacement per `ADR-14` by `v2.0.0 GA`). License: `GPL-3.0-or-later`.
+Hybrid Linux laptop control center (`v1.3.0-rc.1`): 12 root workspace crates (`crates/`, MSRV `1.89`, CI toolchain `1.99.1` in `rust-toolchain.toml`, Edition `2021`) + 9 simulation-stand crates (`tools/Cargo.toml`) + Linux kernel driver `kernel/uwcc-rs` (`no_std` Rust + `acpi_shim.c`) + pure Rust/Slint GUI (`crates/ucc-ui/`, `crates/ucc-i18n/`, MSRV `1.95`, Qt6 hard cutover completed in `v1.3`). License: `GPL-3.0-or-later`.
 
 ## 1. Task → File Map (jump directly, avoid repo-wide scans)
 
@@ -17,8 +17,8 @@ Hybrid Linux laptop control center (`v1.2.0-rc.3`): 12 root workspace crates (`c
 | CLI / Tray / Session Agent | `crates/ucc-cli/src/`, `crates/ucc-desktop/src/`, `crates/ucc-session-agent/src/` |
 | Linux kernel driver (`uwcc-rs`, `INOU0000`) | `kernel/uwcc-rs/src/{uwcc_rs.rs,validation.rs,validation_gen.rs,ring_buffer.rs,acpi_shim.c,acpi_shim.h}`, `kernel/uwcc-rs/{Kbuild,Makefile,dkms.conf}` |
 | Simulation Stand & E6 Registry (9 crates in `tools/Cargo.toml`) | `tools/{ucc-sim-runtime,ucc-sim-verify,ucc-cleanroom-sim,ucc-safety-contract,ucc-spec-gen,ucc-e6-registry,ucc-stand-ui,ucc-sim-cal,ucc-sim-periph}/` (aux: `tools/driver-in-vm/`) |
-| Transitional C++20 Qt6 GUI & D-Bus client | `ucc-gui/src/`, `libucc-dbus/` |
-| Packaging / versions / CI / xtask | `crates/xtask/src/{main,maintenance}.rs`, `PKGBUILD`, `CMakeLists.txt`, `debian/`, `ucc.spec`, `package.nix`, `.github/workflows/` |
+| Pure Rust/Slint GUI & i18n (`MSRV 1.95`) | `crates/ucc-ui/`, `crates/ucc-i18n/` |
+| Packaging / versions / CI / xtask | `crates/xtask/src/{main,maintenance,release}.rs`, `PKGBUILD`, `debian/`, `ucc.spec`, `package.nix`, `.github/workflows/` |
 | `hardening/v1.0-ga` audit logs | `docs/hardening/v1.0-agent{1,2,3,4}.md` |
 | Locked v1.1 → v2.0 roadmap (`ADR-07`–`ADR-18`) | `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md` |
 
@@ -30,12 +30,12 @@ Hybrid Linux laptop control center (`v1.2.0-rc.3`): 12 root workspace crates (`c
 ## 3. Hard Invariants (non-negotiable)
 
 1. **Zero raw host hardware I/O in tests:** never touch host `/sys`, `/proc`, `/dev`; use `SysfsRoot` + mock `PlatformBackend`/`LightingTransport`/`Authorizer`.
-2. **D-Bus wire parity:** `137` methods and `7` signals on both `com.uniwill.uccd` and `de.uniwill.uccd` (`impl_uccd_methods!`); enforce `MAX_DBUS_JSON_PAYLOAD_BYTES` (256 KiB).
+2. **D-Bus wire parity:** `158` methods and `7` signals on both `com.uniwill.uccd` and `de.uniwill.uccd` (`impl_uccd_methods!`); enforce `MAX_DBUS_JSON_PAYLOAD_BYTES` (256 KiB).
 3. **Polkit boundaries:** identify callers via `system-bus-name` only (never `unix-process` PID). `ManageHardware` is required for TDP, `fan.useControl == false`, charge thresholds/type, cTGP, and manual pump voltage.
 4. **Pump code `1` (`V12`) is forbidden:** valid manual codes are `0` (`11V`), `2` (`7V`), `3` (`8V`), `4` (`Off`). Reject `1` everywhere.
 5. **Zero D3cold GPU wakeups (`ADR-04`):** load `libnvidia-ml.so.1` via `libloading` only when PCI `power/runtime_status == "active"`.
 6. **Zero panics in runtime & safe core:** `ucc-core`, `ucc-contracts`, and `ucc-daemon-core` enforce `#![forbid(unsafe_code)]`; no `unwrap()`, `expect()`, `panic!()`, `todo!()` in production crates; recover poisoned locks with `unwrap_or_else(|e| e.into_inner())`.
-7. **Transitional Qt6 GUI boundary (`ADR-01`, `ADR-03`, `ADR-14`):** `ucc-gui` links only `Qt6::{Core,Gui,Widgets,DBus,Charts}` + static `libucc-dbus` (never add `KF6`, `Plasma`, `QML`, or `Qt6Bluetooth`); Qt6 is scheduled for full removal per `ADR-14` in `v2.0.0 GA`.
+7. **Pure Rust/Slint GUI boundary (`ADR-14`):** `crates/ucc-ui` and `crates/ucc-i18n` remain excluded from root `Cargo.lock` (`PROD_LOCK_NO_SIM_OR_UI_DEPS`); `ucc-ui` must not link Qt6/KF6/QML/Qt6Bluetooth.
 8. **Root file safety, clean licensing & zero sim overhead:** use `libc::O_NOFOLLOW` (under `#[cfg(unix)]`), never hardcode `0o400000`; never import proprietary/OEM modules (`proprietary/`, `uwccd/lighting/oem/`); keep simulation-stand dependencies isolated in `tools/Cargo.toml` with zero overhead in production binaries.
 
 ## 4. Exact Commands (prefer targeted runs first to save output tokens)
@@ -54,7 +54,7 @@ cargo test -q --manifest-path tools/Cargo.toml --workspace --profile sim-mode-a 
 cargo run -q -p xtask --locked --offline -- check-versions
 ```
 
-- **Version bumps:** exclusively via `cargo run -p xtask --locked --offline -- release <X.Y.Z> [--dry-run]` (syncs all 8 manifests).
+- **Version bumps:** exclusively via `cargo run -p xtask --locked --offline -- release <X.Y.Z> [--dry-run]` (syncs all 10 manifests).
 - **Root commands:** use `pkexec` in agent tool calls; write `sudo` in user-facing docs.
 - **Commits:** Conventional Commits (`<type>(<scope>): <summary>`). Never run `git push` or `git reset --hard` without explicit user approval.
 - **Docs style:** strict engineering prose only; zero marketing fluff or first-person "наш"/"our".
@@ -64,7 +64,7 @@ cargo run -q -p xtask --locked --offline -- check-versions
 - Daemon / transactions / D-Bus / Polkit: `crates/uccd/AGENTS.md`, `docs/DBUS_API.md`
 - Hardware / sysfs / NVML / BLE / ioctl: `crates/ucc-hardware/AGENTS.md`, `docs/HARDWARE_MATRIX.md`
 - Kernel driver (`kernel/uwcc-rs`): `docs/UWCC_DRIVER.md`
-- C++20 Qt6 GUI & `interop_daemon` CTest: `ucc-gui/AGENTS.md`
+- Rust/Slint UI & localization: `crates/ucc-ui/`, `crates/ucc-i18n/`
 - Deep onboarding & adding D-Bus methods: `docs/AI_AGENT_GUIDE.md`, `docs/ARCHITECTURE.md`
 - `hardening/v1.0-ga` audit logs: `docs/hardening/v1.0-agent{1,2,3,4}.md`
 - Locked v1.1 → v2.0 Master Plan & Simulation Stand (`ADR-07`–`ADR-18`): `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`

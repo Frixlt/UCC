@@ -314,7 +314,13 @@ mod tests {
     fn check_and_bump_all_manifests() {
         let dir = tempfile::tempdir().unwrap();
         let r = dir.path();
-        for d in ["tools", "kernel/uwcc-rs/packaging/arch", "debian"] {
+        for d in [
+            "tools",
+            "crates/ucc-i18n",
+            "crates/ucc-ui",
+            "kernel/uwcc-rs/packaging/arch",
+            "debian",
+        ] {
             fs::create_dir_all(r.join(d)).unwrap();
         }
         fs::write(
@@ -325,6 +331,16 @@ mod tests {
         fs::write(
             r.join("tools/Cargo.toml"),
             "[workspace.package]\nversion = \"1.2.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            r.join("crates/ucc-i18n/Cargo.toml"),
+            "[package]\nname = \"ucc-i18n\"\nversion = \"1.2.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            r.join("crates/ucc-ui/Cargo.toml"),
+            "[package]\nname = \"ucc-ui\"\nversion = \"1.2.0\"\n",
         )
         .unwrap();
         fs::write(r.join("PKGBUILD"), "pkgver=1.2.0\n_distver=1.2.0\npkgrel=2\n_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n").unwrap();
@@ -345,7 +361,7 @@ mod tests {
             "PACKAGE_VERSION=\"1.2.0\"\n",
         )
         .unwrap();
-        assert_eq!(check_versions_in_root(r).unwrap().len(), 8);
+        assert_eq!(check_versions_in_root(r).unwrap().len(), 10);
         // Same-version SHA-256 stamp must preserve pkgrel=2 and report zero version changes.
         let (changed_same, sha_updated_same) =
             execute_release(r, "1.2.0", false, Some(SHA_A)).unwrap();
@@ -372,7 +388,7 @@ mod tests {
         );
         // Version bump must reset pkgrel=1 across both PKGBUILDs.
         let (changed, sha_updated) = execute_release(r, "1.3.0", false, Some(SHA_A)).unwrap();
-        assert_eq!(changed.len(), 8);
+        assert_eq!(changed.len(), 10);
         assert!(!sha_updated);
         assert!(check_versions_in_root(r)
             .unwrap()

@@ -216,8 +216,7 @@ fn l2_clusters_order_by_logical_core_fallback_and_sysfs_enrichment() -> Result<(
     cache.insert(8, 2);
     cache.insert(9, 8);
     let raw = r#"[{"id":0,"type":"P"},{"id":8,"type":"E"},{"id":9,"type":"E"}]"#;
-    let enriched =
-        ipc::apply_l2_cache_map_to_topology(raw, &cache).ok_or("expected enrich")?;
+    let enriched = ipc::apply_l2_cache_map_to_topology(raw, &cache).ok_or("expected enrich")?;
     let parsed: Value = serde_json::from_str(&enriched)?;
     assert_eq!(parsed[0]["l2Id"], 0);
     assert_eq!(parsed[1]["l2Id"], 2);
