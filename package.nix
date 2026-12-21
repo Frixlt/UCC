@@ -39,6 +39,9 @@ let
               "docs/BUILDING.md"
               "docs/COMPARISON.md"
               "docs/TESTING.md"
+              "docs/design"
+              "docs/design/v2-phase-a"
+              "docs/design/v2-phase-a/tokens.json"
             ]
           )
           && !(lib.elem rel [

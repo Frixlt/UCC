@@ -31,6 +31,7 @@ on:
       - 'docs/BUILDING.md'
       - 'docs/COMPARISON.md'
       - 'docs/TESTING.md'
+      - 'docs/design/v2-phase-a/tokens.json'
   pull_request:
     paths:
       - '.github/workflows/nix.yml'
@@ -57,6 +58,7 @@ on:
       - 'docs/BUILDING.md'
       - 'docs/COMPARISON.md'
       - 'docs/TESTING.md'
+      - 'docs/design/v2-phase-a/tokens.json'
   workflow_dispatch:
 
 concurrency:
