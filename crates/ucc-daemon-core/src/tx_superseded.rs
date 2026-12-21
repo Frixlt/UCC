@@ -9,7 +9,7 @@ impl ProfileTxEngine {
         let mut guard = self
             .unresolved_resources
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(|e| recover_poison(e, "tx"));
         if guard.is_empty() {
             return;
         }
@@ -54,7 +54,7 @@ impl ProfileTxEngine {
         let mut guard = self
             .unresolved_resources
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(|e| recover_poison(e, "tx"));
         let mut inserted_any = false;
         for (idx, e) in entries.iter().enumerate() {
             if e.resource.0 != "__tx_persisted__"
@@ -132,7 +132,7 @@ impl ProfileTxEngine {
         let all_unresolved_cleared = self
             .unresolved_resources
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| recover_poison(e, "tx"))
             .is_empty();
         let mut pending = false;
         let mut dur_unknown = degraded || force_durability_unknown;

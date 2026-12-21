@@ -24,7 +24,6 @@ on:
       - 'packaging/**'
       - 'third_party/**'
       - 'ucc-gnome/**'
-      - 'ucc-desktop/**'
       - 'ucc-session/**'
       - 'uccd/**'
       - 'icons/**'
@@ -50,9 +49,7 @@ on:
       - 'crates/**'
       - 'packaging/**'
       - 'third_party/**'
-      - 'ucc-gnome/**'
-      - 'ucc-desktop/**'
-      - 'ucc-session/**'
+
       - 'uccd/**'
       - 'icons/**'
       - 'docs/BUILDING.md'

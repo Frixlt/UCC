@@ -2671,7 +2671,12 @@ static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, v
 			put_pid(old_pid);
 		}
 
-		cancel_delayed_work(&uwcc_deadman_work);
+		/*
+		 * Reboot notifiers run on a blocking_notifier_call_chain (sleepable context)
+		 * and no locks are held here, so cancel_delayed_work_sync() is safe and
+		 * guarantees no in-flight timer callback races with the bounded restore.
+		 */
+		cancel_delayed_work_sync(&uwcc_deadman_work);
 		/* Use the same 200 ms (20-step) bounded budget as uwcc_pm_notify on reboot/poweroff to minimize latched manual fan risk. */
 		uwcc_deadman_trigger_restore_bounded(20);
 

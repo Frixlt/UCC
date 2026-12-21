@@ -135,7 +135,11 @@ impl Desktop {
                     if vm.recorder {
                         vm.pref.shortcut = s;
                         vm.recorder = false;
-                        let _ = vm.pref.save();
+                        if let Err(err) = vm.pref.save() {
+                            eprintln!("ucc-ui: failed to save shortcut: {err}");
+                            vm.failure = err.to_string().chars().take(100).collect();
+                            vm.message = Some(Message::Failed);
+                        }
                         drop(vm);
                         self.paint(ui);
                         return EventResult::PreventDefault;

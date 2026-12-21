@@ -354,7 +354,12 @@ fn write_respawn_snapshot(
     }
     let mut file = opts.open(&path)?;
     use std::io::Write;
-    file.write_all(&payload)?;
+    let res = file.write_all(&payload).and_then(|()| file.sync_all());
+    if let Err(err) = res {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(err);
+    }
     Ok(Some(path))
 }
 

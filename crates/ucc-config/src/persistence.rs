@@ -2480,16 +2480,15 @@ pub fn atomic_write_bytes_nofollow(
                     std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
                 }
             })?;
-            if let Ok(meta) = fs::symlink_metadata(parent) {
-                if is_reparse_point_or_symlink(&meta) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "Refusing to write inside symlink/reparse-point parent directory {}",
-                            parent.display()
-                        ),
-                    ));
-                }
+            let meta = fs::symlink_metadata(parent)?;
+            if is_reparse_point_or_symlink(&meta) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to write inside symlink/reparse-point parent directory {}",
+                        parent.display()
+                    ),
+                ));
             }
             match fs::symlink_metadata(dest) {
                 Ok(meta) => {

@@ -2485,10 +2485,15 @@ def check_candidate_manifest(
         tc_cmake = toolchain.get("cmake_build_type")
         if not isinstance(tc_rust, str) or not tc_rust.strip():
             errors.append("candidate manifest `toolchain.rust` must be a non-empty string.")
-        if tc_profile is not None:
+        has_profile = "cargo_profile" in toolchain
+        has_cmake = "cmake_build_type" in toolchain
+        if has_profile:
             if not isinstance(tc_profile, str) or not tc_profile.strip():
                 errors.append("candidate manifest `toolchain.cargo_profile` must be a non-empty string.")
-        elif not isinstance(tc_cmake, str) or not tc_cmake.strip():
+        if has_cmake:
+            if not isinstance(tc_cmake, str) or not tc_cmake.strip():
+                errors.append("candidate manifest `toolchain.cmake_build_type` must be a non-empty string.")
+        if not has_profile and not has_cmake:
             errors.append(
                 "candidate manifest `toolchain.cargo_profile` (or legacy `cmake_build_type`) must be a non-empty string."
             )

@@ -138,7 +138,8 @@ pub struct PhysicalBusGuard<'a> {
 }
 impl Drop for PhysicalBusGuard<'_> {
     fn drop(&mut self) {
-        self.caller_in_flight.fetch_sub(1, Ordering::SeqCst);
+        self._bus.take();
+        self.caller_in_flight.fetch_sub(1, Ordering::AcqRel);
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,14 +248,12 @@ impl HardwareArbiter {
                     fence.shutting_down.store(true, Ordering::Release);
                     for exec in &built {
                         let (lock, cv) = &*exec.queue;
-                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut q = Self::lock_m(lock);
                         q.stopped = true;
                         cv.notify_all();
                     }
                     for exec in &built {
-                        if let Some(h) =
-                            exec.handle.lock().unwrap_or_else(|e| e.into_inner()).take()
-                        {
+                        if let Some(h) = Self::lock_m(&exec.handle).take() {
                             let _ = h.join();
                         }
                     }
@@ -288,7 +287,7 @@ impl HardwareArbiter {
         let (lock, cvar) = queue;
         loop {
             let (queued, aborted_to_drop, stopped) = {
-                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut q = lock.lock().unwrap_or_else(|e| recover_poison(e, "arbiter"));
                 loop {
                     let (pruned_p0, aborted, next) = q.pop_next();
                     if pruned_p0 > 0 {
@@ -308,7 +307,9 @@ impl HardwareArbiter {
                         break (None, aborted, false);
                     }
                     q.worker_waiting = true;
-                    q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                    q = cvar
+                        .wait(q)
+                        .unwrap_or_else(|e| recover_poison(e, "arbiter"));
                     q.worker_waiting = false;
                 }
             };
@@ -350,6 +351,19 @@ impl HardwareArbiter {
         }
     }
 
+    fn lock_m<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| recover_poison(e, "arbiter"))
+    }
+    fn own_write(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.ownership_tx
+            .write()
+            .unwrap_or_else(|e| recover_poison(e, "arbiter"))
+    }
+    fn own_read(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.ownership_tx
+            .read()
+            .unwrap_or_else(|e| recover_poison(e, "arbiter"))
+    }
     /// Returns current `(OwnershipState, arbiter_epoch)` atomically.
     #[must_use]
     pub fn ownership_and_epoch(&self) -> (OwnershipState, u64) {
@@ -374,9 +388,7 @@ impl HardwareArbiter {
     #[must_use]
     pub fn queued_len(&self, domain: HardwareDomain, priority: ArbiterPriority) -> usize {
         let (lock, _) = &*self.executors[domain as usize].queue;
-        lock.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lane_len(priority)
+        Self::lock_m(lock).lane_len(priority)
     }
 
     /// Returns the configured per-priority queue limits (`R3-W3-1`).
@@ -431,7 +443,7 @@ impl HardwareArbiter {
             }
             let remaining_ns = deadline_ns.saturating_sub(now_ns);
             let step = Duration::from_nanos(remaining_ns).min(Duration::from_millis(1));
-            let guard = wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = Self::lock_m(&wait_mu);
             let _ = wait_cv.wait_timeout(guard, step);
         }
     }
@@ -455,7 +467,7 @@ impl HardwareArbiter {
     pub fn claim_ownership_with_state(&self) -> Result<(OwnershipState, u64), ArbiterError> {
         let mut aborted_to_drop = Vec::new();
         let res = {
-            let _tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
+            let _tx = self.own_write();
             if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
                 Err(ArbiterError::DomainPoisoned { domain: "ec" })
             } else if self.fence.shutting_down.load(Ordering::SeqCst) {
@@ -506,7 +518,7 @@ impl HardwareArbiter {
     /// Transitions ownership after P0 handoff (`Free` on clean shutdown, `Fenced` on failure or
     /// when `HardwareDomain::Ec` is `Poisoned`).
     pub fn release_ownership(&self, target: OwnershipState) -> (OwnershipState, u64) {
-        let _tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.own_write();
         let (_, cur_latch, cur_epoch) =
             unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
         let any_poisoned = HardwareDomain::ALL
@@ -542,7 +554,7 @@ impl HardwareArbiter {
         &self,
         target_ownership: OwnershipState,
     ) -> (OwnershipState, u64) {
-        let _tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
+        let _tx = self.own_write();
         let (_, _, cur_epoch) =
             unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
         let Some(next) = checked_next_epoch(cur_epoch) else {
@@ -572,7 +584,7 @@ impl HardwareArbiter {
     /// `self.ownership_tx` before mutating `exec.queue` (matching `claim_ownership` lock order).
     pub fn mark_domain_poisoned(&self, domain: HardwareDomain) {
         let _own_guard = if domain == HardwareDomain::Ec {
-            let tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
+            let tx = self.own_write();
             let (_, _, cur_epoch) =
                 unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
             let next = checked_next_epoch(cur_epoch).unwrap_or(EPOCH_MASK);
@@ -588,7 +600,7 @@ impl HardwareArbiter {
         let exec = &self.executors[dom_idx];
         let (lock, cv) = &*exec.queue;
         let drained_tasks = {
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = lock.lock().unwrap_or_else(|e| recover_poison(e, "arbiter"));
             self.fence.health[dom_idx].store(HEALTH_POISONED, Ordering::Release);
             let (drained_p0, tasks) = q.take_all();
             if drained_p0 > 0 {
@@ -644,7 +656,7 @@ impl HardwareArbiter {
     #[must_use]
     pub fn queued_count(&self, domain: HardwareDomain) -> usize {
         let (lock, _) = &*self.executors[domain as usize].queue;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).total_len()
+        Self::lock_m(lock).total_len()
     }
 
     /// Returns a map of all 6 domain health statuses.
@@ -771,14 +783,14 @@ impl HardwareArbiter {
         );
 
         let (outcome, issued_epoch) = {
-            let _tx = self.ownership_tx.read().unwrap_or_else(|e| e.into_inner());
+            let _tx = self.own_read();
             let (ownership, p0_latch, issued_epoch) =
                 unpack_ownership_epoch(self.fence.ownership_epoch.load(Ordering::SeqCst));
             let outcome = if let Some(err) = check_admission(dom, priority, ownership, p0_latch) {
                 EnqueueOutcome::rejected(err, boxed)
             } else {
                 let (lock, _) = &*exec.queue;
-                let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut q = lock.lock().unwrap_or_else(|e| recover_poison(e, "arbiter"));
                 enqueue_into_queue(
                     &mut q,
                     &self.fence,
@@ -814,11 +826,11 @@ impl HardwareArbiter {
         }
         outcome.result?;
 
-        let guard = slot.result.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = Self::lock_m(&slot.result);
         let (mut guard, wait_res) = slot
             .cvar
             .wait_timeout_while(guard, timeout, |res| res.is_none())
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(|e| recover_poison(e, "arbiter"));
 
         if let Some(res) = guard.take() {
             return res;
@@ -838,7 +850,7 @@ impl HardwareArbiter {
                 exec.aborted_hint.store(true, Ordering::Release);
                 let aborted_to_drop = {
                     let (lock, _) = &*exec.queue;
-                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut q = lock.lock().unwrap_or_else(|e| recover_poison(e, "arbiter"));
                     exec.aborted_hint.store(false, Ordering::Release);
                     let (pruned_p0, aborted) = q.prune_aborted();
                     if pruned_p0 > 0 {

@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use super::{
-    pack_ownership_epoch, unpack_ownership_epoch, ArbiterPriority, FencingToken, HardwareArbiter,
-    OwnershipState, ShutdownState, CURRENT_WORKER_DOMAIN,
+    pack_ownership_epoch, recover_poison, unpack_ownership_epoch, ArbiterPriority, FencingToken,
+    HardwareArbiter, OwnershipState, ShutdownState, CURRENT_WORKER_DOMAIN,
 };
 use crate::arbiter_queue::{ArbiterError, HardwareDomain, QueuedTask};
 use std::borrow::Cow;
@@ -95,7 +95,9 @@ impl HardwareArbiter {
         let current_tid = thread::current().id();
         let (st_lock, st_cv) = &self.shutdown_state;
         let to_cancel_opt = {
-            let mut st = st_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = st_lock
+                .lock()
+                .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
             match *st {
                 ShutdownState::NotStarted => {
                     *st = ShutdownState::InProgress(current_tid);
@@ -104,7 +106,9 @@ impl HardwareArbiter {
                         let domain = HardwareDomain::ALL[idx];
                         let (lock, cvar) = &*exec.queue;
                         let tasks = {
-                            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut q = lock
+                                .lock()
+                                .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
                             q.stopped = true;
                             let (drained_p0, tasks) = q.take_all();
                             if drained_p0 > 0 {
@@ -123,7 +127,10 @@ impl HardwareArbiter {
                     // release_ownership / engage_p0_fence / mark_domain_poisoned and prevent
                     // regressing `arbiter_epoch`.
                     {
-                        let _tx = self.ownership_tx.write().unwrap_or_else(|e| e.into_inner());
+                        let _tx = self
+                            .ownership_tx
+                            .write()
+                            .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
                         let (cur_state, _, cur_epoch) = unpack_ownership_epoch(
                             self.fence.ownership_epoch.load(Ordering::SeqCst),
                         );
@@ -147,7 +154,7 @@ impl HardwareArbiter {
                         .wait_timeout_while(st, Duration::from_millis(200), |s| {
                             !matches!(*s, ShutdownState::Completed)
                         })
-                        .unwrap_or_else(|e| e.into_inner());
+                        .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
                     None
                 }
                 ShutdownState::InProgress(_) | ShutdownState::Completed => None,
@@ -164,7 +171,7 @@ impl HardwareArbiter {
             let self_is_worker = self.executors.iter().any(|exec| {
                 exec.handle
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"))
                     .as_ref()
                     .is_some_and(|h| h.thread().id() == current_tid)
             });
@@ -173,13 +180,17 @@ impl HardwareArbiter {
                 .len()
                 .saturating_sub(usize::from(self_is_worker));
             let (cnt_lock, cnt_cv) = &*self.exited_workers;
-            let guard = cnt_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = cnt_lock
+                .lock()
+                .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
             let _ = cnt_cv
                 .wait_timeout_while(guard, Duration::from_millis(200), |cnt| {
                     *cnt < target_exited
                 })
-                .unwrap_or_else(|e| e.into_inner());
-            let mut st = st_lock.lock().unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
+            let mut st = st_lock
+                .lock()
+                .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
             *st = ShutdownState::Completed;
             st_cv.notify_all();
         }
@@ -188,7 +199,11 @@ impl HardwareArbiter {
         for (idx, exec) in self.executors.iter().enumerate() {
             let dom_mask = HardwareDomain::ALL[idx].mask();
             if exec.exited.load(Ordering::Acquire) {
-                let handle = exec.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let handle = exec
+                    .handle
+                    .lock()
+                    .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"))
+                    .take();
                 if let Some(handle) = handle {
                     if handle.thread().id() != current_tid {
                         let _ = handle.join();
@@ -240,7 +255,9 @@ impl HardwareArbiter {
             let dom_idx = domain as usize;
             let exec = &self.executors[dom_idx];
             let (lock, _) = &*exec.queue;
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = lock
+                .lock()
+                .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
             let (pruned_p0, aborted) = q.prune_aborted();
             if pruned_p0 > 0 {
                 self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);

@@ -238,17 +238,9 @@ impl ProcessTerminator {
                     };
 
                     // Re-verify identity AFTER opening pidfd so reused PIDs cannot be signaled.
-                    let Some(after_start_time) =
-                        reader.verify_pid_nvidia_start_time(target.pid, euid, self_pid)
-                    else {
-                        worker_state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .errors
-                            .push(format!("PID {} changed before termination", target.pid));
-                        continue;
-                    };
-                    if after_start_time != before_start_time {
+                    if reader.verify_pid_nvidia_start_time(target.pid, euid, self_pid)
+                        != Some(before_start_time)
+                    {
                         worker_state
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -286,7 +278,11 @@ impl ProcessTerminator {
                     };
                     if let Some(late_fd) = late_fd {
                         tracing::warn!("PID {}: late after timeout; sending SIGKILL", target.pid);
-                        let _ = Self::pidfd_send_signal(&late_fd, nix::libc::SIGKILL);
+                        if let Err(e) = Self::pidfd_send_signal(&late_fd, nix::libc::SIGKILL) {
+                            if e.raw_os_error() != Some(nix::libc::ESRCH) {
+                                tracing::warn!("PID {}: late SIGKILL failed: {e}", target.pid);
+                            }
+                        }
                         break;
                     }
                 }

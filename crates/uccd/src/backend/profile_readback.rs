@@ -4,6 +4,7 @@
 
 use super::LiveUccdBackend;
 use std::path::Path;
+use std::sync::{atomic::Ordering, Arc};
 use ucc_config::{
     default_high_performance_profile, default_max_energy_save_profile, default_office_profile,
     default_quiet_profile,
@@ -280,5 +281,55 @@ impl LiveUccdBackend {
                 active.cpu.energy_performance_preference = epp;
             }
         }
+    }
+
+    pub(super) fn sync_lightbar_power_mode_arbited(
+        &self,
+        lb_mode: ucc_lighting::LightbarPowerMode,
+        allow_during_resume: bool,
+    ) -> Option<(bool, Option<bool>)> {
+        let (lb_ctrl, facade, suspending, shutdown, was_hw) = (
+            Arc::clone(&self.lightbar_ctrl),
+            Arc::clone(&self.facade),
+            Arc::clone(&self.cooler_suspending),
+            Arc::clone(&self.shutting_down),
+            self.was_hardware_activated(),
+        );
+        self.facade
+            .arbiter()
+            .execute_sync(
+                ucc_daemon_core::HardwareDomain::HidLighting,
+                ucc_daemon_core::ArbiterPriority::P2Interactive,
+                None,
+                super::dbus_impl::ARBITER_WRITE_TIMEOUT,
+                move |token| {
+                    let arb = facade.arbiter();
+                    let ec_poisoned = arb.domain_health(ucc_daemon_core::HardwareDomain::Ec)
+                        == ucc_daemon_core::HardwareHealth::Poisoned;
+                    let hid_poisoned = arb
+                        .domain_health(ucc_daemon_core::HardwareDomain::HidLighting)
+                        == ucc_daemon_core::HardwareHealth::Poisoned;
+                    let lc_ok = if allow_during_resume {
+                        facade.allows_runtime_resume_reconcile(was_hw)
+                    } else {
+                        facade.allows_runtime_mutation(was_hw)
+                    };
+                    if token.is_cancelled()
+                        || shutdown.load(Ordering::SeqCst)
+                        || suspending.load(Ordering::SeqCst)
+                        || ec_poisoned
+                        || hid_poisoned
+                        || facade.is_profile_journal_blocked()
+                        || !lc_ok
+                    {
+                        return None;
+                    }
+                    let mut lb = lb_ctrl.lock().unwrap_or_else(|e| e.into_inner());
+                    lb.set_power_mode(lb_mode);
+                    Some((false, Some(lb.is_animating())))
+                },
+            )
+            .ok()
+            .flatten()
     }
 }

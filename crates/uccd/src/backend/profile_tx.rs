@@ -5072,23 +5072,7 @@ impl LiveUccdBackend {
                             (false, Some(lb.is_animating()))
                         })
                 } else {
-                    let lb_ctrl = std::sync::Arc::clone(&self.lightbar_ctrl);
-                    let arb = self.facade.arbiter();
-                    let arb_res = arb.execute_sync(
-                        ucc_daemon_core::HardwareDomain::HidLighting,
-                        ucc_daemon_core::ArbiterPriority::P2Interactive,
-                        None,
-                        super::dbus_impl::ARBITER_WRITE_TIMEOUT,
-                        move |token| {
-                            if token.is_cancelled() {
-                                return None;
-                            }
-                            let mut lb = lb_ctrl.lock().unwrap_or_else(|e| e.into_inner());
-                            lb.set_power_mode(lb_mode);
-                            Some((false, Some(lb.is_animating())))
-                        },
-                    );
-                    arb_res.ok().flatten()
+                    self.sync_lightbar_power_mode_arbited(lb_mode, allow_during_resume)
                 };
                 match lb_res {
                     Some((true, _)) => return applied_profile_now,

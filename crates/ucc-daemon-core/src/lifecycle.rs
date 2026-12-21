@@ -141,7 +141,9 @@ impl LifecycleCoordinator {
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, LifecycleInner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| recover_poison(e, "lifecycle"))
     }
 
     /// Returns the current lifecycle phase.
@@ -174,14 +176,14 @@ impl LifecycleCoordinator {
     /// Records the `(AwakeInstant, BootTimestamp)` observed at suspend so C02 resume
     /// precondition checks can validate monotonic clock progression (`F-13`, `C02`).
     pub fn record_suspend_clock(&self, awake_now: AwakeInstant, boot_now: BootTimestamp) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock_inner();
         inner.last_suspend_awake = Some(awake_now);
         inner.last_suspend_boot = Some(boot_now);
     }
 
     /// Updates the pending C02 resume thermal-safety verification state (`F-13`).
     pub fn set_resume_safety_check(&self, check: ResumeSafetyCheck) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock_inner();
         inner.resume_safety_check = Some(check);
         if check == ResumeSafetyCheck::SafetyPending {
             inner.resume_preconditions_verified = None;
@@ -192,10 +194,7 @@ impl LifecycleCoordinator {
     /// cycle, or `None` if not yet verified or already consumed by transitioning to `Running`.
     #[must_use]
     pub fn resume_preconditions_verified(&self) -> Option<ResumePreconditions> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .resume_preconditions_verified
+        self.lock_inner().resume_preconditions_verified
     }
 
     /// Validates all C02 resume preconditions (`AutoVerified`/`NotApplicable`, `Boot` leases
@@ -205,7 +204,7 @@ impl LifecycleCoordinator {
         &self,
         pre: ResumePreconditions,
     ) -> Result<(), LifecycleError> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock_inner();
         self.validate_resume_preconditions_locked(&inner, pre)?;
         inner.resume_safety_check = Some(pre.safety_check);
         inner.resume_preconditions_verified = Some(pre);
@@ -295,7 +294,7 @@ impl LifecycleCoordinator {
     /// [`Self::mark_running_from_resume`] so full C02 resume preconditions are validated
     /// (`R4-P3-1`).
     pub fn mark_running(&self, degraded: bool) -> Result<u64, LifecycleError> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock_inner();
         if inner.phase == LifecycleState::Resuming
             || !Self::is_valid_transition(inner.phase, LifecycleState::Running)
         {
@@ -317,7 +316,7 @@ impl LifecycleCoordinator {
         degraded: bool,
         pre: ResumePreconditions,
     ) -> Result<u64, LifecycleError> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock_inner();
         if inner.phase != LifecycleState::Resuming {
             return Err(LifecycleError::InvalidTransition {
                 from: inner.phase,
@@ -375,7 +374,7 @@ impl LifecycleCoordinator {
     /// confirms clean journal durability, no pending mode reapply, healthy thermal safety, and
     /// no poisoned/degraded hardware domains (`F-13`).
     pub fn mark_reconciled(&self) -> Result<(), LifecycleError> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock_inner();
         if inner.phase != LifecycleState::Running {
             return Err(LifecycleError::ReconciliationBlocked {
                 reason: format!("lifecycle phase is {:?} (must be Running)", inner.phase),
@@ -442,7 +441,7 @@ impl LifecycleCoordinator {
         impl Drop for P0FlightGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    let mut inner = self.coord.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut inner = self.coord.lock_inner();
                     inner.p0_in_flight = false;
                     if inner.phase == LifecycleState::Suspending {
                         inner.phase = LifecycleState::Suspended;
@@ -478,7 +477,7 @@ impl LifecycleCoordinator {
             armed: false,
         };
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock_inner();
             if !Self::is_valid_transition(inner.phase, LifecycleState::Suspending) {
                 return Err(LifecycleError::InvalidTransition {
                     from: inner.phase,
@@ -499,7 +498,7 @@ impl LifecycleCoordinator {
         let mut report = self.execute_p0_triad(hw);
 
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock_inner();
             Self::sync_report_poison(&self.arbiter, &mut report);
             if inner.phase == LifecycleState::Suspending {
                 let (own, epoch) = self.arbiter.release_ownership(OwnershipState::Fenced(0));
@@ -524,7 +523,7 @@ impl LifecycleCoordinator {
 
     /// Transitions `Suspended -> Resuming`.
     pub fn begin_resume(&self) -> Result<(), LifecycleError> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock_inner();
         if !Self::is_valid_transition(inner.phase, LifecycleState::Resuming) {
             return Err(LifecycleError::InvalidTransition {
                 from: inner.phase,
@@ -556,7 +555,7 @@ impl LifecycleCoordinator {
                         .coord
                         .arbiter
                         .release_ownership(OwnershipState::Fenced(0));
-                    let mut inner = self.coord.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut inner = self.coord.lock_inner();
                     inner.phase = LifecycleState::Stopped;
                     inner.sleep_inhibitor_held = false;
                     if inner.shutdown_report.is_none() {
@@ -600,7 +599,7 @@ impl LifecycleCoordinator {
         };
 
         let (reused_report, skip_p0) = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock_inner();
             if inner.phase == LifecycleState::Stopped {
                 if let Some(ref rep) = inner.shutdown_report {
                     return rep.clone();
@@ -612,7 +611,7 @@ impl LifecycleCoordinator {
                     inner = self
                         .shutdown_cv
                         .wait(inner)
-                        .unwrap_or_else(|e| e.into_inner());
+                        .unwrap_or_else(|e| recover_poison(e, "lifecycle"));
                 }
                 inner.shutdown_waiters = inner.shutdown_waiters.saturating_sub(1);
                 if let Some(ref rep) = inner.shutdown_report {
@@ -633,7 +632,7 @@ impl LifecycleCoordinator {
                     inner = self
                         .shutdown_cv
                         .wait(inner)
-                        .unwrap_or_else(|e| e.into_inner());
+                        .unwrap_or_else(|e| recover_poison(e, "lifecycle"));
                 }
                 (inner.p0_report.clone(), false)
             } else if prev_phase == LifecycleState::Starting
@@ -666,7 +665,7 @@ impl LifecycleCoordinator {
         let retire_report = self.arbiter.shutdown_workers_report();
 
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock_inner();
             Self::sync_report_poison(&self.arbiter, &mut report);
             if !retire_report.all_retired() {
                 let unretired_names: Vec<&'static str> = HardwareDomain::ALL

@@ -282,7 +282,9 @@ impl Preferences {
         v.interval = v.interval.min(INTERVALS.len() - 1);
         v.normalize_home();
         if migrated {
-            let _ = v.save();
+            if let Err(e) = v.save() {
+                eprintln!("ucc-ui: failed to save migrated preferences: {e}");
+            }
         }
         v
     }

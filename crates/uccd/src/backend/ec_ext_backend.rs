@@ -17,11 +17,9 @@ use ucc_dbus::ec_ext_dbus::{
     parse_lightbar_battery_patch, parse_storage_drain_command, StorageDrainCommand,
 };
 use ucc_hardware::{EcExtendedFeatures, PlatformBackend, PlatformError, TypeCPowerPriority};
-
 type L2CacheKey = (PathBuf, Vec<u32>);
 static CPU_L2_CACHE_MAP: OnceLock<RwLock<BTreeMap<L2CacheKey, BTreeMap<u32, u32>>>> =
     OnceLock::new();
-
 struct ReentrancyGuard(Option<(HardwareDomain, Option<u64>)>);
 impl Drop for ReentrancyGuard {
     fn drop(&mut self) {
@@ -146,14 +144,15 @@ impl LiveUccdBackend {
                     .flatten();
             }
         };
-        self.exec_with_bus_guard(domain, None, prev, Self::allows_runtime_mutation, op)
+        self.exec_with_bus_guard(domain, None, prev, Self::is_free_admitted, op)
     }
-
+    fn is_free_admitted(&self) -> bool {
+        self.is_arbited_epoch_admitted(None)
+    }
     fn hydrate_type_c_priority(&self, prio: TypeCPowerPriority) {
         self.lock_mutex(&self.desired_type_c_priority)
             .get_or_insert(prio);
     }
-
     fn run_ec_ext_write(
         &self,
         priority: ArbiterPriority,
@@ -169,7 +168,6 @@ impl LiveUccdBackend {
         self.run_arbited_write_owned(HardwareDomain::Ec, priority, move || op(platform))
             .unwrap_or(false)
     }
-
     fn run_ec_ext_op(
         &self,
         priority: ArbiterPriority,

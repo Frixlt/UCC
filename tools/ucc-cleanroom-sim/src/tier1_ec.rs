@@ -371,31 +371,11 @@ impl Tier1EcModel {
             ec_reg::STORAGE_DRAIN_TARGET if val > 100 => {
                 return Err(EcModelError::InvalidRegisterValue { addr, value: val });
             }
-            ec_reg::LEGACY_PWM_CPU | ec_reg::LEGACY_PWM_GPU => {
-                if val > EC_FAN_DUTY_MAX_RAW {
-                    return Err(EcModelError::FanDutyOutOfRange {
-                        raw_duty: val,
-                        max_duty: EC_FAN_DUTY_MAX_RAW,
-                    });
-                }
-                if addr == ec_reg::LEGACY_PWM_CPU {
-                    self.legacy_pwm_cpu = val;
-                } else {
-                    self.legacy_pwm_gpu = val;
-                }
-                self.last_boot_ns = Some(boot_ns);
-                let mut events = Vec::new();
-                if val != cur {
-                    events.push(TimestampedActuatorEvent {
-                        boot_ns,
-                        change: ActuatorChange::XramWrite {
-                            addr,
-                            old_value: cur,
-                            new_value: val,
-                        },
-                    });
-                }
-                return Ok(events);
+            ec_reg::LEGACY_PWM_CPU | ec_reg::LEGACY_PWM_GPU if val > EC_FAN_DUTY_MAX_RAW => {
+                return Err(EcModelError::FanDutyOutOfRange {
+                    raw_duty: val,
+                    max_duty: EC_FAN_DUTY_MAX_RAW,
+                });
             }
             XRAM_REG_FAN_TARGET_DUTY if val > EC_FAN_DUTY_MAX_RAW => {
                 return Err(EcModelError::FanDutyOutOfRange {
@@ -420,16 +400,38 @@ impl Tier1EcModel {
 
         let next = apply_rmw(cur, write_mask, force_clear_mask, val);
 
-        // Enforce thermal override safety: while active, host cannot re-arm manual/RamFan or drop boost.
+        // Enforce thermal override safety: while active, host cannot re-arm manual/RamFan, drop boost, or lower legacy PWM.
         let effective_next = if self.thermal_override_active {
             match addr {
                 ec_reg::FAN_MANUAL_MODE => (next & !ec_bits::FAN_UFME_BIT) | ec_bits::FAN_BOOST_BIT,
                 ec_reg::AP_OEM_6 => next & !ec_bits::RAMFAN_LATCH_BIT,
+                ec_reg::LEGACY_PWM_CPU | ec_reg::LEGACY_PWM_GPU => EC_FAN_DUTY_MAX_RAW,
                 _ => next,
             }
         } else {
             next
         };
+
+        if addr == ec_reg::LEGACY_PWM_CPU || addr == ec_reg::LEGACY_PWM_GPU {
+            if addr == ec_reg::LEGACY_PWM_CPU {
+                self.legacy_pwm_cpu = effective_next;
+            } else {
+                self.legacy_pwm_gpu = effective_next;
+            }
+            self.last_boot_ns = Some(boot_ns);
+            let mut events = Vec::new();
+            if effective_next != cur {
+                events.push(TimestampedActuatorEvent {
+                    boot_ns,
+                    change: ActuatorChange::XramWrite {
+                        addr,
+                        old_value: cur,
+                        new_value: effective_next,
+                    },
+                });
+            }
+            return Ok(events);
+        }
 
         // Check whether this write completes the `[0x0F5D=0xFD, 0x0F5E=0xC9, 0x0F5F=1..=7]`
         // factory RamFan table reload handshake (in any of the 6 write orders, without
@@ -1082,8 +1084,16 @@ impl Tier1EcModel {
             fan_mode: self.current_fan_mode(),
             fan_boost: (fm & ec_bits::FAN_BOOST_BIT) != 0,
             split_tables: (oem5 & ec_bits::SPLIT_TABLES_BIT) != 0,
-            cpu_fan_duty_raw: self.applied_cpu_duty_raw,
-            gpu_fan_duty_raw: self.applied_gpu_duty_raw,
+            cpu_fan_duty_raw: if self.thermal_override_active || self.legacy_pwm_cpu == 0 {
+                self.applied_cpu_duty_raw
+            } else {
+                self.legacy_pwm_cpu
+            },
+            gpu_fan_duty_raw: if self.thermal_override_active || self.legacy_pwm_gpu == 0 {
+                self.applied_gpu_duty_raw
+            } else {
+                self.legacy_pwm_gpu
+            },
             thermal_watchdog_enabled: (oem5 & ec_bits::OEM_BYTE5_FORCE_CLEAR) == 0,
             thermal_override_active: self.thermal_override_active,
             power: EcPowerLimits {
@@ -2156,6 +2166,8 @@ mod tests {
             .unwrap();
         assert_eq!(evs.len(), 1);
         assert_eq!(ec.read_reg(ec_reg::LEGACY_PWM_GPU), Ok(200));
+        assert_eq!(ec.observe().cpu_fan_duty_raw, 120);
+        assert_eq!(ec.observe().gpu_fan_duty_raw, 200);
 
         // Out-of-bounds (> 200) must fail without modifying the stored register value.
         assert_eq!(
@@ -2174,5 +2186,14 @@ mod tests {
             })
         );
         assert_eq!(ec.read_reg(ec_reg::LEGACY_PWM_GPU), Ok(200));
+
+        // During autonomous thermal override, writes to 0x1804 cannot lower fan duty.
+        ec.step_thermal(2_000, 97, 72).unwrap();
+        assert!(ec.observe().thermal_override_active);
+        let _ = ec
+            .write_host_reg(ec_reg::LEGACY_PWM_CPU, 40, 2_100)
+            .unwrap();
+        assert_eq!(ec.read_reg(ec_reg::LEGACY_PWM_CPU), Ok(EC_FAN_DUTY_MAX_RAW));
+        assert_eq!(ec.observe().cpu_fan_duty_raw, EC_FAN_DUTY_MAX_RAW);
     }
 }

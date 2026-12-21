@@ -124,7 +124,8 @@ impl MigrationLock {
 }
 
 /// Appends a single audit line to `log_path` using `0o700` parent dirs, `O_NOFOLLOW`,
-/// `0o600` file permissions, and `fsync` on both file and parent directory.
+/// and `0o600` file permissions. On Unix it `fsync`s both the file and parent directory;
+/// on non-Unix platforms it relies on `f.sync_all()` (Windows lacks portable dir `fsync`).
 pub(crate) fn append_log(log_path: &Path, line: &str) -> Result<(), MigrationError> {
     let parent = log_path
         .parent()
@@ -265,11 +266,15 @@ pub(crate) fn write_unique_backup_nofollow(
         }
         #[cfg(not(unix))]
         {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
+            check_dir_and_target_no_reparse(backup_dir, &candidate)?;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(windows)]
             {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                opts.custom_flags(crate::persistence::FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            match opts.open(&candidate) {
                 Ok(mut f) => {
                     f.write_all(bytes).map_err(|source| MigrationError::Io {
                         path: candidate.clone(),
@@ -309,8 +314,12 @@ pub(crate) fn list_backups_nofollow(
     let mut backups = Vec::new();
     #[cfg(unix)]
     {
+        use nix::fcntl::AtFlags;
+        use nix::sys::stat::{fstatat, SFlag};
+        use std::os::fd::AsFd;
         let mut dir = crate::persistence::unix_io::open_dir_nofollow(backup_dir)
             .map_err(|e| MigrationError::Config(e.to_string()))?;
+        let mut names = Vec::new();
         for entry in dir.iter() {
             let entry = entry.map_err(|e| MigrationError::Io {
                 path: backup_dir.to_path_buf(),
@@ -318,8 +327,23 @@ pub(crate) fn list_backups_nofollow(
             })?;
             if let Ok(name) = entry.file_name().to_str() {
                 if name.starts_with(prefix) && name.ends_with(suffix) {
-                    backups.push(backup_dir.join(name));
+                    names.push(name.to_owned());
                 }
+            }
+        }
+        for name in names {
+            let st = match fstatat(dir.as_fd(), name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(nix::errno::Errno::ENOENT) => continue,
+                Err(e) => {
+                    return Err(MigrationError::Io {
+                        path: backup_dir.join(&name),
+                        source: std::io::Error::from_raw_os_error(e as i32),
+                    });
+                }
+            };
+            if SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG {
+                backups.push(backup_dir.join(name));
             }
         }
     }
