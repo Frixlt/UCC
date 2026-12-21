@@ -288,12 +288,17 @@ impl LiveUccdBackend {
         lb_mode: ucc_lighting::LightbarPowerMode,
         allow_during_resume: bool,
     ) -> Option<(bool, Option<bool>)> {
-        let (lb_ctrl, facade, suspending, shutdown, was_hw) = (
+        let (lb_ctrl, facade, suspending, shutdown, shutdown_expired) = (
             Arc::clone(&self.lightbar_ctrl),
             Arc::clone(&self.facade),
             Arc::clone(&self.cooler_suspending),
             Arc::clone(&self.shutting_down),
-            self.was_hardware_activated(),
+            Arc::clone(&self.shutdown_wait_expired),
+        );
+        let (watchdog_fenced, journal_recovered, hw_activated) = (
+            Arc::clone(&self.thermal_watchdog_fenced),
+            Arc::clone(&self.startup_tx_journal_recovered),
+            Arc::clone(&self.hardware_activated),
         );
         self.facade
             .arbiter()
@@ -309,22 +314,38 @@ impl LiveUccdBackend {
                     let hid_poisoned = arb
                         .domain_health(ucc_daemon_core::HardwareDomain::HidLighting)
                         == ucc_daemon_core::HardwareHealth::Poisoned;
+                    let was_hw = hw_activated.load(Ordering::SeqCst);
                     let lc_ok = if allow_during_resume {
                         facade.allows_runtime_resume_reconcile(was_hw)
                     } else {
-                        facade.allows_runtime_mutation(was_hw)
+                        !watchdog_fenced.load(Ordering::SeqCst)
+                            && facade.allows_runtime_mutation(was_hw)
                     };
+                    let journal_blocked = (!ucc_config::is_read_only_preview()
+                        && !journal_recovered.load(Ordering::Acquire))
+                        || facade.is_profile_journal_blocked();
+                    let ownership_blocked = matches!(
+                        arb.ownership(),
+                        ucc_contracts::OwnershipState::Fenced(_)
+                            | ucc_contracts::OwnershipState::Revoking(_)
+                    );
                     if token.is_cancelled()
                         || shutdown.load(Ordering::SeqCst)
+                        || shutdown_expired.load(Ordering::SeqCst)
                         || suspending.load(Ordering::SeqCst)
                         || ec_poisoned
                         || hid_poisoned
-                        || facade.is_profile_journal_blocked()
+                        || arb.p0_latch_active()
+                        || ownership_blocked
+                        || journal_blocked
                         || !lc_ok
                     {
                         return None;
                     }
-                    let mut lb = lb_ctrl.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut lb = lb_ctrl.lock().unwrap_or_else(|e| {
+                        tracing::error!(error = %e, "recovering poisoned lightbar_ctrl mutex");
+                        e.into_inner()
+                    });
                     lb.set_power_mode(lb_mode);
                     Some((false, Some(lb.is_animating())))
                 },

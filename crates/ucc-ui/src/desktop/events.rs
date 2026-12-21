@@ -247,9 +247,12 @@ impl Desktop {
                         | "remove-swatch"
                 )
             ))
-            && vm.pref.save().is_err()
         {
-            vm.message = Some(Message::Failed)
+            if let Err(err) = vm.pref.save() {
+                eprintln!("ucc-ui: failed to save preferences: {err}");
+                vm.failure = err.to_string();
+                vm.message = Some(Message::Failed);
+            }
         }
         let open = vm.search.is_some();
         drop(vm);

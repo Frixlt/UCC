@@ -212,8 +212,8 @@ pub struct Tier1EcModel {
     applied_ctgp_offset_w: u8,
     applied_db_enabled: bool,
     applied_db_max_tgp_w: u8,
-    legacy_pwm_cpu: u8,
-    legacy_pwm_gpu: u8,
+    legacy_pwm_cpu: Option<u8>,
+    legacy_pwm_gpu: Option<u8>,
 }
 
 impl Default for Tier1EcModel {
@@ -255,8 +255,8 @@ impl Tier1EcModel {
             applied_ctgp_offset_w: 0,
             applied_db_enabled: false,
             applied_db_max_tgp_w: 0,
-            legacy_pwm_cpu: 0,
-            legacy_pwm_gpu: 0,
+            legacy_pwm_cpu: None,
+            legacy_pwm_gpu: None,
         };
         let _ = model.write_ramfan_table_internal(&RamFanTable::default());
         model
@@ -300,8 +300,8 @@ impl Tier1EcModel {
     /// Reads one byte from EC XRAM (`0x0400..=0x0FFF`) or legacy direct PWM overlay (`0x1804`/`0x1809`).
     pub fn read_reg(&self, addr: u16) -> Result<u8, EcModelError> {
         match addr {
-            ec_reg::LEGACY_PWM_CPU => Ok(self.legacy_pwm_cpu),
-            ec_reg::LEGACY_PWM_GPU => Ok(self.legacy_pwm_gpu),
+            ec_reg::LEGACY_PWM_CPU => Ok(self.legacy_pwm_cpu.unwrap_or(0)),
+            ec_reg::LEGACY_PWM_GPU => Ok(self.legacy_pwm_gpu.unwrap_or(0)),
             _ => self
                 .xram
                 .read(addr)
@@ -414,9 +414,9 @@ impl Tier1EcModel {
 
         if addr == ec_reg::LEGACY_PWM_CPU || addr == ec_reg::LEGACY_PWM_GPU {
             if addr == ec_reg::LEGACY_PWM_CPU {
-                self.legacy_pwm_cpu = effective_next;
+                self.legacy_pwm_cpu = Some(effective_next);
             } else {
-                self.legacy_pwm_gpu = effective_next;
+                self.legacy_pwm_gpu = Some(effective_next);
             }
             self.last_boot_ns = Some(boot_ns);
             let mut events = Vec::new();
@@ -1084,15 +1084,15 @@ impl Tier1EcModel {
             fan_mode: self.current_fan_mode(),
             fan_boost: (fm & ec_bits::FAN_BOOST_BIT) != 0,
             split_tables: (oem5 & ec_bits::SPLIT_TABLES_BIT) != 0,
-            cpu_fan_duty_raw: if self.thermal_override_active || self.legacy_pwm_cpu == 0 {
+            cpu_fan_duty_raw: if self.thermal_override_active {
                 self.applied_cpu_duty_raw
             } else {
-                self.legacy_pwm_cpu
+                self.legacy_pwm_cpu.unwrap_or(self.applied_cpu_duty_raw)
             },
-            gpu_fan_duty_raw: if self.thermal_override_active || self.legacy_pwm_gpu == 0 {
+            gpu_fan_duty_raw: if self.thermal_override_active {
                 self.applied_gpu_duty_raw
             } else {
-                self.legacy_pwm_gpu
+                self.legacy_pwm_gpu.unwrap_or(self.applied_gpu_duty_raw)
             },
             thermal_watchdog_enabled: (oem5 & ec_bits::OEM_BYTE5_FORCE_CLEAR) == 0,
             thermal_override_active: self.thermal_override_active,

@@ -313,6 +313,40 @@ pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
     is_reparse_point_or_symlink(meta)
 }
 
+#[cfg(not(unix))]
+fn check_parent_and_target_non_unix(
+    parent: &Path,
+    target_path: &Path,
+    verb: &str,
+) -> Result<(), ConfigError> {
+    verify_ancestors_no_reparse(parent)?;
+    if is_reparse_point_or_symlink(&fs::symlink_metadata(parent)?) {
+        return Err(ConfigError::PermissionDenied(format!(
+            "Refusing to {verb} inside symlink/reparse-point parent directory {}",
+            parent.display()
+        )));
+    }
+    match fs::symlink_metadata(target_path) {
+        Ok(meta) => {
+            if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to {verb} non-regular or reparse-point target {}",
+                    target_path.display()
+                )));
+            }
+            if meta.permissions().readonly() {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Target file {} is read-only",
+                    target_path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(ConfigError::Io(e)),
+    }
+    Ok(())
+}
+
 /// Verifies that no existing ancestor component of `dir` is a symlink, Windows reparse point,
 /// non-directory, or `..` traversal component.
 pub fn verify_ancestors_no_reparse(dir: &Path) -> Result<(), ConfigError> {
@@ -1715,35 +1749,7 @@ fn write_atomic_with_gate_inner(
         // ancestor-directory-swap TOCTOU window between check and use.
         use std::io::{Read as _, Write as _};
 
-        let check_parent_and_target =
-            |parent: &Path, target_path: &Path| -> Result<(), ConfigError> {
-                verify_ancestors_no_reparse(parent)?;
-                if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                    if is_reparse_point_or_symlink(&pmeta) {
-                        return Err(ConfigError::PermissionDenied(format!(
-                            "Refusing to write inside symlink/reparse-point parent directory {}",
-                            parent.display()
-                        )));
-                    }
-                }
-                if let Ok(meta) = fs::symlink_metadata(target_path) {
-                    if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
-                        return Err(ConfigError::PermissionDenied(format!(
-                            "Refusing to write non-regular or reparse-point target {}",
-                            target_path.display()
-                        )));
-                    }
-                    if meta.permissions().readonly() {
-                        return Err(ConfigError::PermissionDenied(format!(
-                            "Target file {} is read-only",
-                            target_path.display()
-                        )));
-                    }
-                }
-                Ok(())
-            };
-
-        check_parent_and_target(parent, target_path)?;
+        check_parent_and_target_non_unix(parent, target_path, "write")?;
 
         let (pid, seq, nanos) = next_temp_id();
         let temp_name = bounded_temp_name(file_name, &format!(".tmp.{pid}.{seq}.{nanos}"));
@@ -1787,19 +1793,24 @@ fn write_atomic_with_gate_inner(
             return Ok(false);
         }
 
-        check_parent_and_target(parent, target_path)?;
+        check_parent_and_target_non_unix(parent, target_path, "write")?;
 
         let rotate_backup = |src_content: &[u8], dest_path: &Path| -> Result<(), std::io::Error> {
-            if let Ok(dest_meta) = fs::symlink_metadata(dest_path) {
-                if is_reparse_point_or_symlink(&dest_meta) {
+            match fs::symlink_metadata(dest_path) {
+                Ok(dest_meta)
+                    if is_reparse_point_or_symlink(&dest_meta) || !dest_meta.is_file() =>
+                {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!(
-                            "Refusing to overwrite symlink/reparse-point backup {}",
+                            "Refusing to overwrite non-regular or reparse-point backup {}",
                             dest_path.display()
                         ),
                     ));
                 }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
             let bak_parent = dest_path.parent().unwrap_or_else(|| Path::new("."));
             let (b_pid, b_seq, b_nanos) = next_temp_id();
@@ -2074,29 +2085,7 @@ pub(crate) fn write_atomic_restore(
         let check_parent_and_target = |parent: &Path,
                                        target_path: &Path|
          -> Result<(), ConfigError> {
-            verify_ancestors_no_reparse(parent)?;
-            if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                if is_reparse_point_or_symlink(&pmeta) {
-                    return Err(ConfigError::PermissionDenied(format!(
-                            "Refusing to restore backup inside symlink/reparse-point parent directory {}",
-                            parent.display()
-                        )));
-                }
-            }
-            if let Ok(meta) = fs::symlink_metadata(target_path) {
-                if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
-                    return Err(ConfigError::PermissionDenied(format!(
-                        "Refusing to restore backup over non-regular or reparse-point target {}",
-                        target_path.display()
-                    )));
-                }
-                if meta.permissions().readonly() {
-                    return Err(ConfigError::PermissionDenied(format!(
-                        "Target file {} is read-only",
-                        target_path.display()
-                    )));
-                }
-            }
+            check_parent_and_target_non_unix(parent, target_path, "restore backup")?;
             match open_nofollow_read(target_path) {
                 Ok(f) => {
                     let meta = f.metadata().map_err(|e| {

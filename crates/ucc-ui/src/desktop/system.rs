@@ -405,7 +405,16 @@ pub(super) fn take_respawn_snapshot() -> Option<crate::model::RespawnSnapshot> {
     let expected_dir = expected_runtime_dir()?;
     let path = PathBuf::from(raw);
     let bytes = read_and_validate_respawn_file(&path, &expected_dir)?;
-    serde_json::from_slice(&bytes).ok()
+    match serde_json::from_slice(&bytes) {
+        Ok(snapshot) => Some(snapshot),
+        Err(err) => {
+            eprintln!(
+                "ucc-ui: failed to parse respawn snapshot {}: {err}",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 pub(super) fn sweep_stale_respawn_snapshots() {

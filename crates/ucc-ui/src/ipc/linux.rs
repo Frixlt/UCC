@@ -242,17 +242,29 @@ pub fn watch_power(wake: slint::Weak<ucc_ui::Shell>) {
         (DBUS_SERVICE_ALT, DBUS_PATH_ALT, DBUS_INTERFACE_ALT),
     ] {
         let handle = wake.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("ucc-power".into())
             .spawn(move || {
-                let Ok(bus) = zbus::blocking::Connection::system() else {
-                    return;
+                let bus = match zbus::blocking::Connection::system() {
+                    Ok(bus) => bus,
+                    Err(err) => {
+                        eprintln!("ucc-ui: watch_power system bus failed ({service}): {err}");
+                        return;
+                    }
                 };
-                let Ok(proxy) = zbus::blocking::Proxy::new(&bus, service, path, interface) else {
-                    return;
+                let proxy = match zbus::blocking::Proxy::new(&bus, service, path, interface) {
+                    Ok(proxy) => proxy,
+                    Err(err) => {
+                        eprintln!("ucc-ui: watch_power proxy failed ({service}): {err}");
+                        return;
+                    }
                 };
-                let Ok(signals) = proxy.receive_signal("PowerPolicyChanged") else {
-                    return;
+                let signals = match proxy.receive_signal("PowerPolicyChanged") {
+                    Ok(signals) => signals,
+                    Err(err) => {
+                        eprintln!("ucc-ui: watch_power signal subscribe failed ({service}): {err}");
+                        return;
+                    }
                 };
                 for _ in signals {
                     if handle
@@ -262,6 +274,9 @@ pub fn watch_power(wake: slint::Weak<ucc_ui::Shell>) {
                         break;
                     }
                 }
-            });
+            })
+        {
+            eprintln!("ucc-ui: failed to spawn watch_power thread ({service}): {err}");
+        }
     }
 }
