@@ -664,21 +664,18 @@ impl ActionExecutor {
             match missing_lock {
                 Some(LeaseResource::TempProfile) => {
                     _fan_io = None;
-                    _profile_io = Some(
-                        self.profile_io_lock
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()),
-                    );
+                    let lock = self.profile_io_lock.lock();
+                    _profile_io = Some(lock.unwrap_or_else(|e| e.into_inner()));
                 }
                 Some(LeaseResource::TempFanCurves) => {
                     _profile_io = None;
-                    _fan_io = Some(
-                        self.fan_curves_io_lock
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()),
-                    );
+                    let lock = self.fan_curves_io_lock.lock();
+                    _fan_io = Some(lock.unwrap_or_else(|e| e.into_inner()));
                 }
-                _ => unreachable!(),
+                _ => {
+                    let err = LeaseError::NotFound { lease_id };
+                    return ActionOutcome::Rejected(map_lease_error(err));
+                }
             }
         };
 

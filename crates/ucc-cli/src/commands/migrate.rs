@@ -82,6 +82,28 @@ pub fn run_migrate(args: &MigrateArgs, json_mode: bool) -> Result<(), i32> {
         return Ok(());
     }
 
+    if args.auto
+        && matches!(
+            std::fs::symlink_metadata(&paths.settings_path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        )
+    {
+        if json_mode {
+            return print_json(&json!({
+                "ok": true,
+                "status": "skipped_missing",
+                "settings_path": paths.settings_path.display().to_string(),
+            }));
+        }
+        if !args.quiet {
+            outln!(
+                "No settings file at {}; skipping migration",
+                paths.settings_path.display()
+            )?;
+        }
+        return Ok(());
+    }
+
     let dry_run = args.dry_run;
     let outcome = run_auto_migration(&paths, dry_run)
         .map_err(|err| err_json(&format!("Migration failed: {err}"), json_mode, 1))?;
@@ -146,6 +168,22 @@ pub fn run_migrate(args: &MigrateArgs, json_mode: bool) -> Result<(), i32> {
                     report.from_version,
                     report.to_version,
                     backup_path.display(),
+                )?;
+            }
+            Ok(())
+        }
+        MigrationOutcome::SkippedMissing => {
+            if json_mode {
+                return print_json(&json!({
+                    "ok": true,
+                    "status": "skipped_missing",
+                    "settings_path": paths.settings_path.display().to_string(),
+                }));
+            }
+            if !args.quiet {
+                outln!(
+                    "Settings file {} does not exist yet (fresh install); skipping migration.",
+                    paths.settings_path.display()
                 )?;
             }
             Ok(())

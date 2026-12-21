@@ -715,7 +715,7 @@ fn ble_crafted_adversarial_frames_and_semantic_guards() {
     }
 
     // 4. Forbidden pump code 1 (PumpVoltage::V12) and invalid pump voltage codes (5..=255)
-    assert_eq!(PumpVoltage::try_from(1), Ok(PumpVoltage::V12));
+    assert_eq!(PumpVoltage::try_from(1), Err(CoolerError::V12Forbidden));
     assert_eq!(
         CoolerPacketEncoder::pump_voltage(PumpVoltage::V12),
         Err(CoolerError::V12Forbidden)
@@ -892,6 +892,9 @@ fn ble_deterministic_fuzz_corpus_random_and_mutated_frames() {
                     }
                     Ok(valid_v) => {
                         assert_eq!(ctrl.set_pump_voltage(valid_v), Ok(()));
+                    }
+                    Err(err) if code == 1 => {
+                        assert_eq!(err, CoolerError::V12Forbidden);
                     }
                     Err(err) => {
                         assert_eq!(err, CoolerError::InvalidVoltageCode(code));

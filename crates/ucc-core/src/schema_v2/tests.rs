@@ -260,3 +260,66 @@ fn serde_roundtrip_config_and_dtos() {
     let env_decoded: EventEnvelopeV2 = serde_json::from_str(&env_json).expect("deserialize event");
     assert_eq!(env, env_decoded);
 }
+
+#[test]
+fn deserialize_enforces_bounded_invariants_and_string_validation() {
+    assert!(serde_json::from_str::<FanSwitchSpeedV2>("127").is_ok());
+    assert!(serde_json::from_str::<FanSwitchSpeedV2>("128").is_err());
+
+    assert!(serde_json::from_str::<EcFanCurve16>("[]").is_err());
+    assert!(serde_json::from_str::<EcFanCurve16>(r#"[{"temp_c":120,"duty_pct":50}]"#).is_err());
+    assert!(serde_json::from_str::<EcFanCurve16>(r#"[{"temp_c":50,"duty_pct":101}]"#).is_err());
+    assert!(serde_json::from_str::<EcFanCurve16>(
+        r#"[{"temp_c":60,"duty_pct":50},{"temp_c":50,"duty_pct":60}]"#
+    )
+    .is_err());
+
+    assert!(serde_json::from_str::<SoftwareFanCurve>("[]").is_err());
+    assert!(serde_json::from_str::<SoftwarePumpCurve>("[]").is_err());
+
+    assert!(serde_json::from_str::<LightbarBatteryStateV2>(
+        r#"{"enabled":true,"red":200,"green":200,"blue":200}"#
+    )
+    .is_ok());
+    assert!(serde_json::from_str::<LightbarBatteryStateV2>(
+        r#"{"enabled":true,"red":201,"green":0,"blue":0}"#
+    )
+    .is_err());
+
+    // FanCurvesV2::validate catches out-of-range FanSwitchSpeedV2 even if constructed directly.
+    let mut preset = FanPresetV2::default_balanced();
+    preset.curves.fan_switch_speed = Some(FanSwitchSpeedV2(128));
+    assert!(preset.curves.validate().is_err());
+
+    // Free-form string & DeviceMatchKey validation.
+    assert!(DeviceMatchKey::PciBdf("0000:01:00.0".to_string())
+        .validate()
+        .is_ok());
+    assert!(DeviceMatchKey::PciBdf("bad-bdf".to_string())
+        .validate()
+        .is_err());
+    assert!(DeviceMatchKey::UsbVidPid {
+        vid: "12ab".to_string(),
+        pid: "cd34".to_string(),
+    }
+    .validate()
+    .is_ok());
+    assert!(DeviceMatchKey::UsbVidPid {
+        vid: "zz".to_string(),
+        pid: "0000".to_string(),
+    }
+    .validate()
+    .is_err());
+    assert!(DeviceMatchKey::InterfaceName("wlan0".to_string())
+        .validate()
+        .is_ok());
+    assert!(DeviceMatchKey::InterfaceName("bad/if".to_string())
+        .validate()
+        .is_err());
+    assert!(DeviceMatchKey::UnitName("bluetooth.service".to_string())
+        .validate()
+        .is_ok());
+    assert!(DeviceMatchKey::UnitName("bad\nunit.service".to_string())
+        .validate()
+        .is_err());
+}

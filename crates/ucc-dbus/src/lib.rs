@@ -12,6 +12,7 @@ pub mod backend;
 pub mod clock;
 mod default_backend;
 pub mod ec_ext_dbus;
+mod ec_ext_ipc;
 pub mod interface;
 mod interface_offload;
 pub mod ipc;

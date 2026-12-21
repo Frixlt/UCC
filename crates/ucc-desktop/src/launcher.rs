@@ -182,6 +182,7 @@ fn spawn_gui_binary_tokio(
 }
 
 fn spawn_gui_binary(bin: &Path, activation_token: Option<&str>) -> std::io::Result<()> {
+    crate::reaper::drain_finished_children();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         return spawn_gui_binary_tokio(&handle, bin, activation_token, false);
     }
@@ -204,17 +205,7 @@ fn spawn_gui_binary(bin: &Path, activation_token: Option<&str>) -> std::io::Resu
     }
     #[cfg(not(unix))]
     let _ = activation_token;
-    let mut child = cmd.spawn()?;
-    if let Err(err) = std::thread::Builder::new()
-        .name("ucc-ui-reaper".to_string())
-        .spawn(move || {
-            if let Err(wait_err) = child.wait() {
-                tracing::debug!("Failed to reap spawned GUI process: {wait_err}");
-            }
-        })
-    {
-        tracing::warn!("Spawned ucc-ui but failed to start reaper thread: {err}");
-    }
+    crate::reaper::enqueue_and_reap(cmd.spawn()?);
     Ok(())
 }
 

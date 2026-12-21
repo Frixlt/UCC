@@ -84,6 +84,7 @@ pub struct Vm {
     pub has_igpu: bool,
     pub active_renderer: &'static str,
     pub renderer_restart_dismissed: bool,
+    pub respawn_count: u8,
     pub about_doc_open: String,
     pub about_pkg_query: String,
 }
@@ -172,6 +173,7 @@ impl Vm {
             has_igpu: false,
             active_renderer: "CPU",
             renderer_restart_dismissed: false,
+            respawn_count: 0,
             about_doc_open: String::new(),
             about_pkg_query: String::new(),
         }
@@ -203,9 +205,11 @@ impl Vm {
     }
 
     /// True when the window is running on dGPU, laptop switched to battery with eco mode enabled,
-    /// and target renderer is no longer dGPU. Unsaved draft edits are preserved across respawn.
+    /// target renderer is no longer dGPU, and we have not exceeded the auto-respawn cap.
+    /// Unsaved draft edits are preserved across respawn.
     pub fn should_auto_respawn_for_battery_eco(&self) -> bool {
-        self.active_renderer == "dGPU"
+        self.respawn_count < 2
+            && self.active_renderer == "dGPU"
             && self.power == PowerSource::Battery
             && self.pref.renderer_battery_eco
             && self.desired_renderer() != "dGPU"
@@ -218,6 +222,8 @@ impl Vm {
             selected: self.selected,
             channel: self.channel,
             draft: self.draft.clone(),
+            power_hint: (self.power != PowerSource::Unknown).then_some(self.power),
+            respawn_count: self.respawn_count.saturating_add(1),
         }
     }
 
@@ -226,6 +232,7 @@ impl Vm {
         self.selected = snap.selected;
         self.channel = snap.channel;
         self.draft = snap.draft;
+        self.respawn_count = snap.respawn_count;
     }
 }
 
@@ -236,6 +243,10 @@ pub struct RespawnSnapshot {
     pub selected: usize,
     pub channel: usize,
     pub draft: Draft,
+    #[serde(default)]
+    pub power_hint: Option<PowerSource>,
+    #[serde(default)]
+    pub respawn_count: u8,
 }
 
 impl Vm {

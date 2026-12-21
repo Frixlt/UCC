@@ -2683,10 +2683,8 @@ impl LiveUccdBackend {
                                 let locked_mode = self.current_decision().effective;
                                 match self.apply_cpu_settings(&active) {
                                     Ok(res) if res.fully_applied => {
-                                        if self.power_devices.revision() == committed_pd_rev {
-                                            *self.lock_mutex(&self.cpu_policy_applied_rev) =
-                                                Some((committed_pd_rev, locked_mode));
-                                        }
+                                        *self.lock_mutex(&self.cpu_policy_applied_rev) =
+                                            Some(locked_mode);
                                         true
                                     }
                                     _ => {

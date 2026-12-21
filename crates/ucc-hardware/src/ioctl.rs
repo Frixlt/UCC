@@ -607,7 +607,7 @@ pub fn set_clevo_fan_speed(
                 0 => requests::R_CL_FANINFO1,
                 1 => requests::R_CL_FANINFO2,
                 2 => requests::R_CL_FANINFO3,
-                _ => unreachable!(),
+                _ => return Err(IoctlError::PreconditionFailed("invalid Clevo fan slot")),
             };
             // On 1- or 2-fan Clevo chassis, non-target slots 1..=2 may be unpopulated and
             // return a negative sentinel or ENODEV/ENXIO/EOPNOTSUPP. Never swallow errors on
@@ -670,7 +670,7 @@ pub fn read_clevo_fan_speed_percent(hw: &dyn HardwareIo, fan_idx: usize) -> Resu
         0 => requests::R_CL_FANINFO1,
         1 => requests::R_CL_FANINFO2,
         2 => requests::R_CL_FANINFO3,
-        _ => unreachable!(),
+        _ => return Err(IoctlError::PreconditionFailed("invalid Clevo fan index")),
     };
     let info = hw.read_i32(req)?;
     if info < 0 {
@@ -771,7 +771,7 @@ pub fn set_uniwill_tdp(
         0 => requests::W_UW_TDP0,
         1 => requests::W_UW_TDP1,
         2 => requests::W_UW_TDP2,
-        _ => unreachable!("index validated by read_uniwill_tdp_limits"),
+        _ => return Err(IoctlError::PreconditionFailed("invalid Uniwill TDP index")),
     };
     hw.write_i32(req, watts)
 }

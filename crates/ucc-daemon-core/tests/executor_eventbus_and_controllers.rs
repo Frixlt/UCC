@@ -126,12 +126,13 @@ fn six_controllers_watchdog_recovery_safety_plane_and_strict_bounds() {
 
     // 3. CpuDomainController propagates I/O errors instead of swallowing them!
     let cpu = CpuDomainController::new(Arc::clone(&arbiter), Arc::clone(&store));
+    let before_gen = store.snapshot().applied.committed_gen;
     assert!(cpu
         .apply_cpu_policy(5_300_000_000, || Err("EACCES".to_string()))
         .is_err());
-    assert_eq!(store.snapshot().desired.revisions.cpu_overlay_rev, 0);
+    assert_eq!(store.snapshot().applied.committed_gen, before_gen);
     assert!(cpu.apply_cpu_policy(5_310_000_000, || Ok(())).is_ok());
-    assert_eq!(store.snapshot().desired.revisions.cpu_overlay_rev, 1);
+    assert_eq!(store.snapshot().applied.committed_gen, before_gen + 1);
 
     // 4. DisplayDeviceController rejects percent > 100.
     let display = DisplayDeviceController::new(Arc::clone(&arbiter), Arc::clone(&store));

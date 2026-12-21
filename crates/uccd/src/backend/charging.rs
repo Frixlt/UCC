@@ -3516,29 +3516,27 @@ impl LiveUccdBackend {
                     ));
                 }
                 drop(_ec_write_seq_guard);
-                let my_start_seq = match start_seq_ctl.seq.compare_exchange(
-                    pre_start_seq,
-                    pre_start_seq.wrapping_add(1),
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    Ok(_) => pre_start_seq.wrapping_add(1),
-                    Err(_) => pre_start_seq,
+                let bump = |ctl: &std::sync::atomic::AtomicU64, pre: u64| {
+                    ctl.compare_exchange(
+                        pre,
+                        pre.wrapping_add(1),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .map_or(pre, |_| pre.wrapping_add(1))
                 };
-                let my_end_seq = match end_seq_ctl.seq.compare_exchange(
-                    pre_end_seq,
-                    pre_end_seq.wrapping_add(1),
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    Ok(_) => pre_end_seq.wrapping_add(1),
-                    Err(_) => pre_end_seq,
-                };
+                let my_start_seq = bump(&start_seq_ctl.seq, pre_start_seq);
+                let my_end_seq = bump(&end_seq_ctl.seq, pre_end_seq);
                 let res = {
                     match ec_set_res {
-                        Err(ucc_hardware::PlatformError::Unsupported(_))
-                        | Err(ucc_hardware::PlatformError::InvalidArgument(_)) => {
-                            unreachable!("handled before dropping ChargingWriteSeqGuard")
+                        Err(ucc_hardware::PlatformError::Unsupported(msg))
+                        | Err(ucc_hardware::PlatformError::InvalidArgument(msg)) => {
+                            degraded_rollback =
+                                Some("unexpected EC charge threshold error variant");
+                            Err(ActionError::non_retryable(
+                                ActionErrorCode::HardwareUnavailable,
+                                format!("EC charge threshold write rejected: {msg}"),
+                            ))
                         }
                         Err(err) => {
                             if let Some((prev_start, prev_end)) = eff_prev_ec {

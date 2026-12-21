@@ -582,8 +582,7 @@ impl LiveUccdBackend {
     }
 
     /// Marks rollback state dirty while `hw_reconcile_lock` is held, deferring the `StateStore`
-    /// update until the caller drops `hw_reconcile_lock` and invokes
-    /// [`Self::flush_pending_facade_partial_degraded`] (`W7-04`).
+    /// update until the caller invokes [`Self::flush_pending_facade_partial_degraded`] (`W7-04`).
     pub(super) fn mark_rollback_dirty_if_live_abort_locked(&self) {
         if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
             *self.lock_mutex(&self.last_applied_profile_state) = None;
@@ -619,6 +618,7 @@ impl LiveUccdBackend {
                     ok = false;
                 }
             } else {
+                warn!("Missing previous NVIDIA Dynamic Boost baseline during rollback");
                 ok = false;
             }
         }

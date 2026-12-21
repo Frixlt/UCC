@@ -16,10 +16,13 @@ pub struct CpuStatSnapshot {
 }
 
 /// Computed aggregate and per-core CPU load percentages (`0..=100`).
+///
+/// `None` indicates either the baseline first sample (no previous snapshot) or a
+/// counter reset / hotplug transition where `total <= prev_total`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CpuLoadSample {
-    pub avg_percent: i32,
-    pub cores: BTreeMap<u32, i32>,
+    pub avg_percent: Option<i32>,
+    pub cores: BTreeMap<u32, Option<i32>>,
 }
 
 /// Stateful sampler computing CPU load deltas between consecutive `/proc/stat` reads.
@@ -35,6 +38,9 @@ impl CpuLoadSampler {
 
     /// Parses `/proc/stat` text into aggregate and per-core `(busy, total)` counters.
     ///
+    /// Sums only the first 8 Linux `/proc/stat` fields (`user`, `nice`, `system`, `idle`,
+    /// `iowait`, `irq`, `softirq`, `steal`) with saturating arithmetic so `guest` and
+    /// `guest_nice` (fields 9 & 10, already folded into `user`/`nice`) are not double-counted.
     /// Counts both `idle` (field 4) and `iowait` (field 5, if present) as idle time.
     pub fn parse_proc_stat(text: &str) -> CpuStatSnapshot {
         let mut total = None;
@@ -51,7 +57,7 @@ impl CpuLoadSampler {
             if nums.len() < 4 {
                 continue;
             }
-            let sum: u64 = nums.iter().copied().sum();
+            let sum: u64 = nums.iter().take(8).copied().fold(0u64, u64::saturating_add);
             let idle = nums[3].saturating_add(nums.get(4).copied().unwrap_or(0));
             let busy = sum.saturating_sub(idle);
             if suffix.is_empty() {
@@ -75,47 +81,49 @@ impl CpuLoadSampler {
         for (&id, &cur) in &curr.cores {
             let prev_core = prev.and_then(|s| s.cores.get(&id).copied());
             let pct = load_percent(prev_core, cur);
-            sum_pct += i64::from(pct);
-            count += 1;
+            if let Some(v) = pct {
+                sum_pct += i64::from(v);
+                count += 1;
+            }
             cores.insert(id, pct);
         }
         let avg_percent = match curr.total {
             Some(cur) => load_percent(prev_total, cur),
-            None if count > 0 => (sum_pct / count) as i32,
-            None => 0,
+            None if count > 0 => Some((sum_pct / count) as i32),
+            None => None,
         };
         CpuLoadSample { avg_percent, cores }
     }
 
     /// Parses `text`, computes the load sample against the previous snapshot, and stores `text`.
+    #[cfg(test)]
     pub fn sample_text(&mut self, text: &str) -> CpuLoadSample {
         let curr = Self::parse_proc_stat(text);
+        self.sample_snapshot(curr)
+    }
+
+    /// Computes the load sample against the previous snapshot and stores `curr`.
+    pub fn sample_snapshot(&mut self, curr: CpuStatSnapshot) -> CpuLoadSample {
         let sample = Self::compute_cpu_load(self.prev.as_ref(), &curr);
         self.prev = Some(curr);
         sample
     }
-
-    /// Reads `/proc/stat` safely (`O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` on Unix) and updates state.
-    pub fn sample_from_proc_stat(&mut self) -> std::io::Result<CpuLoadSample> {
-        let text = read_bounded_nofollow(Path::new("/proc/stat"), MAX_PROC_STAT_BYTES)?;
-        Ok(self.sample_text(&text))
-    }
 }
 
-fn load_percent(prev: Option<(u64, u64)>, cur: (u64, u64)) -> i32 {
-    let pct = match prev {
-        Some((pb, pt)) if cur.1 > pt => {
-            let db = cur.0.saturating_sub(pb);
-            let dt = cur.1 - pt;
-            ((db.saturating_mul(100).saturating_add(dt / 2)) / dt).min(100)
-        }
-        Some(_) => 0,
-        None if cur.1 > 0 => {
-            ((cur.0.saturating_mul(100).saturating_add(cur.1 / 2)) / cur.1).min(100)
-        }
-        None => 0,
-    };
-    pct as i32
+/// Reads `/proc/stat` safely outside any sampler mutex, failing if it exceeds `MAX_PROC_STAT_BYTES`.
+pub fn read_proc_stat_text() -> std::io::Result<String> {
+    read_bounded_nofollow(Path::new("/proc/stat"), MAX_PROC_STAT_BYTES)
+}
+
+fn load_percent(prev: Option<(u64, u64)>, cur: (u64, u64)) -> Option<i32> {
+    let (pb, pt) = prev?;
+    if cur.1 <= pt {
+        return None;
+    }
+    let db = cur.0.saturating_sub(pb);
+    let dt = cur.1 - pt;
+    let pct = ((db.saturating_mul(100).saturating_add(dt / 2)) / dt).min(100);
+    Some(pct as i32)
 }
 
 fn read_bounded_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<String> {
@@ -128,7 +136,14 @@ fn read_bounded_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<String>
     }
     let file = opts.open(path)?;
     let mut buf = String::new();
-    file.take(max_bytes).read_to_string(&mut buf)?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_string(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file {} exceeded {} byte limit", path.display(), max_bytes),
+        ));
+    }
     Ok(buf)
 }
 
@@ -189,15 +204,16 @@ mod tests {
     #[test]
     fn parse_proc_stat_extracts_total_and_cores() {
         let raw = "\
-cpu  100 20 30 800 50 0 0 0 0 0
-cpu0 50 10 10 400 30 0 0 0 0 0
-cpu1 50 10 20 400 20 0 0 0 0 0
+cpu  100 20 30 800 50 0 0 0 99 77
+cpu0 50 10 10 400 30 0 0 0 40 30
+cpu1 50 10 20 400 20 0 0 0 10 5
 cpu_bad 1 2 3 4
 cpux 1 2
 intr 12345
 ctxt 67890
 ";
         let snap = CpuLoadSampler::parse_proc_stat(raw);
+        // guest (field 8) and guest_nice (field 9) must NOT be double-counted.
         assert_eq!(snap.total, Some((150, 1000)));
         assert_eq!(snap.cores.get(&0), Some(&(70, 500)));
         assert_eq!(snap.cores.get(&1), Some(&(80, 500)));
@@ -205,39 +221,56 @@ ctxt 67890
     }
 
     #[test]
-    fn compute_cpu_load_initial_and_delta() {
+    fn parse_proc_stat_saturates_on_overflow() {
+        let raw = format!("cpu  {} {} 0 0\n", u64::MAX, 10u64);
+        let snap = CpuLoadSampler::parse_proc_stat(&raw);
+        assert_eq!(snap.total, Some((u64::MAX, u64::MAX)));
+    }
+
+    #[test]
+    fn compute_cpu_load_initial_delta_and_reset() {
         let t0 = CpuLoadSampler::parse_proc_stat(
             "cpu  100 0 0 900 0\ncpu0 50 0 0 450 0\ncpu1 50 0 0 450 0\n",
         );
+        // First sample has no prior delta -> None (not boot average).
         let init = CpuLoadSampler::compute_cpu_load(None, &t0);
-        assert_eq!(init.avg_percent, 10);
-        assert_eq!(init.cores.get(&0), Some(&10));
-        assert_eq!(init.cores.get(&1), Some(&10));
+        assert_eq!(init.avg_percent, None);
+        assert_eq!(init.cores.get(&0), Some(&None));
+        assert_eq!(init.cores.get(&1), Some(&None));
 
         // Delta: total +100 (75 busy, 25 idle+iowait), cpu0 +50 (50 busy), cpu1 +50 (25 busy)
         let t1 = CpuLoadSampler::parse_proc_stat(
             "cpu  150 10 15 920 5\ncpu0 100 0 0 450 0\ncpu1 50 10 15 470 5\n",
         );
         let delta = CpuLoadSampler::compute_cpu_load(Some(&t0), &t1);
-        assert_eq!(delta.avg_percent, 75);
-        assert_eq!(delta.cores.get(&0), Some(&100));
-        assert_eq!(delta.cores.get(&1), Some(&50));
+        assert_eq!(delta.avg_percent, Some(75));
+        assert_eq!(delta.cores.get(&0), Some(&Some(100)));
+        assert_eq!(delta.cores.get(&1), Some(&Some(50)));
 
-        // Identical snapshot -> 0%
+        // Identical snapshot / counter reset -> None (not bogus 0%).
         let stall = CpuLoadSampler::compute_cpu_load(Some(&t1), &t1);
-        assert_eq!(stall.avg_percent, 0);
-        assert_eq!(stall.cores.get(&0), Some(&0));
-        assert_eq!(stall.cores.get(&1), Some(&0));
+        assert_eq!(stall.avg_percent, None);
+        assert_eq!(stall.cores.get(&0), Some(&None));
+        assert_eq!(stall.cores.get(&1), Some(&None));
     }
 
     #[test]
     fn sampler_tracks_previous_snapshot() {
         let mut sampler = CpuLoadSampler::new();
         let s1 = sampler.sample_text("cpu 100 0 0 100 0\ncpu0 50 0 0 50 0\n");
-        assert_eq!(s1.avg_percent, 50);
+        assert_eq!(s1.avg_percent, None);
         let s2 = sampler.sample_text("cpu 120 0 0 180 0\ncpu0 60 0 0 90 0\n");
-        assert_eq!(s2.avg_percent, 20);
-        assert_eq!(s2.cores.get(&0), Some(&20));
+        assert_eq!(s2.avg_percent, Some(20));
+        assert_eq!(s2.cores.get(&0), Some(&Some(20)));
+    }
+
+    #[test]
+    fn read_bounded_nofollow_rejects_oversized_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("big");
+        std::fs::write(&path, "0123456789abcdef").unwrap();
+        let err = read_bounded_nofollow(&path, 8).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

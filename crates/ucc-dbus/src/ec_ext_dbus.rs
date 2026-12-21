@@ -39,6 +39,8 @@ pub fn parse_lightbar_battery_patch(json: &str) -> Result<LightbarBatteryPatch, 
     if json.len() > MAX_JSON_PAYLOAD_BYTES {
         return Err("lightbar battery JSON payload exceeds max size");
     }
+    ucc_contracts::check_json_depth(json, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+        .map_err(|_| "lightbar battery JSON exceeds maximum nesting depth")?;
     let patch: LightbarBatteryPatch =
         serde_json::from_str(json).map_err(|_| "invalid lightbar battery JSON")?;
     let rgb_present = [
@@ -63,6 +65,8 @@ pub fn parse_storage_drain_command(json: &str) -> Result<StorageDrainCommand, &'
     if json.len() > MAX_JSON_PAYLOAD_BYTES {
         return Err("storage drain JSON payload exceeds max size");
     }
+    ucc_contracts::check_json_depth(json, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+        .map_err(|_| "storage drain JSON exceeds maximum nesting depth")?;
     let cmd: StorageDrainCommand =
         serde_json::from_str(json).map_err(|_| "invalid storage drain JSON")?;
     if let StorageDrainCommand::Start {
@@ -102,7 +106,7 @@ pub(crate) fn ec_ext_method_privilege(method: &str) -> Option<crate::PrivilegeLe
         | "SetStorageDrainJSON"
         | "SetFanSwitchSpeed"
         | "SetTccTargetTempAmd"
-        | "SetTurboMode0x1A" => Some(crate::PrivilegeLevel::Control),
+        | "SetTurboMode0x1A" => Some(crate::PrivilegeLevel::ManageHardware),
         "GetEcExtendedStatusJSON"
         | "GetEcDiagnosticsJSON"
         | "GetCpuLoadL2JSON"
@@ -278,5 +282,49 @@ mod tests {
             r#"{"action":"start","minutes":10,"target_percent":101}"#
         )
         .is_err());
+
+        // Deeply nested JSON must be rejected before deserialization.
+        let deep = format!("{}0{}", "[".repeat(32), "]".repeat(32));
+        assert!(parse_lightbar_battery_patch(&deep).is_err());
+        assert!(parse_storage_drain_command(&deep).is_err());
+
+        // All 9 mutating v2 EC methods require ManageHardware; all 12 getters require Read.
+        for mutator in [
+            "SetWinKeyLock",
+            "SetTouchpadLocked",
+            "SetTypeCPowerPriority",
+            "SetAcAutoBoot",
+            "SetLightbarBatteryStateJSON",
+            "SetStorageDrainJSON",
+            "SetFanSwitchSpeed",
+            "SetTccTargetTempAmd",
+            "SetTurboMode0x1A",
+        ] {
+            assert_eq!(
+                ec_ext_method_privilege(mutator),
+                Some(crate::PrivilegeLevel::ManageHardware),
+                "{mutator} must require ManageHardware"
+            );
+        }
+        for getter in [
+            "GetEcExtendedStatusJSON",
+            "GetEcDiagnosticsJSON",
+            "GetCpuLoadL2JSON",
+            "GetHasDiscreteGpuEc",
+            "GetWinKeyLock",
+            "GetTouchpadLocked",
+            "GetTypeCPowerPriority",
+            "GetAcAutoBoot",
+            "GetLightbarBatteryStateJSON",
+            "GetStorageDrainJSON",
+            "GetFanSwitchSpeedJSON",
+            "GetTccTargetTempAmd",
+        ] {
+            assert_eq!(
+                ec_ext_method_privilege(getter),
+                Some(crate::PrivilegeLevel::Read),
+                "{getter} must require Read"
+            );
+        }
     }
 }

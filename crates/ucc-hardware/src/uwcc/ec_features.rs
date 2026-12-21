@@ -349,8 +349,8 @@ impl UwccBackend {
     pub fn activate_ec_handshake(&self, activation_ack: bool) -> Result<bool, PlatformError> {
         self.require_ec()?;
         let ec_guard = self.lock_ec_rmw();
-        let _ = self.transport.ec_write(ext_reg::HWOC_709, 0x05);
-        let _ = self.transport.ec_write(ext_reg::HWOC_708, 0x01);
+        self.transport.ec_write(ext_reg::HWOC_709, 0x05)?;
+        self.transport.ec_write(ext_reg::HWOC_708, 0x01)?;
         let (s, c) = if activation_ack {
             (
                 uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT | uwcc_ec_reg::AP_OEM_ACTIVATION_ACK_BIT,
@@ -363,21 +363,19 @@ impl UwccBackend {
             )
         };
         self.rmw_ec_bits_locked(&ec_guard, uwcc_ec_reg::AP_OEM, s, c)?;
-        let _ = self.rmw_ec_bits_locked(
+        self.rmw_ec_bits_locked(
             &ec_guard,
             uwcc_ec_reg::OEM_BYTE5,
             ext_reg::WHISPER_DISABLE_VAL,
             ext_reg::WHISPER_MASK & !ext_reg::WHISPER_DISABLE_VAL,
-        );
-        if (self.read_ec_ctrl(uwcc_ec_reg::AP_OEM_6).unwrap_or(0) & ext_reg::WHISPER_LEVEL_MASK)
-            != 0
-        {
-            let _ = self.rmw_ec_bits_locked(
+        )?;
+        if (self.read_ec_ctrl(uwcc_ec_reg::AP_OEM_6)? & ext_reg::WHISPER_LEVEL_MASK) != 0 {
+            self.rmw_ec_bits_locked(
                 &ec_guard,
                 uwcc_ec_reg::AP_OEM_6,
                 0,
                 ext_reg::WHISPER_LEVEL_MASK,
-            );
+            )?;
         }
         let ack_val = self.read_ec_ctrl(uwcc_ec_reg::AP_OEM)?;
         Ok(if activation_ack {
@@ -396,16 +394,35 @@ impl UwccBackend {
         type_c_priority: Option<TypeCPowerPriority>,
     ) -> Result<(), PlatformError> {
         self.require_ec()?;
+        let mut first_err: Option<PlatformError> = None;
         if let Some(profile) = charging_profile {
-            let _ = self.set_charging_profile(profile);
+            if let Err(err) = self.set_charging_profile(profile) {
+                tracing::warn!(%profile, %err, "Failed to reapply volatile EC charging profile");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
         if let Some(end) = charge_end_threshold {
-            let _ = self.set_charge_thresholds(0, end);
+            if let Err(err) = self.set_charge_thresholds(0, end) {
+                tracing::warn!(charge_end_threshold = end, %err, "Failed to reapply volatile EC charge threshold");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
         if let Some(prio) = type_c_priority {
-            let _ = self.set_type_c_power_priority(prio);
+            if let Err(err) = self.set_type_c_power_priority(prio) {
+                tracing::warn!(?prio, %err, "Failed to reapply volatile EC Type-C power priority");
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Reads extended read-only EC diagnostic telemetry (`0x06E6`, `0x0753..0x0754`, `0x07D1`,

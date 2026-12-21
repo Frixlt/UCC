@@ -2,6 +2,7 @@
 
 pub mod launcher;
 pub mod pidfd;
+mod reaper;
 pub mod telemetry;
 pub mod tray;
 

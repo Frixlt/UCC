@@ -282,6 +282,11 @@ pub(crate) fn migrate_fan_presets(
                 .or_else(|| gpu_opt.clone())
                 .unwrap_or_else(|| FanPresetV2::default_balanced().curves.cpu);
             let gpu = gpu_opt.unwrap_or_else(|| cpu.clone());
+            if presets.contains_key(&id) {
+                report.warnings.push(format!(
+                    "duplicate custom fan preset id '{id}' from key '{key}' overwrites earlier entry"
+                ));
+            }
             presets.insert(
                 id.clone(),
                 FanPresetV2 {
@@ -430,4 +435,44 @@ pub(crate) fn format_utc_stamp(now: std::time::SystemTime) -> String {
         rem % 60,
         dur.subsec_millis()
     )
+}
+
+pub(crate) fn check_depth(raw: &str) -> Result<(), MigrationError> {
+    ucc_contracts::check_json_depth(raw, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+        .map_err(|e| MigrationError::InvalidJson(e.message))
+}
+
+pub(crate) fn apply_battery_default_fix(
+    state_map: &mut BTreeMap<PowerSlot, ProfileId>,
+    profiles: &BTreeMap<ProfileId, ProfileV2>,
+    report: &mut MigrationReport,
+) {
+    if let (Some(bat_pid), Some(quiet)) = (
+        state_map.get(&PowerSlot::Battery),
+        profiles
+            .keys()
+            .find(|id| matches!(id.0.as_str(), "__quiet__" | "quiet"))
+            .cloned(),
+    ) {
+        let is_untouched = is_hp_ref(&bat_pid.0)
+            && profiles.get(bat_pid).is_some_and(|p| p.builtin)
+            && state_map
+                .get(&PowerSlot::Ac)
+                .is_none_or(|p| is_hp_ref(&p.0))
+            && state_map
+                .get(&PowerSlot::TypeC)
+                .is_none_or(|p| is_office_ref(&p.0))
+            && state_map
+                .get(&PowerSlot::WaterCooler)
+                .is_none_or(|p| is_hp_ref(&p.0));
+        if is_untouched {
+            let old = bat_pid.0.clone();
+            state_map.insert(PowerSlot::Battery, quiet.clone());
+            report.stats.battery_default_fixed = true;
+            report.resolved_conflicts.push(format!(
+                "auto-fixed v1.2 default bug: power_bat '{old}' -> '{quiet}'"
+            ));
+            report.stats.conflicts_resolved += 1;
+        }
+    }
 }

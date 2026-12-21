@@ -32,6 +32,8 @@ use std::fmt;
 /// Current canonical schema version for `ConfigV2`.
 pub const SCHEMA_VERSION_V2: u32 = 2;
 
+pub(crate) use dto::validate_display_text;
+
 macro_rules! id_newtype {
     ($name:ident, $doc:literal) => {
         #[doc = $doc]
@@ -153,12 +155,45 @@ impl ChargingConfigV2 {
 }
 
 /// Battery-mode RGB lightbar state (`0x07E2..=0x07E5`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 pub struct LightbarBatteryStateV2 {
     pub enabled: bool,
     pub red: u8,
     pub green: u8,
     pub blue: u8,
+}
+
+impl LightbarBatteryStateV2 {
+    pub fn validate(self) -> Result<(), String> {
+        if self.red > 200 || self.green > 200 || self.blue > 200 {
+            return Err(format!(
+                "lightbar_battery RGB channels must be in 0..=200, got ({}, {}, {})",
+                self.red, self.green, self.blue
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for LightbarBatteryStateV2 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            enabled: bool,
+            red: u8,
+            green: u8,
+            blue: u8,
+        }
+        let r = Raw::deserialize(deserializer)?;
+        let s = Self {
+            enabled: r.enabled,
+            red: r.red,
+            green: r.green,
+            blue: r.blue,
+        };
+        s.validate().map_err(serde::de::Error::custom)?;
+        Ok(s)
+    }
 }
 
 /// Chassis hardware toggles and EC behavioral settings.
@@ -221,12 +256,7 @@ impl HardwareConfigV2 {
             ));
         }
         if let Some(lb) = self.lightbar_battery {
-            if lb.red > 200 || lb.green > 200 || lb.blue > 200 {
-                return Err(format!(
-                    "lightbar_battery RGB channels must be in 0..=200, got ({}, {}, {})",
-                    lb.red, lb.green, lb.blue
-                ));
-            }
+            lb.validate()?;
         }
         Ok(())
     }

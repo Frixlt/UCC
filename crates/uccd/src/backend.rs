@@ -939,7 +939,8 @@ pub struct LiveUccdBackend {
     reconcile_backoff: Mutex<Option<profile_tx::ReconcileFailureBackoff>>,
     pub(super) charging_commit_state: Mutex<ChargingCommittedState>,
     pub(super) disconnected_senders: Mutex<DisconnectedSendersState>,
-    pub(super) cpu_policy_applied_rev: Mutex<Option<(u64, ProfileState)>>,
+    pub(super) cpu_policy_applied_rev: Mutex<Option<ProfileState>>,
+    pub(super) desired_type_c_priority: Mutex<Option<ucc_hardware::TypeCPowerPriority>>,
     pub(super) last_physical_power_source: Mutex<ProfileState>,
     pub(super) last_power_state: Mutex<Option<String>>,
     pub(super) last_applied_profile_state: Mutex<Option<String>>,
@@ -1432,6 +1433,7 @@ impl LiveUccdBackend {
             charging_commit_state: Mutex::new(ChargingCommittedState::default()),
             disconnected_senders: Mutex::new(DisconnectedSendersState::default()),
             cpu_policy_applied_rev: Mutex::new(None),
+            desired_type_c_priority: Mutex::new(None),
             last_physical_power_source: Mutex::new(initial_phys),
             last_power_state: Mutex::new(None),
             last_applied_profile_state: Mutex::new(None),
@@ -4625,8 +4627,7 @@ impl LiveUccdBackend {
         self.on_system_suspend_epoch_inner(epoch, 0);
     }
 
-    /// Epoch-guarded serialized suspend handler invoked from `SleepWorker` while holding
-    /// its own `enter_worker_hw_op()` guard (`W3-P1-6`).
+    /// Suspend handler called from `SleepWorker` holding its `enter_worker_hw_op()` guard.
     pub(crate) fn on_system_suspend_epoch_from_worker(&self, epoch: u64) {
         self.on_system_suspend_epoch_inner(epoch, 1);
     }
@@ -4637,11 +4638,9 @@ impl LiveUccdBackend {
             return;
         }
         let base_id = self.base_profile_id_for_current_power_state();
-        // #55: Revoke power-state-bound leases without prematurely committing StateStore or
-        // emitting ProfileApplied before post-resume hardware reconciliation.
-        let _ = self
-            .facade
-            .pending_power_change_temp_profile_target(&base_id);
+        // #55: Revoke power-state-bound leases before post-resume reconciliation.
+        let f = &self.facade;
+        let _ = f.pending_power_change_temp_profile_target(&base_id);
         {
             let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
             if self.sleep_epoch.load(Ordering::SeqCst) != epoch || self.write_aborted_by_shutdown()
@@ -4650,15 +4649,15 @@ impl LiveUccdBackend {
             }
             self.cooler_suspending.store(true, Ordering::SeqCst);
             self.thermal_watchdog_fenced.store(false, Ordering::SeqCst);
-            let _ = self
-                .facade
-                .engage_p0_fence_and_sync(ucc_contracts::OwnershipState::Revoking(0));
+            let _ = f.engage_p0_fence_and_sync(ucc_contracts::OwnershipState::Revoking(0));
         }
         self.platform.reset_deadman_lease();
-        let _ = self.wait_in_flight_hw_ops_at_most(
-            self_hw_op_guards,
-            self.clock.now() + std::time::Duration::from_millis(1500),
-        );
+        let deadline = self.clock.now() + std::time::Duration::from_millis(200);
+        if !self.wait_in_flight_hw_ops_at_most(self_hw_op_guards, deadline) {
+            tracing::warn!(epoch, "Suspend drain >200 ms; poisoning EC domain");
+            f.arbiter()
+                .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::Ec);
+        }
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(true);
         if self.water_cooler_connected.swap(false, Ordering::SeqCst) {
@@ -5621,12 +5620,13 @@ impl LiveUccdBackend {
             degraded = true;
         }
         let fans_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if via_fan_controller {
-                self.lock_mutex(&self.fan_controller)
-                    .restore_auto(self.platform.as_ref())
-            } else {
-                self.platform.set_fans_auto()
+            let res = self.platform.set_fans_auto();
+            if res.is_ok() && via_fan_controller {
+                if let Ok(mut fc) = self.fan_controller.try_lock() {
+                    fc.clear_temporary_curves();
+                }
             }
+            res
         }));
         if let Err(ref payload) = fans_res {
             log_panic("set_fans_auto", payload.as_ref());

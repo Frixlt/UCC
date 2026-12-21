@@ -601,7 +601,7 @@ fn prop_ble_packet_encoder_decoder_roundtrip_and_invariants() {
                 }
             }
             1 => {
-                assert_eq!(PumpVoltage::try_from(1), Ok(PumpVoltage::V12));
+                assert_eq!(PumpVoltage::try_from(1), Err(CoolerError::V12Forbidden));
                 assert!(CorePumpVoltage::from_discrete_code(1).is_err());
                 assert_eq!(
                     CoolerPacketEncoder::pump_voltage(PumpVoltage::V12),

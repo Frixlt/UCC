@@ -298,8 +298,6 @@ impl CpuDomainController {
                 &self.committed_seq,
                 seq,
                 |st| {
-                    st.desired.revisions.cpu_overlay_rev =
-                        st.desired.revisions.cpu_overlay_rev.saturating_add(1);
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
                     st.applied.cpu_status = AppliedDomainStatus::Applied;

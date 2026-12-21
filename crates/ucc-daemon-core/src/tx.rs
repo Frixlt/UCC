@@ -515,9 +515,7 @@ impl ProfileTxEngine {
                 P::AppliedButDurabilityUnknown { .. } | P::RecoveryRequired { .. } => {
                     WriteState::OutcomeUnknown
                 }
-                P::StaleRevision { .. } | P::NotApplied { .. } => {
-                    unreachable!("non-committed persist outcomes handled before finalize_persist")
-                }
+                P::StaleRevision { .. } | P::NotApplied { .. } => WriteState::OutcomeUnknown,
             };
             if self
                 .journal

@@ -938,6 +938,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "ucc-contracts",
  "ucc-core",
 ]
 

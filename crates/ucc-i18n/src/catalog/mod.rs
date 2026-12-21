@@ -11,7 +11,6 @@ macro_rules! define_messages {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub enum Message { $($key,)+ }
 
-        #[cfg(test)]
         pub(crate) const KEYS: &[Message] = &[$(Message::$key,)+];
     };
 }
@@ -417,18 +416,34 @@ define_messages!(
     EcUnavailable,
 );
 
-pub(crate) const fn text(lang: Language, key: Message) -> &'static str {
+const fn lookup(lang: Language, key: Message) -> Option<&'static str> {
     if let Some(s) = core::text(lang, key) {
-        return s;
+        return Some(s);
     }
     if let Some(s) = cooling_power::text(lang, key) {
-        return s;
+        return Some(s);
     }
     if let Some(s) = lighting_settings::text(lang, key) {
-        return s;
+        return Some(s);
     }
-    if let Some(s) = ec_ext::text(lang, key) {
-        return s;
-    }
-    ""
+    ec_ext::text(lang, key)
 }
+
+pub(crate) const fn text(lang: Language, key: Message) -> &'static str {
+    if let Some(s) = lookup(lang, key) {
+        return s;
+    }
+    panic!("missing ucc-i18n catalog entry")
+}
+
+// Compile-time exhaustiveness guard: fails to build if any `Message` variant
+// is omitted from all split catalogs for either English or Russian.
+const _: () = {
+    let mut i = 0;
+    while i < KEYS.len() {
+        let key = KEYS[i];
+        assert!(lookup(Language::En, key).is_some());
+        assert!(lookup(Language::Ru, key).is_some());
+        i += 1;
+    }
+};

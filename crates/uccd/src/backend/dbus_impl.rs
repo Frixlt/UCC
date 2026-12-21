@@ -4431,69 +4431,78 @@ impl UccdBackend for LiveUccdBackend {
         self.ec_get_win_key_lock_impl()
     }
     fn set_win_key_lock(&self, locked: bool) -> bool {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_ok()
+            && !self.is_ec_poisoned()
             && self.ec_set_win_key_lock_impl(locked)
     }
     fn get_touchpad_locked(&self) -> bool {
         self.ec_get_touchpad_locked_impl()
     }
     fn set_touchpad_locked(&self, locked: bool) -> bool {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_ok()
+            && !self.is_ec_poisoned()
             && self.ec_set_touchpad_locked_impl(locked)
     }
     fn get_type_c_power_priority(&self) -> String {
         self.ec_get_type_c_priority_impl()
     }
     fn set_type_c_power_priority(&self, p: &str) -> bool {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_ok()
+            && !self.is_ec_poisoned()
             && self.ec_set_type_c_priority_impl(p)
     }
     fn get_ac_auto_boot(&self) -> bool {
         self.ec_get_ac_auto_boot_impl()
     }
     fn set_ac_auto_boot(&self, en: bool) -> bool {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_ok()
+            && !self.is_ec_poisoned()
             && self.ec_set_ac_auto_boot_impl(en)
     }
     fn get_lightbar_battery_state_json(&self) -> String {
         self.ec_get_lightbar_battery_json_impl()
     }
     fn set_lightbar_battery_state_json(&self, j: &str) -> bool {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_ok()
+            && !self.is_ec_poisoned()
             && self.ec_set_lightbar_battery_json_impl(j)
     }
     fn get_storage_drain_json(&self) -> String {
         self.ec_get_storage_drain_json_impl()
     }
     fn set_storage_drain_json(&self, j: &str) -> bool {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_ok()
+            && !self.is_ec_poisoned()
             && self.ec_set_storage_drain_json_impl(j)
     }
     fn get_fan_switch_speed_json(&self) -> String {
         self.ec_get_fan_switch_speed_json_impl()
     }
     fn set_fan_switch_speed(&self, en: bool, lvl: u8) -> bool {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_ok()
+            && !self.is_ec_poisoned()
             && self.ec_set_fan_switch_speed_impl(en, lvl)
     }
     fn get_tcc_target_temp_amd(&self) -> i32 {
         self.ec_get_tcc_target_temp_amd_impl()
     }
     fn set_tcc_target_temp_amd(&self, t: i32) -> bool {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_ok()
+            && !self.is_ec_poisoned()
             && self.ec_set_tcc_target_temp_amd_impl(t)
     }
     fn set_turbo_mode_0x1a(&self) -> bool {
-        self.check_mutation_gate(MutationGatePolicy::PreLock)
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
             .is_ok()
+            && !self.is_ec_poisoned()
             && self.ec_set_turbo_mode_0x1a_impl()
     }
 }

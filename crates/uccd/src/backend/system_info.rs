@@ -826,7 +826,7 @@ impl LiveUccdBackend {
                     const MAX_MODINFO_STDOUT_BYTES: u64 = 64 * 1024;
                     use crate::backend::READER_DRAIN_TIMEOUT;
                     let reader = child.stdout.take().and_then(|stdout| {
-                        let (tx, rx) = std::sync::mpsc::channel();
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
                         std::thread::Builder::new()
                             .name("modinfo-read".into())
                             .spawn(move || {

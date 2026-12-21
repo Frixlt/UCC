@@ -60,7 +60,7 @@ impl TryFrom<u8> for PumpVoltage {
     fn try_from(val: u8) -> Result<Self, Self::Error> {
         match val {
             0x00 => Ok(PumpVoltage::V11),
-            0x01 => Ok(PumpVoltage::V12),
+            0x01 => Err(CoolerError::V12Forbidden),
             0x02 => Ok(PumpVoltage::V7),
             0x03 => Ok(PumpVoltage::V8),
             0x04 => Ok(PumpVoltage::Off),

@@ -21,7 +21,7 @@ pub const HUBS: [Message; 10] = [
 ];
 pub const INTERVALS: [u64; 5] = [500, 1000, 2000, 5000, 10000];
 
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PowerSource {
     #[default]
     Unknown,

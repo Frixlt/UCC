@@ -1009,15 +1009,11 @@ impl UniwillHidTransport {
         }
         Ok(())
     }
-
     fn ensure_lightbar_ec_power_on(
         &self,
         state: &mut LightbarHidState,
     ) -> Result<(), LightingError> {
-        if self.ec_lightbar_power_hook.is_none() {
-            return Ok(());
-        }
-        if state.last_ec_lightbar_power != Some(true) {
+        if self.ec_lightbar_power_hook.is_some() && state.last_ec_lightbar_power != Some(true) {
             self.set_lightbar_ec_power_locked(state, true)?;
         }
         Ok(())
@@ -1447,7 +1443,9 @@ impl UniwillHidTransport {
                 && (state.lightbar_7000_active_zones | saved_7000_active_zones) == 0
                 && state.cached_brightness.or(saved_brightness).unwrap_or(0) == 0
             {
-                let _ = self.set_lightbar_ec_power_locked(state, false);
+                if let Err(e) = self.set_lightbar_ec_power_locked(state, false) {
+                    eprintln!("ucc-lighting: EC lightbar power rollback (0x0748) failed: {e}");
+                }
             }
             return Err(err);
         }

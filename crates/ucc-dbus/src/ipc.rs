@@ -306,23 +306,10 @@ pub fn decode_response_frame(frame: &str) -> Result<IpcResponse, IpcFrameError> 
     decode_frame_bounded(frame, MAX_IPC_RESPONSE_BYTES)
 }
 
-fn str_param<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
-    params.get(key).and_then(|v| v.as_str())
-}
-
-fn i32_param(params: &Value, key: &str) -> Option<i32> {
-    params
-        .get(key)
-        .and_then(|v| v.as_i64())
-        .and_then(|n| i32::try_from(n).ok())
-}
+use crate::ec_ext_ipc::{bool_param, i32_param, str_param};
 
 fn i64_param(params: &Value, key: &str) -> Option<i64> {
     params.get(key).and_then(|v| v.as_i64())
-}
-
-fn bool_param(params: &Value, key: &str) -> Option<bool> {
-    params.get(key).and_then(|v| v.as_bool())
 }
 
 fn zvariant_to_json(val: &zbus::zvariant::Value<'_>) -> Value {
@@ -2449,10 +2436,12 @@ fn dispatch_inner(
             )
         }
 
-        other => IpcResponse::failure(
-            req.id,
-            format!("unknown IPC method '{}'", truncate_error_value(other)),
-        ),
+        other => crate::ec_ext_ipc::dispatch_ec_ext(backend, req, p).unwrap_or_else(|| {
+            IpcResponse::failure(
+                req.id,
+                format!("unknown IPC method '{}'", truncate_error_value(other)),
+            )
+        }),
     }
 }
 

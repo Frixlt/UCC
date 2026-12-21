@@ -515,7 +515,7 @@ static void uwcc_hwmon_cache_update_from_ec_byte(u16 addr, u8 raw)
 
 			seq->stage = 0;
 			slot = (idx == 0U) ? UWCC_CACHE_FAN0 : UWCC_CACHE_FAN1;
-			if (rpm == 0xFFFFU)
+			if (rpm == 0xFFFFU || rpm > UWCC_EC_FAN_MAX_VALID_RPM)
 				err = -ENODATA;
 			else
 				computed = (long)rpm;
@@ -755,7 +755,8 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 
 		spin_lock(&uwcc_deadman_lock);
 		still_valid = uwcc_deadman.restore_pending &&
-			      uwcc_deadman.restore_epoch == epoch;
+			      uwcc_deadman.restore_epoch == epoch &&
+			      !uwcc_bounded_restore_cancel;
 		eff_only_if_idle = uwcc_deadman.restore_only_if_idle;
 		spin_unlock(&uwcc_deadman_lock);
 		if (!still_valid) {
@@ -964,8 +965,8 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 			uwcc_bounded_restore_cancel = true;
 		}
 		spin_unlock(&uwcc_deadman_lock);
-		pr_warn_ratelimited("uwcc_rs: bounded fan auto-restore incomplete after %lu ms (pending=1)\n",
-				    timeout_ms);
+		pr_crit("uwcc_rs: bounded fan auto-restore incomplete after %lu ms (pending=1)\n",
+			timeout_ms);
 		spin_lock(&uwcc_deadman_lock);
 	}
 	if (uwcc_deadman.restore_pending &&
@@ -2594,7 +2595,8 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 		}
 
 		cancel_delayed_work(&uwcc_deadman_work);
-		uwcc_deadman_trigger_restore_bounded(5);
+		/* Use a larger bounded budget on reboot/poweroff to minimize latched manual fan risk. */
+		uwcc_deadman_trigger_restore_bounded(20);
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:

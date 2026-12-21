@@ -33,23 +33,7 @@ pub enum OffloadLane {
     Misc,
 }
 
-/// Returns `true` if `req` acquires a `SessionBound` lease or registers a power request
-/// that must be tracked for disconnect revocation (`F-27`).
-#[must_use]
-pub fn acquires_session_bound(req: &ucc_contracts::ActionRequest) -> bool {
-    matches!(
-        &req.payload,
-        ucc_contracts::ActionPayload::Core(
-            ucc_contracts::CoreCommand::AcquireLease {
-                scope: ucc_contracts::LeaseScope::SessionBound,
-                ..
-            } | ucc_contracts::CoreCommand::RegisterPowerRequest { .. }
-        )
-    ) || req
-        .lease
-        .as_ref()
-        .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound)
-}
+pub use crate::interface_offload::acquires_session_bound;
 
 /// Maps typed M16 `ActionPayload` to its isolated `OffloadLane` (`DEEP-02`).
 fn offload_lane_for_action(payload: &ucc_contracts::ActionPayload) -> OffloadLane {
@@ -4677,7 +4661,11 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
     ) -> zbus::fdo::Result<bool> {
         if !self
             .authorizer
-            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Control)
+            .check_auth(
+                conn,
+                hdr.sender().map(|s| s.as_str()),
+                AuthAction::ManageHardware,
+            )
             .await
         {
             return Err(zbus::fdo::Error::AccessDenied(

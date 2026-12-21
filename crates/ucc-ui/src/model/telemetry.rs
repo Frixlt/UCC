@@ -130,6 +130,9 @@ impl Vm {
             },
             _ => PowerSource::Unknown,
         };
+        if self.power == PowerSource::Ac {
+            self.respawn_count = 0;
+        }
         if prev_power != PowerSource::Battery
             && self.power == PowerSource::Battery
             && self.active_renderer == "dGPU"

@@ -171,7 +171,15 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     let system_dark = detect_system_dark();
     let eff_theme = preferences.effective_theme(system_dark);
     let glass = !compositor().is_empty() && !preferences.opaque && eff_theme < 2;
-    let on_battery = !mock && live.backup_power().unwrap_or(false);
+    system::sweep_stale_respawn_snapshots();
+    let pending_snap = system::take_respawn_snapshot();
+    let on_battery = if mock {
+        false
+    } else if let Some(hint) = pending_snap.as_ref().and_then(|s| s.power_hint) {
+        hint == crate::settings::PowerSource::Battery
+    } else {
+        live.backup_power().unwrap_or(false)
+    };
     let has_igpu = detect_igpu_available();
     let has_gpu_backend = cfg!(feature = "gpu-femtovg");
     let (chosen_renderer, active_label) = resolve_renderer(
@@ -233,7 +241,7 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     vm_init.system_dark = system_dark;
     vm_init.has_igpu = has_igpu;
     vm_init.active_renderer = active_renderer;
-    if let Some(snap) = system::take_respawn_snapshot() {
+    if let Some(snap) = pending_snap {
         vm_init.restore_respawn_snapshot(snap);
     }
     let controller = Rc::new(Desktop {

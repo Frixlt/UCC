@@ -3,6 +3,7 @@
 //! Rust session relay, health/power notifications, lid display DPMS, and refresh rate advisor.
 
 pub mod alerts;
+mod compositor_cmd;
 pub mod lid_handler;
 pub mod notification_monitor;
 pub mod notifications;

@@ -318,6 +318,10 @@ pub extern "C" fn uwcc_rs_wmi_poll_state(read_seq: u64) -> i32 {
     if wmi_has_unread_at(read_seq) {
         1
     } else if !UWCC_READY.load(Ordering::Acquire) {
+        // SAFETY/ORDERING: Re-check `WMI_WRITE_SEQ` (Acquire) after observing shutdown
+        // (`UWCC_READY == false`, Acquire) so an event published with Release ordering
+        // in `uwcc_rs_on_wmi_event` right before `WMI_READY`/`UWCC_READY` were cleared
+        // is drained before reporting shutdown (`-1`).
         if wmi_has_unread_at(read_seq) {
             1
         } else {

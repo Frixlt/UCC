@@ -54,7 +54,7 @@ pub const fn daemon_state_key(slot: PowerSlot) -> &'static str {
 
 /// Reads a `stateMap` entry accepting canonical `uccd` (`power_*`), `PowerSlot` (`battery`/`water_cooler`),
 /// and legacy short (`bat`/`wc`) keys.
-pub fn read_state_map_entry<'a>(state_map: &'a Value, slot: PowerSlot) -> &'a Value {
+pub fn read_state_map_entry(state_map: &Value, slot: PowerSlot) -> &Value {
     let candidates: &[&str] = match slot {
         PowerSlot::Ac => &["power_ac", "ac"],
         PowerSlot::TypeC => &["power_type_c", "type_c", "power_typec", "typec"],

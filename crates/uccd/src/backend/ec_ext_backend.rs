@@ -4,12 +4,12 @@
 
 #![forbid(unsafe_code)]
 
-use super::cpu_load_l2::{read_cpu_l2_cache_map, CpuLoadSampler};
+use super::cpu_load_l2::{read_cpu_l2_cache_map, read_proc_stat_text, CpuLoadSampler};
 use super::dbus_impl::{ARBITER_WRITE_TIMEOUT, IN_ARBITED_WRITE};
 use super::LiveUccdBackend;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use ucc_daemon_core::{ArbiterPriority, HardwareDomain, HardwareHealth};
 use ucc_dbus::ec_ext_dbus::{
     parse_lightbar_battery_patch, parse_storage_drain_command, StorageDrainCommand,
@@ -17,7 +17,7 @@ use ucc_dbus::ec_ext_dbus::{
 use ucc_hardware::{PlatformError, TypeCPowerPriority};
 
 static CPU_LOAD_SAMPLER: OnceLock<Mutex<CpuLoadSampler>> = OnceLock::new();
-static CPU_L2_CACHE_MAP: OnceLock<BTreeMap<u32, u32>> = OnceLock::new();
+static CPU_L2_CACHE_MAP: OnceLock<RwLock<(Vec<u32>, BTreeMap<u32, u32>)>> = OnceLock::new();
 
 impl LiveUccdBackend {
     /// Admits and executes a synchronous hardware mutation through `HardwareArbiter::execute_sync`.
@@ -100,26 +100,48 @@ impl LiveUccdBackend {
         }
     }
 
+    /// Executes a v2 EC extended write under poison check, `enter_worker_hw_op()`, and `HardwareArbiter`.
+    fn run_ec_ext_write(&self, priority: ArbiterPriority, op: impl FnOnce() -> bool) -> bool {
+        if self.is_ec_poisoned() {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return false;
+        };
+        self.run_arbited_write(HardwareDomain::Ec, priority, op)
+            .unwrap_or(false)
+    }
+
     /// Best-effort EC activation handshake called during daemon startup.
     pub(super) fn activate_ec_handshake_best_effort(&self) {
+        if self.is_ec_poisoned() {
+            tracing::warn!("Skipping EC activation handshake because EC domain is poisoned");
+            return;
+        }
         let Some(ec) = self.platform.ec_extended() else {
             tracing::debug!(
                 "Platform backend does not expose EcExtendedFeatures; skipping handshake"
             );
             return;
         };
-        match ec.activate_ec_handshake(true) {
-            Ok(activated) => {
+        let res = self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
+            ec.activate_ec_handshake(true)
+        });
+        match res {
+            Some(Ok(activated)) => {
                 tracing::info!(activated, "EC activation handshake completed");
             }
-            Err(PlatformError::Unsupported(msg)) => {
+            Some(Err(PlatformError::Unsupported(msg))) => {
                 tracing::debug!(
                     reason = msg,
                     "EC activation handshake unsupported on this chassis"
                 );
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 tracing::warn!(%err, "EC activation handshake failed (continuing startup)");
+            }
+            None => {
+                tracing::warn!("EC activation handshake skipped by HardwareArbiter");
             }
         }
     }
@@ -127,7 +149,14 @@ impl LiveUccdBackend {
     /// Best-effort re-apply of volatile EC battery / Type-C priority state after resume
     /// (`PrepareForSleep(false)`) or WMI `0x00AB` (`DC_ADAPTER_CHANGED`).
     pub(super) fn reapply_volatile_ec_state_best_effort(&self) {
+        if self.is_ec_poisoned() {
+            tracing::warn!("Skipping volatile EC state re-apply because EC domain is poisoned");
+            return;
+        }
         let Some(ec) = self.platform.ec_extended() else {
+            return;
+        };
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
             return;
         };
         let (charging_profile, end_threshold) = {
@@ -138,36 +167,64 @@ impl LiveUccdBackend {
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(ToOwned::to_owned);
-            let end = s
-                .charge_end_threshold
-                .filter(|&v| (20..=100).contains(&v))
-                .map(|v| v as u8);
+            let end = s.charge_end_threshold.filter(|&v| (20..=100).contains(&v));
             (prof, end)
         };
-        let type_c_prio = ec.read_type_c_power_priority().ok();
-        match ec.reapply_volatile_ec_state(charging_profile.as_deref(), end_threshold, type_c_prio)
-        {
-            Ok(()) => {
+        let type_c_prio = *self.lock_mutex(&self.desired_type_c_priority);
+        let res = self.run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || {
+            ec.reapply_volatile_ec_state(charging_profile.as_deref(), end_threshold, type_c_prio)
+        });
+        match res {
+            Some(Ok(())) => {
                 tracing::debug!("Volatile EC state re-applied after resume/adapter event");
             }
-            Err(PlatformError::Unsupported(msg)) => {
+            Some(Err(PlatformError::Unsupported(msg))) => {
                 tracing::debug!(reason = msg, "Volatile EC state re-apply unsupported");
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 tracing::warn!(%err, "Failed to re-apply volatile EC state");
+            }
+            None => {
+                tracing::debug!("Volatile EC state re-apply skipped by HardwareArbiter");
             }
         }
     }
 
-    /// Samples `/proc/stat` delta CPU load and caches sysfs L2 cache topology.
+    /// Samples `/proc/stat` delta CPU load outside the global mutex and caches L2 topology
+    /// with retry on empty reads or online CPU set changes.
     pub(super) fn sample_cpu_load_l2_json(&self) -> String {
-        let sampler = CPU_LOAD_SAMPLER.get_or_init(|| Mutex::new(CpuLoadSampler::new()));
-        let sample = match sampler.lock() {
-            Ok(mut guard) => guard.sample_from_proc_stat().unwrap_or_default(),
-            Err(_) => return "{}".to_string(),
+        let Ok(text) = read_proc_stat_text() else {
+            return "{}".to_string();
         };
-        let l2_map = CPU_L2_CACHE_MAP
-            .get_or_init(|| read_cpu_l2_cache_map(&self.sys_root.join("sys/devices/system/cpu")));
+        let curr = CpuLoadSampler::parse_proc_stat(&text);
+        let online_ids: Vec<u32> = curr.cores.keys().copied().collect();
+        let sampler = CPU_LOAD_SAMPLER.get_or_init(|| Mutex::new(CpuLoadSampler::new()));
+        let sample = sampler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sample_snapshot(curr);
+
+        let cache = CPU_L2_CACHE_MAP.get_or_init(|| RwLock::new((Vec::new(), BTreeMap::new())));
+        let cached = {
+            let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+            if !guard.1.is_empty() && guard.0 == online_ids {
+                Some(guard.1.clone())
+            } else {
+                None
+            }
+        };
+        let l2_map = match cached {
+            Some(map) => map,
+            None => {
+                let fresh = read_cpu_l2_cache_map(&self.sys_root.join("sys/devices/system/cpu"));
+                if !fresh.is_empty() {
+                    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+                    guard.0 = online_ids;
+                    guard.1 = fresh.clone();
+                }
+                fresh
+            }
+        };
         json!({
             "avg_percent": sample.avg_percent,
             "cores": sample.cores,
@@ -228,7 +285,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn ec_set_win_key_lock_impl(&self, locked: bool) -> bool {
-        self.platform.set_win_lock(locked).is_ok()
+        self.run_ec_ext_write(ArbiterPriority::P2Interactive, || {
+            self.platform.set_win_lock(locked).is_ok()
+        })
     }
 
     pub(super) fn ec_get_touchpad_locked_impl(&self) -> bool {
@@ -240,9 +299,12 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn ec_set_touchpad_locked_impl(&self, locked: bool) -> bool {
-        self.platform
-            .ec_extended()
-            .is_some_and(|ec| ec.set_touchpad_enabled(!locked).is_ok())
+        let Some(ec) = self.platform.ec_extended() else {
+            return false;
+        };
+        self.run_ec_ext_write(ArbiterPriority::P2Interactive, || {
+            ec.set_touchpad_enabled(!locked).is_ok()
+        })
     }
 
     pub(super) fn ec_get_type_c_priority_impl(&self) -> String {
@@ -263,9 +325,16 @@ impl LiveUccdBackend {
             "performance" => TypeCPowerPriority::Performance,
             _ => return false,
         };
-        self.platform
-            .ec_extended()
-            .is_some_and(|ec| ec.set_type_c_power_priority(prio).is_ok())
+        let Some(ec) = self.platform.ec_extended() else {
+            return false;
+        };
+        let ok = self.run_ec_ext_write(ArbiterPriority::P2Interactive, || {
+            ec.set_type_c_power_priority(prio).is_ok()
+        });
+        if ok {
+            *self.lock_mutex(&self.desired_type_c_priority) = Some(prio);
+        }
+        ok
     }
 
     pub(super) fn ec_get_ac_auto_boot_impl(&self) -> bool {
@@ -276,9 +345,12 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn ec_set_ac_auto_boot_impl(&self, enabled: bool) -> bool {
-        self.platform
-            .ec_extended()
-            .is_some_and(|ec| ec.set_ac_auto_boot(enabled).is_ok())
+        let Some(ec) = self.platform.ec_extended() else {
+            return false;
+        };
+        self.run_ec_ext_write(ArbiterPriority::P2Interactive, || {
+            ec.set_ac_auto_boot(enabled).is_ok()
+        })
     }
 
     pub(super) fn ec_get_lightbar_battery_json_impl(&self) -> String {
@@ -293,16 +365,29 @@ impl LiveUccdBackend {
         let Ok(patch) = parse_lightbar_battery_patch(json_str) else {
             return false;
         };
+        let rgb = match (patch.red, patch.green, patch.blue) {
+            (Some(r), Some(g), Some(b)) => Some((r, g, b)),
+            (None, None, None) => None,
+            _ => return false,
+        };
         let Some(ec) = self.platform.ec_extended() else {
             return false;
         };
-        if ec.set_lightbar_battery_power(patch.enabled).is_err() {
-            return false;
-        }
-        if let (Some(r), Some(g), Some(b)) = (patch.red, patch.green, patch.blue) {
-            return ec.set_lightbar_battery_rgb(r, g, b).is_ok();
-        }
-        true
+        self.run_ec_ext_write(ArbiterPriority::P2Interactive, || {
+            let prev_enabled = ec.read_lightbar_battery_state().ok().map(|s| s.enabled);
+            if ec.set_lightbar_battery_power(patch.enabled).is_err() {
+                return false;
+            }
+            if let Some((r, g, b)) = rgb {
+                if ec.set_lightbar_battery_rgb(r, g, b).is_err() {
+                    if let Some(prev) = prev_enabled {
+                        let _ = ec.set_lightbar_battery_power(prev);
+                    }
+                    return false;
+                }
+            }
+            true
+        })
     }
 
     pub(super) fn ec_get_storage_drain_json_impl(&self) -> String {
@@ -320,13 +405,13 @@ impl LiveUccdBackend {
         let Some(ec) = self.platform.ec_extended() else {
             return false;
         };
-        match cmd {
+        self.run_ec_ext_write(ArbiterPriority::P2Interactive, || match cmd {
             StorageDrainCommand::Start {
                 minutes,
                 target_percent,
             } => ec.start_storage_drain(minutes, target_percent).is_ok(),
             StorageDrainCommand::Stop => ec.stop_storage_drain().is_ok(),
-        }
+        })
     }
 
     pub(super) fn ec_get_fan_switch_speed_json_impl(&self) -> String {
@@ -344,9 +429,12 @@ impl LiveUccdBackend {
         if !ucc_dbus::ec_ext_dbus::is_valid_fan_switch_speed(level) {
             return false;
         }
-        self.platform
-            .ec_extended()
-            .is_some_and(|ec| ec.set_fan_switch_speed(enabled, level).is_ok())
+        let Some(ec) = self.platform.ec_extended() else {
+            return false;
+        };
+        self.run_ec_ext_write(ArbiterPriority::P1ProfileTx, || {
+            ec.set_fan_switch_speed(enabled, level).is_ok()
+        })
     }
 
     pub(super) fn ec_get_tcc_target_temp_amd_impl(&self) -> i32 {
@@ -364,14 +452,20 @@ impl LiveUccdBackend {
         let Ok(temp) = u8::try_from(temp_c) else {
             return false;
         };
-        self.platform
-            .ec_extended()
-            .is_some_and(|ec| ec.set_tcc_target_temp_amd(temp).is_ok())
+        let Some(ec) = self.platform.ec_extended() else {
+            return false;
+        };
+        self.run_ec_ext_write(ArbiterPriority::P1ProfileTx, || {
+            ec.set_tcc_target_temp_amd(temp).is_ok()
+        })
     }
 
     pub(super) fn ec_set_turbo_mode_0x1a_impl(&self) -> bool {
-        self.platform
-            .ec_extended()
-            .is_some_and(|ec| ec.set_turbo_mode_0x1a().is_ok())
+        let Some(ec) = self.platform.ec_extended() else {
+            return false;
+        };
+        self.run_ec_ext_write(ArbiterPriority::P2Interactive, || {
+            ec.set_turbo_mode_0x1a().is_ok()
+        })
     }
 }

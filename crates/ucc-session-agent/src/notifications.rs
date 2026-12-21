@@ -3,6 +3,7 @@
 //! D-Bus proxies and helper functions for desktop notifications, compositor
 //! refresh-rate planning, and login1/UPower lid display management.
 
+use crate::compositor_cmd::run_compositor_command;
 use crate::refresh_advisor::{hyprland_configuration, is_internal_panel, valid_output_name};
 use crate::{RefreshBackend, RefreshPlan};
 use serde_json::Value;
@@ -11,9 +12,7 @@ use std::collections::HashMap;
 use std::future::poll_fn;
 use std::path::Path;
 use std::pin::Pin;
-use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::{debug, warn};
 use zbus::export::futures_core::Stream;
@@ -216,113 +215,6 @@ pub async fn notifications_inhibited(
     matches!(res, Ok(Ok(true)))
 }
 
-const MAX_COMPOSITOR_CMD_TIMEOUT_MS: u64 = 300_000;
-
-fn parse_compositor_cmd_timeout(raw: Option<&str>) -> std::time::Duration {
-    let ms = raw
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|ms| ms.clamp(50, MAX_COMPOSITOR_CMD_TIMEOUT_MS))
-        .unwrap_or(1500);
-    std::time::Duration::from_millis(ms)
-}
-
-fn compositor_cmd_timeout() -> std::time::Duration {
-    static CACHED: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        parse_compositor_cmd_timeout(
-            std::env::var("UCC_COMPOSITOR_CMD_TIMEOUT_MS")
-                .ok()
-                .as_deref(),
-        )
-    })
-}
-
-async fn run_compositor_command(
-    prog: &str,
-    args: &[&str],
-    capture_stdout: bool,
-) -> std::io::Result<std::process::Output> {
-    use tokio::io::AsyncReadExt;
-
-    let mut cmd = Command::new(prog);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(if capture_stdout {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-
-    const MAX_COMPOSITOR_STDOUT_BYTES: u64 = 1024 * 1024;
-
-    let mut child = cmd.spawn()?;
-    let stdout_pipe = child.stdout.take();
-    let has_stdout = stdout_pipe.is_some();
-    let timeout = compositor_cmd_timeout();
-
-    let wait_and_read = async {
-        let read_fut = async move {
-            let mut buf = Vec::with_capacity(8192);
-            if let Some(pipe) = stdout_pipe {
-                if let Err(err) = pipe
-                    .take(MAX_COMPOSITOR_STDOUT_BYTES)
-                    .read_to_end(&mut buf)
-                    .await
-                {
-                    warn!(%err, "Failed to read compositor helper stdout");
-                }
-            }
-            buf
-        };
-        tokio::pin!(read_fut);
-
-        let mut stdout = Vec::new();
-        let mut read_done = !has_stdout;
-        let status = loop {
-            tokio::select! {
-                res = child.wait() => {
-                    break res?;
-                }
-                buf = &mut read_fut, if !read_done => {
-                    stdout = buf;
-                    read_done = true;
-                }
-            }
-        };
-
-        if !read_done {
-            if let Ok(buf) = tokio::time::timeout(Duration::from_millis(200), &mut read_fut).await {
-                stdout = buf;
-            }
-        }
-
-        Ok::<std::process::Output, std::io::Error>(std::process::Output {
-            status,
-            stdout,
-            stderr: Vec::new(),
-        })
-    };
-
-    let result = tokio::time::timeout(timeout, wait_and_read).await;
-    match result {
-        Ok(res) => res,
-        Err(_) => {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
-            warn!(
-                "Compositor helper `{prog} {:?}` timed out after {:?} and was killed",
-                args, timeout
-            );
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("Compositor helper `{prog}` timed out"),
-            ))
-        }
-    }
-}
-
 pub async fn query_compositor_config(backend: RefreshBackend) -> Option<Value> {
     let (cmd, args): (&str, &[&str]) = match backend {
         RefreshBackend::Hyprland => ("hyprctl", &["-j", "monitors"]),
@@ -516,6 +408,7 @@ mod tests {
 
     #[test]
     fn compositor_cmd_timeout_clamps_extreme_values() {
+        use crate::compositor_cmd::{parse_compositor_cmd_timeout, MAX_COMPOSITOR_CMD_TIMEOUT_MS};
         assert_eq!(
             parse_compositor_cmd_timeout(Some(&u64::MAX.to_string())),
             std::time::Duration::from_millis(MAX_COMPOSITOR_CMD_TIMEOUT_MS)

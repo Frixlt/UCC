@@ -2,17 +2,21 @@
 //! One-shot, fail-closed `v1.2 → v2.0` (`Schema v2`) configuration migration engine.
 
 use crate::migrate_v1_to_v2_helpers::{
-    format_utc_stamp, is_hp_ref, is_office_ref, map_v1_state_key, migrate_fan_presets,
-    migrate_power_devices, normalize_v1_builtin_profile_id, resolve_fan_binding,
+    apply_battery_default_fix, check_depth, format_utc_stamp, map_v1_state_key,
+    migrate_fan_presets, migrate_power_devices, normalize_v1_builtin_profile_id,
+    resolve_fan_binding,
 };
-use crate::persistence::{atomic_write_bytes_nofollow, read_bounded_nofollow_with_limit};
+use crate::migrate_v1_to_v2_io::{
+    append_log, list_backups_nofollow, write_unique_backup_nofollow, MigrationLock,
+};
+use crate::persistence::{
+    atomic_write_bytes_nofollow, read_bounded_nofollow_with_limit, MAX_CONFIG_FILE_BYTES,
+};
 use crate::settings::UccSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::SystemTime;
 use thiserror::Error;
 use ucc_core::schema_v2::{
@@ -22,8 +26,9 @@ use ucc_core::schema_v2::{
     UiPreferencesV2, SCHEMA_VERSION_V2,
 };
 
-const MAX_SETTINGS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SETTINGS_BYTES: usize = MAX_CONFIG_FILE_BYTES;
 const BACKUP_PREFIX: &str = "settings.v1.backup-";
+const PRE_ROLLBACK_PREFIX: &str = "settings.v2.pre-rollback-";
 const BACKUP_SUFFIX: &str = ".json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +87,7 @@ impl MigrationPaths {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MigrationOutcome {
+    SkippedMissing,
     AlreadyV2,
     DryRun(MigrationReport),
     Migrated {
@@ -123,6 +129,7 @@ pub enum MigrationError {
 }
 
 pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, MigrationError> {
+    check_depth(v1_json)?;
     let val: Value =
         serde_json::from_str(v1_json).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
     let obj = val.as_object().ok_or(MigrationError::ExpectedJsonObject)?;
@@ -168,6 +175,11 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
     let mut profiles = BTreeMap::new();
     for (key, p) in &v1.profiles {
         let id = ProfileId::new(if p.id.trim().is_empty() { key } else { &p.id });
+        if profiles.contains_key(&id) {
+            report.warnings.push(format!(
+                "duplicate profile id '{id}' from key '{key}' overwrites earlier entry"
+            ));
+        }
         let fan = resolve_fan_binding(p, &fan_presets, &name_index, &mut report)?;
         let action = p
             .display
@@ -180,6 +192,39 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
                 "ignore" => LidCloseAction::DoNothing,
                 _ => LidCloseAction::Default,
             });
+        let enabled_cores = p.cpu.enabled_cores.as_ref().map(|v| {
+            v.iter()
+                .filter_map(|&c| match u16::try_from(c) {
+                    Ok(core) => Some(core),
+                    Err(_) => {
+                        report.warnings.push(format!(
+                            "profile '{id}' dropped out-of-range enabled_cores entry {c}"
+                        ));
+                        None
+                    }
+                })
+                .collect()
+        });
+        let tcc = match p.cpu.max_temp_c {
+            Some(t) if (80..=120).contains(&t) => Some(TccTargetV2::AmdDirectC(t)),
+            Some(t) => {
+                report.warnings.push(format!(
+                    "profile '{id}' dropped cpu.max_temp_c={t} outside 80..=120"
+                ));
+                None
+            }
+            None => None,
+        };
+        let brightness_pct = p.display.use_brightness.then(|| {
+            let clamped = p.display.brightness.clamp(0, 100);
+            if clamped != p.display.brightness {
+                report.warnings.push(format!(
+                    "profile '{id}' clamped display.brightness {} -> {clamped}",
+                    p.display.brightness
+                ));
+            }
+            clamped as u8
+        });
         profiles.insert(
             id.clone(),
             ProfileV2 {
@@ -201,16 +246,8 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
                     hwp_dynamic_boost: Some(p.cpu.hwp_dynamic_boost),
                     min_freq_khz: p.cpu.min_freq_khz,
                     max_freq_khz: p.cpu.max_freq_khz,
-                    enabled_cores: p
-                        .cpu
-                        .enabled_cores
-                        .as_ref()
-                        .map(|v| v.iter().filter_map(|&c| u16::try_from(c).ok()).collect()),
-                    tcc: p
-                        .cpu
-                        .max_temp_c
-                        .filter(|t| (80..=120).contains(t))
-                        .map(TccTargetV2::AmdDirectC),
+                    enabled_cores,
+                    tcc,
                 },
                 gpu: GpuPolicyV2 {
                     ctgp_offset_w: p.nvidia_ctgp_offset.and_then(|v| i16::try_from(v).ok()),
@@ -218,10 +255,7 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
                 },
                 fan,
                 display: DisplayPolicyV2 {
-                    brightness_pct: p
-                        .display
-                        .use_brightness
-                        .then(|| p.display.brightness.clamp(0, 100) as u8),
+                    brightness_pct,
                     refresh_rate_hz: p
                         .display
                         .use_ref_rate
@@ -280,34 +314,7 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
                 .push(format!("unknown stateMap key '{raw_key}' ignored")),
         }
     }
-    if let (Some(bat_pid), Some(quiet)) = (
-        state_map.get(&PowerSlot::Battery),
-        profiles
-            .keys()
-            .find(|id| matches!(id.0.as_str(), "__quiet__" | "quiet"))
-            .cloned(),
-    ) {
-        let is_untouched = is_hp_ref(&bat_pid.0)
-            && profiles.get(bat_pid).is_some_and(|p| p.builtin)
-            && state_map
-                .get(&PowerSlot::Ac)
-                .is_none_or(|p| is_hp_ref(&p.0))
-            && state_map
-                .get(&PowerSlot::TypeC)
-                .is_none_or(|p| is_office_ref(&p.0))
-            && state_map
-                .get(&PowerSlot::WaterCooler)
-                .is_none_or(|p| is_hp_ref(&p.0));
-        if is_untouched {
-            let old = bat_pid.0.clone();
-            state_map.insert(PowerSlot::Battery, quiet.clone());
-            report.stats.battery_default_fixed = true;
-            report.resolved_conflicts.push(format!(
-                "auto-fixed v1.2 default bug: power_bat '{old}' -> '{quiet}'"
-            ));
-            report.stats.conflicts_resolved += 1;
-        }
-    }
+    apply_battery_default_fix(&mut state_map, &profiles, &mut report);
 
     let device_policies = migrate_power_devices(&v1, &profiles, &mut report);
     let def_pol = DevicePolicyId::new("default");
@@ -348,35 +355,31 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
     Ok(MigrationOutput { config, report })
 }
 
-fn append_log(log_path: &Path, line: &str) -> Result<(), MigrationError> {
-    if let Some(parent) = log_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|source| MigrationError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .map_err(|source| MigrationError::Io {
-            path: log_path.to_path_buf(),
-            source,
-        })?;
-    writeln!(f, "{line}").map_err(|source| MigrationError::Io {
-        path: log_path.to_path_buf(),
-        source,
-    })
-}
-
 pub fn run_auto_migration(
     paths: &MigrationPaths,
     dry_run: bool,
 ) -> Result<MigrationOutcome, MigrationError> {
-    let (bytes, _) = read_bounded_nofollow_with_limit(&paths.settings_path, MAX_SETTINGS_BYTES)
-        .map_err(|e| MigrationError::Config(e.to_string()))?;
+    if !paths.settings_path.exists() {
+        return Ok(MigrationOutcome::SkippedMissing);
+    }
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(MigrationLock::acquire(&paths.backup_dir)?)
+    };
+    let (bytes, _) =
+        match read_bounded_nofollow_with_limit(&paths.settings_path, MAX_SETTINGS_BYTES) {
+            Ok(res) => res,
+            Err(crate::error::ConfigError::Io(ref e))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(MigrationOutcome::SkippedMissing);
+            }
+            Err(e) => return Err(MigrationError::Config(e.to_string())),
+        };
     let raw =
         std::str::from_utf8(&bytes).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
+    check_depth(raw)?;
     let parsed: Value =
         serde_json::from_str(raw).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
     if parsed
@@ -385,22 +388,23 @@ pub fn run_auto_migration(
         .and_then(Value::as_u64)
         == Some(u64::from(SCHEMA_VERSION_V2))
     {
+        let cfg: ConfigV2 = serde_json::from_value(parsed)
+            .map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
+        cfg.validate().map_err(MigrationError::ValidationFailed)?;
         return Ok(MigrationOutcome::AlreadyV2);
     }
-    let output = migrate_v1_json_to_v2(raw)?;
+    let mut output = migrate_v1_json_to_v2(raw)?;
     if dry_run {
         return Ok(MigrationOutcome::DryRun(output.report));
     }
     let stamp = format_utc_stamp(SystemTime::now());
-    let backup_path = paths
-        .backup_dir
-        .join(format!("{BACKUP_PREFIX}{stamp}{BACKUP_SUFFIX}"));
-    atomic_write_bytes_nofollow(&backup_path, &bytes, Some(0o600)).map_err(|source| {
-        MigrationError::Io {
-            path: backup_path.clone(),
-            source,
-        }
-    })?;
+    let backup_path = write_unique_backup_nofollow(
+        &paths.backup_dir,
+        BACKUP_PREFIX,
+        &stamp,
+        BACKUP_SUFFIX,
+        &bytes,
+    )?;
     let v2_bytes = serde_json::to_vec_pretty(&output.config)
         .map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
     atomic_write_bytes_nofollow(&paths.settings_path, &v2_bytes, Some(0o600)).map_err(
@@ -409,15 +413,19 @@ pub fn run_auto_migration(
             source,
         },
     )?;
-    append_log(
-        &paths.log_path,
-        &format!(
-            "[{stamp}] migrated {} -> backup={} report={}",
-            paths.settings_path.display(),
-            backup_path.display(),
-            serde_json::to_string(&output.report).unwrap_or_default()
-        ),
-    )?;
+    let line = format!(
+        "[{stamp}] migrated {} -> backup={} report={}",
+        paths.settings_path.display(),
+        backup_path.display(),
+        serde_json::to_string(&output.report).unwrap_or_default()
+    );
+    if let Err(err) = append_log(&paths.log_path, &line) {
+        tracing::warn!("migration committed but failed to write audit log: {err}");
+        output
+            .report
+            .warnings
+            .push(format!("post-commit audit log write failed: {err}"));
+    }
     Ok(MigrationOutcome::Migrated {
         backup_path,
         report: output.report,
@@ -425,29 +433,34 @@ pub fn run_auto_migration(
 }
 
 pub fn rollback_migration(paths: &MigrationPaths) -> Result<PathBuf, MigrationError> {
-    let mut backups: Vec<PathBuf> = fs::read_dir(&paths.backup_dir)
-        .map_err(|source| MigrationError::Io {
-            path: paths.backup_dir.clone(),
-            source,
-        })?
-        .filter_map(|e| e.ok().map(|d| d.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(BACKUP_PREFIX) && n.ends_with(BACKUP_SUFFIX))
-        })
-        .collect();
-    backups.sort();
+    let _lock = MigrationLock::acquire(&paths.backup_dir)?;
+    let mut backups = list_backups_nofollow(&paths.backup_dir, BACKUP_PREFIX, BACKUP_SUFFIX)?;
     let latest = backups
         .pop()
         .ok_or_else(|| MigrationError::NoBackupFound(paths.backup_dir.clone()))?;
     let (bytes, _) = read_bounded_nofollow_with_limit(&latest, MAX_SETTINGS_BYTES)
         .map_err(|e| MigrationError::Config(e.to_string()))?;
-    if !serde_json::from_slice::<Value>(&bytes)
-        .map_err(|e| MigrationError::InvalidJson(e.to_string()))?
-        .is_object()
-    {
+    let raw =
+        std::str::from_utf8(&bytes).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
+    check_depth(raw)?;
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
+    if !val.is_object() {
         return Err(MigrationError::ExpectedJsonObject);
+    }
+    let _: UccSettings =
+        serde_json::from_value(val).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
+    let stamp = format_utc_stamp(SystemTime::now());
+    if let Ok((cur_bytes, _)) =
+        read_bounded_nofollow_with_limit(&paths.settings_path, MAX_SETTINGS_BYTES)
+    {
+        let _ = write_unique_backup_nofollow(
+            &paths.backup_dir,
+            PRE_ROLLBACK_PREFIX,
+            &stamp,
+            BACKUP_SUFFIX,
+            &cur_bytes,
+        );
     }
     atomic_write_bytes_nofollow(&paths.settings_path, &bytes, Some(0o600)).map_err(|source| {
         MigrationError::Io {
@@ -455,14 +468,13 @@ pub fn rollback_migration(paths: &MigrationPaths) -> Result<PathBuf, MigrationEr
             source,
         }
     })?;
-    append_log(
-        &paths.log_path,
-        &format!(
-            "[{}] rollback restored={} -> {}",
-            format_utc_stamp(SystemTime::now()),
-            latest.display(),
-            paths.settings_path.display()
-        ),
-    )?;
+    let line = format!(
+        "[{stamp}] rollback restored={} -> {}",
+        latest.display(),
+        paths.settings_path.display()
+    );
+    if let Err(err) = append_log(&paths.log_path, &line) {
+        tracing::warn!("rollback committed but failed to write audit log: {err}");
+    }
     Ok(latest)
 }

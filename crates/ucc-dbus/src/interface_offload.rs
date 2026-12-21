@@ -8,6 +8,24 @@ use crate::interface::{acquire_lane_permit, OffloadLane, OffloadLanes};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Returns `true` if `req` acquires a `SessionBound` lease or registers a power request
+/// that must be tracked for disconnect revocation (`F-27`).
+#[must_use]
+pub fn acquires_session_bound(req: &ucc_contracts::ActionRequest) -> bool {
+    matches!(
+        &req.payload,
+        ucc_contracts::ActionPayload::Core(
+            ucc_contracts::CoreCommand::AcquireLease {
+                scope: ucc_contracts::LeaseScope::SessionBound,
+                ..
+            } | ucc_contracts::CoreCommand::RegisterPowerRequest { .. }
+        )
+    ) || req
+        .lease
+        .as_ref()
+        .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SenderLiveness {
     Alive,

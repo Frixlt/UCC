@@ -2,7 +2,7 @@
 //! Profile, CPU/GPU/display/lid policies, peripheral device policies, and leases for `Schema v2`.
 
 use super::fan::FanBinding;
-use super::{DevicePolicyId, FanPresetId, KeyboardPresetId, ProfileId};
+use super::{validate_display_text, DevicePolicyId, FanPresetId, KeyboardPresetId, ProfileId};
 use crate::profile::{NVIDIA_CTGP_OFFSET_MAX, NVIDIA_CTGP_OFFSET_MIN};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -101,6 +101,12 @@ pub struct CpuPolicyV2 {
 
 impl CpuPolicyV2 {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref gov) = self.governor {
+            validate_display_text("cpu.governor", gov, 64, false)?;
+        }
+        if let Some(ref epp) = self.epp {
+            validate_display_text("cpu.epp", epp, 64, false)?;
+        }
         if let Some(ref limits) = self.power_limits_w {
             limits.validate()?;
         }
@@ -262,11 +268,20 @@ impl ProfileV2 {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.id.is_empty() {
-            return Err("profile id must not be empty".to_string());
-        }
-        if self.name.trim().is_empty() {
-            return Err(format!("profile '{}' name must not be empty", self.id));
+        validate_display_text("profile id", self.id.as_str(), 128, false)?;
+        validate_display_text(
+            &format!("profile '{}' name", self.id),
+            &self.name,
+            128,
+            false,
+        )?;
+        if let Some(ref desc) = self.description {
+            validate_display_text(
+                &format!("profile '{}' description", self.id),
+                desc,
+                512,
+                true,
+            )?;
         }
         self.cpu.validate()?;
         self.gpu.validate()?;
@@ -297,16 +312,55 @@ pub enum DeviceMatchKey {
     UnitName(String),
 }
 
+fn is_valid_pci_bdf(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 12
+        && b[4] == b':'
+        && b[7] == b':'
+        && b[10] == b'.'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 4 | 7 | 10) || c.is_ascii_hexdigit())
+}
+
 impl DeviceMatchKey {
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::PciBdf(s) | Self::InterfaceName(s) | Self::UnitName(s) if s.trim().is_empty() => {
-                Err("device match key must not be empty".to_string())
+            Self::PciBdf(s) => {
+                validate_display_text("device PciBdf", s, 12, false)?;
+                if !is_valid_pci_bdf(s) {
+                    return Err(format!("invalid PCI BDF format '{s}'"));
+                }
+                Ok(())
             }
-            Self::UsbVidPid { vid, pid } if vid.trim().is_empty() || pid.trim().is_empty() => {
-                Err("USB VID/PID must not be empty".to_string())
+            Self::UsbVidPid { vid, pid } => {
+                if vid.len() != 4 || !vid.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!("invalid USB VID '{vid}'"));
+                }
+                if pid.len() != 4 || !pid.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!("invalid USB PID '{pid}'"));
+                }
+                Ok(())
             }
-            _ => Ok(()),
+            Self::InterfaceName(s) => {
+                validate_display_text("device InterfaceName", s, 15, false)?;
+                if !s
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+                {
+                    return Err(format!("invalid network interface name '{s}'"));
+                }
+                Ok(())
+            }
+            Self::UnitName(s) => {
+                validate_display_text("device UnitName", s, 256, false)?;
+                if !s.bytes().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'@' | b':')
+                }) {
+                    return Err(format!("invalid systemd unit name '{s}'"));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -324,8 +378,9 @@ pub struct DeviceRuleV2 {
 
 impl DeviceRuleV2 {
     pub fn validate(&self) -> Result<(), String> {
-        if self.id.trim().is_empty() {
-            return Err("device rule id must not be empty".to_string());
+        validate_display_text("device rule id", &self.id, 128, false)?;
+        if let Some(ref desc) = self.description {
+            validate_display_text("device rule description", desc, 512, true)?;
         }
         self.match_key.validate()
     }
@@ -342,15 +397,13 @@ pub struct DevicePolicyV2 {
 
 impl DevicePolicyV2 {
     pub fn validate(&self) -> Result<(), String> {
-        if self.id.is_empty() {
-            return Err("device policy id must not be empty".to_string());
-        }
-        if self.name.trim().is_empty() {
-            return Err(format!(
-                "device policy '{}' name must not be empty",
-                self.id
-            ));
-        }
+        validate_display_text("device policy id", self.id.as_str(), 128, false)?;
+        validate_display_text(
+            &format!("device policy '{}' name", self.id),
+            &self.name,
+            128,
+            false,
+        )?;
         for rule in &self.rules {
             rule.validate()?;
         }
@@ -402,11 +455,10 @@ pub struct LeaseV2 {
 
 impl LeaseV2 {
     pub fn validate(&self) -> Result<(), String> {
-        if self.lease_id.trim().is_empty() {
-            return Err("lease_id must not be empty".to_string());
-        }
-        if self.owner.trim().is_empty() {
-            return Err("lease owner must not be empty".to_string());
+        validate_display_text("lease_id", &self.lease_id, 128, false)?;
+        validate_display_text("lease owner", &self.owner, 128, false)?;
+        if let Some(ref reason) = self.reason {
+            validate_display_text("lease reason", reason, 512, true)?;
         }
         if let LeaseTarget::FanBinding(ref binding) = self.target {
             binding.validate()?;

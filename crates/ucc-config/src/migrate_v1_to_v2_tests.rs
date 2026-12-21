@@ -395,3 +395,49 @@ fn real_v1_2_legacy_dunder_ids_with_empty_profiles_normalize() {
         out.report.warnings
     );
 }
+
+#[test]
+fn migration_hardening_missing_file_corrupt_v2_depth_and_warnings() {
+    let dir = tempdir().expect("tempdir");
+    let paths = MigrationPaths {
+        settings_path: dir.path().join("does-not-exist"),
+        backup_dir: dir.path().join("backups"),
+        log_path: dir.path().join("migration.log"),
+    };
+    assert_eq!(
+        run_auto_migration(&paths, false).expect("missing file skips cleanly"),
+        MigrationOutcome::SkippedMissing
+    );
+
+    // Corrupted schema_version=2 must fail validation instead of returning AlreadyV2.
+    let bad_v2 = json!({ "schema_version": 2, "profiles": {} });
+    fs::write(&paths.settings_path, bad_v2.to_string()).expect("write bad v2");
+    assert!(run_auto_migration(&paths, false).is_err());
+
+    // Deeply nested JSON must be rejected before deserialization.
+    let deep = format!("{}0{}", "[".repeat(32), "]".repeat(32));
+    assert!(migrate_v1_json_to_v2(&deep).is_err());
+
+    // Invalid maxTempC is rejected fail-closed; duplicate ProfileId emits an explicit warning.
+    let mut bad_temp = minimal_v1_settings();
+    bad_temp["profiles"]["bad_t"] = json!({
+        "id": "bad_t",
+        "name": "Bad Temp",
+        "cpu": { "maxTempC": 150 },
+        "fan": { "fanProfile": "quiet" }
+    });
+    assert!(migrate_v1_json_to_v2(&bad_temp.to_string()).is_err());
+
+    let mut v1 = minimal_v1_settings();
+    v1["profiles"]["dup_quiet"] = json!({
+        "id": "__quiet__",
+        "name": "Duplicate Quiet",
+        "fan": { "fanProfile": "quiet" }
+    });
+    let out = migrate_v1_json_to_v2(&v1.to_string()).expect("migrate with warnings");
+    assert!(out
+        .report
+        .warnings
+        .iter()
+        .any(|w| w.contains("duplicate profile id")));
+}

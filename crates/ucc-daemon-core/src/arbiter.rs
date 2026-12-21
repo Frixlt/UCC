@@ -249,9 +249,9 @@ impl HardwareArbiter {
                 }
             }
         }
-        let executors: [DomainExecutor; 6] = built
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("exactly 6 HardwareDomain variants"));
+        let executors: [DomainExecutor; 6] = built.try_into().map_err(|_| {
+            std::io::Error::other("expected exactly 6 HardwareDomain executor workers")
+        })?;
 
         Ok(Self {
             fence,

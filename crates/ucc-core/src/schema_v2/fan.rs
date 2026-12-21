@@ -39,14 +39,33 @@ impl SafePumpVolt {
     }
 }
 
-/// EC fan ramp step register value (`0x0787`, units of `100 ms`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// EC fan ramp step register value (`0x0787`, units of `100 ms`, valid `0..=0x7F`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct FanSwitchSpeedV2(pub u8);
 
 impl FanSwitchSpeedV2 {
+    pub const MAX: u8 = 0x7F;
     pub const fn as_ms(self) -> u16 {
         (self.0 as u16) * 100
+    }
+    pub fn validate(self) -> Result<(), String> {
+        if self.0 > Self::MAX {
+            return Err(format!(
+                "fan_switch_speed must be in 0..={}, got {}",
+                Self::MAX,
+                self.0
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for FanSwitchSpeedV2 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let v = Self(u8::deserialize(deserializer)?);
+        v.validate().map_err(serde::de::Error::custom)?;
+        Ok(v)
     }
 }
 
@@ -136,9 +155,16 @@ fn validate_fan_points(
 }
 
 /// Hardware EC CPU/GPU fan curve (`RamFan 1.5`, strictly `1..=16` points).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct EcFanCurve16(Vec<FanPointV2>);
+
+impl<'de> Deserialize<'de> for EcFanCurve16 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_new(Vec::<FanPointV2>::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
+    }
+}
 
 impl EcFanCurve16 {
     pub fn try_new(points: Vec<FanPointV2>) -> Result<Self, String> {
@@ -174,9 +200,16 @@ impl EcFanCurve16 {
 }
 
 /// Software-interpolated BLE water cooler fan curve (`LCT22002`, strictly `1..=64` points).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct SoftwareFanCurve(Vec<FanPointV2>);
+
+impl<'de> Deserialize<'de> for SoftwareFanCurve {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_new(Vec::<FanPointV2>::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
+    }
+}
 
 impl SoftwareFanCurve {
     pub fn try_new(points: Vec<FanPointV2>) -> Result<Self, String> {
@@ -212,9 +245,16 @@ impl SoftwareFanCurve {
 }
 
 /// Software-interpolated BLE water cooler pump curve (`LCT22002`, strictly `1..=64` points).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct SoftwarePumpCurve(Vec<PumpPointV2>);
+
+impl<'de> Deserialize<'de> for SoftwarePumpCurve {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_new(Vec::<PumpPointV2>::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
+    }
+}
 
 impl SoftwarePumpCurve {
     pub fn try_new(points: Vec<PumpPointV2>) -> Result<Self, String> {
@@ -335,6 +375,9 @@ impl FanCurvesV2 {
                 ));
             }
         }
+        if let Some(speed) = self.fan_switch_speed {
+            speed.validate()?;
+        }
         Ok(())
     }
 }
@@ -402,12 +445,13 @@ impl FanPresetV2 {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.id.is_empty() {
-            return Err("fan preset id must not be empty".to_string());
-        }
-        if self.name.trim().is_empty() {
-            return Err(format!("fan preset '{}' name must not be empty", self.id));
-        }
+        super::validate_display_text("fan preset id", self.id.as_str(), 128, false)?;
+        super::validate_display_text(
+            &format!("fan preset '{}' name", self.id),
+            &self.name,
+            128,
+            false,
+        )?;
         self.curves.validate()
     }
 }

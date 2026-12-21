@@ -354,3 +354,56 @@ fn dashboard_migrates_order_visibility_and_undoes_reset() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn battery_eco_auto_respawn_terminates_after_cap_and_resets_on_ac() {
+    use crate::{
+        ipc::Update,
+        model::{RespawnSnapshot, Vm},
+        settings::{PowerSource, Preferences},
+    };
+    let mut pref = Preferences::default();
+    pref.renderer_mode = 0; // Auto
+    pref.renderer_battery_eco = true;
+    let mut vm = Vm::new(pref);
+    vm.active_renderer = "dGPU";
+    vm.has_igpu = true;
+    vm.power = PowerSource::Battery;
+
+    // Attempt 0 -> auto-respawn allowed
+    assert!(vm.should_auto_respawn_for_battery_eco());
+    let snap1 = vm.snapshot_for_respawn();
+    assert_eq!(snap1.respawn_count, 1);
+    assert_eq!(snap1.power_hint, Some(PowerSource::Battery));
+
+    // Roundtrip serde preserves power_hint and respawn_count
+    let encoded = serde_json::to_vec(&snap1).expect("serialize RespawnSnapshot");
+    let decoded: RespawnSnapshot =
+        serde_json::from_slice(&encoded).expect("deserialize RespawnSnapshot");
+    assert_eq!(decoded.power_hint, Some(PowerSource::Battery));
+    assert_eq!(decoded.respawn_count, 1);
+
+    // Attempt 1 -> still allowed once more
+    vm.restore_respawn_snapshot(decoded);
+    assert_eq!(vm.respawn_count, 1);
+    assert!(vm.should_auto_respawn_for_battery_eco());
+    let snap2 = vm.snapshot_for_respawn();
+    assert_eq!(snap2.respawn_count, 2);
+
+    // Attempt 2 -> capped! Silent auto-respawn suppressed, manual banner remains
+    vm.restore_respawn_snapshot(snap2);
+    assert_eq!(vm.respawn_count, 2);
+    assert!(!vm.should_auto_respawn_for_battery_eco());
+    assert!(vm.pending_renderer_restart().is_some());
+
+    // Returning cleanly to AC resets respawn_count to 0
+    let mut update = Update::default();
+    update.connected = true;
+    update.data.insert(
+        "GetPowerPolicyJSON",
+        serde_json::json!({"real_power_source": "ac"}),
+    );
+    vm.apply(update);
+    assert_eq!(vm.power, PowerSource::Ac);
+    assert_eq!(vm.respawn_count, 0);
+}

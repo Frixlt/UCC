@@ -178,7 +178,7 @@ pub fn apply_qsettings(prefs: &mut Preferences, contents: &str) -> bool {
             "pollinginterval" | "pollinterval" | "intervalms" | "refreshinterval" => val
                 .parse::<u64>()
                 .ok()
-                .filter(|&ms| ms >= 100 && ms <= 60_000)
+                .filter(|ms| (100..=60_000).contains(ms))
                 .is_some_and(|ms| {
                     prefs.interval = interval_index_for_ms(ms);
                     true
@@ -188,7 +188,7 @@ pub fn apply_qsettings(prefs: &mut Preferences, contents: &str) -> bool {
                     if n < INTERVALS.len() as u64 {
                         prefs.interval = n as usize;
                         true
-                    } else if n >= 100 && n <= 60_000 {
+                    } else if (100..=60_000).contains(&n) {
                         prefs.interval = interval_index_for_ms(n);
                         true
                     } else {
@@ -244,6 +244,43 @@ pub fn apply_qsettings(prefs: &mut Preferences, contents: &str) -> bool {
     changed
 }
 
+/// Opens a regular file without following symlinks or blocking on FIFOs,
+/// verifying `is_file()` and bounding the read to `max_bytes`.
+#[allow(clippy::disallowed_methods)]
+fn read_qsettings_bounded(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "qsettings file exceeds size cap",
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "qsettings file exceeds size cap",
+        ));
+    }
+    Ok(buf)
+}
+
 /// Runs one-shot QSettings migration if `appearance_exists` is false and `ucc-gui.conf` exists.
 ///
 /// Marks `prefs.qsettings_imported = true` and returns `true` if a migration was attempted.
@@ -254,7 +291,10 @@ pub fn import_qsettings_if_needed(prefs: &mut Preferences, appearance_exists: bo
     let Some(path) = qsettings_path() else {
         return false;
     };
-    let Ok(contents) = fs::read_to_string(&path) else {
+    let Ok(bytes) = read_qsettings_bounded(&path, 512 * 1024) else {
+        return false;
+    };
+    let Ok(contents) = String::from_utf8(bytes) else {
         return false;
     };
     apply_qsettings(prefs, &contents);

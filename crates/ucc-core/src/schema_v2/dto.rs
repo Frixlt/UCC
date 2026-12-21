@@ -127,3 +127,22 @@ pub enum SystemEventV2 {
     EcFeaturesChanged,
     SystemResumed,
 }
+
+/// Validates free-form display/label text for byte length and control characters.
+pub(crate) fn validate_display_text(
+    label: &str,
+    value: &str,
+    max_bytes: usize,
+    allow_empty: bool,
+) -> Result<(), String> {
+    if !allow_empty && value.trim().is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if value.len() > max_bytes {
+        return Err(format!("{label} exceeds max length of {max_bytes} bytes"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!("{label} must not contain control characters"));
+    }
+    Ok(())
+}

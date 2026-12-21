@@ -254,7 +254,6 @@ pub struct DomainRevisions {
     pub charging_gen: u64,
     pub lighting_gen: u64,
     pub power_devices_gen: u64,
-    pub cpu_overlay_rev: u64,
     pub display_gen: u64,
     pub gpu_ctgp_gen: u64,
 }
@@ -267,7 +266,6 @@ impl DomainRevisions {
         self.charging_gen = self.charging_gen.max(prev.charging_gen);
         self.lighting_gen = self.lighting_gen.max(prev.lighting_gen);
         self.power_devices_gen = self.power_devices_gen.max(prev.power_devices_gen);
-        self.cpu_overlay_rev = self.cpu_overlay_rev.max(prev.cpu_overlay_rev);
         self.display_gen = self.display_gen.max(prev.display_gen);
         self.gpu_ctgp_gen = self.gpu_ctgp_gen.max(prev.gpu_ctgp_gen);
     }
@@ -661,8 +659,7 @@ impl StateStore {
         self.inner.load_full()
     }
 
-    /// Atomically updates `Desired`, `Applied`, `Observed`, and `TransitionStatus` under
-    /// `writer_lock` and publishes the new `Arc<StateSnapshot>` before returning (Read-Your-Writes).
+    /// Atomically updates state under `writer_lock` and publishes the new snapshot.
     pub fn commit_transition<F>(&self, mutate: F) -> (u64, Arc<StateSnapshot>)
     where
         F: FnOnce(&mut StateTransition<'_>),
@@ -672,7 +669,10 @@ impl StateStore {
             Ok(())
         }) {
             Ok((rev, snap, ())) => (rev, snap),
-            Err(Ok(_)) => unreachable!("CAS check is skipped when expected_revision is None"),
+            Err(Ok(_)) => {
+                let snap = self.snapshot();
+                (snap.published_revision, snap)
+            }
             Err(Err(never)) => match never {},
         }
     }

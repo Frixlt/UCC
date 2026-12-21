@@ -58,4 +58,35 @@
     </defaults>
   </action>
 
+  <!-- Legacy Polkit action IDs matching de.uniwill.uccd.* fallback in auth.rs -->
+  <action id="de.uniwill.uccd.read">
+    <description>Read hardware status from UCC daemon (legacy action)</description>
+    <message>Authentication is required to read hardware information.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="de.uniwill.uccd.control">
+    <description>Control UCC daemon settings (legacy action)</description>
+    <message>Authentication is required to change system settings.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="de.uniwill.uccd.manage-hardware">
+    <description>Manage dangerous hardware settings (legacy action)</description>
+    <message>Authentication is required to change critical hardware settings. This could affect system stability.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
 </policyconfig>

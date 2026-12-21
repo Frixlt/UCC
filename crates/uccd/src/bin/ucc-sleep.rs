@@ -234,7 +234,7 @@ mod unix_impl {
         }
 
         fn capture_runtime_state(&self) -> Result<SleepState, String> {
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
             let handle = std::thread::Builder::new()
                 .name("ucc-sleep-dbus".to_string())
                 .spawn(move || {

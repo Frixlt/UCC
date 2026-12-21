@@ -531,7 +531,7 @@ pub(crate) fn open_nofollow_read(path: &Path) -> Result<fs::File, ConfigError> {
 pub(crate) use self::unix_io::open_dir_nofollow;
 
 #[cfg(unix)]
-mod unix_io {
+pub(crate) mod unix_io {
     use super::{clamp_file_mode, ConfigError, MAX_CONFIG_FILE_BYTES};
     use nix::dir::Dir;
     use nix::errno::Errno;
@@ -2380,7 +2380,7 @@ pub fn atomic_write_bytes_nofollow(
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         if parent != Path::new(".") {
-            let dir_mode = if is_root_euid() { 0o755 } else { 0o700 };
+            let dir_mode = 0o700;
             create_dir_all_no_reparse(parent, dir_mode).map_err(|e| match e {
                 ConfigError::Io(io_err) => io_err,
                 other => {

@@ -1405,7 +1405,7 @@ impl LiveUccdBackend {
         let phase1_effective = self
             .current_decision_state_for(self.detect_physical_power_source())
             .effective;
-        let phase1_pd_rev = self.power_devices.revision();
+        let _phase1_pd_rev = self.power_devices.revision();
         let pre_phase1_cpu_seq = self.cpu_write_seq.load(Ordering::SeqCst);
         let cpu_res = match self.apply_cpu_settings_deferred_rollback(profile, Some(tx_id)) {
             Ok(res) => res,
@@ -4242,7 +4242,7 @@ impl LiveUccdBackend {
                 undo.charging_rb.as_ref(),
             );
             *self.lock_mutex(&self.cpu_policy_applied_rev) = if cpu_fully_applied {
-                Some((phase1_pd_rev, phase1_effective))
+                Some(phase1_effective)
             } else {
                 None
             };
@@ -5166,9 +5166,9 @@ impl LiveUccdBackend {
             }
         };
 
-        let cpu_overlay_pending =
-            *self.lock_mutex(&self.cpu_policy_applied_rev) != Some((pd_rev, side_effect_mode));
-        if force_apply || effective_changed_for_side_effects || pd_changed || cpu_overlay_pending {
+        let cpu_policy_pending =
+            *self.lock_mutex(&self.cpu_policy_applied_rev) != Some(side_effect_mode);
+        if force_apply || effective_changed_for_side_effects || pd_changed || cpu_policy_pending {
             if force_apply || effective_changed_for_side_effects || pd_changed {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
@@ -5229,7 +5229,7 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if !applied_profile_now || cpu_overlay_pending {
+            if !applied_profile_now || cpu_policy_pending {
                 if self.write_aborted_by_shutdown()
                     || self.cooler_suspending.load(Ordering::SeqCst)
                     || self.is_ec_poisoned()
@@ -5252,16 +5252,12 @@ impl LiveUccdBackend {
                     {
                         return false;
                     }
-                    let latest_pd_rev = self.power_devices.revision();
-                    if latest_pd_rev == pd_rev
-                        && *self.lock_mutex(&self.cpu_policy_applied_rev)
-                            != Some((pd_rev, side_effect_mode))
-                    {
+                    if *self.lock_mutex(&self.cpu_policy_applied_rev) != Some(side_effect_mode) {
                         let current_active = self.read_rw(&self.active_profile).clone();
                         match self.apply_cpu_settings(&current_active) {
                             Ok(res) if res.fully_applied => {
                                 *self.lock_mutex(&self.cpu_policy_applied_rev) =
-                                    Some((pd_rev, side_effect_mode));
+                                    Some(side_effect_mode);
                             }
                             _ => {
                                 *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
