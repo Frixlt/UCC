@@ -602,7 +602,17 @@ jobs:
       - rust-interop-fixtures
       - rust-msrv
       - build
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    if: >-
+      ${{ !cancelled()
+      && github.event_name == 'push'
+      && github.ref == 'refs/heads/main'
+      && needs.docs-hygiene.result == 'success'
+      && needs.security-audit.result == 'success'
+      && needs.uwcc-kernel-uapi.result == 'success'
+      && needs.rust-primary.result == 'success'
+      && needs.rust-interop-fixtures.result == 'success'
+      && needs.rust-msrv.result == 'success'
+      && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
