@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Verify M12.7 / ADR-01 dynamic linkage invariants for ucc-gui:
+# Verify dynamic linkage invariants for ucc-ui (pure Rust/Slint GUI):
 #   - no unresolved libraries ("not found")
+#   - no Qt6 libraries (libQt6*)
 #   - no KDE Frameworks 6 (KF6 / libKF6*)
 #   - no Qt6 QML / Quick (Qt6Qml, Qt6Quick)
 #   - no Qt6 Bluetooth (Qt6Bluetooth)
@@ -12,10 +13,10 @@ export LC_ALL=C LANG=C
 
 usage() {
   cat <<'EOF'
-Usage: check_gui_ldd.sh <path-to-ucc-gui>
+Usage: check_gui_ldd.sh <path-to-ucc-ui>
 
-Checks `ldd` output for the ucc-gui binary against M12.7 / ADR-01 linkage
-invariants (no `not found`, `KF6`, `Qt6Qml`, `Qt6Quick`, `Qt6Bluetooth`, or
+Checks `ldd` output for the ucc-ui binary against linkage invariants
+(no `not found`, `Qt6`, `KF6`, `Qt6Qml`, `Qt6Quick`, `Qt6Bluetooth`, or
 shared `libucc-dbus.so`).
 
 Testing / mock environment variables:
@@ -83,7 +84,7 @@ elif [ -n "${UCC_LDD_OUTPUT_FILE:-}" ]; then
   ldd_out="$(<"$UCC_LDD_OUTPUT_FILE")"
 else
   if [ -z "$bin" ]; then
-    echo "ERROR: missing path to ucc-gui binary" >&2
+    echo "ERROR: missing path to ucc-ui binary" >&2
     usage >&2
     exit 2
   fi
@@ -141,10 +142,11 @@ check_forbidden "KF6" '(lib)?KF6[A-Za-z0-9_.-]*'
 check_forbidden "Qt6Qml" 'Qt6Qml'
 check_forbidden "Qt6Quick" 'Qt6Quick'
 check_forbidden "Qt6Bluetooth" 'Qt6Bluetooth'
+check_forbidden "Qt6" '(lib)?Qt6[A-Za-z0-9_.-]*'
 check_forbidden "libucc-dbus.so" 'libucc-dbus(-preview)?\.so'
 
 if [ "$violations" -gt 0 ]; then
-  echo "ERROR: $violations ldd invariant violation(s) found for $target_label (M12.7 / ADR-01)" >&2
+  echo "ERROR: $violations ldd invariant violation(s) found for $target_label" >&2
   exit 1
 fi
 
@@ -162,4 +164,4 @@ if [ "$has_resolved_lib" -eq 0 ]; then
   exit 1
 fi
 
-echo "OK: ucc-gui ldd invariants satisfied ($target_label)"
+echo "OK: ucc-ui ldd invariants satisfied ($target_label)"

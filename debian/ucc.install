@@ -1,5 +1,5 @@
 usr/bin/uccd
-usr/bin/ucc-gui
+usr/bin/ucc-ui
 usr/bin/ucc-cli
 usr/bin/ucc-desktop-tray
 usr/bin/ucc-session-agent
@@ -14,7 +14,7 @@ usr/lib/systemd/user/ucc-session-agent.service
 usr/share/dbus-1/system-services/com.uniwill.uccd.service
 usr/share/dbus-1/system.d/com.uniwill.uccd.conf
 usr/share/polkit-1/actions/com.uniwill.uccd.policy
-usr/share/applications/ucc-gui.desktop
+usr/share/applications/ucc-ui.desktop
 usr/share/ucc/installed_version
 usr/share/doc/ucc
 usr/share/icons/hicolor/*/apps/ucc-gui.png

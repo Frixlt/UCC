@@ -54,7 +54,6 @@
           inputsFrom = [ ucc ];
 
           packages = with pkgs; [
-            cmake
             pkg-config
 
             # Nix lint + format toolbox — matches what CI runs

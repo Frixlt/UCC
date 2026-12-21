@@ -17,17 +17,12 @@ endif
 # Extract canonical SemVer from Cargo.toml workspace (supports prereleases like 1.0.0-rc1)
 VERSION := $(shell sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' Cargo.toml 2>/dev/null | head -n 1)
 
-# Fallback to CMakeLists.txt numeric version
-ifeq ($(value VERSION),)
-  VERSION := $(shell grep -E 'VERSION[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
-endif
-
 # If VERSION is empty, try git tag
 ifeq ($(value VERSION),)
   VERSION := $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
 endif
 
-# Generic fallback if all version sources (Cargo.toml / CMakeLists.txt / git) are unavailable
+# Generic fallback if all version sources (Cargo.toml / git) are unavailable
 ifeq ($(value VERSION),)
   VERSION := 1.0.0
 endif
@@ -64,7 +59,7 @@ help:
 	@echo ""
 	@echo "Build targets:"
 	@echo "  make build              Build the project locally"
-	@echo "  make check-gui-ldd      Verify ucc-gui ldd invariants (M12.7 / ADR-01)"
+	@echo "  make check-gui-ldd      Verify ucc-ui ldd invariants (no Qt6/KF6/QML/libucc-dbus.so)"
 	@echo "  make clean              Clean build artifacts"
 	@echo ""
 	@echo "Package targets:"
@@ -83,13 +78,10 @@ all: build
 
 build:
 	cargo build --workspace --bins --release --locked --target-dir target
-	cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-		-DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
-		-DBUILD_TRAY=OFF -DBUILD_CLI=OFF -DUCC_PACKAGE_RUST_RUNTIME=ON
-	cmake --build build --parallel 2
+	cargo build --manifest-path crates/ucc-ui/Cargo.toml --release --locked
 
 check-gui-ldd:
-	bash scripts/check_gui_ldd.sh build/bin/ucc-gui
+	bash scripts/check_gui_ldd.sh crates/ucc-ui/target/release/ucc-ui
 
 clean:
 	@echo "Cleaning build artifacts..."

@@ -11,7 +11,7 @@ if [[ -f .cargo/config.toml ]] && grep -Eq '^[[:space:]]*\[source\.(crates-io|ve
 fi
 config=$(mktemp)
 trap 'rm -f "$config"' EXIT
-cargo vendor --locked --versioned-dirs vendor > "$config"
+cargo vendor --locked --sync crates/ucc-ui/Cargo.toml --versioned-dirs vendor > "$config"
 if [[ -s .cargo/config.toml ]]; then
   printf '\n' >> .cargo/config.toml
 fi

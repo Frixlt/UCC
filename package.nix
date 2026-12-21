@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 {
   lib,
-  cmake,
-  ninja,
   dbus,
+  fontconfig,
   iw,
-  kdePackages,
+  libGL,
+  libxkbcommon,
+  wayland,
+  xorg,
   stdenv,
   cargo,
   rustc,
   rustPlatform,
   pkg-config,
-  libxcb-cursor,
   systemdMinimal,
   makeBinaryWrapper,
   tuxedo-drivers ? null,
@@ -73,6 +74,23 @@ let
             "ucc.spec"
           ]);
       };
+
+  uiCargoDeps = rustPlatform.importCargoLock {
+    lockFile =
+      if lib.isPath src then src + "/crates/ucc-ui/Cargo.lock" else "${src}/crates/ucc-ui/Cargo.lock";
+  };
+
+  uiRuntimeLibs = [
+    wayland
+    libxkbcommon
+    libGL
+    fontconfig
+    xorg.libxcb
+    xorg.libX11
+    xorg.libXcursor
+    xorg.libXi
+    xorg.libXrandr
+  ];
 in
 stdenv.mkDerivation {
   pname = "ucc";
@@ -85,36 +103,18 @@ stdenv.mkDerivation {
   };
 
   nativeBuildInputs = [
-    cmake
-    ninja
     cargo
     rustc
     rustPlatform.cargoSetupHook
     pkg-config
     makeBinaryWrapper
-    kdePackages.wrapQtAppsHook
   ];
 
-  buildInputs = [
-    kdePackages.qtbase
-    kdePackages.qtcharts
-    kdePackages.qtsvg
-    kdePackages.qtwayland
-    libxcb-cursor
-  ]
-  ++ lib.optionals (tuxedo-drivers != null) [
-    tuxedo-drivers
-  ];
-
-  cmakeFlags = [
-    "-DCMAKE_BUILD_TYPE=Release"
-    "-DBUILD_GUI=ON"
-    "-DBUILD_TRAY=OFF"
-    "-DBUILD_GNOME=ON"
-    "-DBUILD_CLI=OFF"
-    "-DUCC_PACKAGE_RUST_RUNTIME=ON"
-    "-DUCC_AUTOSTART_DIR=etc/xdg/autostart"
-  ];
+  buildInputs =
+    uiRuntimeLibs
+    ++ lib.optionals (tuxedo-drivers != null) [
+      tuxedo-drivers
+    ];
 
   postPatch = ''
     rustSourceRoot="$PWD"
@@ -130,7 +130,8 @@ stdenv.mkDerivation {
       --replace-fail 'self.sys_root.join("usr/share/ucc/installed_version")' 'self.sys_root.join("run/current-system/sw/share/ucc/installed_version")'
   '';
 
-  postBuild = ''
+  buildPhase = ''
+    runHook preBuild
     (
       cd "$rustSourceRoot"
       sep=$(printf '\037')
@@ -151,17 +152,85 @@ stdenv.mkDerivation {
         encoded_rustflags="''${remap_src}''${sep}''${remap_cargo}"
       fi
       unset RUSTFLAGS
+
       CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" \
         cargo build --workspace --exclude xtask --bins --release --locked --offline -j "$NIX_BUILD_CORES" --target-dir "$NIX_BUILD_TOP/rust-target"
+
+      mkdir -p crates/ucc-ui/.cargo
+      cat > crates/ucc-ui/.cargo/config.toml <<EOF
+    [source.crates-io]
+    replace-with = "vendored-sources"
+
+    [source.vendored-sources]
+    directory = "${uiCargoDeps}"
+    EOF
+
+      CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" \
+        cargo build --manifest-path crates/ucc-ui/Cargo.toml --release --locked --offline -j "$NIX_BUILD_CORES" --target-dir "$NIX_BUILD_TOP/rust-ui-target"
     )
+    runHook postBuild
   '';
 
-  postInstall = ''
+  installPhase = ''
+    runHook preInstall
     for bin in uccd ucc-cli ucc-desktop-tray ucc-session-agent; do
       install -Dm755 "$NIX_BUILD_TOP/rust-target/release/$bin" "$out/bin/$bin"
     done
+    install -Dm755 "$NIX_BUILD_TOP/rust-ui-target/release/ucc-ui" "$out/bin/ucc-ui"
     for helper in ucc-hardware ucc-sleep ucc-import-check; do
       install -Dm755 "$NIX_BUILD_TOP/rust-target/release/$helper" "$out/lib/ucc/$helper"
+    done
+
+    # Systemd units
+    install -Dm644 "$rustSourceRoot/uccd/uccd.service" "$out/lib/systemd/system/uccd.service"
+    install -Dm644 "$rustSourceRoot/uccd/uccd-sleep.service" "$out/lib/systemd/system/uccd-sleep.service"
+    ln -sfn uccd-sleep.service "$out/lib/systemd/system/uccd-pre-sleep.service"
+    install -Dm644 "$rustSourceRoot/packaging/systemd/ucc-desktop-tray.service" \
+      "$out/lib/systemd/user/ucc-desktop-tray.service"
+    install -Dm644 "$rustSourceRoot/packaging/systemd/ucc-session-agent.service" \
+      "$out/lib/systemd/user/ucc-session-agent.service"
+
+    # D-Bus and Polkit
+    install -Dm644 "$rustSourceRoot/uccd/com.uniwill.uccd.service" \
+      "$out/share/dbus-1/system-services/com.uniwill.uccd.service"
+    install -Dm644 "$rustSourceRoot/uccd/com.uniwill.uccd.conf" \
+      "$out/share/dbus-1/system.d/com.uniwill.uccd.conf"
+    install -Dm644 "$rustSourceRoot/uccd/com.uniwill.uccd.policy" \
+      "$out/share/polkit-1/actions/com.uniwill.uccd.policy"
+
+    # Desktop entry & XDG autostart
+    install -Dm644 "$rustSourceRoot/packaging/desktop/ucc-ui.desktop" \
+      "$out/share/applications/ucc-ui.desktop"
+    install -Dm644 "$rustSourceRoot/packaging/xdg/autostart/ucc-desktop-tray.desktop" \
+      "$out/etc/xdg/autostart/ucc-desktop-tray.desktop"
+    install -Dm644 "$rustSourceRoot/ucc-session/ucc-session-agent.desktop" \
+      "$out/etc/xdg/autostart/ucc-session-agent.desktop"
+
+    # Version marker & manpage
+    install -dm755 "$out/share/ucc"
+    printf '%s\n' "${version}" > "$out/share/ucc/installed_version"
+    install -Dm644 "$rustSourceRoot/uccd/uccd.8" "$out/share/man/man8/uccd.8"
+
+    # GNOME Shell extension
+    gnome_dir="$out/share/gnome-shell/extensions/ucc@uniwill.com"
+    install -Dm644 "$rustSourceRoot/ucc-gnome/metadata.json" "$gnome_dir/metadata.json"
+    install -Dm644 "$rustSourceRoot/ucc-gnome/extension.js" "$gnome_dir/extension.js"
+    install -Dm644 "$rustSourceRoot/ucc-gnome/uccdClient.js" "$gnome_dir/uccdClient.js"
+    install -Dm644 "$rustSourceRoot/ucc-gnome/stylesheet.css" "$gnome_dir/stylesheet.css"
+
+    # Icons
+    install -Dm644 "$rustSourceRoot/icons/ucc-gui.svg" "$out/share/icons/hicolor/scalable/apps/ucc-gui.svg"
+    install -Dm644 "$rustSourceRoot/icons/ucc-tray.svg" "$out/share/icons/hicolor/scalable/apps/ucc-tray.svg"
+    for sz in 16 24 32 48 64 128; do
+      install -Dm644 "$rustSourceRoot/icons/ucc-gui_''${sz}.png" \
+        "$out/share/icons/hicolor/''${sz}x''${sz}/apps/ucc-gui.png"
+      install -Dm644 "$rustSourceRoot/icons/ucc-tray_''${sz}.png" \
+        "$out/share/icons/hicolor/''${sz}x''${sz}/apps/ucc-tray.png"
+    done
+
+    # Docs
+    for doc in LICENSE COPYING THIRD_PARTY.md PROJECT_ORIGINS.md README.md README.ru.md CHANGELOG.md; do
+      install -Dm644 "$rustSourceRoot/$doc" "$out/share/doc/ucc/$doc"
     done
   ''
   + lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
@@ -174,18 +243,21 @@ stdenv.mkDerivation {
     "$out/bin/ucc-cli" completions bash > "$out/share/bash-completion/completions/ucc-cli"
     "$out/bin/ucc-cli" completions zsh > "$out/share/zsh/site-functions/_ucc-cli"
     "$out/bin/ucc-cli" completions fish > "$out/share/fish/vendor_completions.d/ucc-cli.fish"
+  ''
+  + ''
+    runHook postInstall
   '';
 
-  dontWrapQtApps = true;
   postFixup = ''
-    wrapQtApp "$out/bin/ucc-gui"
+    wrapProgram "$out/bin/ucc-ui" \
+      --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath uiRuntimeLibs}"
     # Keep $out/bin/uccd unwrapped so /proc/<pid>/comm remains "uccd" for `uccd --stop`.
     wrapProgram "$out/bin/ucc-session-agent" \
       --prefix PATH : "${lib.makeBinPath [ dbus ]}"
 
     # The upstream unit/DBus activation files use /usr/bin paths which do not
-    # exist on NixOS. Keep the files installed by CMake, but patch paths to the
-    # store so they are usable via `systemd.packages` / `services.dbus.packages`.
+    # exist on NixOS. Patch paths to the store so they are usable via
+    # `systemd.packages` / `services.dbus.packages`.
     if [ -f "$out/lib/systemd/system/uccd.service" ]; then
       substituteInPlace "$out/lib/systemd/system/uccd.service" \
         --replace-fail "/usr/bin/uccd" "$out/bin/uccd"
@@ -212,7 +284,7 @@ stdenv.mkDerivation {
   '';
 
   meta = with lib; {
-    description = "ucc-rusted - Rust system control suite and Qt6 GUI for Uniwill/Clevo/TUXEDO laptops";
+    description = "ucc-rusted - Rust system control suite and Slint GUI for Uniwill/Clevo/TUXEDO laptops";
     homepage = "https://github.com/Frixlt/UCC";
     license = licenses.gpl3Plus;
     platforms = platforms.linux;

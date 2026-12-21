@@ -12,24 +12,26 @@ URL:            https://github.com/Frixlt/UCC
 Source0:        https://github.com/Frixlt/UCC/releases/download/v%{dist_version}/ucc-%{dist_version}.tar.gz
 Provides:       ucc-rusted = %{epoch}:%{version}-%{release}
 
-BuildRequires:  cmake >= 3.20
-BuildRequires:  ninja-build
-BuildRequires:  cargo >= 1.89
-BuildRequires:  rust >= 1.89
-BuildRequires:  gcc-c++
-BuildRequires:  qt6-qtbase-devel >= 6.0
-BuildRequires:  qt6-qtcharts-devel
+BuildRequires:  cargo >= 1.95
+BuildRequires:  rust >= 1.95
+BuildRequires:  pkgconf-pkg-config
 BuildRequires:  pkgconfig(xcb)
+BuildRequires:  pkgconfig(xkbcommon)
+BuildRequires:  pkgconfig(wayland-client)
+BuildRequires:  pkgconfig(fontconfig)
+BuildRequires:  pkgconfig(gl)
 BuildRequires:  systemd-rpm-macros
 
 Requires:       systemd
 Requires:       dbus
-Requires:       hicolor-icon-theme
-Requires:       qt6-qtbase >= 6.0
-Requires:       qt6-qtcharts
-Requires:       qt6-qtsvg
 Requires:       polkit
+Requires:       hicolor-icon-theme
 Requires:       libxcb
+Requires:       libxkbcommon
+Requires:       wayland
+Requires:       fontconfig
+Requires:       libglvnd-egl
+Requires:       libglvnd-glx
 Recommends:     (uwcc-dkms >= 1.1.3 or tuxedo-drivers)
 Requires(post): systemd
 Requires(preun): systemd
@@ -40,7 +42,7 @@ ucc-rusted (Uniwill Control Center) is a Rust-backed system control application
 suite for Uniwill/Clevo/TUXEDO laptops. It provides:
 
 - Daemon (uccd): Background service for system control and monitoring
-- GUI (ucc-gui): Main graphical user interface
+- GUI (ucc-ui): Slint graphical user interface
 - CLI (ucc-cli): Command-line interface for scripting and headless use
 - System tray client for quick access
 
@@ -71,22 +73,51 @@ ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}--remap-path-
 unset RUSTFLAGS
 CARGO_ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}" \
   cargo build --workspace --release --locked ${OFFLINE_FLAG} %{?_smp_build_ncpus:-j%{_smp_build_ncpus}} --bins --target-dir target/rpm
-%cmake \
-  -G Ninja \
-  -DCMAKE_BUILD_TYPE=None \
-  -DCMAKE_INSTALL_PREFIX=/usr \
-  -DCMAKE_INSTALL_LIBDIR=%{_libdir} \
-  -DCMAKE_INSTALL_RPATH="" \
-  -DBUILD_GUI=ON \
-  -DBUILD_TRAY=OFF \
-  -DBUILD_GNOME=ON \
-  -DBUILD_CLI=OFF \
-  -DUCC_PACKAGE_RUST_RUNTIME=ON
-%cmake_build
+CARGO_ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}" \
+  cargo build --manifest-path crates/ucc-ui/Cargo.toml --release --locked ${OFFLINE_FLAG} %{?_smp_build_ncpus:-j%{_smp_build_ncpus}} --target-dir target/rpm-ui
 
 %install
-%cmake_install
 target/rpm/release/xtask install-runtime "%{buildroot}%{_prefix}" target/rpm/release
+install -Dm755 target/rpm-ui/release/ucc-ui "%{buildroot}%{_bindir}/ucc-ui"
+
+# Systemd units
+install -Dm644 uccd/uccd.service "%{buildroot}%{_unitdir}/uccd.service"
+install -Dm644 uccd/uccd-sleep.service "%{buildroot}%{_unitdir}/uccd-sleep.service"
+ln -sfn uccd-sleep.service "%{buildroot}%{_unitdir}/uccd-pre-sleep.service"
+install -Dm644 packaging/systemd/ucc-desktop-tray.service "%{buildroot}%{_userunitdir}/ucc-desktop-tray.service"
+install -Dm644 packaging/systemd/ucc-session-agent.service "%{buildroot}%{_userunitdir}/ucc-session-agent.service"
+
+# D-Bus and Polkit
+install -Dm644 uccd/com.uniwill.uccd.service "%{buildroot}%{_datadir}/dbus-1/system-services/com.uniwill.uccd.service"
+install -Dm644 uccd/com.uniwill.uccd.conf "%{buildroot}%{_datadir}/dbus-1/system.d/com.uniwill.uccd.conf"
+install -Dm644 uccd/com.uniwill.uccd.policy "%{buildroot}%{_datadir}/polkit-1/actions/com.uniwill.uccd.policy"
+
+# Desktop entry & XDG autostart
+install -Dm644 packaging/desktop/ucc-ui.desktop "%{buildroot}%{_datadir}/applications/ucc-ui.desktop"
+install -Dm644 packaging/xdg/autostart/ucc-desktop-tray.desktop "%{buildroot}%{_sysconfdir}/xdg/autostart/ucc-desktop-tray.desktop"
+install -Dm644 ucc-session/ucc-session-agent.desktop "%{buildroot}%{_sysconfdir}/xdg/autostart/ucc-session-agent.desktop"
+
+# Manpage
+install -Dm644 uccd/uccd.8 "%{buildroot}%{_mandir}/man8/uccd.8"
+
+# GNOME Shell extension
+install -Dm644 ucc-gnome/metadata.json "%{buildroot}%{_datadir}/gnome-shell/extensions/ucc@uniwill.com/metadata.json"
+install -Dm644 ucc-gnome/extension.js "%{buildroot}%{_datadir}/gnome-shell/extensions/ucc@uniwill.com/extension.js"
+install -Dm644 ucc-gnome/uccdClient.js "%{buildroot}%{_datadir}/gnome-shell/extensions/ucc@uniwill.com/uccdClient.js"
+install -Dm644 ucc-gnome/stylesheet.css "%{buildroot}%{_datadir}/gnome-shell/extensions/ucc@uniwill.com/stylesheet.css"
+
+# Icons
+install -Dm644 icons/ucc-gui.svg "%{buildroot}%{_datadir}/icons/hicolor/scalable/apps/ucc-gui.svg"
+install -Dm644 icons/ucc-tray.svg "%{buildroot}%{_datadir}/icons/hicolor/scalable/apps/ucc-tray.svg"
+for sz in 16 24 32 48 64 128; do
+  install -Dm644 "icons/ucc-gui_${sz}.png" "%{buildroot}%{_datadir}/icons/hicolor/${sz}x${sz}/apps/ucc-gui.png"
+  install -Dm644 "icons/ucc-tray_${sz}.png" "%{buildroot}%{_datadir}/icons/hicolor/${sz}x${sz}/apps/ucc-tray.png"
+done
+
+# Docs
+for doc in THIRD_PARTY.md PROJECT_ORIGINS.md README.md README.ru.md CHANGELOG.md; do
+  install -Dm644 "$doc" "%{buildroot}%{_datadir}/doc/ucc/$doc"
+done
 
 # Create configuration directory
 mkdir -p -- "%{buildroot}%{_sysconfdir}/ucc"
@@ -95,7 +126,7 @@ mkdir -p -- "%{buildroot}%{_sysconfdir}/ucc"
 chmod 755 -- "%{buildroot}%{_sysconfdir}/ucc"
 
 %check
-bash scripts/check_gui_ldd.sh "%{buildroot}%{_bindir}/ucc-gui"
+bash scripts/check_gui_ldd.sh "%{buildroot}%{_bindir}/ucc-ui"
 
 %post
 if [ "$1" -ge 2 ] && [ -d /run/systemd/system ]; then
@@ -165,7 +196,7 @@ fi
 %license LICENSE COPYING
 %{_datadir}/doc/ucc/
 %{_bindir}/uccd
-%{_bindir}/ucc-gui
+%{_bindir}/ucc-ui
 %{_bindir}/ucc-cli
 %{_bindir}/ucc-desktop-tray
 %{_bindir}/ucc-session-agent
@@ -186,7 +217,7 @@ fi
 %dir %{_sysconfdir}/ucc
 %dir %{_datadir}/ucc
 %{_datadir}/ucc/installed_version
-%{_datadir}/applications/ucc-gui.desktop
+%{_datadir}/applications/ucc-ui.desktop
 # Icons (scalable SVG and sized PNGs)
 %{_datadir}/icons/hicolor/scalable/apps/ucc-gui.svg
 %{_datadir}/icons/hicolor/scalable/apps/ucc-tray.svg

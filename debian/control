@@ -4,13 +4,12 @@ Priority: optional
 Maintainer: frixit <05mba0622@gmail.com>
 Build-Depends: debhelper-compat (= 13),
                cargo,
-               rustc (>= 1.89),
-               cmake (>= 3.20),
-               ninja-build,
-               g++ (>= 10),
-               qt6-base-dev (>= 6.0),
-               qt6-charts-dev,
+               rustc (>= 1.95),
                libxcb1-dev,
+               libxkbcommon-dev,
+               libwayland-dev,
+               libfontconfig1-dev,
+               libgl-dev,
                pkgconf
 Standards-Version: 4.6.1
 Homepage: https://github.com/Frixlt/UCC
@@ -23,14 +22,16 @@ Depends: ${shlibs:Depends}, ${misc:Depends},
          default-dbus-system-bus | dbus-system-bus,
          hicolor-icon-theme,
          systemd,
-         qt6-qpa-plugins,
-         qt6-svg-plugins | libqt6svg6,
+         libfontconfig1,
+         libxkbcommon0,
+         libwayland-client0,
+         libgl1,
          polkitd | policykit-1
 Recommends: uwcc-dkms (>= 1.1.3) | tuxedo-drivers
 Description: ucc-rusted (Uniwill Control Center)
  ucc-rusted is a Rust-backed system control application suite for Uniwill
  (TUXEDO, XMG, Mechrevo, Clevo) laptops. Includes the Rust system daemon,
- graphical Qt6 interface, command-line tool, session agent, and SNI tray.
+ graphical Slint interface, command-line tool, session agent, and SNI tray.
  .
  Features:
   - Fan control management

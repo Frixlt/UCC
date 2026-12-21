@@ -3,6 +3,7 @@
 
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 RUST_TARGET_DIR = target/deb
+RUST_UI_TARGET_DIR = target/deb-ui
 CARGO_OFFLINE_FLAGS := $(if $(wildcard vendor),--offline,)
 CARGO_JOBS_FLAGS :=
 ifneq (,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
@@ -10,23 +11,13 @@ ifneq (,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
 endif
 
 %:
-	dh $@ -Scmake+ninja
+	dh $@
 
 override_dh_auto_clean:
 	dh_auto_clean
-	rm -rf "$(RUST_TARGET_DIR)"
-
-override_dh_auto_configure:
-	# Keep dh_auto_configure default (-DCMAKE_BUILD_TYPE=None) so dpkg-buildflags / DEB_BUILD_OPTIONS=noopt win.
-	dh_auto_configure -- \
-		-DBUILD_GUI=ON \
-		-DBUILD_TRAY=OFF \
-		-DBUILD_GNOME=ON \
-		-DBUILD_CLI=OFF \
-		-DUCC_PACKAGE_RUST_RUNTIME=ON
+	rm -rf "$(RUST_TARGET_DIR)" "$(RUST_UI_TARGET_DIR)"
 
 override_dh_auto_build:
-	dh_auto_build
 	sep=$$(printf '\037'); \
 	encoded_rustflags=""; \
 	if [ -n "$${CARGO_ENCODED_RUSTFLAGS:-}" ]; then \
@@ -48,20 +39,43 @@ override_dh_auto_build:
 		encoded_rustflags="$${remap_src}$${sep}$${remap_cargo}$${sep}$${relro_flag}$${sep}$${now_flag}"; \
 	fi; \
 	unset RUSTFLAGS; \
-	CARGO_PROFILE_RELEASE_STRIP=none CARGO_ENCODED_RUSTFLAGS="$$encoded_rustflags" cargo build --workspace --release --locked $(CARGO_OFFLINE_FLAGS) $(CARGO_JOBS_FLAGS) --bins --target-dir "$(RUST_TARGET_DIR)"
+	CARGO_PROFILE_RELEASE_STRIP=none CARGO_ENCODED_RUSTFLAGS="$$encoded_rustflags" cargo build --workspace --release --locked $(CARGO_OFFLINE_FLAGS) $(CARGO_JOBS_FLAGS) --bins --target-dir "$(RUST_TARGET_DIR)"; \
+	CARGO_PROFILE_RELEASE_STRIP=none CARGO_ENCODED_RUSTFLAGS="$$encoded_rustflags" cargo build --manifest-path crates/ucc-ui/Cargo.toml --release --locked $(CARGO_OFFLINE_FLAGS) $(CARGO_JOBS_FLAGS) --target-dir "$(RUST_UI_TARGET_DIR)"
 
 override_dh_auto_test:
 ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
-	gui_bin=$$(find obj-* -maxdepth 3 -type f -name ucc-gui -perm /111 | head -n 1); \
-	[ -n "$$gui_bin" ] && bash scripts/check_gui_ldd.sh "$$gui_bin"
+	bash scripts/check_gui_ldd.sh "$(RUST_UI_TARGET_DIR)/release/ucc-ui"
 endif
 
 override_dh_auto_install:
-	dh_auto_install --destdir=debian/tmp
-	# Avoid Lintian extra-license-file; licensing is documented in debian/copyright.
-	rm -f debian/tmp/usr/share/doc/ucc/LICENSE debian/tmp/usr/share/doc/ucc/COPYING
 	"$(RUST_TARGET_DIR)/release/xtask" install-runtime debian/tmp/usr "$(RUST_TARGET_DIR)/release"
-	# Create configuration directory
+	install -Dm755 "$(RUST_UI_TARGET_DIR)/release/ucc-ui" debian/tmp/usr/bin/ucc-ui
+	install -Dm644 uccd/uccd.service debian/tmp/usr/lib/systemd/system/uccd.service
+	install -Dm644 uccd/uccd-sleep.service debian/tmp/usr/lib/systemd/system/uccd-sleep.service
+	ln -sfn uccd-sleep.service debian/tmp/usr/lib/systemd/system/uccd-pre-sleep.service
+	install -Dm644 packaging/systemd/ucc-desktop-tray.service debian/tmp/usr/lib/systemd/user/ucc-desktop-tray.service
+	install -Dm644 packaging/systemd/ucc-session-agent.service debian/tmp/usr/lib/systemd/user/ucc-session-agent.service
+	install -Dm644 uccd/com.uniwill.uccd.service debian/tmp/usr/share/dbus-1/system-services/com.uniwill.uccd.service
+	install -Dm644 uccd/com.uniwill.uccd.conf debian/tmp/usr/share/dbus-1/system.d/com.uniwill.uccd.conf
+	install -Dm644 uccd/com.uniwill.uccd.policy debian/tmp/usr/share/polkit-1/actions/com.uniwill.uccd.policy
+	install -Dm644 packaging/desktop/ucc-ui.desktop debian/tmp/usr/share/applications/ucc-ui.desktop
+	install -Dm644 packaging/xdg/autostart/ucc-desktop-tray.desktop debian/tmp/etc/xdg/autostart/ucc-desktop-tray.desktop
+	install -Dm644 ucc-session/ucc-session-agent.desktop debian/tmp/etc/xdg/autostart/ucc-session-agent.desktop
+	install -Dm644 uccd/uccd.8 debian/tmp/usr/share/man/man8/uccd.8
+	install -Dm644 ucc-gnome/metadata.json debian/tmp/usr/share/gnome-shell/extensions/ucc@uniwill.com/metadata.json
+	install -Dm644 ucc-gnome/extension.js debian/tmp/usr/share/gnome-shell/extensions/ucc@uniwill.com/extension.js
+	install -Dm644 ucc-gnome/uccdClient.js debian/tmp/usr/share/gnome-shell/extensions/ucc@uniwill.com/uccdClient.js
+	install -Dm644 ucc-gnome/stylesheet.css debian/tmp/usr/share/gnome-shell/extensions/ucc@uniwill.com/stylesheet.css
+	install -Dm644 icons/ucc-gui.svg debian/tmp/usr/share/icons/hicolor/scalable/apps/ucc-gui.svg
+	install -Dm644 icons/ucc-tray.svg debian/tmp/usr/share/icons/hicolor/scalable/apps/ucc-tray.svg
+	for sz in 16 24 32 48 64 128; do \
+		install -Dm644 "icons/ucc-gui_$$sz.png" "debian/tmp/usr/share/icons/hicolor/$${sz}x$${sz}/apps/ucc-gui.png"; \
+		install -Dm644 "icons/ucc-tray_$$sz.png" "debian/tmp/usr/share/icons/hicolor/$${sz}x$${sz}/apps/ucc-tray.png"; \
+	done
+	# Avoid Lintian extra-license-file; licensing is documented in debian/copyright.
+	for doc in THIRD_PARTY.md PROJECT_ORIGINS.md README.md README.ru.md CHANGELOG.md; do \
+		install -Dm644 "$$doc" "debian/tmp/usr/share/doc/ucc/$$doc"; \
+	done
 	mkdir -p debian/tmp/etc/ucc
 	chmod 755 debian/tmp/etc/ucc
 
