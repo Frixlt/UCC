@@ -235,7 +235,9 @@ mod tests {
     use crate::devices::controller::ProcessRunner;
     use crate::devices::whitelist::validate_settings_json;
     use std::fs;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    #[cfg(unix)]
+    use std::sync::Mutex;
 
     fn make_pci_device(sys: &Path, bdf: &str, vendor: &str, device: &str, control: &str) {
         let dir = sys.join(format!("bus/pci/devices/{bdf}"));

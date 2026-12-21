@@ -5,6 +5,7 @@ use crate::migrate_v1_to_v2::MigrationError;
 use crate::persistence::create_dir_all_no_reparse;
 #[cfg(not(unix))]
 use std::fs;
+#[cfg(unix)]
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -274,18 +275,19 @@ pub(crate) fn list_backups_nofollow(
     }
     #[cfg(not(unix))]
     {
-        for entry in fs::read_dir(backup_dir).map_err(|source| MigrationError::Io {
-            path: backup_dir.to_path_buf(),
-            source,
-        })? {
-            if let Ok(d) = entry {
-                let p = d.path();
-                if p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(prefix) && n.ends_with(suffix))
-                {
-                    backups.push(p);
-                }
+        for d in fs::read_dir(backup_dir)
+            .map_err(|source| MigrationError::Io {
+                path: backup_dir.to_path_buf(),
+                source,
+            })?
+            .flatten()
+        {
+            let p = d.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix) && n.ends_with(suffix))
+            {
+                backups.push(p);
             }
         }
     }

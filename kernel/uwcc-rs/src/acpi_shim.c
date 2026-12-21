@@ -725,6 +725,8 @@ static void uwcc_deadman_schedule_restore_locked(bool only_if_idle, unsigned lon
 	mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work, delay_jiffies);
 }
 
+static bool uwcc_bounded_restore_cancel;
+
 static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 {
 	u64 epoch;
@@ -801,7 +803,6 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 static DECLARE_WAIT_QUEUE_HEAD(uwcc_bounded_restore_wq);
 static atomic64_t uwcc_bounded_restore_seq = ATOMIC64_INIT(0);
 static bool uwcc_bounded_restore_active;
-static bool uwcc_bounded_restore_cancel;
 static u64 uwcc_bounded_restore_epoch;
 static unsigned int uwcc_bounded_restore_retries;
 

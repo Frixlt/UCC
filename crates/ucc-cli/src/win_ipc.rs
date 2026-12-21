@@ -468,6 +468,8 @@ ipc_no_arg! {
     get_custom_profiles_json => "GetCustomProfilesJSON": String [call_string],
     get_default_profiles_json => "GetDefaultProfilesJSON": String [call_string],
     get_device_name => "GetDeviceName": String [call_string],
+    get_diagnostics_json => "GetDiagnosticsJSON": String [call_string],
+    get_mux_state_json => "GetMuxStateJSON": String [call_string],
     get_dgpu_info_values_json => "GetDGpuInfoValuesJSON": String [call_string],
     get_display_brightness => "GetDisplayBrightness": i32 [call_i32],
     get_driver_health_json => "GetDriverHealthJSON": String [call_string],
@@ -505,15 +507,12 @@ impl Win32IpcProxy {
     pub async fn get_fan_data_cpu(&self) -> zbus::Result<HashMap<String, OwnedValue>> {
         self.call_fan_data("GetFanDataCPU").await
     }
-
     pub async fn get_fan_data_gpu1(&self) -> zbus::Result<HashMap<String, OwnedValue>> {
         self.call_fan_data("GetFanDataGPU1").await
     }
-
     pub async fn get_fan_data_gpu2(&self) -> zbus::Result<HashMap<String, OwnedValue>> {
         self.call_fan_data("GetFanDataGPU2").await
     }
-
     pub async fn apply_fan_profiles(&self, fan_profiles_json: &str) -> zbus::Result<bool> {
         self.call_write_bool(
             "ApplyFanProfiles",
@@ -521,7 +520,6 @@ impl Win32IpcProxy {
         )
         .await
     }
-
     pub async fn apply_profile(&self, profile_json: &str) -> zbus::Result<bool> {
         self.call_write_bool("ApplyProfile", json!({ "profileJson": profile_json }))
             .await
@@ -621,12 +619,10 @@ impl Win32IpcProxy {
         )
         .await
     }
-
     pub async fn set_temp_profile(&self, profile_name: &str) -> zbus::Result<bool> {
         self.call_write_bool("SetTempProfile", json!({ "profileName": profile_name }))
             .await
     }
-
     pub async fn set_water_cooler_fan_speed(&self, duty_cycle_percent: i32) -> zbus::Result<bool> {
         self.call_write_bool(
             "SetWaterCoolerFanSpeed",
@@ -634,7 +630,6 @@ impl Win32IpcProxy {
         )
         .await
     }
-
     pub async fn set_water_cooler_led_color(
         &self,
         red: i32,
@@ -648,7 +643,6 @@ impl Win32IpcProxy {
         )
         .await
     }
-
     pub async fn set_water_cooler_pump_voltage(&self, voltage: i32) -> zbus::Result<bool> {
         if !ucc_dbus::is_valid_pump_voltage_code(voltage) {
             return Err(zbus::Error::Failure(format!(
@@ -677,6 +671,11 @@ impl Win32IpcProxy {
 
     pub async fn set_hotkey_action(&self, key: &str, action: &str) -> zbus::Result<bool> {
         self.call_write_bool("SetHotkeyAction", json!({ "key": key, "action": action }))
+            .await
+    }
+
+    pub async fn set_mux_boot_mode(&self, mode: &str) -> zbus::Result<bool> {
+        self.call_write_bool("SetMuxBootMode", json!({ "mode": mode }))
             .await
     }
 

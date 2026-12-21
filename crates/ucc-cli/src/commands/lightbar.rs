@@ -9,6 +9,7 @@ use crate::format::{err_json, validate_json_payload_mode};
 #[cfg(not(windows))]
 use crate::outln;
 use clap::Subcommand;
+#[cfg(not(windows))]
 use serde_json::json;
 
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]

@@ -156,17 +156,11 @@ stdenv.mkDerivation {
       CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" \
         cargo build --workspace --exclude xtask --bins --release --locked --offline -j "$NIX_BUILD_CORES" --target-dir "$NIX_BUILD_TOP/rust-target"
 
-      mkdir -p crates/ucc-ui/.cargo
-      cat > crates/ucc-ui/.cargo/config.toml <<EOF
-    [source.crates-io]
-    replace-with = "vendored-sources"
-
-    [source.vendored-sources]
-    directory = "${uiCargoDeps}"
-    EOF
-
       CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" \
-        cargo build --manifest-path crates/ucc-ui/Cargo.toml --release --locked --offline -j "$NIX_BUILD_CORES" --target-dir "$NIX_BUILD_TOP/rust-ui-target"
+        cargo build --manifest-path crates/ucc-ui/Cargo.toml \
+          --config 'source.crates-io.replace-with="vendored-sources"' \
+          --config 'source.vendored-sources.directory="${uiCargoDeps}"' \
+          --release --locked --offline -j "$NIX_BUILD_CORES" --target-dir "$NIX_BUILD_TOP/rust-ui-target"
     )
     runHook postBuild
   '';
