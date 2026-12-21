@@ -254,73 +254,22 @@ class Repro1d07126ContribTest(unittest.TestCase):
             'N22/M13.7: legacy Plasma QML ucc-tray/ must remain removed in favor of Rust ucc-desktop-tray',
         )
 
-    def test_n32_preview_ctest_separates_write_expecting_targets(self):
-        cmake_path = SOURCE / 'tests/CMakeLists.txt'
-        lines = cmake_path.read_text(encoding='utf-8').splitlines()
-
-        write_targets = (
-            'test_gui_rust_e2e',
-            'test_system_monitor',
-            'test_rust_uccd_interop',
+    def test_legacy_qt6_cmake_stack_removed_per_v1_3_cutover(self):
+        self.assertFalse(
+            (SOURCE / 'CMakeLists.txt').exists(),
+            'root CMakeLists.txt must remain removed after v1.3 pure Rust/Slint cutover',
         )
-        gated = {}
-        cond_stack = []
-        for idx, raw_line in enumerate(lines, start=1):
-            line = raw_line.split('#', 1)[0].strip()
-            if not line:
-                continue
-            if_match = re.match(r'^if\s*\((.*)\)\s*$', line, flags=re.IGNORECASE)
-            if if_match:
-                cond_stack.append((if_match.group(1), False))
-                continue
-            elif_match = re.match(r'^elseif\s*\((.*)\)\s*$', line, flags=re.IGNORECASE)
-            if elif_match and cond_stack:
-                cond_stack[-1] = (elif_match.group(1), False)
-                continue
-            if re.match(r'^else\s*\(\s*\)\s*$', line, flags=re.IGNORECASE) and cond_stack:
-                cond_stack[-1] = (cond_stack[-1][0], True)
-                continue
-            if re.match(r'^endif\s*\(.*\)\s*$', line, flags=re.IGNORECASE) and cond_stack:
-                cond_stack.pop()
-                continue
-
-            for target in write_targets:
-                if re.search(rf'\badd_test\s*\(.*\b{re.escape(target)}\b', line) or (
-                    re.search(rf'\bNAME\s+{re.escape(target)}\b', line)
-                ):
-                    is_preview_gated = any(
-                        (not is_else and re.search(r'\bNOT\s+UCC_READ_ONLY_PREVIEW\b', c))
-                        or (
-                            is_else
-                            and re.search(r'\bUCC_READ_ONLY_PREVIEW\b', c)
-                            and not re.search(r'\bNOT\s+UCC_READ_ONLY_PREVIEW\b', c)
-                        )
-                        for c, is_else in cond_stack
-                    )
-                    gated.setdefault(target, []).append((idx, is_preview_gated))
-
-        for target in write_targets:
-            self.assertIn(target, gated, f'N32: expected CTest registration for {target} in tests/CMakeLists.txt')
-            for line_no, is_gated in gated[target]:
-                self.assertTrue(
-                    is_gated,
-                    f'N32: write-expecting CTest target {target} (tests/CMakeLists.txt:{line_no}) '
-                    f'is not gated under if(NOT UCC_READ_ONLY_PREVIEW)',
-                )
-
-    def test_m_ext_10_cmake_build_tray_defaults_off_per_adr03(self):
-        cmake_path = SOURCE / 'CMakeLists.txt'
-        content = cmake_path.read_text(encoding='utf-8')
-        match = re.search(
-            r'option\s*\(\s*BUILD_TRAY\s+"[^"]*"\s+(ON|OFF)\s*\)',
-            content,
-            flags=re.IGNORECASE,
+        self.assertFalse(
+            (SOURCE / 'ucc-gui').exists(),
+            'legacy Qt6 ucc-gui/ must remain removed after v1.3 pure Rust/Slint cutover',
         )
-        self.assertIsNotNone(match, 'M-EXT-10: BUILD_TRAY option not found in root CMakeLists.txt')
-        self.assertEqual(
-            match.group(1).upper(),
-            'OFF',
-            f'M-EXT-10: CMakeLists.txt sets BUILD_TRAY default to {match.group(1)} instead of OFF per ADR-03',
+        self.assertTrue(
+            (SOURCE / 'crates/ucc-ui/Cargo.toml').is_file(),
+            'pure Rust/Slint crates/ucc-ui/Cargo.toml must exist',
+        )
+        self.assertTrue(
+            (SOURCE / 'crates/ucc-i18n/Cargo.toml').is_file(),
+            'pure Rust crates/ucc-i18n/Cargo.toml must exist',
         )
 
     def test_m_pkg_06_ci_workflows_have_permissions_and_pinned_actions(self):
@@ -384,13 +333,12 @@ class Repro1d07126ContribTest(unittest.TestCase):
 class M13GuiLddAndPackagingInvariantsTest(unittest.TestCase):
     CLEAN_LDD_OUTPUT = (
         '\tlinux-vdso.so.1 (0x00007fff12340000)\n'
-        '\tlibQt6Charts.so.6 => /usr/lib/libQt6Charts.so.6 (0x00007f0000010000)\n'
-        '\tlibQt6Widgets.so.6 => /usr/lib/libQt6Widgets.so.6 (0x00007f0000020000)\n'
-        '\tlibQt6Gui.so.6 => /usr/lib/libQt6Gui.so.6 (0x00007f0000030000)\n'
-        '\tlibQt6DBus.so.6 => /usr/lib/libQt6DBus.so.6 (0x00007f0000040000)\n'
-        '\tlibQt6Core.so.6 => /usr/lib/libQt6Core.so.6 (0x00007f0000050000)\n'
-        '\tlibxcb.so.1 => /usr/lib/libxcb.so.1 (0x00007f0000060000)\n'
-        '\tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f0000070000)\n'
+        '\tlibfontconfig.so.1 => /usr/lib/libfontconfig.so.1 (0x00007f0000010000)\n'
+        '\tlibxkbcommon.so.0 => /usr/lib/libxkbcommon.so.0 (0x00007f0000020000)\n'
+        '\tlibwayland-client.so.0 => /usr/lib/libwayland-client.so.0 (0x00007f0000030000)\n'
+        '\tlibGL.so.1 => /usr/lib/libGL.so.1 (0x00007f0000040000)\n'
+        '\tlibxcb.so.1 => /usr/lib/libxcb.so.1 (0x00007f0000050000)\n'
+        '\tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f0000060000)\n'
     )
 
     def _run_ldd_check(self, args=(), env_extra=None):
@@ -469,6 +417,7 @@ class M13GuiLddAndPackagingInvariantsTest(unittest.TestCase):
             ('Qt6Qml', '\tlibQt6Qml.so.6 => /usr/lib/libQt6Qml.so.6 (0x1)\n'),
             ('Qt6Quick', '\tlibQt6Quick.so.6 => /usr/lib/libQt6Quick.so.6 (0x1)\n'),
             ('Qt6Bluetooth', '\tlibQt6Bluetooth.so.6 => /usr/lib/libQt6Bluetooth.so.6 (0x1)\n'),
+            ('Qt6', '\tlibQt6Core.so.6 => /usr/lib/libQt6Core.so.6 (0x1)\n'),
             ('libucc-dbus.so', '\tlibucc-dbus.so.0 => /usr/lib/libucc-dbus.so.0 (0x1)\n'),
             ('libucc-dbus.so', '\tlibucc-dbus-preview.so => /tmp/libucc-dbus-preview.so (0x1)\n'),
         ]
@@ -514,91 +463,67 @@ class M13GuiLddAndPackagingInvariantsTest(unittest.TestCase):
             )
             self.assertIn('no resolved dynamic library entries', proc.stderr)
 
-    def test_m12_7_cmake_and_ci_wire_gui_ldd_invariants_without_kf6_leak(self):
-        top_cmake_raw = (SOURCE / 'CMakeLists.txt').read_text(encoding='utf-8')
-        top_cmake = '\n'.join(
-            line.split('#', 1)[0] for line in top_cmake_raw.splitlines()
-        )
-        self.assertNotIn(
-            'KF6WindowSystem',
-            top_cmake,
-            'ADR-01/M12.7: root CMakeLists.txt must not link KF6WindowSystem into ucc-gui in default or M13 builds',
-        )
-        self.assertNotIn(
-            'KF6::WindowSystem',
-            top_cmake,
-            'ADR-01/M12.7: root CMakeLists.txt must not link KF6::WindowSystem into ucc-gui',
-        )
-        self.assertNotRegex(
-            top_cmake,
-            r'if\s*\([^)]*BUILD_GUI[^)]*\)\s*\n\s*find_package\s*\(\s*KF6StatusNotifierItem',
-            'ucc-native-tray KF6StatusNotifierItem lookup must not be triggered by BUILD_GUI',
-        )
-
-        tests_cmake = (SOURCE / 'tests/CMakeLists.txt').read_text(encoding='utf-8')
-        self.assertIn('test_gui_ldd_invariants', tests_cmake)
-        self.assertIn('scripts/check_gui_ldd.sh', tests_cmake)
-        self.assertIn('$<TARGET_FILE:ucc-gui>', tests_cmake)
-
+    def test_m12_7_ci_wires_gui_ldd_invariants_for_slint_ui(self):
         build_yml = (SOURCE / '.github/workflows/build.yml').read_text(encoding='utf-8')
-        for expected_call in (
-            'scripts/check_gui_ldd.sh build/bin/ucc-gui',
-            'scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui',
-            'scripts/check_gui_ldd.sh build-preview/bin/ucc-gui',
-        ):
-            self.assertIn(
-                expected_call,
-                build_yml,
-                f'build.yml must invoke {expected_call} to enforce M12.7/ADR-01 invariants',
-            )
+        self.assertIn(
+            'scripts/check_gui_ldd.sh crates/ucc-ui/target/release/ucc-ui',
+            build_yml,
+            'build.yml must invoke scripts/check_gui_ldd.sh on release ucc-ui binary',
+        )
+        self.assertNotIn(
+            'qt6-base-dev',
+            build_yml,
+            'build.yml must not install retired Qt6 build dependencies',
+        )
 
-    def test_m13_packaging_manifests_free_of_kf6_qml_bluetooth_for_gui(self):
-        # PKGBUILD runtime depends must not pull KF6, QML, or Qt6Bluetooth.
+    def test_m13_packaging_manifests_free_of_kf6_qml_bluetooth_and_qt6_cmake(self):
+        # PKGBUILD runtime depends must not pull KF6, QML, Qt6, or CMake.
         pkgbuild = (SOURCE / 'PKGBUILD').read_text(encoding='utf-8')
         depends_match = re.search(r'(?m)^depends=\(([^)]*)\)', pkgbuild)
         self.assertIsNotNone(depends_match, 'PKGBUILD must declare depends=(...)')
         pkgbuild_depends = depends_match.group(1)
-        for forbidden in ('kf6', 'kwindowsystem', 'kstatusnotifieritem', 'plasma', 'qt6-declarative', 'qt6-connectivity'):
+        for forbidden in ('kf6', 'kwindowsystem', 'kstatusnotifieritem', 'plasma', 'qt6', 'cmake'):
             self.assertNotIn(
                 forbidden,
                 pkgbuild_depends.lower(),
                 f'PKGBUILD depends must not include {forbidden}',
             )
 
-        # debian/control must not pull KF6, QML, or Qt6Bluetooth.
+        # debian/control must not pull KF6, QML, Qt6, or CMake.
         deb_control = (SOURCE / 'debian/control').read_text(encoding='utf-8').lower()
-        for forbidden in ('libkf6', 'kf6-', 'qt6-declarative', 'qt6-connectivity', 'libplasma'):
+        for forbidden in ('libkf6', 'kf6-', 'qt6-', 'libqt6', 'libplasma', 'cmake'):
             self.assertNotIn(
                 forbidden,
                 deb_control,
                 f'debian/control must not depend on {forbidden}',
             )
 
-        # ucc.spec must not pull KF6, QML, or Qt6Bluetooth.
+        # ucc.spec must not pull KF6, QML, Qt6, or CMake.
         spec = (SOURCE / 'ucc.spec').read_text(encoding='utf-8').lower()
-        for forbidden in ('kf6-', 'qt6-qtdeclarative', 'qt6-qtconnectivity', 'libplasma'):
+        for forbidden in ('kf6-', 'qt6-', 'libplasma', 'cmake'):
             self.assertNotIn(
                 forbidden,
                 spec,
                 f'ucc.spec must not depend on {forbidden}',
             )
 
-        # package.nix must not pull Plasma/Breeze/KF6/QML/Qt6Bluetooth into buildInputs.
+        # package.nix must not pull Plasma/Breeze/KF6/QML/Qt6/CMake into closure.
         package_nix = (SOURCE / 'package.nix').read_text(encoding='utf-8').lower()
-        for forbidden in ('plasma-integration', 'breeze', 'kwindowsystem', 'kstatusnotifieritem', 'qtdeclarative', 'qtconnectivity'):
+        for forbidden in ('plasma-integration', 'breeze', 'kwindowsystem', 'kstatusnotifieritem', 'qtdeclarative', 'qtconnectivity', 'qtbase', 'wrapqtapps', 'cmake'):
             self.assertNotIn(
                 forbidden,
                 package_nix,
                 f'package.nix must not pull {forbidden} into ucc closure',
             )
 
-        # flake.nix devShell must not pull retired extra-cmake-modules.
+        # flake.nix devShell must not pull retired extra-cmake-modules or cmake.
         flake_nix = (SOURCE / 'flake.nix').read_text(encoding='utf-8').lower()
-        self.assertNotIn(
-            'extra-cmake-modules',
-            flake_nix,
-            'flake.nix devShell must not require retired KDE extra-cmake-modules',
-        )
+        for forbidden in ('extra-cmake-modules', 'cmake'):
+            self.assertNotIn(
+                forbidden,
+                flake_nix,
+                f'flake.nix devShell must not require retired {forbidden}',
+            )
 
 
 
@@ -713,9 +638,8 @@ class WorkflowAssuranceAndReleaseContractsTest(unittest.TestCase):
 
         gui_text = yaml.safe_dump(jobs['gui-and-ctest'], width=4096)
         self.assertIn('scripts/check_gui_ldd.sh', gui_text, 'release.yml gui-and-ctest must invoke check_gui_ldd.sh')
-        self.assertIn('ctest', gui_text, 'release.yml gui-and-ctest must invoke ctest')
-        self.assertIn('UCC_READ_ONLY_PREVIEW=ON', gui_text, 'release.yml gui-and-ctest must build preview mode')
-        self.assertIn('UCC_STRICT_TEST_DEPS=ON', gui_text, 'release.yml gui-and-ctest must enable UCC_STRICT_TEST_DEPS')
+        self.assertIn('crates/ucc-ui/Cargo.toml', gui_text, 'release.yml gui-and-ctest must build/test ucc-ui')
+        self.assertIn('crates/ucc-i18n/Cargo.toml', gui_text, 'release.yml gui-and-ctest must test ucc-i18n')
 
         msrv_text = yaml.safe_dump(jobs['rust-msrv'], width=4096)
         self.assertIn('1.89.0', msrv_text, 'release.yml rust-msrv must target MSRV 1.89.0')

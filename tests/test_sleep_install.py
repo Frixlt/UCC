@@ -791,9 +791,9 @@ class PkgbuildParallelismTest(unittest.TestCase):
         clean_env = {k: v for k, v in os.environ.items() if k not in {'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT'}}
         return subprocess.check_output(['nproc'], env=clean_env, text=True, timeout=30).strip()
 
-    def _resolve_jobs_batch(self, cases: list[dict[str, str]]) -> list[tuple[str, str]]:
+    def _resolve_jobs_batch(self, cases: list[dict[str, str]]) -> list[str]:
         env = {k: v for k, v in os.environ.items() if k not in {
-            'CMAKE_BUILD_PARALLEL_LEVEL', 'MAKEFLAGS', 'CARGO_BUILD_JOBS',
+            'MAKEFLAGS', 'CARGO_BUILD_JOBS',
             'OMP_NUM_THREADS', 'OMP_THREAD_LIMIT', 'BASH_ENV', 'ENV',
         }}
         lines = ['set -e', 'source "$1"']
@@ -803,8 +803,8 @@ class PkgbuildParallelismTest(unittest.TestCase):
             )
             prefix = f'export {exports}; ' if exports else ''
             lines.append(
-                f'( unset CMAKE_BUILD_PARALLEL_LEVEL MAKEFLAGS CARGO_BUILD_JOBS OMP_NUM_THREADS OMP_THREAD_LIMIT; '
-                f'{prefix}printf "%s %s\\n" "$(_cargo_build_jobs)" "$(_cmake_build_jobs)" )'
+                f'( unset MAKEFLAGS CARGO_BUILD_JOBS OMP_NUM_THREADS OMP_THREAD_LIMIT; '
+                f'{prefix}printf "%s\\n" "$(_cargo_build_jobs)" )'
             )
         res = subprocess.run(
             ['bash', '-c', '\n'.join(lines), 'test', str(SOURCE / 'PKGBUILD')],
@@ -816,9 +816,9 @@ class PkgbuildParallelismTest(unittest.TestCase):
         )
         out_lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
         self.assertEqual(len(out_lines), len(cases))
-        return [tuple(line.split(None, 1)) for line in out_lines]
+        return out_lines
 
-    def test_makeflags_limits_both_cargo_and_cmake_stages(self):
+    def test_makeflags_limits_cargo_stage(self):
         host_nproc = int(self._host_nproc())
         n1 = str(host_nproc + 1)
         n2 = str(host_nproc + 2)
@@ -833,23 +833,20 @@ class PkgbuildParallelismTest(unittest.TestCase):
             f'-j --jobs={n1}',
         )
         results = self._resolve_jobs_batch([{'MAKEFLAGS': mf} for mf in flags])
-        for mf, pair in zip(flags, results):
-            self.assertEqual(pair, (n1, n1), f'failed for MAKEFLAGS={mf!r}')
+        for mf, jobs in zip(flags, results):
+            self.assertEqual(jobs, n1, f'failed for MAKEFLAGS={mf!r}')
 
-    def test_cargo_build_jobs_limits_cmake_stage_too(self):
-        n1 = str(int(self._host_nproc()) + 1)
-        self.assertEqual(self._resolve_jobs_batch([{'CARGO_BUILD_JOBS': n1}]), [(n1, n1)])
-
-    def test_cmake_parallel_level_takes_precedence_for_cmake(self):
+    def test_cargo_build_jobs_takes_precedence_over_makeflags(self):
         host_nproc = int(self._host_nproc())
         n1 = str(host_nproc + 1)
         n2 = str(host_nproc + 2)
-        n3 = str(host_nproc + 3)
-        results = self._resolve_jobs_batch([
-            {'CMAKE_BUILD_PARALLEL_LEVEL': n2, 'CARGO_BUILD_JOBS': n1},
-            {'CMAKE_BUILD_PARALLEL_LEVEL': n1, 'MAKEFLAGS': f'-j{n3}'},
-        ])
-        self.assertEqual(results, [(n1, n2), (n1, n1)])
+        self.assertEqual(
+            self._resolve_jobs_batch([
+                {'CARGO_BUILD_JOBS': n1},
+                {'CARGO_BUILD_JOBS': n1, 'MAKEFLAGS': f'-j{n2}'},
+            ]),
+            [n1, n1],
+        )
 
     def test_invalid_or_empty_settings_fall_back_to_nproc(self):
         expected = self._host_nproc()
@@ -857,14 +854,13 @@ class PkgbuildParallelismTest(unittest.TestCase):
             {},
             {'MAKEFLAGS': '-j'},
             {'MAKEFLAGS': '-j0'},
-            {'CMAKE_BUILD_PARALLEL_LEVEL': 'abc'},
             {'CARGO_BUILD_JOBS': '0'},
         ]
         results = self._resolve_jobs_batch(cases)
-        for overrides, pair in zip(cases, results):
+        for overrides, jobs in zip(cases, results):
             self.assertEqual(
-                pair,
-                (expected, expected),
+                jobs,
+                expected,
                 f'unexpected fallback for {overrides!r}',
             )
 

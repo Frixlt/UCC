@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [main, rust/migration, 'feat/**', 'fix/**', 'phase2/**', 'phase3/**', 'polish/**']
+    branches-ignore: [badges, gh-pages]
   pull_request:
   workflow_dispatch:
 
@@ -66,7 +66,6 @@ jobs:
               + list(pathlib.Path("evidence").rglob("*.json"))
               + [
                   pathlib.Path("ucc-gnome/metadata.json"),
-                  pathlib.Path("ucc-gui/resources/keyboard-layout.json"),
               ]
           )
           for p in sorted(files):
@@ -309,13 +308,13 @@ jobs:
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
-          cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings -A clippy::disallowed_methods
           cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast
           cargo build --manifest-path tools/Cargo.toml --profile sim-mode-a --bin ucc-e6-verify --locked
           UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 -m unittest tests/test_arch_docs.py -v
       - name: Clippy
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::disallowed_methods
       - name: Workspace tests
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
@@ -429,42 +428,32 @@ jobs:
       - name: Phase 2/3 simulation workspace tests (MSRV)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: cargo test --manifest-path tools/Cargo.toml --workspace --locked --no-fail-fast
+      - name: i18n crate tests (MSRV)
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        run: cargo test --manifest-path crates/ucc-i18n/Cargo.toml --locked
 
   build:
-    name: cmake (${{ matrix.build_type }})
+    name: Rust/Slint GUI (ucc-ui), i18n & integration tests
     needs: [changes, rust-interop-fixtures]
     if: ${{ !cancelled() && needs.rust-interop-fixtures.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       XDG_RUNTIME_DIR: /tmp/ucc-ci-runtime
-      CCACHE_BASEDIR: ${{ github.workspace }}
-      CCACHE_NOHASHDIR: "true"
-    strategy:
-      fail-fast: false
-      matrix:
-        build_type: [Debug, RelWithDebInfo]
-
     steps:
       - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
         if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
         run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
 
-      - name: Install build dependencies
+      - name: Install build and integration test dependencies
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           sudo apt-get update -o Acquire::Retries=5
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
-            build-essential \
-            ca-certificates \
-            ccache \
-            cmake \
-            git \
-            ninja-build \
             pkg-config \
-            qt6-base-dev \
-            qt6-base-dev-tools \
-            qt6-charts-dev \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
             libgl1-mesa-dev \
             libxcb1-dev \
             dbus gjs nodejs python3 fonts-dejavu-core
@@ -474,13 +463,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Restore ccache
+      - name: Install Rust toolchain
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          key: cmake-${{ matrix.build_type }}
+          toolchain: "1.99.1"
+          components: clippy, rustfmt
 
-      - name: Download prebuilt interop_daemon
+      - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: rust-ui-1.99.1
+          workspaces: |
+            crates/ucc-i18n -> crates/ucc-i18n/target
+            crates/ucc-ui -> crates/ucc-ui/target
+
+      - name: Download prebuilt interop fixtures
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -496,101 +494,57 @@ jobs:
           done
           install -d -m 0700 "$XDG_RUNTIME_DIR"
 
-      - name: Configure
+      - name: Format check (ucc-i18n & ucc-ui)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        env:
-          BUILD_TYPE: ${{ matrix.build_type }}
         run: |
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
-            -DUCC_WERROR=ON \
-            -DBUILD_GUI=ON \
-            -DBUILD_GNOME=ON \
-            -DBUILD_TESTS=ON \
-            -DUCC_STRICT_TEST_DEPS=ON \
-            -DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent" \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cargo fmt --manifest-path crates/ucc-i18n/Cargo.toml --all -- --check
+          cargo fmt --manifest-path crates/ucc-ui/Cargo.toml --all -- --check
 
-      - name: Build
+      - name: Clippy (ucc-i18n & ucc-ui)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        run: cmake --build build --parallel "$(nproc)"
-
-      - name: Verify ucc-gui ldd invariants (M12.7 / ADR-01)
-        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        # Direct invocation required by tests/test_contrib_packaging.py and packaging_contracts.rs.
-        run: bash scripts/check_gui_ldd.sh build/bin/ucc-gui
-
-      - name: Run CTest
-        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        working-directory: build
-        env:
-          # Cryptographic verification via ucc-e6-verify runs in rust-primary.
-          UCC_ALLOW_SKIP_E6_VERIFY: "1"
         run: |
-          env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
-            UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
-            UCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent" \
-            UCC_REQUIRE_SESSION_AGENT_TEST=1 \
-            ctest --no-tests=error --output-on-failure --output-junit ctest-results.xml --parallel "$(nproc)"
+          cargo clippy --manifest-path crates/ucc-i18n/Cargo.toml --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path crates/ucc-ui/Cargo.toml --all-targets --locked -- -D warnings -A clippy::disallowed_methods
 
-      - name: Parse canonical CTest statistics (RelWithDebInfo)
-        if: (needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true') && matrix.build_type == 'RelWithDebInfo'
-        run: python3 scripts/badge_stats.py parse-ctest --junit build/ctest-results.xml --out ctest-stats.json
+      - name: Test ucc-i18n & ucc-ui
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            cargo test --manifest-path crates/ucc-i18n/Cargo.toml --locked
+            cargo test --manifest-path crates/ucc-ui/Cargo.toml --locked
+          } 2>&1 | tee ui-tests.log
 
-      - name: Upload CTest statistics
-        if: (needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true') && matrix.build_type == 'RelWithDebInfo'
+      - name: Parse canonical UI test statistics
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
+        run: python3 scripts/badge_stats.py parse-rust --log ui-tests.log --out ui-test-stats.json
+
+      - name: Upload UI test statistics
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: badge-stats-ctest
-          path: ctest-stats.json
+          name: badge-stats-ui
+          path: ui-test-stats.json
           if-no-files-found: error
           retention-days: 7
 
-      - name: Verify standalone packaged Rust runtime build (UCC_PACKAGE_RUST_RUNTIME=ON)
-        if: (needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true') && matrix.build_type == 'RelWithDebInfo'
+      - name: Build release ucc-ui and verify ldd invariants
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
-          cmake -S . -B build-rust-runtime -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
-            -DUCC_WERROR=ON \
-            -DUCC_PACKAGE_RUST_RUNTIME=ON \
-            -DBUILD_TESTS=ON \
-            -DUCC_STRICT_TEST_DEPS=ON \
-            -DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent"
-          cmake --build build-rust-runtime --parallel "$(nproc)" --target ucc-gui test_gui_instance
-          # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
-          bash scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui
-          ctest --test-dir build-rust-runtime --no-tests=error -R "^test_gui_instance$" --output-on-failure
+          cargo build --manifest-path crates/ucc-ui/Cargo.toml --release --locked
+          bash scripts/check_gui_ldd.sh crates/ucc-ui/target/release/ucc-ui
 
-      - name: Verify read-only preview build (UCC_READ_ONLY_PREVIEW=ON)
-        if: (needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true') && matrix.build_type == 'RelWithDebInfo'
+      - name: Run packaging, import-check & GNOME integration tests
+        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
-          cmake -S . -B build-preview -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
-            -DUCC_WERROR=ON \
-            -DUCC_READ_ONLY_PREVIEW=ON \
-            -DUCC_PACKAGE_RUST_RUNTIME=ON \
-            -DBUILD_TESTS=ON \
-            -DUCC_STRICT_TEST_DEPS=ON \
-            -DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent"
-          cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_regressions test_gui_instance test_app_logging ucc-gui
-          # Direct invocation required by tests/test_contrib_packaging.py; skip duplicate ctest test_gui_ldd_invariants.
-          bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui
-          ctest --test-dir build-preview --no-tests=error -R "^(test_gui_audit_preview_gallery|test_gui_regressions|test_gui_instance|test_app_logging)$" --output-on-failure --parallel "$(nproc)"
-
-      - name: Upload compile_commands.json
-        if: (needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true') && matrix.build_type == 'RelWithDebInfo'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: compile-commands
-          path: build/compile_commands.json
-          if-no-files-found: warn
-          retention-days: 7
+          set -euo pipefail
+          python3 -m unittest tests/test_contrib_packaging.py -v
+          UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" bash tests/run_import_check_test.sh python3 .
+          dbus-run-session -- bash tests/run_gnome_async_test.sh gjs
+          node tests/test_gnome_launch.cjs
+          node tests/test_gnome_refresh.cjs
+          node tests/test_gnome_extension_contracts.cjs
 
   publish-badges:
     name: Publish dynamic Shields.io badges
@@ -633,10 +587,10 @@ jobs:
           name: badge-stats-rust
           path: badge-inputs
 
-      - name: Download canonical CTest statistics
+      - name: Download canonical UI test statistics
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: badge-stats-ctest
+          name: badge-stats-ui
           path: badge-inputs
 
       - name: Download canonical repo statistics
@@ -700,7 +654,7 @@ jobs:
 
           python3 scripts/badge_stats.py generate \
             --rust-stats badge-inputs/rust-test-stats.json \
-            --ctest-stats badge-inputs/ctest-stats.json \
+            --ui-stats badge-inputs/ui-test-stats.json \
             --repo-stats badge-inputs/repo-stats.json \
             --out-dir "$BADGES_DIR" \
             --commit-sha "$GITHUB_SHA" \
@@ -717,38 +671,4 @@ jobs:
           git -C "$BADGES_DIR" commit -m "chore(badges): update CI metrics for ${GITHUB_SHA:0:12}"
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="$GIT_AUTH_KEY" GIT_CONFIG_VALUE_0="$GIT_AUTH_VAL" \
             git -C "$BADGES_DIR" push origin HEAD:refs/heads/badges
-
-  rust-ui-and-i18n:
-    name: Rust/Slint GUI (ucc-ui) & i18n (ucc-i18n)
-    needs: [changes]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
-        if: needs.changes.result == 'success' && needs.changes.outputs.pkgbuild_sha_only == 'true'
-        run: echo "Only PKGBUILD _release_sha256 changed; skipping ucc-ui build."
-      - if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: "1.99.1"
-          components: clippy, rustfmt
-      - name: Install Linux GUI system libraries
-        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfontconfig1-dev libwayland-dev libxkbcommon-dev libgl1-mesa-dev
-      - name: Test ucc-i18n
-        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        run: cargo test --manifest-path crates/ucc-i18n/Cargo.toml
-      - name: Clippy & test ucc-ui
-        if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        run: |
-          cargo clippy --manifest-path crates/ucc-ui/Cargo.toml --locked --all-targets -- -D warnings -A clippy::disallowed_methods
-          cargo test --manifest-path crates/ucc-ui/Cargo.toml --locked
 

@@ -2123,5 +2123,75 @@ class BadgeGenerationAndFreshnessTests(unittest.TestCase):
                     badge_stats._write_json(nested_out / "tests.json", {"ok": 1}, base_dir=nested_out)
 
 
+    def test_cmd_generate_ui_stats_and_fail_closed(self) -> None:
+        valid_rust = {"passed": 2281, "failed": 0, "ignored": 0, "suites": 12}
+        valid_ui = {"passed": 78, "failed": 0, "ignored": 0, "suites": 2}
+        valid_repo = {
+            "dbus": {"methods": 158, "signals": 7},
+            "spdx": {"covered": 725, "total": 725},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            rust_path = td / "rust.json"
+            ui_path = td / "ui.json"
+            repo_path = td / "repo.json"
+            out_dir = td / "out"
+            rust_path.write_text(json.dumps(valid_rust), encoding="utf-8")
+            ui_path.write_text(json.dumps(valid_ui), encoding="utf-8")
+            repo_path.write_text(json.dumps(valid_repo), encoding="utf-8")
+            rc = badge_stats.main(
+                [
+                    "generate",
+                    "--rust-stats",
+                    str(rust_path),
+                    "--ui-stats",
+                    str(ui_path),
+                    "--repo-stats",
+                    str(repo_path),
+                    "--out-dir",
+                    str(out_dir),
+                    "--commit-sha",
+                    "1111111111111111111111111111111111111111",
+                    "--commit-timestamp",
+                    "1700000500",
+                    "--run-id",
+                    "1",
+                    "--run-number",
+                    "1",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            tests_badge = json.loads((out_dir / "tests.json").read_text(encoding="utf-8"))
+            self.assertEqual(tests_badge["message"], "2281 Rust · 78 UI")
+            self.assertEqual(tests_badge["color"], "brightgreen")
+            meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["ui"], valid_ui)
+            self.assertNotIn("ctest", meta)
+
+            ui_path.write_text(json.dumps({**valid_ui, "failed": 1}), encoding="utf-8")
+            rc_fail = badge_stats.main(
+                [
+                    "generate",
+                    "--rust-stats",
+                    str(rust_path),
+                    "--ui-stats",
+                    str(ui_path),
+                    "--repo-stats",
+                    str(repo_path),
+                    "--out-dir",
+                    str(td / "out-fail"),
+                    "--commit-sha",
+                    "1111111111111111111111111111111111111111",
+                    "--commit-timestamp",
+                    "1700000500",
+                    "--run-id",
+                    "1",
+                    "--run-number",
+                    "1",
+                ]
+            )
+            self.assertEqual(rc_fail, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

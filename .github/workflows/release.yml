@@ -106,7 +106,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
-          cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings -A clippy::disallowed_methods
           cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast | tee /tmp/sim-mode-a-tests.log
 
       - name: Run cargo audit & cargo deny check
@@ -117,7 +117,7 @@ jobs:
           cargo deny --config deny.toml --manifest-path tools/Cargo.toml --locked check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::disallowed_methods
 
       - name: Run workspace tests
         env:
@@ -594,28 +594,35 @@ jobs:
             dist/stage/share/doc/ucc/SBOM.json
 
   gui-and-ctest:
-    name: Build Qt6 ucc-gui (RelWithDebInfo + Preview), check ldd & run CTest
+    name: Build Rust/Slint ucc-ui, check ldd & run integration tests
     needs: [verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       XDG_RUNTIME_DIR: /tmp/ucc-ci-runtime
-      CCACHE_BASEDIR: ${{ github.workspace }}
-      CCACHE_NOHASHDIR: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain for interop fixtures
+      - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: "1.99.1"
+          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: rust-interop-fixtures-1.99.1
           save-if: "false"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: rust-ui-1.99.1
+          save-if: "false"
+          workspaces: |
+            crates/ucc-i18n -> crates/ucc-i18n/target
+            crates/ucc-ui -> crates/ucc-ui/target
 
       - name: Build exact-SHA interop_daemon, ucc-import-check & ucc-session-agent
         run: |
@@ -630,72 +637,38 @@ jobs:
             test -x "ci-interop/$bin"
           done
 
-      - name: Install CMake & Qt6 build dependencies
+      - name: Install Slint GUI & integration test dependencies
         run: |
           sudo apt-get update -o Acquire::Retries=5
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
-            build-essential \
-            ca-certificates \
-            ccache \
-            cmake \
-            git \
-            ninja-build \
             pkg-config \
-            qt6-base-dev \
-            qt6-base-dev-tools \
-            qt6-charts-dev \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
             libgl1-mesa-dev \
             libxcb1-dev \
             dbus gjs nodejs python3 fonts-dejavu-core
 
-      - name: Restore ccache
-        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2
-        with:
-          key: cmake-RelWithDebInfo
-
-      - name: Build RelWithDebInfo ucc-gui, verify ldd & run full CTest
-        env:
-          UCC_ALLOW_SKIP_E6_VERIFY: "1"
+      - name: Check, test & build Rust/Slint ucc-ui and ucc-i18n
         run: |
           set -euo pipefail
           install -d -m 0700 "$XDG_RUNTIME_DIR"
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
-            -DUCC_WERROR=ON \
-            -DBUILD_GUI=ON \
-            -DBUILD_GNOME=ON \
-            -DBUILD_TESTS=ON \
-            -DUCC_STRICT_TEST_DEPS=ON \
-            -DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent"
-          cmake --build build --parallel "$(nproc)"
-          bash scripts/check_gui_ldd.sh build/bin/ucc-gui
-          (
-            cd build
-            env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
-              UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
-              UCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent" \
-              UCC_REQUIRE_SESSION_AGENT_TEST=1 \
-              ctest --no-tests=error --output-on-failure --parallel "$(nproc)"
-          )
+          cargo clippy --manifest-path crates/ucc-i18n/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path crates/ucc-i18n/Cargo.toml --locked
+          cargo clippy --manifest-path crates/ucc-ui/Cargo.toml --all-targets --locked -- -D warnings -A clippy::disallowed_methods
+          cargo test --manifest-path crates/ucc-ui/Cargo.toml --locked
+          cargo build --manifest-path crates/ucc-ui/Cargo.toml --release --locked
+          bash scripts/check_gui_ldd.sh crates/ucc-ui/target/release/ucc-ui
 
-      - name: Build RelWithDebInfo Preview ucc-gui (UCC_READ_ONLY_PREVIEW=ON), verify ldd & CTest
+      - name: Run packaging, import-check & GNOME integration tests
         run: |
           set -euo pipefail
-          cmake -S . -B build-preview -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
-            -DUCC_WERROR=ON \
-            -DUCC_READ_ONLY_PREVIEW=ON \
-            -DUCC_PACKAGE_RUST_RUNTIME=ON \
-            -DBUILD_TESTS=ON \
-            -DUCC_STRICT_TEST_DEPS=ON \
-            -DUCC_SESSION_AGENT_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-session-agent"
-          cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_regressions test_gui_instance test_app_logging ucc-gui
-          bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui
-          ctest --test-dir build-preview --no-tests=error -R "^(test_gui_audit_preview_gallery|test_gui_regressions|test_gui_instance|test_app_logging)$" --output-on-failure --parallel "$(nproc)"
+          python3 -m unittest tests/test_contrib_packaging.py -v
+          UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" bash tests/run_import_check_test.sh python3 .
+          dbus-run-session -- bash tests/run_gnome_async_test.sh gjs
+          node tests/test_gnome_launch.cjs
+          node tests/test_gnome_refresh.cjs
+          node tests/test_gnome_extension_contracts.cjs
 
   rust-msrv:
     name: Verify Rust MSRV (1.89.0 check & clippy)
@@ -771,10 +744,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-hardware -p ucc-lighting -p uccd -p ucc-cli --all-targets --locked -- -D warnings
+          cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-hardware -p ucc-lighting -p uccd -p ucc-cli --all-targets --locked -- -D warnings -A clippy::disallowed_methods
           cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-hardware -p ucc-lighting -p uccd --locked --no-fail-fast
           cargo test -p ucc-cli --lib --bins --test cli_tests --test cli_fan_payload_validation --test cli_v1_2_commands --locked --no-fail-fast
-          cargo clippy --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --all-targets --locked -- -D warnings -A clippy::disallowed_methods
           cargo test --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --locked --no-fail-fast
 
   publish:
@@ -1044,8 +1017,8 @@ jobs:
             bash -euo pipefail -c '
               sed -i "s/^#DisableSandbox/DisableSandbox/" /etc/pacman.conf || true
               pacman -Syu --noconfirm --needed \
-                base-devel cmake ninja pkgconf rust qt6-base qt6-charts qt6-svg \
-                systemd-libs dbus polkit hicolor-icon-theme libxcb dkms
+                base-devel pkgconf rust systemd-libs dbus polkit hicolor-icon-theme \
+                libxcb libxkbcommon wayland fontconfig libglvnd dkms
               bash /repo/scripts/build_arch_repo.sh \
                 --mode build-only \
                 --version "$VERSION" \

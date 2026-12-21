@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [main, 'phase3/**']
+    branches-ignore: [badges, gh-pages]
     paths:
       - '.github/workflows/nix.yml'
       - 'flake.lock'
@@ -21,11 +21,8 @@ on:
       - 'Cargo.lock'
       - '.cargo/**'
       - 'crates/**'
-      - 'CMakeLists.txt'
       - 'packaging/**'
-      - 'ucc-gui/**'
-      - 'libucc-dbus/**'
-      - 'include/**'
+      - 'third_party/**'
       - 'ucc-gnome/**'
       - 'ucc-desktop/**'
       - 'ucc-session/**'
@@ -50,11 +47,8 @@ on:
       - 'Cargo.lock'
       - '.cargo/**'
       - 'crates/**'
-      - 'CMakeLists.txt'
       - 'packaging/**'
-      - 'ucc-gui/**'
-      - 'libucc-dbus/**'
-      - 'include/**'
+      - 'third_party/**'
       - 'ucc-gnome/**'
       - 'ucc-desktop/**'
       - 'ucc-session/**'

@@ -504,7 +504,22 @@ def scan_spdx_coverage(repo_root: Path, *, require_full: bool = True) -> SpdxSta
     return SpdxStats(covered=covered, total=checked, missing=tuple(missing))
 
 
-def build_tests_badge(rust: RustTestStats, ctest: CTestStats) -> dict[str, object]:
+def build_tests_badge(
+    rust: RustTestStats,
+    ctest: CTestStats | None = None,
+    *,
+    ui: RustTestStats | None = None,
+) -> dict[str, object]:
+    if ui is not None:
+        color = "brightgreen" if (rust.failed == 0 and ui.failed == 0) else "red"
+        return {
+            "schemaVersion": 1,
+            "label": "tests",
+            "message": f"{rust.passed} Rust · {ui.passed} UI",
+            "color": color,
+        }
+    if ctest is None:
+        raise ValueError("Either ctest or ui test stats must be provided.")
     color = "brightgreen" if (rust.failed == 0 and ctest.failed == 0) else "red"
     return {
         "schemaVersion": 1,
@@ -1019,7 +1034,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
     if not isinstance(args.run_id, str) or not args.run_id.strip():
         raise ValueError("Invalid --run-id: expected non-empty string.")
     rust_raw = _load_json_dict(Path(args.rust_stats), "rust_stats")
-    ctest_raw = _load_json_dict(Path(args.ctest_stats), "ctest_stats")
+    has_ctest = bool(args.ctest_stats)
+    has_ui = bool(args.ui_stats)
+    if has_ctest == has_ui:
+        raise ValueError("Specify exactly one of --ctest-stats or --ui-stats.")
     repo_raw = _load_json_dict(Path(args.repo_stats), "repo_stats")
 
     dbus_raw = repo_raw.get("dbus")
@@ -1035,12 +1053,24 @@ def cmd_generate(args: argparse.Namespace) -> int:
         ignored=_require_int(rust_raw.get("ignored"), "rust.ignored", min_value=0),
         suites=_require_int(rust_raw.get("suites"), "rust.suites", min_value=0),
     )
-    ctest = CTestStats(
-        passed=_require_int(ctest_raw.get("passed"), "ctest.passed", min_value=0),
-        failed=_require_int(ctest_raw.get("failed"), "ctest.failed", min_value=0),
-        skipped=_require_int(ctest_raw.get("skipped"), "ctest.skipped", min_value=0),
-        total=_require_int(ctest_raw.get("total"), "ctest.total", min_value=0),
-    )
+    ctest: CTestStats | None = None
+    ui: RustTestStats | None = None
+    if has_ctest:
+        ctest_raw = _load_json_dict(Path(args.ctest_stats), "ctest_stats")
+        ctest = CTestStats(
+            passed=_require_int(ctest_raw.get("passed"), "ctest.passed", min_value=0),
+            failed=_require_int(ctest_raw.get("failed"), "ctest.failed", min_value=0),
+            skipped=_require_int(ctest_raw.get("skipped"), "ctest.skipped", min_value=0),
+            total=_require_int(ctest_raw.get("total"), "ctest.total", min_value=0),
+        )
+    else:
+        ui_raw = _load_json_dict(Path(args.ui_stats), "ui_stats")
+        ui = RustTestStats(
+            passed=_require_int(ui_raw.get("passed"), "ui.passed", min_value=0),
+            failed=_require_int(ui_raw.get("failed"), "ui.failed", min_value=0),
+            ignored=_require_int(ui_raw.get("ignored"), "ui.ignored", min_value=0),
+            suites=_require_int(ui_raw.get("suites"), "ui.suites", min_value=0),
+        )
     dbus = DbusApiStats(
         methods=_require_int(dbus_raw.get("methods"), "dbus.methods", min_value=0),
         signals=_require_int(dbus_raw.get("signals"), "dbus.signals", min_value=0),
@@ -1053,35 +1083,42 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
     if rust.failed != 0 or rust.passed <= 0 or rust.ignored < 0 or rust.suites <= 0:
         raise ValueError(f"Refusing to publish failing/empty Rust stats: {rust}")
-    if ctest.failed != 0 or ctest.passed <= 0 or ctest.skipped < 0 or ctest.total != ctest.passed + ctest.failed + ctest.skipped:
+    if ctest is not None and (
+        ctest.failed != 0
+        or ctest.passed <= 0
+        or ctest.skipped < 0
+        or ctest.total != ctest.passed + ctest.failed + ctest.skipped
+    ):
         raise ValueError(f"Refusing to publish failing/empty CTest stats: {ctest}")
+    if ui is not None and (ui.failed != 0 or ui.passed <= 0 or ui.ignored < 0 or ui.suites <= 0):
+        raise ValueError(f"Refusing to publish failing/empty UI stats: {ui}")
     if dbus.methods <= 0 or dbus.signals <= 0:
         raise ValueError(f"Refusing to publish invalid D-Bus stats: {dbus}")
     if spdx.total <= 0 or not (0 <= spdx.covered <= spdx.total):
         raise ValueError(f"Refusing to publish invalid SPDX stats: {spdx}")
 
     out_dir = Path(args.out_dir)
-    _write_json(out_dir / "tests.json", build_tests_badge(rust, ctest), base_dir=out_dir)
+    _write_json(out_dir / "tests.json", build_tests_badge(rust, ctest, ui=ui), base_dir=out_dir)
     _write_json(out_dir / "dbus.json", build_dbus_badge(dbus), base_dir=out_dir)
     _write_json(out_dir / "spdx.json", build_spdx_badge(spdx), base_dir=out_dir)
-    _write_json(
-        out_dir / "meta.json",
-        {
-            "commit_sha": args.commit_sha,
-            "commit_timestamp": args.commit_timestamp,
-            "run_id": args.run_id,
-            "run_number": args.run_number,
-            "rust": asdict(rust),
-            "ctest": asdict(ctest),
-            "dbus": asdict(dbus),
-            "spdx": {
-                "covered": spdx.covered,
-                "total": spdx.total,
-                "percent": round(spdx.percent, 2),
-            },
+    meta_payload: dict[str, object] = {
+        "commit_sha": args.commit_sha,
+        "commit_timestamp": args.commit_timestamp,
+        "run_id": args.run_id,
+        "run_number": args.run_number,
+        "rust": asdict(rust),
+        "dbus": asdict(dbus),
+        "spdx": {
+            "covered": spdx.covered,
+            "total": spdx.total,
+            "percent": round(spdx.percent, 2),
         },
-        base_dir=out_dir,
-    )
+    }
+    if ctest is not None:
+        meta_payload["ctest"] = asdict(ctest)
+    if ui is not None:
+        meta_payload["ui"] = asdict(ui)
+    _write_json(out_dir / "meta.json", meta_payload, base_dir=out_dir)
     return 0
 
 
@@ -1122,7 +1159,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gen = sub.add_parser("generate", help="Generate tests.json, dbus.json, spdx.json, meta.json.")
     p_gen.add_argument("--rust-stats", required=True)
-    p_gen.add_argument("--ctest-stats", required=True)
+    p_gen.add_argument("--ctest-stats")
+    p_gen.add_argument("--ui-stats")
     p_gen.add_argument("--repo-stats", required=True)
     p_gen.add_argument("--out-dir", required=True)
     p_gen.add_argument("--commit-sha", required=True)

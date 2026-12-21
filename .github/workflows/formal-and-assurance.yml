@@ -110,54 +110,16 @@ jobs:
             mutants-tools.out
 
   sanitizers:
-    name: C++ ASan/UBSan & Rust nightly ASan smoke
+    name: Rust nightly ASan smoke
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
-      XDG_RUNTIME_DIR: /tmp/ucc-ci-sanitizers
-      QT_QPA_PLATFORM: offscreen
       ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
       UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Install C++ / Qt6 build dependencies
-        run: |
-          sudo apt-get update -o Acquire::Retries=5
-          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
-            build-essential \
-            ccache \
-            cmake \
-            ninja-build \
-            pkg-config \
-            qt6-base-dev \
-            qt6-base-dev-tools \
-            qt6-charts-dev \
-            libgl1-mesa-dev \
-            libxcb1-dev \
-            dbus python3 fonts-dejavu-core
-
-      - name: Restore ccache
-        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2
-        with:
-          key: cmake-asan-ubsan
-
-      - name: Build & run C++ tests under -fsanitize=address,undefined
-        run: |
-          set -euo pipefail
-          install -d -m 0700 "$XDG_RUNTIME_DIR"
-          cmake -S . -B build-asan -G Ninja \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DBUILD_GUI=ON \
-            -DBUILD_TESTS=ON
-          cmake --build build-asan --parallel "$(nproc)" --target test_app_logging test_gui_instance test_gui_regressions
-          ctest --test-dir build-asan --no-tests=error -R "^(test_app_logging|test_gui_instance|test_gui_regressions)$" --output-on-failure
 
       - name: Install Rust nightly toolchain for ASan smoke
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -177,6 +139,8 @@ jobs:
           set -euo pipefail
           cargo test -Zbuild-std --target x86_64-unknown-linux-gnu \
             -p ucc-core -p ucc-contracts -p ucc-daemon-core \
+            --lib --locked --no-fail-fast
+          cargo test --manifest-path crates/ucc-i18n/Cargo.toml -Zbuild-std --target x86_64-unknown-linux-gnu \
             --lib --locked --no-fail-fast
 
   perf-benchmarks:

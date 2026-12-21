@@ -5918,6 +5918,14 @@ UNBLOCKED only here
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "repo"
             _copy_minimal_repo_fixture(root)
+            import re
+
+            req_path = root / "docs" / "architecture" / "REQUIREMENTS_TRACEABILITY.toml"
+            req_text = req_path.read_text(encoding="utf-8")
+            req_text = re.sub(r'(?m)^(\s*evidence_status\s*=\s*)"verified"', r'\1"pending"', req_text)
+            req_text = re.sub(r'(?m)^(\s*status\s*=\s*)"verified"', r'\1"open"', req_text)
+            req_text = re.sub(r'(?ms)^(\s*evidence\s*=\s*)\[[^\]]*\]', r'\1[]', req_text)
+            req_path.write_text(req_text, encoding="utf-8")
             art_dir = Path(td) / "dist"
             art_dir.mkdir(parents=True)
 

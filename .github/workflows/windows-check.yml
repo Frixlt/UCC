@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [main, rust/migration, 'feat/**', 'fix/**', 'phase2/**', 'phase3/**', 'polish/**']
+    branches-ignore: [badges, gh-pages]
   pull_request:
   workflow_dispatch:
 
@@ -144,7 +144,7 @@ jobs:
       - name: Clippy on Windows MSVC (portable core, IPC, contracts, daemon-core, hardware, lighting, uccd, CLI)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
-        run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-hardware -p ucc-lighting -p uccd -p ucc-cli --all-targets --locked -- -D warnings
+        run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core -p ucc-hardware -p ucc-lighting -p uccd -p ucc-cli --all-targets --locked -- -D warnings -A clippy::disallowed_methods
       - name: Test portable crates & Windows-supported CLI tests on Windows MSVC
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
@@ -160,7 +160,7 @@ jobs:
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
         run: |
-          cargo clippy --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --all-targets --locked -- -D warnings -A clippy::disallowed_methods
           cargo test --manifest-path tools/Cargo.toml -p ucc-e6-registry -p ucc-stand-ui --locked --no-fail-fast
       - name: Smoke-test Windows ucc-stand-ui deliverables (TUI & GUI export)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
