@@ -261,7 +261,12 @@ impl Vm {
             }
         }
         if let Some(tabs) = snap.last_tab {
-            self.last_tab = tabs;
+            for (hub, &tab) in tabs.iter().enumerate() {
+                if crate::view::valid_route(Route(hub, tab)) {
+                    self.last_tab[hub] = tab;
+                }
+            }
+            self.last_tab[self.route.0] = self.route.1;
         }
     }
 }

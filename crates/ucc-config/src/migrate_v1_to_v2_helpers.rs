@@ -265,8 +265,10 @@ pub(crate) fn migrate_fan_presets(
     .collect();
     if let Some(custom) = &v1.custom_fan_profiles {
         for (key, entry) in custom {
-            let id = FanPresetId::new(if entry.id.trim().is_empty() { key } else { &entry.id });
-            let name = if entry.name.trim().is_empty() { id.0.clone() } else { entry.name.clone() };
+            let raw_id = Some(entry.id.as_str()).filter(|s| !s.trim().is_empty());
+            let id = FanPresetId::new(raw_id.unwrap_or(key));
+            let name = Some(entry.name.as_str()).filter(|s| !s.trim().is_empty());
+            let name = name.unwrap_or(&id.0).to_string();
             let pts = |k: &str| -> Result<Vec<FanPoint>, MigrationError> {
                 entry.json.get(k).map_or_else(
                     || Ok(Vec::new()),

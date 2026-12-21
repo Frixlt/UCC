@@ -84,7 +84,7 @@ pub fn validate_semver(ver: &str) -> Result<(), String> {
     let parts: Vec<&str> = core.split('.').collect();
     let ok_core = !ver.starts_with('v') && parts.len() == 3 && parts.iter().all(|p| num(p));
     let ok_pre = pre.is_none_or(|p| !p.is_empty() && p.split('.').all(|s| {
-        !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()) && (!s.bytes().all(|b| b.is_ascii_digit()) || num(s))
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && (!s.bytes().all(|b| b.is_ascii_digit()) || num(s))
     }));
     (ok_core && ok_pre).then_some(()).ok_or_else(|| format!("Invalid SemVer '{ver}'"))
 }

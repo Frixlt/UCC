@@ -375,8 +375,8 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     });
     controller.paint(&ui);
     ui.show()?;
-    if let Some(y) = pending_scroll_y {
-        ui.invoke_set_scroll_y(y);
+    if let Some(y) = pending_scroll_y.filter(|v| v.is_finite()) {
+        ui.invoke_set_scroll_y(y.clamp(-1_000_000.0, 0.0));
     }
     controller.blur.set(None);
     controller.paint(&ui);

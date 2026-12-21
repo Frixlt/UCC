@@ -353,4 +353,28 @@ impl LiveUccdBackend {
             .ok()
             .flatten()
     }
+
+    pub(super) fn ec_get_tcc_target_temp_amd_impl(&self) -> i32 {
+        self.platform
+            .ec_extended()
+            .and_then(|e| e.read_tcc_target_temp_amd().ok())
+            .map(i32::from)
+            .unwrap_or(-1)
+    }
+
+    pub(super) fn ec_set_tcc_target_temp_amd_impl(&self, temp_c: i32) -> bool {
+        let Ok(t) = u8::try_from(temp_c) else {
+            return false;
+        };
+        ucc_dbus::ec_ext_dbus::is_valid_amd_tcc_temp(temp_c)
+            && self.run_ec_ext_op(ucc_daemon_core::ArbiterPriority::P1ProfileTx, move |e| {
+                e.set_tcc_target_temp_amd(t).is_ok()
+            })
+    }
+
+    pub(super) fn ec_set_turbo_mode_0x1a_impl(&self) -> bool {
+        self.run_ec_ext_op(ucc_daemon_core::ArbiterPriority::P2Interactive, |e| {
+            e.set_turbo_mode_0x1a().is_ok()
+        })
+    }
 }

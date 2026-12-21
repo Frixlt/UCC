@@ -189,7 +189,7 @@ impl LiveUccdBackend {
         self.run_arbited_write_owned(HardwareDomain::Ec, priority, move || op(platform))
             .unwrap_or(false)
     }
-    fn run_ec_ext_op(
+    pub(super) fn run_ec_ext_op(
         &self,
         priority: ArbiterPriority,
         op: impl FnOnce(&dyn EcExtendedFeatures) -> bool + Send + 'static,
@@ -233,8 +233,12 @@ impl LiveUccdBackend {
             .flatten();
         match res {
             Some(Ok(activated)) => tracing::info!(activated, "EC activation handshake completed"),
-            Some(Err(PlatformError::Unsupported(reason))) => tracing::debug!(reason, "EC handshake unsupported"),
-            Some(Err(err)) => tracing::warn!(%err, "EC activation handshake failed (continuing startup)"),
+            Some(Err(PlatformError::Unsupported(reason))) => {
+                tracing::debug!(reason, "EC handshake unsupported")
+            }
+            Some(Err(err)) => {
+                tracing::warn!(%err, "EC activation handshake failed (continuing startup)")
+            }
             None => tracing::warn!("EC activation handshake skipped by HardwareArbiter"),
         }
     }
@@ -475,21 +479,9 @@ impl LiveUccdBackend {
             .unwrap_or_else(|| "{}".to_string())
     }
     pub(super) fn ec_set_fan_switch_speed_impl(&self, enabled: bool, level: u8) -> bool {
-        if !ucc_dbus::ec_ext_dbus::is_valid_fan_switch_speed(level) {
-            return false;
-        }
-        self.run_ec_ext_op(ArbiterPriority::P1ProfileTx, move |ec| {
-            ec.set_fan_switch_speed(enabled, level).is_ok()
-        })
-    }
-    pub(super) fn ec_get_tcc_target_temp_amd_impl(&self) -> i32 {
-        self.platform.ec_extended().and_then(|e| e.read_tcc_target_temp_amd().ok()).map(i32::from).unwrap_or(-1)
-    }
-    pub(super) fn ec_set_tcc_target_temp_amd_impl(&self, temp_c: i32) -> bool {
-        let Ok(t) = u8::try_from(temp_c) else { return false; };
-        ucc_dbus::ec_ext_dbus::is_valid_amd_tcc_temp(temp_c) && self.run_ec_ext_op(ArbiterPriority::P1ProfileTx, move |e| e.set_tcc_target_temp_amd(t).is_ok())
-    }
-    pub(super) fn ec_set_turbo_mode_0x1a_impl(&self) -> bool {
-        self.run_ec_ext_op(ArbiterPriority::P2Interactive, |e| e.set_turbo_mode_0x1a().is_ok())
+        ucc_dbus::ec_ext_dbus::is_valid_fan_switch_speed(level)
+            && self.run_ec_ext_op(ArbiterPriority::P1ProfileTx, move |ec| {
+                ec.set_fan_switch_speed(enabled, level).is_ok()
+            })
     }
 }
