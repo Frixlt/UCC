@@ -133,7 +133,12 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
     let val: Value =
         serde_json::from_str(v1_json).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
     let obj = val.as_object().ok_or(MigrationError::ExpectedJsonObject)?;
-    if let Some(ver) = obj.get("schema_version").and_then(Value::as_u64) {
+    if let Some(ver_val) = obj.get("schema_version") {
+        let Some(ver) = ver_val.as_u64() else {
+            return Err(MigrationError::UnsupportedSchemaVersion(
+                ver_val.to_string(),
+            ));
+        };
         if ver == u64::from(SCHEMA_VERSION_V2) {
             let config: ConfigV2 = serde_json::from_value(val)
                 .map_err(|e| MigrationError::InvalidJson(e.to_string()))?;

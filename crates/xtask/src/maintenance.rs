@@ -716,48 +716,18 @@ impl<'a> DesktopTransition<'a> {
     }
 }
 pub fn capture_gallery(
-    repo_root: &Path,
-    build_dir: &Path,
-    output_dir: &Path,
-    r: &dyn CommandRunner,
+    _repo_root: &Path,
+    _build_dir: &Path,
+    _output_dir: &Path,
+    _r: &dyn CommandRunner,
 ) -> Res<Value> {
-    fs::create_dir_all(output_dir).map_err(err)?;
-    let script = repo_root
-        .join("tests/run_gui_audit_test.sh")
-        .to_string_lossy()
-        .into_owned();
-    let bin = build_dir
-        .join("bin/test_gui_audit")
-        .to_string_lossy()
-        .into_owned();
-    for theme in ["light", "dark"] {
-        let dir = output_dir.join(theme);
-        fs::create_dir_all(&dir).map_err(err)?;
-        let ds = dir.to_string_lossy();
-        run_ok(
-            r,
-            "bash",
-            &[&script, &bin],
-            &[
-                ("QT_QPA_PLATFORM", "offscreen"),
-                ("UCC_GUI_AUDIT_THEME", theme),
-                ("UCC_GUI_AUDIT_SCREENSHOT_DIR", &ds),
-            ],
-        )?;
-    }
-    let mut files = Map::new();
-    for pre in ["dark/", "light/"] {
-        for page in GALLERY_PAGES {
-            let p = output_dir.join(pre).join(format!("{page}.png"));
-            if !fs::read(&p).map_err(err)?.starts_with(b"\x89PNG\r\n\x1a\n") {
-                return Err(format!("invalid PNG: {page}"));
-            }
-            files.insert(format!("{pre}{page}.png"), json!(sha256(&p)?));
-        }
-    }
-    let m = json!({ "files": files });
-    wjson(&output_dir.join("manifest.json"), &m, 0o644)?;
-    Ok(m)
+    Err(
+        "capture-gallery is retired in v1.3: the legacy Qt6/CMake `test_gui_audit` harness \
+         and `ucc-gui` target were removed in the pure Rust/Slint cutover. Use the Rust/Slint \
+         UI crate (`crates/ucc-ui`) tests (`cargo test --manifest-path crates/ucc-ui/Cargo.toml`) \
+         or capture screenshots directly from `crates/ucc-ui/target/release/ucc-ui` instead."
+            .into(),
+    )
 }
 #[rustfmt::skip]
 pub fn verify_cyclonedx_sbom_json(sbom_text: &str) -> Res<usize> {

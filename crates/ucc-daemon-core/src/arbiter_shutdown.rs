@@ -285,20 +285,16 @@ impl HardwareArbiter {
         domain: HardwareDomain,
         priority: ArbiterPriority,
     ) {
-        if prev == super::TASK_STARTED {
+        if prev == super::TASK_STARTED
+            || (prev == super::TASK_PENDING
+                && domain == HardwareDomain::Ec
+                && priority == ArbiterPriority::P0Safety)
+        {
             for d in HardwareDomain::ALL {
                 if super::PhysicalConflictSet::conflicts_with(domain, d) {
                     self.mark_domain_poisoned(d);
                 }
             }
-        } else if prev == super::TASK_PENDING
-            && domain == HardwareDomain::Ec
-            && priority == ArbiterPriority::P0Safety
-        {
-            eprintln!(
-                "ucc-daemon-core: Ec P0Safety timed out while TASK_PENDING; poisoning only Ec domain"
-            );
-            self.mark_domain_poisoned(HardwareDomain::Ec);
         }
     }
 }

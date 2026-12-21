@@ -224,6 +224,16 @@ impl Vm {
             draft: self.draft.clone(),
             power_hint: (self.power != PowerSource::Unknown).then_some(self.power),
             respawn_count: self.respawn_count.saturating_add(1),
+            editor_subtab: self.editor_subtab,
+            curve_undo: self.curve_undo.clone(),
+            curve_redo: self.curve_redo.clone(),
+            curve_selected: self.curve_selected,
+            wc_led_rgb: Some(self.wc_led_rgb),
+            wc_led_mode: self.wc_led_mode,
+            lab_open: self.lab.open,
+            previous_route: Some((self.previous_route.0, self.previous_route.1)),
+            last_tab: Some(self.last_tab),
+            scroll_y: None,
         }
     }
 
@@ -233,6 +243,26 @@ impl Vm {
         self.channel = snap.channel;
         self.draft = snap.draft;
         self.respawn_count = snap.respawn_count;
+        self.editor_subtab = snap.editor_subtab;
+        self.curve_undo = snap.curve_undo;
+        self.curve_redo = snap.curve_redo;
+        self.curve_selected = snap.curve_selected;
+        if let Some(rgb) = snap.wc_led_rgb {
+            self.wc_led_rgb = rgb;
+        }
+        self.wc_led_mode = snap.wc_led_mode;
+        if snap.lab_open {
+            self.lab.switch(crate::view::lab::page_for(self.route));
+        }
+        if let Some((ph, pt)) = snap.previous_route {
+            let prev = Route(ph, pt);
+            if prev.0 < HUBS.len() && crate::view::valid_route(prev) {
+                self.previous_route = prev;
+            }
+        }
+        if let Some(tabs) = snap.last_tab {
+            self.last_tab = tabs;
+        }
     }
 }
 
@@ -247,6 +277,26 @@ pub struct RespawnSnapshot {
     pub power_hint: Option<PowerSource>,
     #[serde(default)]
     pub respawn_count: u8,
+    #[serde(default)]
+    pub editor_subtab: usize,
+    #[serde(default)]
+    pub curve_undo: Vec<FanProfile>,
+    #[serde(default)]
+    pub curve_redo: Vec<FanProfile>,
+    #[serde(default)]
+    pub curve_selected: Option<usize>,
+    #[serde(default)]
+    pub wc_led_rgb: Option<[u8; 3]>,
+    #[serde(default)]
+    pub wc_led_mode: usize,
+    #[serde(default)]
+    pub lab_open: bool,
+    #[serde(default)]
+    pub previous_route: Option<(usize, usize)>,
+    #[serde(default)]
+    pub last_tab: Option<[usize; HUBS.len()]>,
+    #[serde(default)]
+    pub scroll_y: Option<f32>,
 }
 
 impl Vm {

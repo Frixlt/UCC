@@ -291,6 +291,36 @@ fn validate_curve_points(points: &[RamFanPoint; RAMFAN_POINTS]) -> Result<(), Pl
             "RamFan 1.5 curve must include at least one non-zero duty point",
         ));
     }
+    // SAFE-HW-003: never 0% at >= 80 C and never < 30% at >= 90 C (per-point and effective).
+    for point in points {
+        if point.temp_c >= 90 && point.duty_percent < 30 {
+            return Err(PlatformError::InvalidArgument(
+                "RamFan 1.5 curve duty must be >= 30% at >= 90 C",
+            ));
+        }
+        if point.temp_c >= 80 && point.duty_percent == 0 {
+            return Err(PlatformError::InvalidArgument(
+                "RamFan 1.5 curve duty must be non-zero at >= 80 C",
+            ));
+        }
+    }
+    let duty_at = |t: u8| {
+        points
+            .iter()
+            .filter(|p| p.temp_c <= t)
+            .last()
+            .map_or(points[0].duty_percent, |p| p.duty_percent)
+    };
+    if duty_at(80) == 0 {
+        return Err(PlatformError::InvalidArgument(
+            "RamFan 1.5 curve effective duty at 80 C must be non-zero",
+        ));
+    }
+    if duty_at(90) < 30 {
+        return Err(PlatformError::InvalidArgument(
+            "RamFan 1.5 curve effective duty at 90 C must be >= 30%",
+        ));
+    }
     Ok(())
 }
 
@@ -745,7 +775,10 @@ impl RamFanController {
     /// live GPU duty slots are never read while `[0xFD, 0xC9, profile_id]` is staged, invalidates
     /// cached `applied_tables`, and executes [`Self::reset_to_rom_table`].
     pub fn reset_to_rom_table_controller(&self, profile_id: u8) -> Result<(), PlatformError> {
+        // Lock order: state -> ec_rmw_lock (matches with_state_and_ec_lock / apply_curve).
+        // Hold ec_rmw_lock across both the 0x07C6 clear and the [0x0F5D..=0x0F5F] reload handshake.
         let mut state = self.lock_state();
+        let ec_guard = self.lock_ec_rmw();
         if !self.transport.is_available() {
             return Err(PlatformError::Unavailable);
         }
@@ -754,7 +787,12 @@ impl RamFanController {
                 "RamFan 1.5 ROM profile ID must be 1..=7",
             ));
         }
-        self.rmw_ec_bits(reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL)?;
+        self.rmw_ec_bits_locked(
+            &ec_guard,
+            reg::AP_OEM_6,
+            0,
+            flags::ENABLE_UNIVERSAL_FAN_CTRL,
+        )?;
         state.custom_active = false;
         state.applied_tables = None;
         state.applied_table_mode = None;
@@ -1156,79 +1194,8 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn reset_to_rom_table_fails_closed_on_pre_read_error_or_0xff() {
-        struct PreReadFaultTransport {
-            inner: MockUwccTransport,
-            fault_addr: u16,
-            return_err: bool,
-        }
-        impl UwccTransport for PreReadFaultTransport {
-            fn is_available(&self) -> bool {
-                self.inner.is_available()
-            }
-            fn get_info(&self) -> Result<crate::uwcc::uapi::UwccInfo, PlatformError> {
-                self.inner.get_info()
-            }
-            fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
-                if addr == self.fault_addr {
-                    return if self.return_err {
-                        Err(PlatformError::Io {
-                            context: "simulated pre-write EC read error",
-                            source: std::io::Error::other("read failed"),
-                        })
-                    } else {
-                        Ok(u8::MAX)
-                    };
-                }
-                self.inner.ec_read(addr)
-            }
-            fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
-                self.inner.ec_write(addr, val)
-            }
-            fn smrw(
-                &self,
-                req: crate::uwcc::uapi::UwccSmrw,
-            ) -> Result<crate::uwcc::uapi::UwccSmrw, PlatformError> {
-                self.inner.smrw(req)
-            }
-            fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
-                self.inner.pwup(enable, level)
-            }
-            fn poll_event(&self) -> Result<Option<crate::uwcc::uapi::UwccWmiEvent>, PlatformError> {
-                self.inner.poll_event()
-            }
-        }
-
-        for addr in [
-            RAMFAN_HANDSHAKE_ADDR_MAGIC0,
-            RAMFAN_HANDSHAKE_ADDR_MAGIC1,
-            RAMFAN_HANDSHAKE_ADDR_PROFILE,
-        ] {
-            for return_err in [true, false] {
-                let transport = PreReadFaultTransport {
-                    inner: MockUwccTransport::new(),
-                    fault_addr: addr,
-                    return_err,
-                };
-                let res = RamFanController::reset_to_rom_table(&transport, 2);
-                if return_err {
-                    assert!(
-                        matches!(res, Err(PlatformError::Io { .. })),
-                        "pre-write read Err at 0x{addr:04X} must return Io error, got {res:?}"
-                    );
-                } else {
-                    assert!(
-                        matches!(res, Err(PlatformError::Unavailable)),
-                        "pre-write read 0xFF at 0x{addr:04X} must return Unavailable, got {res:?}"
-                    );
-                }
-                assert!(
-                    transport.inner.journal().is_empty(),
-                    "pre-write failure at 0x{addr:04X} (err={return_err}) must not write handshake bytes"
-                );
-            }
-        }
-    }
 }
+
+#[cfg(test)]
+#[path = "ramfan_tests.rs"]
+mod ramfan_tests;

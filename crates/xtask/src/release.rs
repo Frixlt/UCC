@@ -93,6 +93,8 @@ fn join_lines(ls: &[String], orig: &str) -> String { format!("{}{}", ls.join("\n
 #[rustfmt::skip]
 fn arch_ver(v: &str) -> String { v.split_once('-').map_or_else(|| v.into(), |(b, p)| format!("{b}{}", p.replace(['-', '.'], ""))) }
 #[rustfmt::skip]
+fn rpm_ver(v: &str) -> String { v.split_once('-').map_or_else(|| v.into(), |(b, p)| format!("{b}~{}", p.replace('-', "."))) }
+#[rustfmt::skip]
 fn quoted(s: &str) -> Option<&str> { s.split_once('"')?.1.split_once('"').map(|(v, _)| v) }
 #[rustfmt::skip]
 fn get_pfx<'a>(t: &'a str, p: &str) -> Option<&'a str> { t.lines().find_map(|l| l.strip_prefix(p)).map(str::trim) }
@@ -138,7 +140,7 @@ fn read_manifest(rel: &str, text: &str) -> Result<String, String> {
         "ucc.spec" => {
             let dv = get_pfx(text, "%global dist_version ").ok_or_else(|| e("no dist_version"))?;
             let rv = get_pfx(text, "Version:").ok_or_else(|| e("no Version"))?;
-            (rv == dv.replace('-', "~"))
+            (rv == rpm_ver(dv))
                 .then(|| dv.into())
                 .ok_or_else(|| e("Version mismatch"))
         }
@@ -202,7 +204,7 @@ fn rewrite_manifest(rel: &str, text: &str, ver: &str) -> Result<String, String> 
             ok_ver
         }
         "ucc.spec" => {
-            let rv_val = ver.replace('-', "~");
+            let rv_val = rpm_ver(ver);
             let old_dv = get_pfx(text, "%global dist_version ");
             let old_rv = get_pfx(text, "Version:");
             let ver_changed =
@@ -414,5 +416,20 @@ mod tests {
             "all-zero placeholder SHA-256 must be rejected"
         );
         assert!(validate_sha256_hex(SHA_A).is_ok());
+    }
+
+    #[test]
+    fn rpm_ver_matches_makefile_multi_hyphen_prerelease_rules() {
+        assert_eq!(rpm_ver("1.3.0"), "1.3.0");
+        assert_eq!(rpm_ver("1.3.0-rc.1"), "1.3.0~rc.1");
+        assert_eq!(rpm_ver("1.3.0-rc-1"), "1.3.0~rc.1");
+        assert_eq!(rpm_ver("1.3.0-alpha-1-2"), "1.3.0~alpha.1.2");
+        let spec = "%global dist_version 1.2.0\nVersion:        1.2.0\nRelease:        1%{?dist}\n";
+        let rewritten = rewrite_manifest("ucc.spec", spec, "1.3.0-rc-1").unwrap();
+        assert!(
+            rewritten.contains("Version:        1.3.0~rc.1"),
+            "{rewritten}"
+        );
+        assert_eq!(read_manifest("ucc.spec", &rewritten).unwrap(), "1.3.0-rc-1");
     }
 }

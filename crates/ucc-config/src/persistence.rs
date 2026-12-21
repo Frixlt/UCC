@@ -1962,7 +1962,7 @@ fn write_atomic_with_gate_inner(
             Err(err) => return Err(err),
         }
 
-        check_parent_and_target(parent, target_path)?;
+        check_parent_and_target_non_unix(parent, target_path, "write")?;
         let replace_res = {
             #[cfg(windows)]
             {
@@ -2349,6 +2349,25 @@ pub fn atomic_write_bytes_nofollow(
     data: &[u8],
     mode: Option<u32>,
 ) -> std::io::Result<()> {
+    if is_read_only_preview() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            ConfigError::ReadOnlyPreview.to_string(),
+        ));
+    }
+    if data.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Payload ({} bytes) exceeds max {MAX_CONFIG_FILE_BYTES}",
+                data.len()
+            ),
+        ));
+    }
+    let map_cfg_err = |e: ConfigError| match e {
+        ConfigError::Io(io_err) => io_err,
+        other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string()),
+    };
     #[cfg(unix)]
     {
         use nix::fcntl::{openat, renameat, OFlag};
@@ -2362,13 +2381,7 @@ pub fn atomic_write_bytes_nofollow(
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         if parent != Path::new(".") {
-            let dir_mode = 0o700;
-            create_dir_all_no_reparse(parent, dir_mode).map_err(|e| match e {
-                ConfigError::Io(io_err) => io_err,
-                other => {
-                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
-                }
-            })?;
+            create_dir_all_no_reparse(parent, 0o700).map_err(map_cfg_err)?;
         }
         let dest_name = dest.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
             std::io::Error::new(
@@ -2376,18 +2389,16 @@ pub fn atomic_write_bytes_nofollow(
                 format!("Invalid destination file path {}", dest.display()),
             )
         })?;
-        let dir_handle = unix_io::open_dir_nofollow(parent).map_err(|e| match e {
-            ConfigError::Io(io_err) => io_err,
-            other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string()),
-        })?;
+        let dir_handle = unix_io::open_dir_nofollow(parent).map_err(map_cfg_err)?;
         let dir_fd = dir_handle.as_fd();
         let existing_mode =
-            unix_io::stat_regular_in_dir(dir_fd, dest_name, dest).map_err(|e| match e {
-                ConfigError::Io(io_err) => io_err,
-                other => {
-                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
-                }
-            })?;
+            unix_io::stat_regular_in_dir(dir_fd, dest_name, dest).map_err(map_cfg_err)?;
+        if !is_root_euid() && existing_mode.is_some_and(|m| (m & 0o222) == 0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Target file {} is read-only", dest.display()),
+            ));
+        }
         let effective_mode = mode.or_else(|| existing_mode.map(|m| m & 0o777));
         let create_flags =
             OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
@@ -2481,13 +2492,13 @@ pub fn atomic_write_bytes_nofollow(
             }
             match fs::symlink_metadata(dest) {
                 Ok(meta) => {
-                    if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
+                    if is_reparse_point_or_symlink(&meta)
+                        || !meta.is_file()
+                        || meta.permissions().readonly()
+                    {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::PermissionDenied,
-                            format!(
-                                "Refusing to write non-regular or reparse-point target {}",
-                                dest.display()
-                            ),
+                            format!("Refusing to write non-regular, reparse-point, or read-only target {}", dest.display()),
                         ));
                     }
                 }

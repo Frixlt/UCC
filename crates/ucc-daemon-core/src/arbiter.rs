@@ -619,23 +619,22 @@ impl HardwareArbiter {
     }
 
     /// Acquires the [`PhysicalBus`] conflict lock for `domain` with bounded timeout and
-    /// increments `caller_in_flight` so `wait_quiescent_until` / `claim_ownership` observe it.
+    /// increments `caller_in_flight` before lock acquisition so quiescence waiters observe it.
     pub fn try_lock_physical_bus_for(
         &self,
         domain: HardwareDomain,
         timeout: Duration,
     ) -> Option<PhysicalBusGuard<'_>> {
-        let bus = if PhysicalConflictSet::conflict_mask(domain).0.count_ones() > 1 {
-            Some(self.conflict_locks.try_lock_for(domain, timeout)?)
-        } else {
-            None
-        };
         let counter = &self.executors[domain as usize].caller_in_flight;
         counter.fetch_add(1, Ordering::SeqCst);
-        Some(PhysicalBusGuard {
-            _bus: bus,
+        let mut guard = PhysicalBusGuard {
+            _bus: None,
             caller_in_flight: counter,
-        })
+        };
+        if PhysicalConflictSet::conflict_mask(domain).0.count_ones() > 1 {
+            guard._bus = Some(self.conflict_locks.try_lock_for(domain, timeout)?);
+        }
+        Some(guard)
     }
     /// Returns the health status of `domain`.
     #[must_use]

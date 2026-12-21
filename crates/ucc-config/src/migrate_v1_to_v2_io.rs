@@ -384,8 +384,27 @@ pub(crate) fn list_backups_nofollow(
             }
         }
     }
-    backups.sort();
+    backups.sort_by(|a, b| {
+        backup_sort_key(a, prefix, suffix)
+            .cmp(&backup_sort_key(b, prefix, suffix))
+            .then_with(|| a.cmp(b))
+    });
     Ok(backups)
+}
+
+fn backup_sort_key<'a>(path: &'a Path, prefix: &str, suffix: &str) -> (&'a str, u32) {
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(prefix))
+        .and_then(|n| n.strip_suffix(suffix))
+        .unwrap_or("");
+    if let Some((ts, num)) = stem.rsplit_once('-') {
+        if let Ok(attempt) = num.parse::<u32>() {
+            return (ts, attempt);
+        }
+    }
+    (stem, 0)
 }
 
 pub(crate) fn load_v1_json(
@@ -407,4 +426,36 @@ pub(crate) fn load_v1_json(
     let val: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
     Ok(Some((bytes, raw, val)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_backups_orders_same_millisecond_attempts_numerically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = "settings.v1.backup-";
+        let stamp = "20261221T120000_000Z";
+        let suffix = ".json";
+        let mut expected = Vec::new();
+        for i in 0u32..=10 {
+            let path = write_unique_backup_nofollow(
+                dir.path(),
+                prefix,
+                stamp,
+                suffix,
+                format!("attempt-{i}").as_bytes(),
+            )
+            .expect("write unique backup");
+            expected.push(path);
+        }
+        let listed = list_backups_nofollow(dir.path(), prefix, suffix).expect("list backups");
+        assert_eq!(listed, expected);
+        assert!(listed
+            .last()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with("20261221T120000_000Z-10.json")));
+    }
 }

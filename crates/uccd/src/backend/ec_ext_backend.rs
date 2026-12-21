@@ -10,7 +10,7 @@ use super::LiveUccdBackend;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{atomic::Ordering, Arc, OnceLock, RwLock};
 use ucc_contracts::OwnershipState;
 use ucc_daemon_core::{ArbiterPriority, HardwareDomain, HardwareHealth};
 use ucc_dbus::ec_ext_dbus::{
@@ -34,7 +34,15 @@ enum ArbitedPreCheck {
 }
 
 impl LiveUccdBackend {
+    fn is_runtime_fenced(&self) -> bool {
+        self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
+    }
     fn is_arbited_epoch_admitted(&self, epoch: Option<u64>) -> bool {
+        if self.is_runtime_fenced() {
+            return false;
+        }
         match epoch {
             Some(ep) if self.was_hardware_activated() => {
                 self.facade.allows_claimed_runtime_mutation() == Some(ep)
@@ -47,10 +55,11 @@ impl LiveUccdBackend {
             None => !self.was_hardware_activated() && self.facade.allows_mutation(),
         }
     }
-
     fn arbited_pre_check(&self, dom: HardwareDomain) -> ArbitedPreCheck {
         let prev = IN_ARBITED_WRITE.with(std::cell::Cell::get);
-        if self.facade.arbiter().domain_health(dom) == HardwareHealth::Poisoned {
+        if self.is_runtime_fenced()
+            || self.facade.arbiter().domain_health(dom) == HardwareHealth::Poisoned
+        {
             return ArbitedPreCheck::Denied;
         }
         if let Some((active, epoch)) = prev {
@@ -67,9 +76,10 @@ impl LiveUccdBackend {
         if !self.was_hardware_activated()
             && matches!(self.facade.arbiter().ownership(), OwnershipState::Free)
         {
-            return ArbitedPreCheck::ExecuteFree(prev);
+            ArbitedPreCheck::ExecuteFree(prev)
+        } else {
+            ArbitedPreCheck::ExecuteSync(prev)
         }
-        ArbitedPreCheck::ExecuteSync(prev)
     }
 
     fn exec_with_bus_guard<T>(
@@ -128,11 +138,22 @@ impl LiveUccdBackend {
             ArbitedPreCheck::Denied => return None,
             ArbitedPreCheck::ExecuteFree(prev) => prev,
             ArbitedPreCheck::ExecuteSync(_) => {
+                let (wf, cs, sd, se) = (
+                    Arc::clone(&self.thermal_watchdog_fenced),
+                    Arc::clone(&self.cooler_suspending),
+                    Arc::clone(&self.shutting_down),
+                    Arc::clone(&self.shutdown_wait_expired),
+                );
                 return self
                     .facade
                     .arbiter()
                     .execute_sync(domain, priority, None, ARBITER_WRITE_TIMEOUT, move |t| {
-                        if t.is_cancelled() {
+                        if t.is_cancelled()
+                            || wf.load(Ordering::SeqCst)
+                            || cs.load(Ordering::SeqCst)
+                            || sd.load(Ordering::SeqCst)
+                            || se.load(Ordering::SeqCst)
+                        {
                             return None;
                         }
                         let p = IN_ARBITED_WRITE.with(std::cell::Cell::get);
@@ -212,26 +233,15 @@ impl LiveUccdBackend {
             .flatten();
         match res {
             Some(Ok(activated)) => tracing::info!(activated, "EC activation handshake completed"),
-            Some(Err(PlatformError::Unsupported(msg))) => {
-                tracing::debug!(
-                    reason = msg,
-                    "EC activation handshake unsupported on this chassis"
-                );
-            }
-            Some(Err(err)) => {
-                tracing::warn!(%err, "EC activation handshake failed (continuing startup)")
-            }
+            Some(Err(PlatformError::Unsupported(reason))) => tracing::debug!(reason, "EC handshake unsupported"),
+            Some(Err(err)) => tracing::warn!(%err, "EC activation handshake failed (continuing startup)"),
             None => tracing::warn!("EC activation handshake skipped by HardwareArbiter"),
         }
     }
 
     /// Best-effort re-apply of volatile EC state after resume or WMI `0x00AB`.
     pub(super) fn reapply_volatile_ec_state_best_effort(&self) {
-        if self.is_ec_poisoned() {
-            tracing::warn!("Skipping volatile EC state re-apply because EC domain is poisoned");
-            return;
-        }
-        if self.platform.ec_extended().is_none() {
+        if self.is_ec_poisoned() || self.platform.ec_extended().is_none() {
             return;
         }
         let Some(_g) = self.enter_worker_hw_op() else {
@@ -473,26 +483,13 @@ impl LiveUccdBackend {
         })
     }
     pub(super) fn ec_get_tcc_target_temp_amd_impl(&self) -> i32 {
-        self.platform
-            .ec_extended()
-            .and_then(|ec| ec.read_tcc_target_temp_amd().ok())
-            .map(i32::from)
-            .unwrap_or(-1)
+        self.platform.ec_extended().and_then(|e| e.read_tcc_target_temp_amd().ok()).map(i32::from).unwrap_or(-1)
     }
     pub(super) fn ec_set_tcc_target_temp_amd_impl(&self, temp_c: i32) -> bool {
-        if !ucc_dbus::ec_ext_dbus::is_valid_amd_tcc_temp(temp_c) {
-            return false;
-        }
-        let Ok(temp) = u8::try_from(temp_c) else {
-            return false;
-        };
-        self.run_ec_ext_op(ArbiterPriority::P1ProfileTx, move |ec| {
-            ec.set_tcc_target_temp_amd(temp).is_ok()
-        })
+        let Ok(t) = u8::try_from(temp_c) else { return false; };
+        ucc_dbus::ec_ext_dbus::is_valid_amd_tcc_temp(temp_c) && self.run_ec_ext_op(ArbiterPriority::P1ProfileTx, move |e| e.set_tcc_target_temp_amd(t).is_ok())
     }
     pub(super) fn ec_set_turbo_mode_0x1a_impl(&self) -> bool {
-        self.run_ec_ext_op(ArbiterPriority::P2Interactive, |ec| {
-            ec.set_turbo_mode_0x1a().is_ok()
-        })
+        self.run_ec_ext_op(ArbiterPriority::P2Interactive, |e| e.set_turbo_mode_0x1a().is_ok())
     }
 }

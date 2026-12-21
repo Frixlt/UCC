@@ -95,6 +95,12 @@ pub enum CoolerError {
     InvalidPacketLength(usize),
     #[error("Invalid packet framing: header=0x{0:02x}, footer=0x{1:02x}")]
     InvalidFraming(u8, u8),
+    #[error("Invalid command byte: 0x{0:02x}")]
+    InvalidCommand(u8),
+    #[error("Invalid enable flag: 0x{0:02x} (must be 0x00 or 0x01)")]
+    InvalidEnableFlag(u8),
+    #[error("Invalid pump duty percentage: {0} (must be 0..=100)")]
+    InvalidPumpDuty(u8),
     #[error("Invalid fan speed percentage: {0} (must be 0..=100)")]
     InvalidFanSpeed(u8),
     #[error("V12 voltage is forbidden for this device")]
@@ -201,12 +207,24 @@ impl CoolerPacketEncoder {
         Ok(())
     }
 
-    /// Validates an outbound cooler TX packet, enforcing framing, fan duty `<= 100`, and `V12` ban.
+    /// Validates an outbound cooler TX packet, enforcing framing, command allowlist,
+    /// enable flags, fan/pump duty `<= 100`, and `V12`/enabled-`Off` bans.
     pub fn validate_tx_packet(raw: &[u8]) -> Result<(), CoolerError> {
         Self::validate_packet(raw)?;
+        if !matches!(raw[1], CMD_RESET | CMD_FAN | CMD_PUMP | CMD_RGB) {
+            return Err(CoolerError::InvalidCommand(raw[1]));
+        }
+        if raw[2] > 0x01 {
+            return Err(CoolerError::InvalidEnableFlag(raw[2]));
+        }
         match raw[1] {
             CMD_PUMP if raw[4] == (PumpVoltage::V12 as u8) => Err(CoolerError::V12Forbidden),
-            CMD_PUMP if raw[2] != 0x00 && PumpVoltage::try_from(raw[4]).is_err() => {
+            CMD_PUMP if raw[2] == 0x01 && raw[3] > 100 => Err(CoolerError::InvalidPumpDuty(raw[3])),
+            CMD_PUMP
+                if raw[2] == 0x01
+                    && (raw[4] == (PumpVoltage::Off as u8)
+                        || PumpVoltage::try_from(raw[4]).is_err()) =>
+            {
                 Err(CoolerError::InvalidVoltageCode(raw[4]))
             }
             CMD_FAN if raw[3] > 100 => Err(CoolerError::InvalidFanSpeed(raw[3])),
@@ -1821,69 +1839,6 @@ mod review_regression_tests {
             PumpTarget::Voltage(PumpVoltage::V7)
         );
     }
-    #[test]
-    fn validate_tx_packet_enforces_v12_ban_and_voltage_code_on_byte_4() {
-        // Raw V12 pump packet: byte 3 is duty (60), byte 4 is V12 (0x01) -> MUST be rejected.
-        let v12_pkt = [
-            PACKET_HEADER,
-            CMD_PUMP,
-            0x01,
-            60,
-            PumpVoltage::V12 as u8,
-            0x00,
-            0x00,
-            PACKET_FOOTER,
-        ];
-        assert_eq!(
-            CoolerPacketEncoder::validate_tx_packet(&v12_pkt),
-            Err(CoolerError::V12Forbidden)
-        );
-
-        // MockBleTransport must enforce validate_tx_packet (rejecting V12).
-        let transport = MockBleTransport::new(true);
-        assert_eq!(
-            transport.write_packet(v12_pkt),
-            Err(CoolerError::V12Forbidden)
-        );
-
-        // Valid pump packet with duty 1% in byte 3 and safe V7 (0x02) in byte 4 -> allowed.
-        let low_duty_v7_pkt = [
-            PACKET_HEADER,
-            CMD_PUMP,
-            0x01,
-            0x01,
-            PumpVoltage::V7 as u8,
-            0x00,
-            0x00,
-            PACKET_FOOTER,
-        ];
-        assert_eq!(
-            CoolerPacketEncoder::validate_tx_packet(&low_duty_v7_pkt),
-            Ok(())
-        );
-
-        // Unknown pump voltage code (0x09) in byte 4 when enabled -> InvalidVoltageCode.
-        let bad_voltage_pkt = [
-            PACKET_HEADER,
-            CMD_PUMP,
-            0x01,
-            60,
-            0x09,
-            0x00,
-            0x00,
-            PACKET_FOOTER,
-        ];
-        assert_eq!(
-            CoolerPacketEncoder::validate_tx_packet(&bad_voltage_pkt),
-            Err(CoolerError::InvalidVoltageCode(0x09))
-        );
-
-        // Disabled pump packet (turn_off) -> allowed.
-        assert_eq!(
-            CoolerPacketEncoder::validate_tx_packet(&CoolerPacketEncoder::turn_off(CMD_PUMP)),
-            Ok(())
-        );
-    }
 
     #[test]
     fn pump_stabilizer_steps_up_at_exact_50c_threshold_without_stalling() {
@@ -2098,3 +2053,7 @@ mod review_regression_tests {
         assert_eq!(q.generation(), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "cooler_tx_tests.rs"]
+mod cooler_tx_tests;

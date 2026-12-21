@@ -245,10 +245,12 @@ fn gallery_junit_and_sbom_helpers_validate_inputs() {
         fail_on: None,
         calls: RefCell::new(vec![]),
     };
-    let m = capture_gallery(dir.path(), dir.path(), &out, &runner).unwrap();
-    assert_eq!(
-        m["files"].as_object().unwrap().len(),
-        GALLERY_PAGES.len() * 2
+    let err = capture_gallery(dir.path(), dir.path(), &out, &runner).unwrap_err();
+    assert!(err.contains("retired in v1.3"), "unexpected err: {err}");
+    assert!(err.contains("crates/ucc-ui"), "unexpected err: {err}");
+    assert!(
+        runner.calls.borrow().is_empty(),
+        "capture_gallery must not invoke removed Qt6 test_gui_audit runner"
     );
 
     let junit = dir.path().join("junit.xml");

@@ -245,34 +245,65 @@ pub fn watch_power(wake: slint::Weak<ucc_ui::Shell>) {
         if let Err(err) = std::thread::Builder::new()
             .name("ucc-power".into())
             .spawn(move || {
-                let bus = match zbus::blocking::Connection::system() {
-                    Ok(bus) => bus,
-                    Err(err) => {
-                        eprintln!("ucc-ui: watch_power system bus failed ({service}): {err}");
-                        return;
+                let mut backoff = std::time::Duration::from_secs(1);
+                let max_backoff = std::time::Duration::from_secs(30);
+                let ui_alive = || handle.upgrade_in_event_loop(|_| {}).is_ok();
+                loop {
+                    let bus = match zbus::blocking::Connection::system() {
+                        Ok(bus) => bus,
+                        Err(err) => {
+                            eprintln!("ucc-ui: watch_power system bus failed ({service}): {err}");
+                            if !ui_alive() {
+                                break;
+                            }
+                            std::thread::sleep(backoff);
+                            backoff = (backoff * 2).min(max_backoff);
+                            continue;
+                        }
+                    };
+                    let proxy = match zbus::blocking::Proxy::new(&bus, service, path, interface) {
+                        Ok(proxy) => proxy,
+                        Err(err) => {
+                            eprintln!("ucc-ui: watch_power proxy failed ({service}): {err}");
+                            if !ui_alive() {
+                                break;
+                            }
+                            std::thread::sleep(backoff);
+                            backoff = (backoff * 2).min(max_backoff);
+                            continue;
+                        }
+                    };
+                    let signals = match proxy.receive_signal("PowerPolicyChanged") {
+                        Ok(signals) => signals,
+                        Err(err) => {
+                            eprintln!(
+                                "ucc-ui: watch_power signal subscribe failed ({service}): {err}"
+                            );
+                            if !ui_alive() {
+                                break;
+                            }
+                            std::thread::sleep(backoff);
+                            backoff = (backoff * 2).min(max_backoff);
+                            continue;
+                        }
+                    };
+                    backoff = std::time::Duration::from_secs(1);
+                    let mut ui_gone = false;
+                    for _ in signals {
+                        if handle
+                            .upgrade_in_event_loop(|ui| ui.invoke_action("source-changed".into()))
+                            .is_err()
+                        {
+                            ui_gone = true;
+                            break;
+                        }
                     }
-                };
-                let proxy = match zbus::blocking::Proxy::new(&bus, service, path, interface) {
-                    Ok(proxy) => proxy,
-                    Err(err) => {
-                        eprintln!("ucc-ui: watch_power proxy failed ({service}): {err}");
-                        return;
-                    }
-                };
-                let signals = match proxy.receive_signal("PowerPolicyChanged") {
-                    Ok(signals) => signals,
-                    Err(err) => {
-                        eprintln!("ucc-ui: watch_power signal subscribe failed ({service}): {err}");
-                        return;
-                    }
-                };
-                for _ in signals {
-                    if handle
-                        .upgrade_in_event_loop(|ui| ui.invoke_action("source-changed".into()))
-                        .is_err()
-                    {
+                    if ui_gone || !ui_alive() {
                         break;
                     }
+                    eprintln!("ucc-ui: watch_power signal stream ended ({service}); reconnecting");
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(max_backoff);
                 }
             })
         {

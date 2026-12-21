@@ -411,3 +411,75 @@ fn battery_eco_auto_respawn_terminates_after_cap_and_resets_on_ac() {
     assert_eq!(vm.power, PowerSource::Ac);
     assert_eq!(vm.respawn_count, 0);
 }
+
+#[test]
+fn respawn_count_fallback_prevents_reset_when_snapshot_absent_or_corrupt() {
+    use crate::desktop::respawn::parse_respawn_count_env;
+    use crate::model::{RespawnSnapshot, Vm};
+    use crate::settings::{PowerSource, Preferences};
+
+    // Valid u8 values are preserved; missing or invalid values fall back to 0.
+    assert_eq!(parse_respawn_count_env(Some("2")), 2);
+    assert_eq!(parse_respawn_count_env(Some(" 1 ")), 1);
+    assert_eq!(parse_respawn_count_env(Some("255")), 255);
+    assert_eq!(parse_respawn_count_env(Some("999")), 0);
+    assert_eq!(parse_respawn_count_env(Some("bad")), 0);
+    assert_eq!(parse_respawn_count_env(None), 0);
+
+    // When snapshot file is absent/corrupt, applying the env count floor keeps
+    // respawn_count at the cap so eco auto-respawn cannot loop indefinitely.
+    let pref = Preferences {
+        renderer_mode: 0,
+        renderer_battery_eco: true,
+        ..Preferences::default()
+    };
+    let mut vm = Vm::new(pref);
+    vm.active_renderer = "dGPU";
+    vm.has_igpu = true;
+    vm.power = PowerSource::Battery;
+    let count_floor = parse_respawn_count_env(Some("2"));
+    vm.respawn_count = vm.respawn_count.max(count_floor);
+    assert_eq!(vm.respawn_count, 2);
+    assert!(!vm.should_auto_respawn_for_battery_eco());
+
+    // Backwards-compatibility: older snapshot JSON without the new fields still deserializes
+    // and keeps default wc_led_rgb.
+    let legacy = serde_json::json!({
+        "hub": 1,
+        "tab": 0,
+        "selected": 2,
+        "channel": 1,
+        "draft": vm.draft,
+    });
+    let decoded: RespawnSnapshot =
+        serde_json::from_value(legacy).expect("deserialize legacy RespawnSnapshot");
+    let mut restored = Vm::new(Preferences::default());
+    let default_rgb = restored.wc_led_rgb;
+    restored.restore_respawn_snapshot(decoded);
+    assert_eq!(restored.wc_led_rgb, default_rgb);
+    assert!(!restored.lab.open);
+
+    // Full roundtrip preserves new UI state fields.
+    restored.editor_subtab = 2;
+    restored.curve_selected = Some(3);
+    restored.wc_led_rgb = [10, 20, 30];
+    restored.wc_led_mode = 4;
+    restored.lab.open = true;
+    restored.previous_route = Route(1, 0);
+    restored.last_tab[2] = 1;
+    let mut snap = restored.snapshot_for_respawn();
+    snap.scroll_y = Some(128.5);
+    let encoded = serde_json::to_vec(&snap).expect("serialize full RespawnSnapshot");
+    let roundtrip: RespawnSnapshot =
+        serde_json::from_slice(&encoded).expect("deserialize full RespawnSnapshot");
+    assert_eq!(roundtrip.scroll_y, Some(128.5));
+    let mut restored2 = Vm::new(Preferences::default());
+    restored2.restore_respawn_snapshot(roundtrip);
+    assert_eq!(restored2.editor_subtab, 2);
+    assert_eq!(restored2.curve_selected, Some(3));
+    assert_eq!(restored2.wc_led_rgb, [10, 20, 30]);
+    assert_eq!(restored2.wc_led_mode, 4);
+    assert!(restored2.lab.open);
+    assert_eq!(restored2.previous_route, Route(1, 0));
+    assert_eq!(restored2.last_tab[2], 1);
+}

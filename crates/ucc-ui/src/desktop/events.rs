@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{
+    respawn::respawn_process,
     shortcuts::{curve_shortcut, reactive_key_label, shortcut},
-    system::respawn_process,
     Desktop,
 };
 use crate::ipc::Route;
@@ -183,7 +183,8 @@ impl Desktop {
                 self.paint(ui);
                 return;
             }
-            let snap = vm.snapshot_for_respawn();
+            let mut snap = vm.snapshot_for_respawn();
+            snap.scroll_y = Some(ui.get_scroll_y());
             match respawn_process(&snap) {
                 Ok(_) => {
                     drop(vm);
@@ -250,7 +251,7 @@ impl Desktop {
         {
             if let Err(err) = vm.pref.save() {
                 eprintln!("ucc-ui: failed to save preferences: {err}");
-                vm.failure = err.to_string();
+                vm.failure = err.to_string().chars().take(100).collect();
                 vm.message = Some(Message::Failed);
             }
         }

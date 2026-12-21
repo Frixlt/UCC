@@ -238,6 +238,12 @@ pub(crate) fn resolve_fan_binding(
             fan_switch_speed: None,
         }));
     }
+    if fan.manual_fan_speed.is_some() || !fan.auto_control_wc {
+        let mut c = FanPresetV2::default_balanced().curves;
+        (c.sync_cpu_gpu, c.wc_auto_control) = (fan.same_speed, fan.auto_control_wc);
+        c.manual_speed_pct = fan.manual_fan_speed;
+        return Ok(FanBinding::Inline(c));
+    }
     report.warnings.push(format!(
         "profile '{}' referenced unknown fan_profile '{raw_name}'; defaulting to 'balanced'",
         profile.id
@@ -259,25 +265,23 @@ pub(crate) fn migrate_fan_presets(
     .collect();
     if let Some(custom) = &v1.custom_fan_profiles {
         for (key, entry) in custom {
-            let id = FanPresetId::new(if entry.id.trim().is_empty() {
-                key
-            } else {
-                &entry.id
-            });
-            let name = if entry.name.trim().is_empty() {
-                id.0.clone()
-            } else {
-                entry.name.clone()
+            let id = FanPresetId::new(if entry.id.trim().is_empty() { key } else { &entry.id });
+            let name = if entry.name.trim().is_empty() { id.0.clone() } else { entry.name.clone() };
+            let pts = |k: &str| -> Result<Vec<FanPoint>, MigrationError> {
+                entry.json.get(k).map_or_else(
+                    || Ok(Vec::new()),
+                    |v| {
+                        serde_json::from_value(v.clone()).map_err(|e| {
+                            MigrationError::InvalidFanCurve {
+                                context: format!("{id}.{k}"),
+                                reason: e.to_string(),
+                            }
+                        })
+                    },
+                )
             };
-            let pts = |k: &str| -> Vec<FanPoint> {
-                entry
-                    .json
-                    .get(k)
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default()
-            };
-            let cpu_opt = convert_ec_curve(&pts("tableCPU"), &id.0, "tableCPU", report)?;
-            let gpu_opt = convert_ec_curve(&pts("tableGPU"), &id.0, "tableGPU", report)?;
+            let cpu_opt = convert_ec_curve(&pts("tableCPU")?, &id.0, "tableCPU", report)?;
+            let gpu_opt = convert_ec_curve(&pts("tableGPU")?, &id.0, "tableGPU", report)?;
             let cpu = cpu_opt
                 .or_else(|| gpu_opt.clone())
                 .unwrap_or_else(|| FanPresetV2::default_balanced().curves.cpu);
@@ -372,10 +376,21 @@ pub(crate) fn migrate_power_devices(
                     continue;
                 }
                 let (kind, match_key) = match obj.get("kind").and_then(Value::as_str) {
-                    Some("usb") => (
-                        DeviceRuleKind::UsbAutosuspend,
-                        DeviceMatchKey::PciBdf(key_str.to_string()),
-                    ),
+                    Some("usb") => {
+                        let (vid, pid) = key_str
+                            .split_once(':')
+                            .or_else(|| {
+                                Some((obj.get("vid")?.as_str()?, obj.get("pid")?.as_str()?))
+                            })
+                            .unwrap_or((key_str, ""));
+                        (
+                            DeviceRuleKind::UsbAutosuspend,
+                            DeviceMatchKey::UsbVidPid {
+                                vid: vid.trim().to_string(),
+                                pid: pid.trim().to_string(),
+                            },
+                        )
+                    }
                     Some("wifi") => (
                         DeviceRuleKind::WifiPowersave,
                         DeviceMatchKey::InterfaceName(key_str.to_string()),

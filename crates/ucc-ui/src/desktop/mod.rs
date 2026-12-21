@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod events;
+pub(crate) mod respawn;
 mod shortcuts;
 mod system;
 
@@ -171,8 +172,9 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     let system_dark = detect_system_dark();
     let eff_theme = preferences.effective_theme(system_dark);
     let glass = !compositor().is_empty() && !preferences.opaque && eff_theme < 2;
-    system::sweep_stale_respawn_snapshots();
-    let pending_snap = system::take_respawn_snapshot();
+    respawn::sweep_stale_respawn_snapshots();
+    let respawn_load = respawn::take_respawn_snapshot();
+    let pending_snap = respawn_load.snapshot;
     let on_battery = if mock {
         false
     } else if let Some(hint) = pending_snap.as_ref().and_then(|s| s.power_hint) {
@@ -241,8 +243,14 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     vm_init.system_dark = system_dark;
     vm_init.has_igpu = has_igpu;
     vm_init.active_renderer = active_renderer;
+    let pending_scroll_y = pending_snap.as_ref().and_then(|s| s.scroll_y);
     if let Some(snap) = pending_snap {
         vm_init.restore_respawn_snapshot(snap);
+    }
+    vm_init.respawn_count = vm_init.respawn_count.max(respawn_load.count_floor);
+    if respawn_load.failed {
+        vm_init.failure = "Failed to restore respawn state".into();
+        vm_init.message = Some(Message::Failed);
     }
     let controller = Rc::new(Desktop {
         vm: RefCell::new(vm_init),
@@ -281,7 +289,11 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
                 && vm.should_auto_respawn_for_battery_eco()
             {
                 match vm.pref.save() {
-                    Ok(()) => Some(vm.snapshot_for_respawn()),
+                    Ok(()) => {
+                        let mut snap = vm.snapshot_for_respawn();
+                        snap.scroll_y = Some(ui.get_scroll_y());
+                        Some(snap)
+                    }
                     Err(err) => {
                         eprintln!("auto-respawn aborted: {err}");
                         vm.failure = err.to_string().chars().take(100).collect();
@@ -296,7 +308,7 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
             let water = vm.take_water_request();
             drop(vm);
             if let Some(snap) = auto_respawn_snap {
-                match system::respawn_process(&snap) {
+                match respawn::respawn_process(&snap) {
                     Ok(_) => {
                         let _ = slint::quit_event_loop();
                         return;
@@ -363,6 +375,9 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     });
     controller.paint(&ui);
     ui.show()?;
+    if let Some(y) = pending_scroll_y {
+        ui.invoke_set_scroll_y(y);
+    }
     controller.blur.set(None);
     controller.paint(&ui);
     let c = controller.clone();

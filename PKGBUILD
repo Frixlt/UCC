@@ -133,7 +133,8 @@ check() {
     CARGO_BUILD_JOBS="$cargo_jobs" CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" CARGO_PROFILE_RELEASE_LTO=off \
       dbus-run-session -- cargo test --workspace --exclude xtask --release --locked --offline --target-dir "$srcdir/rust"
     CARGO_BUILD_JOBS="$cargo_jobs" CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" CARGO_PROFILE_RELEASE_LTO=off \
-      cargo test --manifest-path crates/ucc-ui/Cargo.toml --release --locked --offline --bin ucc-ui --target-dir "$srcdir/rust-ui")
+      cargo test --manifest-path crates/ucc-ui/Cargo.toml --release --locked --offline --bin ucc-ui --target-dir "$srcdir/rust-ui"
+    bash scripts/check_gui_ldd.sh "$srcdir/rust-ui/release/ucc-ui")
 }
 
 package() {
