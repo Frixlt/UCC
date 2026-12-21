@@ -521,11 +521,11 @@ impl LightingTransport for SysfsLedTransport {
 
     fn write_keyboard_zones(&self, colors: &[RgbColor]) -> Result<(), LightingError> {
         let (paths, is_rgb, last_brightness) = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             (
-                Arc::clone(&cache.kbd_led_paths),
-                cache.kbd_is_rgb,
-                cache.last_kbd_brightness,
+                Arc::clone(&c.kbd_led_paths),
+                c.kbd_is_rgb,
+                c.last_kbd_brightness,
             )
         };
         if paths.is_empty() {
@@ -544,25 +544,24 @@ impl LightingTransport for SysfsLedTransport {
             return Err(LightingError::Unavailable);
         }
         let commit_brightness_str = commit_brightness.map(|b| b.to_string());
-        let prev_colors: Vec<Option<String>> = paths
-            .iter()
-            .zip(colors.iter())
-            .map(|(p, _)| {
-                let mut raw_prev = None;
-                let _ = self.sysfs.read_with_str(&p.multi_intensity, &mut |s| {
-                    raw_prev = Some(s.trim().to_string());
-                });
-                raw_prev
-            })
-            .collect();
+        let mut prev_colors = Vec::with_capacity(colors.len().min(paths.len()));
+        for (p, _) in paths.iter().zip(colors) {
+            let mut raw = None;
+            if let Err(e) = self.sysfs.read_with_str(&p.multi_intensity, &mut |s| {
+                raw = Some(s.trim().to_string());
+            }) {
+                eprintln!("ucc-lighting: multi_intensity snapshot read failed: {e}");
+            }
+            prev_colors.push(raw);
+        }
         let rollback_zones = |count: usize| {
-            for idx in (0..count).rev() {
-                if let Some(ref prev_payload) = prev_colors[idx] {
-                    if let Err(e) = self.sysfs.write(&paths[idx].multi_intensity, prev_payload) {
+            for (p, prev) in paths[..count].iter().zip(&prev_colors).rev() {
+                if let Some(prev_payload) = prev {
+                    if let Err(e) = self.sysfs.write(&p.multi_intensity, prev_payload) {
                         eprintln!("ucc-lighting: sysfs multi_intensity rollback failed: {e}");
                     }
                     if let Some(ref b_val) = commit_brightness_str {
-                        if let Err(e) = self.sysfs.write(&paths[idx].brightness, b_val) {
+                        if let Err(e) = self.sysfs.write(&p.brightness, b_val) {
                             eprintln!("ucc-lighting: sysfs brightness rollback failed: {e}");
                         }
                     }

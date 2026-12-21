@@ -391,9 +391,18 @@ pub fn create_dir_all_no_reparse(dir: &Path, unix_mode: u32) -> Result<(), Confi
                     {
                         let d = unix_io::open_dir_nofollow(&cur)?;
                         nix::sys::stat::fchmod(&d, nix::sys::stat::Mode::from_bits_truncate(0o700))
-                            .map_err(|e| ConfigError::Io(e.into()))?;
+                            .map_err(|e| {
+                                unix_io::map_errno(e, &format!("Failed to chmod {}", cur.display()))
+                            })?;
                     }
                     Ok(())
+                };
+                let map_perm = |lbl: &str, e: std::io::Error| {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        ConfigError::PermissionDenied(format!("{lbl} {}: {e}", cur.display()))
+                    } else {
+                        ConfigError::Io(e)
+                    }
                 };
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => check_dir(&meta)?,
@@ -410,16 +419,6 @@ pub fn create_dir_all_no_reparse(dir: &Path, unix_mode: u32) -> Result<(), Confi
                                 fs::create_dir(&cur)
                             }
                         };
-                        let map_perm = |lbl: &str, e: std::io::Error| {
-                            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                                ConfigError::PermissionDenied(format!(
-                                    "{lbl} {}: {e}",
-                                    cur.display()
-                                ))
-                            } else {
-                                ConfigError::Io(e)
-                            }
-                        };
                         match res {
                             Ok(()) => {}
                             Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -432,13 +431,7 @@ pub fn create_dir_all_no_reparse(dir: &Path, unix_mode: u32) -> Result<(), Confi
                             }
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                        return Err(ConfigError::PermissionDenied(format!(
-                            "Permission denied inspecting ancestor {}: {e}",
-                            cur.display()
-                        )));
-                    }
-                    Err(e) => return Err(ConfigError::Io(e)),
+                    Err(e) => return Err(map_perm("Permission denied inspecting ancestor", e)),
                 }
             }
         }

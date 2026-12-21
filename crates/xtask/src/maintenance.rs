@@ -440,7 +440,7 @@ pub fn prepare_deployment_cli(
         if install_src.is_file() {
             crate::atomic_write_bytes(
                 &stage.join(".INSTALL"),
-                &fs::read(&install_src).map_err(err)?,
+                &crate::read_regular_bytes_nofollow(&install_src, None).map_err(err)?,
                 Some(0o644),
             )
             .map_err(err)?;
@@ -1061,15 +1061,15 @@ fn install_system_package_assets(repo_root: &Path, stage: &Path) -> Res<()> {
         ),
     ];
     for (src_rel, dst_rel) in assets {
-        let src = repo_root.join(src_rel);
+        let (src, dst) = (repo_root.join(src_rel), stage.join(dst_rel));
         if !src.is_file() {
             return Err(format!("missing system package asset: {}", src.display()));
         }
-        let dst = stage.join(dst_rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(err)?;
         }
-        crate::atomic_write_bytes(&dst, &fs::read(&src).map_err(err)?, Some(0o644)).map_err(err)?;
+        let data = crate::read_regular_bytes_nofollow(&src, None).map_err(err)?;
+        crate::atomic_write_bytes(&dst, &data, Some(0o644)).map_err(err)?;
     }
     crate::atomic_symlink(
         Path::new("uccd-sleep.service"),

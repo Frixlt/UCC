@@ -2196,31 +2196,28 @@ impl LightingTransport for UniwillHidTransport {
                                     prev_rows[row][1 + ITE_KEYBOARD_COLS + col] = c.g;
                                     prev_rows[row][1 + 2 * ITE_KEYBOARD_COLS + col] = c.r;
                                 }
+                                let mut rb_fail = |rb_err| {
+                                    eprintln!("ucc-lighting: PerKey126 rollback failed: {rb_err}");
+                                    full_rollback = false;
+                                };
                                 for (prev_idx, prev_buf) in
                                     prev_rows[..rollback_rows].iter().enumerate()
                                 {
-                                    let prev_select =
-                                        [0x16, 0x00, prev_idx as u8, 0x00, 0x00, 0x00, 0x00, 0x00];
-                                    if self
+                                    let sel = [0x16, 0x00, prev_idx as u8, 0, 0, 0, 0, 0];
+                                    if let Err(e) = self
                                         .hid
-                                        .send_feature_report(&dev.path, &prev_select)
+                                        .send_feature_report(&dev.path, &sel)
                                         .and_then(|()| {
                                             self.hid.send_output_report(&dev.path, prev_buf)
                                         })
-                                        .is_err()
                                     {
-                                        full_rollback = false;
+                                        rb_fail(e);
                                     }
                                 }
                                 if level > 0 {
-                                    let commit_user =
-                                        [0x08, 0x02, 0x33, 0x00, level, 0x00, 0x00, 0x00];
-                                    if self
-                                        .hid
-                                        .send_feature_report(&dev.path, &commit_user)
-                                        .is_err()
-                                    {
-                                        full_rollback = false;
+                                    let cmd = [0x08, 0x02, 0x33, 0x00, level, 0, 0, 0];
+                                    if let Err(e) = self.hid.send_feature_report(&dev.path, &cmd) {
+                                        rb_fail(e);
                                     }
                                 }
                             }

@@ -828,16 +828,20 @@ impl LiveUccdBackend {
                 self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
                 let res = self.platform.set_perf_profile(code);
                 self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
-                if res.is_err()
-                    || self.cooler_suspending.load(Ordering::SeqCst)
-                    || self.is_ec_poisoned()
-                {
+                if let Err(err) = res {
+                    warn!(code, error = %err, "ODM rollback set_perf_profile failed");
+                    ok = false;
+                } else if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+                    warn!(code, "ODM rollback interrupted by suspend or EC poison");
                     ok = false;
                 } else {
                     match self.platform.read_perf_profile() {
                         Ok(actual) if actual == code => {}
                         Err(PlatformError::Unsupported(_)) => {}
-                        _ => ok = false,
+                        other => {
+                            warn!(code, ?other, "ODM rollback readback mismatch");
+                            ok = false;
+                        }
                     }
                 }
             } else {
@@ -1002,8 +1006,13 @@ impl LiveUccdBackend {
         }
         let latest = self.lock_mutex(&self.latest_committed_profile).clone();
         let Some(latest) = latest else {
+            warn!("reconcile_to_latest_committed failed: no committed profile");
             return ApplyOutcome::Failed;
         };
+        fn fail_repair(repair_ok: &mut bool, reason: &str) {
+            warn!(reason, "reconcile_to_latest_committed repair failure");
+            *repair_ok = false;
+        }
         let mut repair_ok = true;
         let raw_cpu_rb = std::mem::take(&mut undo.cpu_rollback);
         let latest_manages_freq = latest.profile.cpu.min_freq_khz.is_some()
@@ -1052,7 +1061,7 @@ impl LiveUccdBackend {
                 })
                 .collect();
             if !self.rollback_cpu_writes(cpu_rb) {
-                repair_ok = false;
+                fail_repair(&mut repair_ok, "cpu_rollback_failed");
             }
         }
         if aborted() {
@@ -1062,7 +1071,7 @@ impl LiveUccdBackend {
             .apply_cpu_settings_for_reconcile(&latest.profile, allow_during_shutdown_rollback)
             .is_err()
         {
-            repair_ok = false;
+            fail_repair(&mut repair_ok, "cpu_apply_failed");
         }
         if aborted() {
             return self.abort_reconcile();
@@ -1071,53 +1080,40 @@ impl LiveUccdBackend {
         // Reconcile ODM profile BEFORE restoring/applying TDP channels, because EC
         // `set_perf_profile()` resets TDP channels to ODM firmware defaults.
         let mut wrote_odm_here = false;
-        if let Some(ref odm_name) = latest.profile.odm_profile_name {
+        let odm_target = if let Some(ref odm_name) = latest.profile.odm_profile_name {
             if self.platform.is_available() && self.capabilities.perf_profiles_available > 0 {
-                if let Some(code) = self.resolve_odm_profile_code(odm_name) {
-                    self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
-                    let res = self.platform.set_perf_profile(code);
-                    self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
-                    if res.is_err() {
-                        repair_ok = false;
-                    } else {
-                        wrote_odm_here = true;
-                        if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
-                            repair_ok = false;
-                        } else {
-                            match self.platform.read_perf_profile() {
-                                Ok(actual) if actual == code => {}
-                                Err(PlatformError::Unsupported(_)) => {}
-                                _ => repair_ok = false,
-                            }
-                        }
-                    }
-                } else {
-                    warn!(odm_name, "Unknown ODM profile code during reconcile");
-                    repair_ok = false;
-                }
+                self.resolve_odm_profile_code(odm_name).or_else(|| {
+                    fail_repair(&mut repair_ok, "odm_unknown_profile_code");
+                    None
+                })
+            } else {
+                None
             }
         } else if undo.wrote_odm {
-            if let Some(code) = latest.hw_odm.or(undo.hw_odm_prev) {
-                self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
-                let res = self.platform.set_perf_profile(code);
-                self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
-                if res.is_err() {
-                    repair_ok = false;
+            latest.hw_odm.or(undo.hw_odm_prev).or_else(|| {
+                fail_repair(&mut repair_ok, "odm_missing_baseline");
+                None
+            })
+        } else {
+            None
+        };
+        if let Some(code) = odm_target {
+            self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+            let res = self.platform.set_perf_profile(code);
+            self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+            if res.is_err() {
+                fail_repair(&mut repair_ok, "odm_set_failed");
+            } else {
+                wrote_odm_here = true;
+                if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
+                    fail_repair(&mut repair_ok, "odm_suspend_or_poison");
                 } else {
-                    wrote_odm_here = true;
-                    if self.cooler_suspending.load(Ordering::SeqCst) || self.is_ec_poisoned() {
-                        repair_ok = false;
-                    } else {
-                        match self.platform.read_perf_profile() {
-                            Ok(actual) if actual == code => {}
-                            Err(PlatformError::Unsupported(_)) => {}
-                            _ => repair_ok = false,
-                        }
+                    match self.platform.read_perf_profile() {
+                        Ok(actual) if actual == code => {}
+                        Err(PlatformError::Unsupported(_)) => {}
+                        _ => fail_repair(&mut repair_ok, "odm_readback_mismatch"),
                     }
                 }
-            } else {
-                warn!("ODM profile reconcile skipped: no baseline code captured");
-                repair_ok = false;
             }
         }
         if aborted() {
@@ -1134,11 +1130,11 @@ impl LiveUccdBackend {
                     return self.abort_reconcile();
                 }
                 let Ok(w_i32) = i32::try_from(watts) else {
-                    repair_ok = false;
+                    fail_repair(&mut repair_ok, "tdp_range_overflow");
                     continue;
                 };
                 if !self.write_tdp_verified(idx, w_i32) {
-                    repair_ok = false;
+                    fail_repair(&mut repair_ok, "tdp_write_failed");
                 }
             }
 
@@ -1163,11 +1159,11 @@ impl LiveUccdBackend {
                 match expected {
                     Some(w) => {
                         if !self.write_tdp_verified(idx, w) {
-                            repair_ok = false;
+                            fail_repair(&mut repair_ok, "tdp_restore_failed");
                         }
                     }
                     None if idx < undo_tdp_count && !wrote_odm_for_latest_profile => {
-                        repair_ok = false;
+                        fail_repair(&mut repair_ok, "tdp_missing_baseline");
                     }
                     None => {}
                 }
@@ -1191,7 +1187,7 @@ impl LiveUccdBackend {
                         }
                     }
                 } else {
-                    repair_ok = false;
+                    fail_repair(&mut repair_ok, "tcc_max_temp_out_of_range");
                 }
             } else if undo.wrote_tcc {
                 if let Some(prev_tcc) = latest.hw_tcc.or(undo.prev_tcc_offset) {
@@ -1203,7 +1199,7 @@ impl LiveUccdBackend {
                         }
                     }
                 } else {
-                    repair_ok = false;
+                    fail_repair(&mut repair_ok, "tcc_missing_baseline");
                 }
             }
         }
@@ -1225,10 +1221,10 @@ impl LiveUccdBackend {
             };
             if let Some(prev) = target_webcam {
                 if !self.set_webcam_internal_checked(prev, allow_during_shutdown_rollback) {
-                    repair_ok = false;
+                    fail_repair(&mut repair_ok, "webcam_restore_failed");
                 }
             } else {
-                repair_ok = false;
+                fail_repair(&mut repair_ok, "webcam_missing_baseline");
             }
         }
         if aborted() {
@@ -1249,10 +1245,10 @@ impl LiveUccdBackend {
                 if !self
                     .set_display_brightness_internal_checked(prev, allow_during_shutdown_rollback)
                 {
-                    repair_ok = false;
+                    fail_repair(&mut repair_ok, "brightness_restore_failed");
                 }
             } else {
-                repair_ok = false;
+                fail_repair(&mut repair_ok, "brightness_missing_baseline");
             }
         }
 
@@ -1265,7 +1261,7 @@ impl LiveUccdBackend {
         // when `latest` manages a different subset of charging fields.
         if let Some(ref rb) = undo.charging_rb {
             if !self.restore_charging_rollback(rb, None) {
-                repair_ok = false;
+                fail_repair(&mut repair_ok, "charging_rollback_failed");
             }
         }
         if aborted() {
@@ -1290,7 +1286,7 @@ impl LiveUccdBackend {
             )
             .is_err()
         {
-            repair_ok = false;
+            fail_repair(&mut repair_ok, "charging_apply_failed");
         }
         if aborted() {
             return self.abort_reconcile();
@@ -1325,7 +1321,7 @@ impl LiveUccdBackend {
                     repair_ok = false;
                 }
             } else {
-                repair_ok = false;
+                fail_repair(&mut repair_ok, "ctgp_missing_baseline");
             }
         }
 
@@ -1352,7 +1348,7 @@ impl LiveUccdBackend {
                     }
                 }
             } else {
-                repair_ok = false;
+                fail_repair(&mut repair_ok, "dynamic_boost_missing_baseline");
             }
         }
 
@@ -1391,7 +1387,7 @@ impl LiveUccdBackend {
                     repair_ok = false;
                 }
             } else {
-                repair_ok = false;
+                fail_repair(&mut repair_ok, "keyboard_missing_baseline");
             }
         }
 
@@ -1417,7 +1413,7 @@ impl LiveUccdBackend {
             true,
             allow_during_shutdown_rollback,
         ) {
-            repair_ok = false;
+            fail_repair(&mut repair_ok, "fan_device_apply_failed");
         }
         if aborted() {
             return self.abort_reconcile();
@@ -1433,6 +1429,7 @@ impl LiveUccdBackend {
             *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
             self.set_mode_reapply_pending(true);
             self.defer_facade_partial_degraded();
+            warn!("reconcile_to_latest_committed returning Failed");
             ApplyOutcome::Failed
         }
     }

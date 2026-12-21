@@ -173,21 +173,28 @@ impl LiveUccdBackend {
             tracing::warn!("Skipping EC activation handshake because EC domain is poisoned");
             return;
         }
-        let Some(ec) = self.platform.ec_extended() else {
+        if self.platform.ec_extended().is_none() {
             tracing::debug!(
                 "Platform backend does not expose EcExtendedFeatures; skipping handshake"
             );
             return;
-        };
+        }
         let platform = Arc::clone(&self.platform);
+        let desired = Arc::clone(&self.desired_type_c_priority);
         let res = self
             .run_arbited_write_owned(
                 HardwareDomain::Ec,
                 ArbiterPriority::P1ProfileTx,
                 move || {
-                    platform
-                        .ec_extended()
-                        .map(|e| e.activate_ec_handshake(true))
+                    let ec = platform.ec_extended()?;
+                    let res = ec.activate_ec_handshake(true);
+                    if let Ok(prio) = ec.read_type_c_power_priority() {
+                        desired
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_or_insert(prio);
+                    }
+                    Some(res)
                 },
             )
             .flatten();
@@ -203,9 +210,6 @@ impl LiveUccdBackend {
                 tracing::warn!(%err, "EC activation handshake failed (continuing startup)")
             }
             None => tracing::warn!("EC activation handshake skipped by HardwareArbiter"),
-        }
-        if let Ok(prio) = ec.read_type_c_power_priority() {
-            self.hydrate_type_c_priority(prio);
         }
     }
 
