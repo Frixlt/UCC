@@ -28,6 +28,12 @@ impl Drop for ReentrancyGuard {
         IN_ARBITED_WRITE.with(|slot| slot.set(self.0));
     }
 }
+enum ArbitedPreCheck {
+    Reentered,
+    Denied,
+    FreeFastPath,
+    ExecuteSync(Option<(HardwareDomain, Option<u64>)>),
+}
 
 impl LiveUccdBackend {
     fn is_arbited_epoch_admitted(&self, epoch: Option<u64>) -> bool {
@@ -44,29 +50,34 @@ impl LiveUccdBackend {
         }
     }
 
-    /// Returns `Err(Some(prev))` if caller should invoke `execute_sync`, `Ok(true)` if reentered,
-    /// `Ok(false)` if denied, or `Err(None)` for the free-ownership fast path.
-    fn arbited_pre_check(
-        &self,
-        dom: HardwareDomain,
-    ) -> Result<bool, Option<(HardwareDomain, Option<u64>)>> {
+    fn arbited_pre_check(&self, dom: HardwareDomain) -> ArbitedPreCheck {
         let prev = IN_ARBITED_WRITE.with(std::cell::Cell::get);
         if self.facade.arbiter().domain_health(dom) == HardwareHealth::Poisoned {
-            return Ok(false);
+            return ArbitedPreCheck::Denied;
         }
         if let Some((active, epoch)) = prev {
             if active == dom {
-                return Ok(self.is_arbited_epoch_admitted(epoch));
+                return if self.is_arbited_epoch_admitted(epoch) {
+                    ArbitedPreCheck::Reentered
+                } else {
+                    ArbitedPreCheck::Denied
+                };
             }
         }
         if !self.was_hardware_activated()
             && matches!(self.facade.arbiter().ownership(), OwnershipState::Free)
         {
-            return Err(None);
+            return ArbitedPreCheck::FreeFastPath;
         }
-        Err(prev)
+        ArbitedPreCheck::ExecuteSync(prev)
     }
 
+    fn run_free_fast_path<T>(&self, d: HardwareDomain, op: impl FnOnce() -> T) -> Option<T> {
+        let p = IN_ARBITED_WRITE.with(std::cell::Cell::get);
+        IN_ARBITED_WRITE.with(|s| s.set(Some((d, None))));
+        let _g = ReentrancyGuard(p);
+        self.allows_runtime_mutation().then(op)
+    }
     /// Admits and executes a synchronous hardware mutation through `HardwareArbiter::execute_sync`.
     pub(super) fn run_arbited_write<T>(
         &self,
@@ -75,15 +86,10 @@ impl LiveUccdBackend {
         op: impl FnOnce() -> T,
     ) -> Option<T> {
         let prev = match self.arbited_pre_check(domain) {
-            Ok(true) => return Some(op()),
-            Ok(false) => return None,
-            Err(None) => {
-                let p = IN_ARBITED_WRITE.with(std::cell::Cell::get);
-                IN_ARBITED_WRITE.with(|s| s.set(Some((domain, None))));
-                let _g = ReentrancyGuard(p);
-                return self.allows_runtime_mutation().then(op);
-            }
-            Err(Some(p)) => Some(p),
+            ArbitedPreCheck::Reentered => return Some(op()),
+            ArbitedPreCheck::Denied => return None,
+            ArbitedPreCheck::FreeFastPath => return self.run_free_fast_path(domain, op),
+            ArbitedPreCheck::ExecuteSync(p) => p,
         };
         let ep = self
             .facade
@@ -108,15 +114,10 @@ impl LiveUccdBackend {
         op: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
         match self.arbited_pre_check(domain) {
-            Ok(true) => return Some(op()),
-            Ok(false) => return None,
-            Err(None) => {
-                let p = IN_ARBITED_WRITE.with(std::cell::Cell::get);
-                IN_ARBITED_WRITE.with(|s| s.set(Some((domain, None))));
-                let _g = ReentrancyGuard(p);
-                return self.allows_runtime_mutation().then(op);
-            }
-            Err(Some(_)) => {}
+            ArbitedPreCheck::Reentered => return Some(op()),
+            ArbitedPreCheck::Denied => return None,
+            ArbitedPreCheck::FreeFastPath => return self.run_free_fast_path(domain, op),
+            ArbitedPreCheck::ExecuteSync(_) => {}
         }
         self.facade
             .arbiter()

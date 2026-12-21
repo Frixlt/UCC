@@ -4654,9 +4654,7 @@ impl LiveUccdBackend {
         self.platform.reset_deadman_lease();
         let deadline = self.clock.now() + std::time::Duration::from_millis(200);
         if !self.wait_in_flight_hw_ops_at_most(self_hw_op_guards, deadline) {
-            tracing::warn!(epoch, "Suspend drain >200 ms; poisoning EC domain");
-            f.arbiter()
-                .mark_domain_poisoned(ucc_daemon_core::HardwareDomain::Ec);
+            tracing::warn!(epoch, "Suspend drain >200 ms; proceeding to P0 EC handoff");
         }
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(true);
