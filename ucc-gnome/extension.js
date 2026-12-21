@@ -596,7 +596,7 @@ class UccIndicator extends PanelMenu.Button {
             x_expand: true,
         });
         openBtn.connect('clicked', () => {
-            const app = Shell.AppSystem.get_default().lookup_app('ucc-gui.desktop');
+            const app = Shell.AppSystem.get_default().lookup_app('ucc-ui.desktop');
             // Shell can focus an existing Wayland window using the user action.
             // The GUI also enforces one instance for other launch paths.
             if (app) {
@@ -604,12 +604,12 @@ class UccIndicator extends PanelMenu.Button {
             } else {
                 try {
                     if (typeof Gio !== 'undefined' && Gio.Subprocess) {
-                        Gio.Subprocess.new(['ucc-gui'], Gio.SubprocessFlags.NONE);
+                        Gio.Subprocess.new(['ucc-ui'], Gio.SubprocessFlags.NONE);
                     } else if (typeof GLib !== 'undefined' && GLib.spawn_command_line_async) {
-                        GLib.spawn_command_line_async('/usr/bin/env ucc-gui');
+                        GLib.spawn_command_line_async('/usr/bin/env ucc-ui');
                     }
                 } catch (e) {
-                    console.error('[UCC] Failed to launch ucc-gui:', e);
+                    console.error('[UCC] Failed to launch ucc-ui:', e);
                 }
             }
             this.menu.close();

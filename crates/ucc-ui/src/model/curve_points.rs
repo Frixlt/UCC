@@ -57,8 +57,10 @@ impl Vm {
                     if self.channel < 2 && self.fans_min_speed() > 0 && ls == 0 && rs > 0 {
                         0
                     } else {
-                        ls + ((f32::from(rs - ls) * (temp - lt) as f32) / (rt - lt) as f32).round()
-                            as u8
+                        let delta = (i32::from(rs) - i32::from(ls)) * (temp - lt);
+                        let interp =
+                            i32::from(ls) + (delta as f32 / (rt - lt) as f32).round() as i32;
+                        interp.clamp(0, 100) as u8
                     }
                 }
                 (Some((_, ls)), None) => ls,

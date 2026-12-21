@@ -334,10 +334,10 @@ run_build_only() {
     "cd ${q_ucc_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_ucc_pkgdest} BUILDDIR=${q_ucc_dir} SRCDEST=${q_ucc_dir} PKGEXT='.pkg.tar.zst' makepkg ${makepkg_flags[*]}"
 
   if [[ "$SKIP_MAKEPKG_CHECK" -eq 1 ]]; then
-    local built_gui="${WORK_DIR}/ucc-rusted/src/build/bin/ucc-gui"
+    local built_gui="${WORK_DIR}/ucc-rusted/src/rust-ui/release/ucc-ui"
     local ldd_script="${WORK_DIR}/ucc-rusted/src/ucc-${VERSION}/scripts/check_gui_ldd.sh"
     if [[ ! -x "$built_gui" ]]; then
-      echo "ERROR: built ucc-gui binary not found at ${built_gui}" >&2
+      echo "ERROR: built ucc-ui binary not found at ${built_gui}" >&2
       exit 1
     fi
     local q_ldd_script q_built_gui

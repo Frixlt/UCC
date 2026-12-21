@@ -33,22 +33,24 @@ pub enum TccTargetV2 {
 
 impl TccTargetV2 {
     pub fn validate(self) -> Result<(), String> {
-        match self {
-            Self::IntelOffsetC(v)
-                if (INTEL_TCC_OFFSET_MIN_C..=INTEL_TCC_OFFSET_MAX_C).contains(&v) =>
-            {
-                Ok(())
-            }
-            Self::IntelOffsetC(v) => Err(format!(
-                "Intel TCC offset must be in {INTEL_TCC_OFFSET_MIN_C}..={INTEL_TCC_OFFSET_MAX_C}, got {v}"
-            )),
-            Self::AmdDirectC(v) if (AMD_TCC_DIRECT_MIN_C..=AMD_TCC_DIRECT_MAX_C).contains(&v) => {
-                Ok(())
-            }
-            Self::AmdDirectC(v) => Err(format!(
-                "AMD TCC target must be in {AMD_TCC_DIRECT_MIN_C}..={AMD_TCC_DIRECT_MAX_C}, got {v}"
-            )),
+        let (name, v, lo, hi) = match self {
+            Self::IntelOffsetC(v) => (
+                "Intel TCC offset",
+                v,
+                INTEL_TCC_OFFSET_MIN_C,
+                INTEL_TCC_OFFSET_MAX_C,
+            ),
+            Self::AmdDirectC(v) => (
+                "AMD TCC target",
+                v,
+                AMD_TCC_DIRECT_MIN_C,
+                AMD_TCC_DIRECT_MAX_C,
+            ),
+        };
+        if !(lo..=hi).contains(&v) {
+            return Err(format!("{name} must be in {lo}..={hi}, got {v}"));
         }
+        Ok(())
     }
 }
 
@@ -108,26 +110,20 @@ pub struct CpuPolicyV2 {
 
 impl CpuPolicyV2 {
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(ref gov) = self.governor {
-            validate_display_text("cpu.governor", gov, 64, false)?;
+        if let Some(ref g) = self.governor {
+            validate_display_text("cpu.governor", g, 64, false)?;
         }
-        if let Some(ref epp) = self.epp {
-            validate_display_text("cpu.epp", epp, 64, false)?;
+        if let Some(ref e) = self.epp {
+            validate_display_text("cpu.epp", e, 64, false)?;
         }
-        if let Some(ref limits) = self.power_limits_w {
-            limits.validate()?;
+        if let Some(ref l) = self.power_limits_w {
+            l.validate()?;
         }
-        if let (Some(min_f), Some(max_f)) = (self.min_freq_khz, self.max_freq_khz) {
-            if min_f > max_f {
-                return Err(format!(
-                    "min_freq_khz ({min_f}) must not exceed max_freq_khz ({max_f})"
-                ));
-            }
+        if matches!((self.min_freq_khz, self.max_freq_khz), (Some(a), Some(b)) if a > b) {
+            return Err("min_freq_khz must not exceed max_freq_khz".to_string());
         }
-        if let Some(ref cores) = self.enabled_cores {
-            if cores.is_empty() {
-                return Err("enabled_cores must not be empty when specified".to_string());
-            }
+        if self.enabled_cores.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Err("enabled_cores must not be empty when specified".to_string());
         }
         if let Some(tcc) = self.tcc {
             tcc.validate()?;
@@ -149,12 +145,13 @@ pub struct GpuPolicyV2 {
 impl GpuPolicyV2 {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(offset) = self.ctgp_offset_w {
-            let offset_i32 = i32::from(offset);
-            if !(NVIDIA_CTGP_OFFSET_MIN..=NVIDIA_CTGP_OFFSET_MAX).contains(&offset_i32) {
-                return Err(format!(
-                    "gpu.ctgp_offset_w must be in {NVIDIA_CTGP_OFFSET_MIN}..={NVIDIA_CTGP_OFFSET_MAX}, got {offset}"
-                ));
+            let o = i32::from(offset);
+            if !(NVIDIA_CTGP_OFFSET_MIN..=NVIDIA_CTGP_OFFSET_MAX).contains(&o) {
+                return Err(format!("gpu.ctgp_offset_w out of range: {offset}"));
             }
+        }
+        if self.dynamic_boost_w.is_some_and(|w| w > 100) {
+            return Err("gpu.dynamic_boost_w must be in 0..=100".to_string());
         }
         Ok(())
     }
@@ -172,12 +169,14 @@ pub struct DisplayPolicyV2 {
 
 impl DisplayPolicyV2 {
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(b) = self.brightness_pct {
-            if b > 100 {
-                return Err(format!(
-                    "display.brightness_pct must be in 0..=100, got {b}"
-                ));
-            }
+        if self.brightness_pct.is_some_and(|b| b > 100) {
+            return Err("display.brightness_pct must be in 0..=100".to_string());
+        }
+        if self
+            .refresh_rate_hz
+            .is_some_and(|hz| !(24..=600).contains(&hz))
+        {
+            return Err("display.refresh_rate_hz must be in 24..=600".to_string());
         }
         Ok(())
     }
@@ -279,27 +278,20 @@ impl ProfileV2 {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        validate_display_text("profile id", self.id.as_str(), 128, false)?;
-        validate_display_text(
-            &format!("profile '{}' name", self.id),
-            &self.name,
-            128,
-            false,
-        )?;
+        let id = self.id.as_str();
+        validate_display_text("profile id", id, 128, false)?;
+        validate_display_text(&format!("profile '{id}' name"), &self.name, 128, false)?;
         if let Some(ref desc) = self.description {
-            validate_display_text(
-                &format!("profile '{}' description", self.id),
-                desc,
-                512,
-                true,
-            )?;
+            validate_display_text(&format!("profile '{id}' description"), desc, 512, true)?;
+        }
+        if let Some(ref dp) = self.device_policy_override {
+            validate_display_text("profile device_policy_override", dp.as_str(), 128, false)?;
         }
         self.cpu.validate()?;
         self.gpu.validate()?;
         self.fan.validate()?;
         self.display.validate()?;
-        self.keyboard.validate()?;
-        Ok(())
+        self.keyboard.validate()
     }
 }
 
@@ -344,38 +336,35 @@ impl DeviceMatchKey {
         match self {
             Self::PciBdf(s) => {
                 validate_display_text("device PciBdf", s, 12, false)?;
-                if !is_valid_pci_bdf(s) {
-                    return Err(format!("invalid PCI BDF format '{s}'"));
-                }
-                Ok(())
+                is_valid_pci_bdf(s)
+                    .then_some(())
+                    .ok_or_else(|| format!("invalid PCI BDF format '{s}'"))
             }
             Self::UsbVidPid { vid, pid } => {
-                if vid.len() != 4 || !vid.bytes().all(|c| c.is_ascii_hexdigit()) {
+                let is_hex4 = |v: &str| v.len() == 4 && v.bytes().all(|c| c.is_ascii_hexdigit());
+                if !is_hex4(vid) {
                     return Err(format!("invalid USB VID '{vid}'"));
                 }
-                if pid.len() != 4 || !pid.bytes().all(|c| c.is_ascii_hexdigit()) {
+                if !is_hex4(pid) {
                     return Err(format!("invalid USB PID '{pid}'"));
                 }
                 Ok(())
             }
             Self::InterfaceName(s) => {
                 validate_display_text("device InterfaceName", s, 15, false)?;
-                if !s
+                let ok = s
                     .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-                {
-                    return Err(format!("invalid network interface name '{s}'"));
-                }
-                Ok(())
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
+                ok.then_some(())
+                    .ok_or_else(|| format!("invalid network interface name '{s}'"))
             }
             Self::UnitName(s) => {
                 validate_display_text("device UnitName", s, 256, false)?;
-                if !s.bytes().all(|c| {
-                    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'@' | b':')
-                }) {
-                    return Err(format!("invalid systemd unit name '{s}'"));
-                }
-                Ok(())
+                let ok = s
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.@:".contains(&c));
+                ok.then_some(())
+                    .ok_or_else(|| format!("invalid systemd unit name '{s}'"))
             }
         }
     }
@@ -413,6 +402,8 @@ pub struct DevicePolicyV2 {
     pub rules: Vec<DeviceRuleV2>,
 }
 
+pub const MAX_DEVICE_RULES_PER_POLICY: usize = 128;
+
 impl DevicePolicyV2 {
     pub fn validate(&self) -> Result<(), String> {
         validate_display_text("device policy id", self.id.as_str(), 128, false)?;
@@ -422,8 +413,17 @@ impl DevicePolicyV2 {
             128,
             false,
         )?;
+        if self.rules.len() > MAX_DEVICE_RULES_PER_POLICY {
+            return Err(format!(
+                "too many rules (max {MAX_DEVICE_RULES_PER_POLICY})"
+            ));
+        }
+        let mut seen = BTreeSet::new();
         for rule in &self.rules {
             rule.validate()?;
+            if !seen.insert(rule.id.as_str()) {
+                return Err(format!("duplicate device rule id '{}'", rule.id));
+            }
         }
         Ok(())
     }
@@ -479,9 +479,19 @@ impl LeaseV2 {
         if let Some(ref reason) = self.reason {
             validate_display_text("lease reason", reason, 512, true)?;
         }
-        if let LeaseTarget::FanBinding(ref binding) = self.target {
-            binding.validate()?;
+        if let LeaseLifetime::TtlSeconds(s) = self.lifetime {
+            if !(1..=86_400).contains(&s) {
+                return Err(format!("lease ttl_s must be in 1..=86400, got {s}"));
+            }
         }
-        Ok(())
+        match &self.target {
+            LeaseTarget::Profile(id) => {
+                validate_display_text("lease profile id", id.as_str(), 128, false)
+            }
+            LeaseTarget::DevicePolicy(id) => {
+                validate_display_text("lease device policy id", id.as_str(), 128, false)
+            }
+            LeaseTarget::FanBinding(binding) => binding.validate(),
+        }
     }
 }

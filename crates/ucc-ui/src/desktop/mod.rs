@@ -275,16 +275,24 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
             if !c.refresh.get() {
                 c.power_stale.set(false);
             }
+            let mut redraw =
+                redraw || chart_changed || prev != vm.power || vm.queued_water_speed.is_some();
             let auto_respawn_snap = if prev != crate::settings::PowerSource::Battery
                 && vm.should_auto_respawn_for_battery_eco()
             {
-                let _ = vm.pref.save();
-                Some(vm.snapshot_for_respawn())
+                match vm.pref.save() {
+                    Ok(()) => Some(vm.snapshot_for_respawn()),
+                    Err(err) => {
+                        eprintln!("auto-respawn aborted: {err}");
+                        vm.failure = err.to_string().chars().take(100).collect();
+                        vm.message = Some(Message::Failed);
+                        redraw = true;
+                        None
+                    }
+                }
             } else {
                 None
             };
-            let redraw =
-                redraw || chart_changed || prev != vm.power || vm.queued_water_speed.is_some();
             let water = vm.take_water_request();
             drop(vm);
             if let Some(snap) = auto_respawn_snap {

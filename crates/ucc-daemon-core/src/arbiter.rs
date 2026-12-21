@@ -26,9 +26,9 @@ use crate::state::HardwareHealth;
 #[path = "arbiter_conflict.rs"]
 pub(crate) mod arbiter_conflict;
 use arbiter_conflict::{
-    check_admission, checked_next_epoch, enqueue_into_queue, u8_to_health, ConflictLocks,
-    EnqueueOutcome, InFlightGuard, TaskSlot, HEALTH_DEGRADED, HEALTH_HEALTHY, HEALTH_POISONED,
-    TASK_ABORTED, TASK_PENDING, TASK_STARTED,
+    check_admission, checked_next_epoch, enqueue_into_queue, recover_poison, u8_to_health,
+    BusGuard, ConflictLocks, EnqueueOutcome, InFlightGuard, TaskSlot, HEALTH_DEGRADED,
+    HEALTH_HEALTHY, HEALTH_POISONED, TASK_ABORTED, TASK_COMPLETED, TASK_PENDING, TASK_STARTED,
 };
 #[cfg(kani)]
 pub(crate) use arbiter_conflict::{
@@ -127,20 +127,30 @@ struct DomainExecutor {
     queue: Arc<(Mutex<DomainQueue>, Condvar)>,
     exited: Arc<AtomicBool>,
     in_flight: Arc<AtomicBool>,
+    caller_in_flight: AtomicUsize,
     aborted_hint: AtomicBool,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
-
+/// RAII guard holding a [`PhysicalBus`] conflict lock and tracking caller-thread `in_flight`.
+pub struct PhysicalBusGuard<'a> {
+    _bus: Option<BusGuard<'a>>,
+    caller_in_flight: &'a AtomicUsize,
+}
+impl Drop for PhysicalBusGuard<'_> {
+    fn drop(&mut self) {
+        self.caller_in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShutdownState {
     NotStarted,
     InProgress(thread::ThreadId),
     Completed,
 }
-
 /// Synchronous Single-Writer `HardwareArbiter` (`M16.ARBITER`).
 pub struct HardwareArbiter {
     fence: Arc<FenceState>,
+    conflict_locks: Arc<ConflictLocks>,
     ownership_tx: RwLock<()>,
     limits: ArbiterLimits,
     executors: [DomainExecutor; 6],
@@ -169,12 +179,14 @@ impl HardwareArbiter {
                 queue: Arc::new((Mutex::new(queue), Condvar::new())),
                 exited: Arc::new(AtomicBool::new(true)),
                 in_flight: Arc::new(AtomicBool::new(false)),
+                caller_in_flight: AtomicUsize::new(0),
                 aborted_hint: AtomicBool::new(false),
                 handle: Mutex::new(None),
             }
         });
         Self {
             fence: Arc::new(FenceState::new_fenced_fallback()),
+            conflict_locks: Arc::new(ConflictLocks::new()),
             ownership_tx: RwLock::new(()),
             limits,
             executors,
@@ -210,7 +222,7 @@ impl HardwareArbiter {
                         CURRENT_WORKER_DOMAIN.with(|cell| cell.set(None));
                         self.exited.store(true, Ordering::Release);
                         let (lock, cv) = &*self.all_exited;
-                        let mut cnt = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut cnt = lock.lock().unwrap_or_else(|e| recover_poison(e, "arbiter"));
                         *cnt = cnt.saturating_add(1);
                         cv.notify_all();
                     }
@@ -227,6 +239,7 @@ impl HardwareArbiter {
                     queue,
                     exited,
                     in_flight,
+                    caller_in_flight: AtomicUsize::new(0),
                     aborted_hint: AtomicBool::new(false),
                     handle: Mutex::new(Some(handle)),
                 }),
@@ -255,6 +268,7 @@ impl HardwareArbiter {
 
         Ok(Self {
             fence,
+            conflict_locks,
             ownership_tx: RwLock::new(()),
             limits,
             executors,
@@ -424,32 +438,9 @@ impl HardwareArbiter {
 
     fn poll_quiescence_once(&self) -> (bool, bool) {
         let mut aborted_to_drop = Vec::new();
-        let mut all_idle = true;
-        let mut any_stopped = false;
-        for domain in HardwareDomain::ALL {
-            let dom_idx = domain as usize;
-            let exec = &self.executors[dom_idx];
-            let (lock, _) = &*exec.queue;
-            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (pruned_p0, aborted) = q.prune_aborted();
-            if pruned_p0 > 0 {
-                self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
-            }
-            aborted_to_drop.extend(aborted);
-            if q.stopped {
-                any_stopped = true;
-                break;
-            }
-            if q.total_len() > 0
-                || exec.in_flight.load(Ordering::SeqCst)
-                || self.fence.p0_pending[dom_idx].load(Ordering::Acquire) > 0
-            {
-                all_idle = false;
-                break;
-            }
-        }
+        let (stopped, busy) = self.scan_domains_idle(&mut aborted_to_drop);
         drop_tasks_safely(aborted_to_drop);
-        (all_idle, any_stopped)
+        (stopped.is_none() && busy.is_none(), stopped.is_some())
     }
 
     /// Claims hardware ownership (e.g., startup or resume) and increments `arbiter_epoch`.
@@ -470,30 +461,7 @@ impl HardwareArbiter {
             } else if self.fence.shutting_down.load(Ordering::SeqCst) {
                 Err(ArbiterError::WorkerStopped { domain: "ec" })
             } else {
-                let mut stopped_domain = None;
-                let mut busy_domain = None;
-                for domain in HardwareDomain::ALL {
-                    let dom_idx = domain as usize;
-                    let exec = &self.executors[dom_idx];
-                    let (lock, _) = &*exec.queue;
-                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let (pruned_p0, aborted) = q.prune_aborted();
-                    if pruned_p0 > 0 {
-                        self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
-                    }
-                    aborted_to_drop.extend(aborted);
-                    if q.stopped {
-                        stopped_domain = Some(domain);
-                        break;
-                    }
-                    if q.total_len() > 0
-                        || exec.in_flight.load(Ordering::SeqCst)
-                        || self.fence.p0_pending[dom_idx].load(Ordering::Acquire) > 0
-                    {
-                        busy_domain = Some(domain);
-                        break;
-                    }
-                }
+                let (stopped_domain, busy_domain) = self.scan_domains_idle(&mut aborted_to_drop);
                 if let Some(domain) = stopped_domain {
                     Err(ArbiterError::WorkerStopped {
                         domain: domain.as_str(),
@@ -638,6 +606,25 @@ impl HardwareArbiter {
         }
     }
 
+    /// Acquires the [`PhysicalBus`] conflict lock for `domain` with bounded timeout and
+    /// increments `caller_in_flight` so `wait_quiescent_until` / `claim_ownership` observe it.
+    pub fn try_lock_physical_bus_for(
+        &self,
+        domain: HardwareDomain,
+        timeout: Duration,
+    ) -> Option<PhysicalBusGuard<'_>> {
+        let bus = if PhysicalConflictSet::conflict_mask(domain).0.count_ones() > 1 {
+            Some(self.conflict_locks.try_lock_for(domain, timeout)?)
+        } else {
+            None
+        };
+        let counter = &self.executors[domain as usize].caller_in_flight;
+        counter.fetch_add(1, Ordering::SeqCst);
+        Some(PhysicalBusGuard {
+            _bus: bus,
+            caller_in_flight: counter,
+        })
+    }
     /// Returns the health status of `domain`.
     #[must_use]
     pub fn domain_health(&self, domain: HardwareDomain) -> HardwareHealth {
@@ -749,7 +736,7 @@ impl HardwareArbiter {
                             {
                                 Err(ArbiterError::CancelledBeforeStart)
                             } else {
-                                match catch_unwind(AssertUnwindSafe(move || op(token))) {
+                                let res = match catch_unwind(AssertUnwindSafe(move || op(token))) {
                                     Ok(v) => Ok(v),
                                     Err(_) => {
                                         let _ = fence.health[dom_idx].compare_exchange(
@@ -760,7 +747,9 @@ impl HardwareArbiter {
                                         );
                                         Err(ArbiterError::TaskPanicked { domain: dom })
                                     }
-                                }
+                                };
+                                slot_for_worker.state.store(TASK_COMPLETED, Ordering::Release);
+                                res
                             }
                         };
                         // W20-08: Release `p0_pending` BEFORE clearing `in_flight` so
@@ -859,15 +848,7 @@ impl HardwareArbiter {
                 };
                 drop_tasks_safely(aborted_to_drop);
             }
-            if prev == TASK_STARTED
-                || (domain == HardwareDomain::Ec && priority == ArbiterPriority::P0Safety)
-            {
-                for d in HardwareDomain::ALL {
-                    if PhysicalConflictSet::conflicts_with(domain, d) {
-                        self.mark_domain_poisoned(d);
-                    }
-                }
-            }
+            self.poison_on_timeout(prev, domain, priority);
             return Err(ArbiterError::TimedOut {
                 domain: dom,
                 timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),

@@ -50,8 +50,19 @@
     "toolchain": {
       "type": "object",
       "required": [
-        "rust",
-        "cmake_build_type"
+        "rust"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "cargo_profile"
+          ]
+        },
+        {
+          "required": [
+            "cmake_build_type"
+          ]
+        }
       ],
       "properties": {
         "rust": {
@@ -59,10 +70,15 @@
           "minLength": 1,
           "description": "Exact Rust toolchain version string."
         },
+        "cargo_profile": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Cargo build profile (e.g. release, dev)."
+        },
         "cmake_build_type": {
           "type": "string",
           "minLength": 1,
-          "description": "CMake build configuration (e.g. Release, RelWithDebInfo, Debug)."
+          "description": "Legacy CMake build configuration (e.g. Release, RelWithDebInfo, Debug)."
         }
       },
       "additionalProperties": true

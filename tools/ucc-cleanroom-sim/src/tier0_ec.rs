@@ -576,6 +576,10 @@ pub enum EcModelError {
     ReadOnlyOrForbiddenRegister {
         addr: u16,
     },
+    InvalidRegisterValue {
+        addr: u16,
+        value: u8,
+    },
     XramOutOfBounds {
         addr: u16,
     },
@@ -654,6 +658,12 @@ impl fmt::Display for EcModelError {
             }
             Self::ReadOnlyOrForbiddenRegister { addr } => {
                 write!(f, "EC register 0x{addr:04X} is read-only or forbidden")
+            }
+            Self::InvalidRegisterValue { addr, value } => {
+                write!(
+                    f,
+                    "invalid value 0x{value:02X} for EC register 0x{addr:04X}"
+                )
             }
             Self::XramOutOfBounds { addr } => {
                 write!(f, "EC XRAM address 0x{addr:04X} out of bounds")

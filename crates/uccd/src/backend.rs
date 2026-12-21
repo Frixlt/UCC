@@ -5588,35 +5588,35 @@ impl LiveUccdBackend {
         if self.is_ec_poisoned() {
             return (true, false, false);
         }
+        let _bus_guard = self.facade.arbiter().try_lock_physical_bus_for(
+            ucc_daemon_core::HardwareDomain::Ec,
+            std::time::Duration::from_millis(200),
+        );
+        if _bus_guard.is_none() {
+            tracing::warn!(
+                "P0 direct triad timed out acquiring PhysicalBus::EcAcpi after 200ms; proceeding to avoid deadlocking emergency handoff"
+            );
+        }
         let mut degraded = false;
         let log_panic = |op: &str, payload: &(dyn std::any::Any + Send)| {
             let msg = ucc_dbus::panic_payload_str(payload);
             tracing::error!(operation = op, panic = %msg, "P0 shutdown hardware handoff callback panicked");
         };
-        let pwup_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.platform.set_pwup(false, 0)
-        }));
-        if let Err(ref payload) = pwup_res {
-            log_panic("set_pwup", payload.as_ref());
-        }
-        if !matches!(
-            pwup_res,
-            Ok(Ok(())) | Ok(Err(ucc_hardware::PlatformError::Unsupported(_)))
-        ) {
-            degraded = true;
-        }
-        let mode_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.platform.set_mode_enable(false)
-        }));
-        if let Err(ref payload) = mode_res {
-            log_panic("set_mode_enable", payload.as_ref());
-        }
-        if !matches!(
-            mode_res,
-            Ok(Ok(())) | Ok(Err(ucc_hardware::PlatformError::Unsupported(_)))
-        ) {
-            degraded = true;
-        }
+        let mut run_step = |op: &str, f: &dyn Fn() -> Result<(), ucc_hardware::PlatformError>| {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            if let Err(ref payload) = res {
+                log_panic(op, payload.as_ref());
+            }
+            if !matches!(
+                res,
+                Ok(Ok(())) | Ok(Err(ucc_hardware::PlatformError::Unsupported(_)))
+            ) {
+                degraded = true;
+            }
+            res.is_err()
+        };
+        let pwup_err = run_step("set_pwup", &|| self.platform.set_pwup(false, 0));
+        let mode_err = run_step("set_mode_enable", &|| self.platform.set_mode_enable(false));
         let fans_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let res = self.platform.set_fans_auto();
             if res.is_ok() && via_fan_controller {
@@ -5641,7 +5641,7 @@ impl LiveUccdBackend {
         if !fans_auto_ok {
             degraded = true;
         }
-        let panicked = pwup_res.is_err() || mode_res.is_err() || fans_res.is_err();
+        let panicked = pwup_err || mode_err || fans_res.is_err();
         (degraded, panicked, fans_auto_ok)
     }
 

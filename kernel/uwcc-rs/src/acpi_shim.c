@@ -1689,7 +1689,13 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 		return ret;
 	}
 
-	(void)uwcc_acpi_mux_get_locked(NULL, &prev_mode);
+	{
+		int prev_ret = uwcc_acpi_mux_get_locked(NULL, &prev_mode);
+
+		if (prev_ret)
+			pr_warn("uwcc_rs: failed to read previous MUX mode (%d), conservatively marking cold reboot pending\n",
+				prev_ret);
+	}
 	if (uwcc_mux_staged_mode == UWCC_MUX_MODE_UNKNOWN && prev_mode == boot_mode) {
 		mutex_unlock(&uwcc_ec_lock);
 		return 0;
@@ -2596,7 +2602,12 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 			put_pid(old_pid);
 		}
 
-		cancel_delayed_work(&uwcc_deadman_work);
+		/*
+		 * PM notifiers run on a blocking_notifier_call_chain (sleepable context)
+		 * and no locks are held here, so cancel_delayed_work_sync() is safe and
+		 * guarantees no in-flight timer callback races with the bounded restore.
+		 */
+		cancel_delayed_work_sync(&uwcc_deadman_work);
 		/* Use a bounded budget on suspend/hibernation to minimize latched manual fan risk. */
 		uwcc_deadman_trigger_restore_bounded(20);
 		break;
@@ -2606,6 +2617,7 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 		/* Re-open CLAIM admission after resume while keeping tripped=true until explicit CLAIM. */
 		spin_lock(&uwcc_deadman_lock);
 		uwcc_deadman.suspending = false;
+		uwcc_bounded_restore_cancel = false;
 		if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down)
 			mod_delayed_work(UWCC_SYSTEM_WQ, &uwcc_deadman_work, 0);
 		spin_unlock(&uwcc_deadman_lock);

@@ -288,16 +288,26 @@ impl Preferences {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some(p) = Self::file() {
             if let Some(dir) = p.parent() {
                 fs::create_dir_all(dir)?
             }
-            let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
-            use std::io::Write;
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = p.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
             let mut file = fs::File::create_new(&tmp)?;
-            file.write_all(&serde_json::to_vec_pretty(self)?)?;
+            let res = serde_json::to_vec_pretty(self)
+                .map_err(std::io::Error::from)
+                .and_then(|bytes| file.write_all(&bytes))
+                .and_then(|()| file.sync_all());
             drop(file);
-            fs::rename(tmp, p)?;
+            let res = res.and_then(|()| fs::rename(&tmp, &p));
+            if res.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            res?;
         }
         Ok(())
     }

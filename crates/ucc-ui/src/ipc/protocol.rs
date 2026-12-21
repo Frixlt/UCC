@@ -338,15 +338,13 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
     if matches!(w.route, Route(2, 0 | 2)) {
         gets.extend([
             "GetFanDataCPU",
-            "GetFanDataGPU1",
-            "GetFanDataGPU2",
             "GetWaterCoolerConnected",
             "GetWaterCoolerPumpLevel",
             "GetWaterCoolerFanSpeed",
         ]);
     }
     let mut calls: Vec<_> = gets.into_iter().map(Read).collect();
-    if matches!(w.route.0, 0 | 3 | 9) {
+    if matches!(w.route.0, 0 | 3 | 9) || matches!(w.route, Route(2, 0 | 2)) {
         if let Ok(session) = Call::Session(w.route == Route(9, 0)).checked(client) {
             out.data.insert("session", session);
         } else {
@@ -357,6 +355,9 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
             .data
             .get("session")
             .is_some_and(|s| s["gpuState"] == "active");
+        if matches!(w.route, Route(2, 0 | 2)) && gpu_active {
+            calls.extend([Read("GetFanDataGPU1"), Read("GetFanDataGPU2")]);
+        }
         if w.route == Route(0, 0) {
             calls.extend([
                 Read("GetFanDataCPU"),

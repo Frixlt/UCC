@@ -12,6 +12,7 @@ use thiserror::Error;
 use ucc_contracts::{LifecycleState, OwnershipState};
 use ucc_core::clock::{AwakeInstant, BootTimestamp};
 
+use crate::arbiter::arbiter_conflict::recover_poison;
 use crate::arbiter::{ArbiterError, HardwareArbiter, HardwareDomain};
 use crate::state::{HardwareHealth, StateStore, ThermalSafetyState, TransitionStatus};
 
@@ -139,37 +140,35 @@ impl LifecycleCoordinator {
         }
     }
 
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, LifecycleInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Returns the current lifecycle phase.
     #[must_use]
     pub fn phase(&self) -> LifecycleState {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).phase
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| recover_poison(e, "lifecycle"))
+            .phase
     }
 
     /// Returns the number of concurrent callers currently waiting for an in-flight shutdown to complete.
     #[must_use]
     pub fn shutdown_waiter_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .shutdown_waiters
+        self.lock_inner().shutdown_waiters
     }
 
     /// Returns whether the sleep inhibitor is currently held.
     #[must_use]
     pub fn sleep_inhibitor_held(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sleep_inhibitor_held
+        self.lock_inner().sleep_inhibitor_held
     }
 
     /// Returns whether the most recent `Running` transition completed in degraded mode.
     #[must_use]
     pub fn startup_degraded(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .startup_degraded
+        self.lock_inner().startup_degraded
     }
 
     /// Records the `(AwakeInstant, BootTimestamp)` observed at suspend so C02 resume

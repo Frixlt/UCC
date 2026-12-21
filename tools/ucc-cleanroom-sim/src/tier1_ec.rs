@@ -83,6 +83,10 @@ pub mod ec_reg {
     pub const RAMFAN_FACTORY_MAGIC_1: u16 = 0x0F5E;
     pub const RAMFAN_FACTORY_TRIGGER: u16 = 0x0F5F;
     pub const RAMFAN_END: u16 = 0x0F5F;
+    /// Legacy direct IT5571 CPU PWM duty register (`DCR2`, outside XRAM).
+    pub const LEGACY_PWM_CPU: u16 = 0x1804;
+    /// Legacy direct IT5571 GPU PWM duty register (`DCR7`, outside XRAM).
+    pub const LEGACY_PWM_GPU: u16 = 0x1809;
 }
 
 /// Register bitmasks & force-clear constants matching `validation.rs` and `n133mro62.toml`.
@@ -173,6 +177,7 @@ pub const fn host_register_masks(addr: u16) -> Option<(u8, u8)> {
         ec_reg::STORAGE_DRAIN_TIMER_LO..=ec_reg::STORAGE_DRAIN_TARGET => Some((0xFF, 0x00)),
         XRAM_REG_FAN_TARGET_DUTY => Some((0xFF, 0x00)),
         ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END => Some((0xFF, 0x00)),
+        ec_reg::LEGACY_PWM_CPU | ec_reg::LEGACY_PWM_GPU => Some((0xFF, 0x00)),
         _ => None,
     }
 }
@@ -207,6 +212,8 @@ pub struct Tier1EcModel {
     applied_ctgp_offset_w: u8,
     applied_db_enabled: bool,
     applied_db_max_tgp_w: u8,
+    legacy_pwm_cpu: u8,
+    legacy_pwm_gpu: u8,
 }
 
 impl Default for Tier1EcModel {
@@ -248,6 +255,8 @@ impl Tier1EcModel {
             applied_ctgp_offset_w: 0,
             applied_db_enabled: false,
             applied_db_max_tgp_w: 0,
+            legacy_pwm_cpu: 0,
+            legacy_pwm_gpu: 0,
         };
         let _ = model.write_ramfan_table_internal(&RamFanTable::default());
         model
@@ -288,11 +297,16 @@ impl Tier1EcModel {
         &self.xram
     }
 
-    /// Reads one byte from EC XRAM (`0x0400..=0x0FFF`).
+    /// Reads one byte from EC XRAM (`0x0400..=0x0FFF`) or legacy direct PWM overlay (`0x1804`/`0x1809`).
     pub fn read_reg(&self, addr: u16) -> Result<u8, EcModelError> {
-        self.xram
-            .read(addr)
-            .map_err(|_| EcModelError::XramOutOfBounds { addr })
+        match addr {
+            ec_reg::LEGACY_PWM_CPU => Ok(self.legacy_pwm_cpu),
+            ec_reg::LEGACY_PWM_GPU => Ok(self.legacy_pwm_gpu),
+            _ => self
+                .xram
+                .read(addr)
+                .map_err(|_| EcModelError::XramOutOfBounds { addr }),
+        }
     }
 
     /// EC-internal latch of WMI event code into `0x0432` (used by [`crate::acpi_bridge::Inou0000AcpiBridge`]).
@@ -322,10 +336,24 @@ impl Tier1EcModel {
         let is_factory_magic = (addr == ec_reg::RAMFAN_FACTORY_MAGIC_0 && val == 0xFD)
             || (addr == ec_reg::RAMFAN_FACTORY_MAGIC_1 && val == 0xC9);
 
-        // Value-level validation matching hardware contract.
+        // Value-level validation matching hardware contract (`kernel/uwcc-rs/src/validation.rs`).
         match addr {
+            ec_reg::CTGP_WATTS if val == 0xFF => {
+                return Err(EcModelError::InvalidRegisterValue { addr, value: val });
+            }
+            ec_reg::DB_MAX_TGP if val > 100 => {
+                return Err(EcModelError::InvalidRegisterValue { addr, value: val });
+            }
             ec_reg::PERF_MODE => {
                 let _ = EcPerfMode::from_code(val)?;
+            }
+            ec_reg::PL1_WATTS..=ec_reg::PL4_WATTS if val == 0 || val == 0xFF => {
+                return Err(EcModelError::InvalidRegisterValue { addr, value: val });
+            }
+            ec_reg::TCC_FAN_DEFAULT
+                if (val & 0x7F) > 40 && !((val & 0x7F) >= 80 && (val & 0x7F) <= 120) =>
+            {
+                return Err(EcModelError::InvalidRegisterValue { addr, value: val });
             }
             ec_reg::CHARGE_MODE => {
                 let _ = EcChargeMode::from_bits(val)?;
@@ -339,6 +367,35 @@ impl Tier1EcModel {
             ec_reg::CHARGE_LIMIT_DOWN => {
                 let end = self.read_reg_unchecked(ec_reg::CHARGE_CTRL) & ec_bits::CHARGE_CTRL_MASK;
                 validate_charge_start_pct(val, end)?;
+            }
+            ec_reg::STORAGE_DRAIN_TARGET if val > 100 => {
+                return Err(EcModelError::InvalidRegisterValue { addr, value: val });
+            }
+            ec_reg::LEGACY_PWM_CPU | ec_reg::LEGACY_PWM_GPU => {
+                if val > EC_FAN_DUTY_MAX_RAW {
+                    return Err(EcModelError::FanDutyOutOfRange {
+                        raw_duty: val,
+                        max_duty: EC_FAN_DUTY_MAX_RAW,
+                    });
+                }
+                if addr == ec_reg::LEGACY_PWM_CPU {
+                    self.legacy_pwm_cpu = val;
+                } else {
+                    self.legacy_pwm_gpu = val;
+                }
+                self.last_boot_ns = Some(boot_ns);
+                let mut events = Vec::new();
+                if val != cur {
+                    events.push(TimestampedActuatorEvent {
+                        boot_ns,
+                        change: ActuatorChange::XramWrite {
+                            addr,
+                            old_value: cur,
+                            new_value: val,
+                        },
+                    });
+                }
+                return Ok(events);
             }
             XRAM_REG_FAN_TARGET_DUTY if val > EC_FAN_DUTY_MAX_RAW => {
                 return Err(EcModelError::FanDutyOutOfRange {
@@ -2006,5 +2063,116 @@ mod tests {
         assert_eq!(ec.observe().gpu_fan_duty_raw, 170);
         ec.step_thermal(5_000, 80, 86).unwrap();
         assert_eq!(ec.observe().gpu_fan_duty_raw, 120);
+    }
+
+    #[test]
+    fn tier1_write_host_reg_value_bounds_match_kernel_validation() {
+        let mut ec = Tier1EcModel::new();
+        let mut t = 1_000u64;
+        let mut next_ts = || {
+            t += 100;
+            t
+        };
+
+        // 0x0744 cTGP watts: 0xFF rejected, valid accepted.
+        assert_eq!(
+            ec.write_host_reg(ec_reg::CTGP_WATTS, 0xFF, next_ts()),
+            Err(EcModelError::InvalidRegisterValue {
+                addr: ec_reg::CTGP_WATTS,
+                value: 0xFF,
+            })
+        );
+        assert!(ec.write_host_reg(ec_reg::CTGP_WATTS, 25, next_ts()).is_ok());
+
+        // 0x0746 Dynamic Boost max TGP: > 100 rejected, 100 accepted.
+        assert_eq!(
+            ec.write_host_reg(ec_reg::DB_MAX_TGP, 101, next_ts()),
+            Err(EcModelError::InvalidRegisterValue {
+                addr: ec_reg::DB_MAX_TGP,
+                value: 101,
+            })
+        );
+        assert!(ec
+            .write_host_reg(ec_reg::DB_MAX_TGP, 100, next_ts())
+            .is_ok());
+
+        // 0x0783..=0x0785 PL1/PL2/PL4: 0 and 0xFF rejected, valid accepted.
+        for addr in ec_reg::PL1_WATTS..=ec_reg::PL4_WATTS {
+            for bad in [0u8, 0xFFu8] {
+                assert_eq!(
+                    ec.write_host_reg(addr, bad, next_ts()),
+                    Err(EcModelError::InvalidRegisterValue { addr, value: bad })
+                );
+            }
+            assert!(ec.write_host_reg(addr, 65, next_ts()).is_ok());
+        }
+
+        // 0x0786 TCC/fan default: (val & 0x7F) in 41..=79 or > 120 rejected; 0..=40 & 80..=120 accepted.
+        for bad in [41u8, 79u8, 121u8, 0x80 | 41, 0x80 | 121] {
+            assert_eq!(
+                ec.write_host_reg(ec_reg::TCC_FAN_DEFAULT, bad, next_ts()),
+                Err(EcModelError::InvalidRegisterValue {
+                    addr: ec_reg::TCC_FAN_DEFAULT,
+                    value: bad,
+                })
+            );
+        }
+        for ok in [0u8, 15u8, 40u8, 80u8, 120u8, 0x80 | 15, 0x80 | 100] {
+            assert!(ec
+                .write_host_reg(ec_reg::TCC_FAN_DEFAULT, ok, next_ts())
+                .is_ok());
+        }
+
+        // 0x07F6 storage drain target: > 100 rejected, 0 and 100 accepted.
+        assert_eq!(
+            ec.write_host_reg(ec_reg::STORAGE_DRAIN_TARGET, 101, next_ts()),
+            Err(EcModelError::InvalidRegisterValue {
+                addr: ec_reg::STORAGE_DRAIN_TARGET,
+                value: 101,
+            })
+        );
+        assert!(ec
+            .write_host_reg(ec_reg::STORAGE_DRAIN_TARGET, 0, next_ts())
+            .is_ok());
+        assert!(ec
+            .write_host_reg(ec_reg::STORAGE_DRAIN_TARGET, 100, next_ts())
+            .is_ok());
+    }
+
+    #[test]
+    fn tier1_legacy_direct_pwm_registers_work_and_enforce_bounds() {
+        let mut ec = Tier1EcModel::new();
+        assert_eq!(ec.read_reg(ec_reg::LEGACY_PWM_CPU), Ok(0));
+        assert_eq!(ec.read_reg(ec_reg::LEGACY_PWM_GPU), Ok(0));
+
+        let evs = ec
+            .write_host_reg(ec_reg::LEGACY_PWM_CPU, 120, 1_000)
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(ec.read_reg(ec_reg::LEGACY_PWM_CPU), Ok(120));
+
+        let evs = ec
+            .write_host_reg(ec_reg::LEGACY_PWM_GPU, 200, 1_100)
+            .unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(ec.read_reg(ec_reg::LEGACY_PWM_GPU), Ok(200));
+
+        // Out-of-bounds (> 200) must fail without modifying the stored register value.
+        assert_eq!(
+            ec.write_host_reg(ec_reg::LEGACY_PWM_CPU, 201, 1_200),
+            Err(EcModelError::FanDutyOutOfRange {
+                raw_duty: 201,
+                max_duty: EC_FAN_DUTY_MAX_RAW,
+            })
+        );
+        assert_eq!(ec.read_reg(ec_reg::LEGACY_PWM_CPU), Ok(120));
+        assert_eq!(
+            ec.write_host_reg(ec_reg::LEGACY_PWM_GPU, 255, 1_300),
+            Err(EcModelError::FanDutyOutOfRange {
+                raw_duty: 255,
+                max_duty: EC_FAN_DUTY_MAX_RAW,
+            })
+        );
+        assert_eq!(ec.read_reg(ec_reg::LEGACY_PWM_GPU), Ok(200));
     }
 }

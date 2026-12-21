@@ -7,7 +7,7 @@ use crate::migrate_v1_to_v2_helpers::{
     resolve_fan_binding,
 };
 use crate::migrate_v1_to_v2_io::{
-    append_log, list_backups_nofollow, write_unique_backup_nofollow, MigrationLock,
+    append_log, list_backups_nofollow, load_v1_json, write_unique_backup_nofollow, MigrationLock,
 };
 use crate::persistence::{
     atomic_write_bytes_nofollow, read_bounded_nofollow_with_limit, MAX_CONFIG_FILE_BYTES,
@@ -194,33 +194,32 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
             });
         let enabled_cores = p.cpu.enabled_cores.as_ref().map(|v| {
             v.iter()
-                .filter_map(|&c| match u16::try_from(c) {
-                    Ok(core) => Some(core),
-                    Err(_) => {
-                        report.warnings.push(format!(
-                            "profile '{id}' dropped out-of-range enabled_cores entry {c}"
-                        ));
+                .filter_map(|&c| {
+                    u16::try_from(c).ok().or_else(|| {
+                        let m =
+                            format!("profile '{id}' dropped out-of-range enabled_cores entry {c}");
+                        report.warnings.push(m);
                         None
-                    }
+                    })
                 })
                 .collect()
         });
-        let tcc = match p.cpu.max_temp_c {
-            Some(t) if (80..=120).contains(&t) => Some(TccTargetV2::AmdDirectC(t)),
-            Some(t) => {
+        let tcc = p.cpu.max_temp_c.and_then(|t| {
+            if (80..=120).contains(&t) {
+                Some(TccTargetV2::AmdDirectC(t))
+            } else {
                 report.warnings.push(format!(
                     "profile '{id}' dropped cpu.max_temp_c={t} outside 80..=120"
                 ));
                 None
             }
-            None => None,
-        };
+        });
         let brightness_pct = p.display.use_brightness.then(|| {
             let clamped = p.display.brightness.clamp(0, 100);
             if clamped != p.display.brightness {
+                let b = p.display.brightness;
                 report.warnings.push(format!(
-                    "profile '{id}' clamped display.brightness {} -> {clamped}",
-                    p.display.brightness
+                    "profile '{id}' clamped display.brightness {b} -> {clamped}"
                 ));
             }
             clamped as u8
@@ -237,10 +236,10 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
             .display
             .use_ref_rate
             .then(|| {
-                u16::try_from(p.display.refresh_rate).ok().or_else(|| {
+                let r = p.display.refresh_rate;
+                u16::try_from(r).ok().or_else(|| {
                     report.warnings.push(format!(
-                        "profile '{id}' dropped out-of-range display.refresh_rate={}",
-                        p.display.refresh_rate
+                        "profile '{id}' dropped out-of-range display.refresh_rate={r}"
                     ));
                     None
                 })
@@ -381,26 +380,12 @@ pub fn run_auto_migration(
     paths: &MigrationPaths,
     dry_run: bool,
 ) -> Result<MigrationOutcome, MigrationError> {
-    let _lock = if dry_run {
-        None
-    } else {
-        Some(MigrationLock::acquire(&paths.backup_dir)?)
+    let _lock = (!dry_run)
+        .then(|| MigrationLock::acquire(&paths.backup_dir))
+        .transpose()?;
+    let Some((bytes, raw, parsed)) = load_v1_json(&paths.settings_path)? else {
+        return Ok(MigrationOutcome::SkippedMissing);
     };
-    let (bytes, _) =
-        match read_bounded_nofollow_with_limit(&paths.settings_path, MAX_SETTINGS_BYTES) {
-            Ok(res) => res,
-            Err(crate::error::ConfigError::Io(ref e))
-                if e.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Ok(MigrationOutcome::SkippedMissing);
-            }
-            Err(e) => return Err(MigrationError::Config(e.to_string())),
-        };
-    let raw =
-        std::str::from_utf8(&bytes).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
-    check_depth(raw)?;
-    let parsed: Value =
-        serde_json::from_str(raw).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
     if parsed
         .as_object()
         .and_then(|o| o.get("schema_version"))
@@ -412,7 +397,7 @@ pub fn run_auto_migration(
         cfg.validate().map_err(MigrationError::ValidationFailed)?;
         return Ok(MigrationOutcome::AlreadyV2);
     }
-    let mut output = migrate_v1_json_to_v2(raw)?;
+    let mut output = migrate_v1_json_to_v2(&raw)?;
     if dry_run {
         return Ok(MigrationOutcome::DryRun(output.report));
     }
@@ -426,17 +411,16 @@ pub fn run_auto_migration(
     )?;
     let v2_bytes = serde_json::to_vec_pretty(&output.config)
         .map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
-    atomic_write_bytes_nofollow(&paths.settings_path, &v2_bytes, Some(0o600)).map_err(
-        |source| MigrationError::Io {
-            path: paths.settings_path.clone(),
-            source,
-        },
-    )?;
+    let io_err = |source| MigrationError::Io {
+        path: paths.settings_path.clone(),
+        source,
+    };
+    atomic_write_bytes_nofollow(&paths.settings_path, &v2_bytes, Some(0o600)).map_err(io_err)?;
+    let rep = serde_json::to_string(&output.report).unwrap_or_default();
     let line = format!(
-        "[{stamp}] migrated {} -> backup={} report={}",
+        "[{stamp}] migrated {} -> backup={} report={rep}",
         paths.settings_path.display(),
-        backup_path.display(),
-        serde_json::to_string(&output.report).unwrap_or_default()
+        backup_path.display()
     );
     if let Err(err) = append_log(&paths.log_path, &line) {
         tracing::warn!("migration committed but failed to write audit log: {err}");
@@ -452,31 +436,37 @@ pub fn run_auto_migration(
 }
 
 pub fn rollback_migration(paths: &MigrationPaths) -> Result<PathBuf, MigrationError> {
+    let (latest, warnings) = rollback_migration_with_warnings(paths)?;
+    for w in warnings {
+        tracing::warn!("{w}");
+    }
+    Ok(latest)
+}
+
+pub fn rollback_migration_with_warnings(
+    paths: &MigrationPaths,
+) -> Result<(PathBuf, Vec<String>), MigrationError> {
     let _lock = MigrationLock::acquire(&paths.backup_dir)?;
     let mut backups = list_backups_nofollow(&paths.backup_dir, BACKUP_PREFIX, BACKUP_SUFFIX)?;
     let latest = backups
         .pop()
         .ok_or_else(|| MigrationError::NoBackupFound(paths.backup_dir.clone()))?;
-    let (bytes, _) = read_bounded_nofollow_with_limit(&latest, MAX_SETTINGS_BYTES)
-        .map_err(|e| MigrationError::Config(e.to_string()))?;
-    let raw =
-        std::str::from_utf8(&bytes).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
-    check_depth(raw)?;
-    let j = |e: serde_json::Error| MigrationError::InvalidJson(e.to_string());
-    let val: Value = serde_json::from_str(raw).map_err(j)?;
+    let (bytes, _, val) =
+        load_v1_json(&latest)?.ok_or_else(|| MigrationError::NoBackupFound(latest.clone()))?;
     if !val.is_object() {
         return Err(MigrationError::ExpectedJsonObject);
     }
-    let _: UccSettings = serde_json::from_value(val).map_err(j)?;
+    let _: UccSettings =
+        serde_json::from_value(val).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
     let stamp = format_utc_stamp(SystemTime::now());
     match read_bounded_nofollow_with_limit(&paths.settings_path, MAX_SETTINGS_BYTES) {
-        Ok((cur_bytes, _)) => {
+        Ok((cur, _)) => {
             write_unique_backup_nofollow(
                 &paths.backup_dir,
                 PRE_ROLLBACK_PREFIX,
                 &stamp,
                 BACKUP_SUFFIX,
-                &cur_bytes,
+                &cur,
             )?;
         }
         Err(crate::ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -493,8 +483,11 @@ pub fn rollback_migration(paths: &MigrationPaths) -> Result<PathBuf, MigrationEr
         latest.display(),
         paths.settings_path.display()
     );
+    let mut warnings = Vec::new();
     if let Err(err) = append_log(&paths.log_path, &line) {
-        tracing::warn!("rollback committed but failed to write audit log: {err}");
+        warnings.push(format!(
+            "rollback committed but failed to write audit log: {err}"
+        ));
     }
-    Ok(latest)
+    Ok((latest, warnings))
 }

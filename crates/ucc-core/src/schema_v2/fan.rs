@@ -474,10 +474,9 @@ pub enum FanBinding {
 impl FanBinding {
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::Preset(id) if id.is_empty() => {
-                Err("fan preset reference id is empty".to_string())
+            Self::Preset(id) => {
+                super::validate_display_text("fan preset reference id", id.as_str(), 128, false)
             }
-            Self::Preset(_) => Ok(()),
             Self::Inline(curves) => curves.validate(),
         }
     }

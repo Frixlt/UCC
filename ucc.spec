@@ -246,6 +246,9 @@ fi
 %{_datadir}/gnome-shell/extensions/ucc@uniwill.com/stylesheet.css
 
 %changelog
+* Mon Dec 21 2026 frixit <05mba0622@gmail.com> - 1:1.3.0~rc.1-1
+- Release 1.3.0-rc.1: Pure Rust/Slint UI (ucc-ui), Schema v2 config migration, and updated packaging and daemon hardening.
+
 * Mon Dec 07 2026 frixit <05mba0622@gmail.com> - 1:1.2.0-1
 - Release 1.2.0-1: Phase 3 M16 core & arbiter, M15.9 event-driven runtime & UccdFacade, Windows GNU/MSVC CI port, full simulation stand & interactive UI, and hybrid post-quantum E6 verification.
 

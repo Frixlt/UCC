@@ -257,6 +257,7 @@ stdenv.mkDerivation {
     # `systemd.packages` / `services.dbus.packages`.
     if [ -f "$out/lib/systemd/system/uccd.service" ]; then
       substituteInPlace "$out/lib/systemd/system/uccd.service" \
+        --replace-fail "/usr/bin/ucc-cli" "$out/bin/ucc-cli" \
         --replace-fail "/usr/bin/uccd" "$out/bin/uccd"
     fi
     if [ -f "$out/share/dbus-1/system-services/com.uniwill.uccd.service" ]; then

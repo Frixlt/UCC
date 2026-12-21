@@ -29,6 +29,32 @@ thread_local! {
 }
 
 impl LiveUccdBackend {
+    pub(super) fn ensure_arbiter_admitted(
+        &self,
+        dom: HardwareDomain,
+        prio: ArbiterPriority,
+    ) -> bool {
+        let arb = self.facade.arbiter();
+        if arb.domain_health(dom) == ucc_daemon_core::HardwareHealth::Poisoned {
+            return false;
+        }
+        if !self.was_hardware_activated()
+            && matches!(arb.ownership(), ucc_contracts::OwnershipState::Free)
+        {
+            return self.allows_runtime_mutation();
+        }
+        arb.execute_sync(dom, prio, None, ARBITER_WRITE_TIMEOUT, |t| {
+            !t.is_cancelled()
+        }) == Ok(true)
+    }
+
+    fn gate_profile_switch(&self) -> bool {
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_ok()
+            && self.facade.active_temp_profile_lease_target().is_none()
+            && self.ensure_arbiter_admitted(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx)
+    }
+
     /// Selects the `HardwareArbiter` domain matching `set_nvidia_power_offset_impl`
     /// (`sysfs` -> EC `read_ctgp_limits()` -> `Nvml`, `R3-W4-1`).
     pub fn nvidia_power_offset_domain(&self) -> HardwareDomain {
@@ -1156,20 +1182,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_active_profile(&self, id: &str) -> bool {
-        if self
-            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
-            .is_err()
-            || self.facade.active_temp_profile_lease_target().is_some()
-        {
-            return false;
-        }
-        // Admission-only precheck: multi-phase `apply_profile_internal` uses optimistic
-        // revision/supersession so a newer profile switch or delete can supersede a stalled
-        // writer without blocking on `PhysicalBus::EcAcpi` (`m8_tx_*`, `slow_profile`).
-        if self
-            .run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || ())
-            .is_none()
-        {
+        if !self.gate_profile_switch() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1210,20 +1223,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn apply_profile(&self, profile_json: &str) -> bool {
-        if self
-            .check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
-            .is_err()
-            || self.facade.active_temp_profile_lease_target().is_some()
-        {
-            return false;
-        }
-        // Admission-only precheck: multi-phase `apply_profile_internal` allows concurrent
-        // superseding `apply_profile` and direct `set_display_brightness` (`SysfsDevice`)
-        // writes between Phase 2 and Phase 3 (`in_flight_charging_baseline`, `power_reconciliation`).
-        if self
-            .run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || ())
-            .is_none()
-        {
+        if !self.gate_profile_switch() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1437,13 +1437,8 @@ impl UccdBackend for LiveUccdBackend {
         {
             return false;
         }
-        // Admission-only precheck: updating an active profile enters multi-phase
-        // `apply_profile_internal` where a newer `update_custom_profile` must be able to
-        // supersede an in-flight update (`m8_outcomes_failed_reapply`).
-        if self
-            .run_arbited_write(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx, || ())
-            .is_none()
-        {
+        // Admission-only gate: newer `update_custom_profile` must supersede in-flight updates.
+        if !self.ensure_arbiter_admitted(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx) {
             return false;
         }
         self.persist_or_reapply_custom_profile(profile_json, true)

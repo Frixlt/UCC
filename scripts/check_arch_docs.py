@@ -2481,11 +2481,17 @@ def check_candidate_manifest(
         errors.append("candidate manifest `toolchain` must be an object.")
     else:
         tc_rust = toolchain.get("rust")
+        tc_profile = toolchain.get("cargo_profile")
         tc_cmake = toolchain.get("cmake_build_type")
         if not isinstance(tc_rust, str) or not tc_rust.strip():
             errors.append("candidate manifest `toolchain.rust` must be a non-empty string.")
-        if not isinstance(tc_cmake, str) or not tc_cmake.strip():
-            errors.append("candidate manifest `toolchain.cmake_build_type` must be a non-empty string.")
+        if tc_profile is not None:
+            if not isinstance(tc_profile, str) or not tc_profile.strip():
+                errors.append("candidate manifest `toolchain.cargo_profile` must be a non-empty string.")
+        elif not isinstance(tc_cmake, str) or not tc_cmake.strip():
+            errors.append(
+                "candidate manifest `toolchain.cargo_profile` (or legacy `cmake_build_type`) must be a non-empty string."
+            )
 
     artifact_sha_cache: dict[Path, str] = {}
     artifact_by_rel: dict[str, dict] = {}

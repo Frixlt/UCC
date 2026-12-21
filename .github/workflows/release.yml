@@ -511,7 +511,7 @@ jobs:
               "features": ["default"],
               "toolchain": {
                   "rust": rust_version,
-                  "cmake_build_type": "RelWithDebInfo",
+                  "cargo_profile": "release",
               },
               "suite_report_path": suite_report_name,
               "artifacts": [

@@ -5040,77 +5040,79 @@ impl LiveUccdBackend {
                                 | ucc_contracts::OwnershipState::Revoking(_)
                         )
                 };
-                let apply_lb_mode = || -> bool {
-                    let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-                    let hard_abort = compute_hard_abort();
-                    if hard_abort || !lifecycle_allows() {
-                        if hard_abort
-                            || self.facade.state_store().load().observed.lifecycle
-                                != ucc_contracts::LifecycleState::Resuming
-                        {
-                            self.set_lightbar_animating(false);
-                        }
-                        return true;
-                    }
-                    if self.is_hid_lighting_poisoned() {
-                        self.lightbar_mode_reapply_pending
-                            .store(false, Ordering::SeqCst);
-                        self.set_lightbar_animating(false);
-                        return false;
-                    }
-                    lb.set_power_mode(lb_mode);
-                    self.lightbar_mode_reapply_pending
-                        .store(false, Ordering::SeqCst);
-                    self.set_lightbar_animating(lb.is_animating());
-                    false
-                };
                 let free_admitted = matches!(
                     self.facade.arbiter().ownership(),
                     ucc_contracts::OwnershipState::Free
                 ) && !self.facade.arbiter().p0_latch_active()
                     && (!self.was_hardware_activated()
                         || (allow_during_resume && self.allows_runtime_resume_reconcile()));
-                let admitted = if free_admitted {
-                    true
+                let lb_res = if free_admitted {
+                    self.facade
+                        .arbiter()
+                        .try_lock_physical_bus_for(
+                            ucc_daemon_core::HardwareDomain::HidLighting,
+                            super::dbus_impl::ARBITER_WRITE_TIMEOUT,
+                        )
+                        .map(|_bus| {
+                            let hard_abort = compute_hard_abort();
+                            if hard_abort || !lifecycle_allows() {
+                                if hard_abort
+                                    || self.facade.state_store().load().observed.lifecycle
+                                        != ucc_contracts::LifecycleState::Resuming
+                                {
+                                    self.set_lightbar_animating(false);
+                                }
+                                return (true, None);
+                            }
+                            if self.is_hid_lighting_poisoned() {
+                                return (false, None);
+                            }
+                            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                            lb.set_power_mode(lb_mode);
+                            (false, Some(lb.is_animating()))
+                        })
                 } else {
-                    match self.facade.arbiter().execute_sync(
+                    let lb_ctrl = std::sync::Arc::clone(&self.lightbar_ctrl);
+                    let arb = self.facade.arbiter();
+                    let arb_res = arb.execute_sync(
                         ucc_daemon_core::HardwareDomain::HidLighting,
                         ucc_daemon_core::ArbiterPriority::P2Interactive,
                         None,
                         super::dbus_impl::ARBITER_WRITE_TIMEOUT,
-                        |token| (!token.is_cancelled()).then(|| token.issued_epoch()),
-                    ) {
-                        Ok(Some(admitted_epoch)) => {
-                            matches!(
-                                self.facade.arbiter().ownership_and_epoch(),
-                                (ucc_contracts::OwnershipState::Claimed(_), cur) if cur == admitted_epoch
-                            ) && !self.facade.arbiter().p0_latch_active()
-                        }
-                        _ => false,
-                    }
+                        move |token| {
+                            if token.is_cancelled() {
+                                return None;
+                            }
+                            let mut lb = lb_ctrl.lock().unwrap_or_else(|e| e.into_inner());
+                            lb.set_power_mode(lb_mode);
+                            Some((false, Some(lb.is_animating())))
+                        },
+                    );
+                    arb_res.ok().flatten()
                 };
-                if admitted {
-                    if apply_lb_mode() {
-                        return applied_profile_now;
-                    }
-                } else {
-                    let hard_abort = compute_hard_abort();
-                    if hard_abort || !lifecycle_allows() {
-                        if hard_abort
-                            || self.facade.state_store().load().observed.lifecycle
-                                != ucc_contracts::LifecycleState::Resuming
-                        {
-                            self.set_lightbar_animating(false);
-                        }
-                        return applied_profile_now;
-                    }
-                    if self.is_hid_lighting_poisoned() {
+                match lb_res {
+                    Some((true, _)) => return applied_profile_now,
+                    Some((false, anim)) => {
                         self.lightbar_mode_reapply_pending
                             .store(false, Ordering::SeqCst);
-                        self.set_lightbar_animating(false);
-                    } else {
+                        self.set_lightbar_animating(anim.unwrap_or(false));
+                    }
+                    None => {
+                        let hard_abort = compute_hard_abort();
+                        if hard_abort || !lifecycle_allows() {
+                            if hard_abort
+                                || self.facade.state_store().load().observed.lifecycle
+                                    != ucc_contracts::LifecycleState::Resuming
+                            {
+                                self.set_lightbar_animating(false);
+                            }
+                            return applied_profile_now;
+                        }
                         self.lightbar_mode_reapply_pending
-                            .store(true, Ordering::SeqCst);
+                            .store(!self.is_hid_lighting_poisoned(), Ordering::SeqCst);
+                        if self.is_hid_lighting_poisoned() {
+                            self.set_lightbar_animating(false);
+                        }
                     }
                 }
             }

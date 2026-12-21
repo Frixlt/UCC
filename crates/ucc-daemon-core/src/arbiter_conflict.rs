@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex};
 
 use ucc_contracts::OwnershipState;
 
@@ -40,6 +40,13 @@ pub(super) const HEALTH_POISONED: u8 = 2;
 pub(super) const TASK_PENDING: u8 = 0;
 pub(super) const TASK_STARTED: u8 = 1;
 pub(super) const TASK_ABORTED: u8 = 2;
+pub(super) const TASK_COMPLETED: u8 = 3;
+
+#[inline]
+pub(crate) fn recover_poison<T>(err: std::sync::PoisonError<T>, ctx: &str) -> T {
+    eprintln!("ucc-daemon-core: recovered poisoned mutex in {ctx}");
+    err.into_inner()
+}
 
 #[inline]
 pub const fn pack_ownership_epoch(ownership: OwnershipState, p0_latch: bool, epoch: u64) -> u64 {
@@ -150,28 +157,85 @@ impl PhysicalConflictSet {
     }
 }
 
+struct BusLock {
+    held: Mutex<bool>,
+    cv: Condvar,
+}
+
+pub struct BusGuard<'a> {
+    lock: &'a BusLock,
+}
+
+impl Drop for BusGuard<'_> {
+    fn drop(&mut self) {
+        *self
+            .lock
+            .held
+            .lock()
+            .unwrap_or_else(|e| recover_poison(e, "bus_lock")) = false;
+        self.lock.cv.notify_one();
+    }
+}
+
 /// Runtime per-[`PhysicalBus`] mutex array enforcing [`PhysicalConflictSet`] mutual exclusion.
 ///
 /// Lock hierarchy invariant: `ConflictLocks` is ONLY acquired by worker threads after releasing
 /// `DomainQueue` lock and NEVER while holding `ownership_tx` or `shutdown_state`.
-#[derive(Debug)]
 pub(crate) struct ConflictLocks {
-    buses: [Mutex<()>; PhysicalBus::COUNT],
+    buses: [BusLock; PhysicalBus::COUNT],
 }
 
 impl ConflictLocks {
     pub(super) fn new() -> Self {
         Self {
-            buses: std::array::from_fn(|_| Mutex::new(())),
+            buses: std::array::from_fn(|_| BusLock {
+                held: Mutex::new(false),
+                cv: Condvar::new(),
+            }),
         }
     }
 
-    pub(super) fn lock_for(&self, domain: HardwareDomain) -> Option<MutexGuard<'_, ()>> {
+    pub(super) fn lock_for(&self, domain: HardwareDomain) -> Option<BusGuard<'_>> {
         if PhysicalConflictSet::conflict_mask(domain).0.count_ones() <= 1 {
             return None;
         }
-        let idx = PhysicalConflictSet::bus_for(domain) as usize;
-        Some(self.buses[idx].lock().unwrap_or_else(|e| e.into_inner()))
+        let lock = &self.buses[PhysicalConflictSet::bus_for(domain) as usize];
+        let mut g = lock
+            .held
+            .lock()
+            .unwrap_or_else(|e| recover_poison(e, "bus_lock"));
+        while *g {
+            g = lock
+                .cv
+                .wait(g)
+                .unwrap_or_else(|e| recover_poison(e, "bus_lock"));
+        }
+        *g = true;
+        Some(BusGuard { lock })
+    }
+
+    pub(super) fn try_lock_for(
+        &self,
+        domain: HardwareDomain,
+        timeout: std::time::Duration,
+    ) -> Option<BusGuard<'_>> {
+        if PhysicalConflictSet::conflict_mask(domain).0.count_ones() <= 1 {
+            return None;
+        }
+        let lock = &self.buses[PhysicalConflictSet::bus_for(domain) as usize];
+        let g = lock
+            .held
+            .lock()
+            .unwrap_or_else(|e| recover_poison(e, "bus_lock"));
+        let (mut g, res) = lock
+            .cv
+            .wait_timeout_while(g, timeout, |h| *h)
+            .unwrap_or_else(|e| recover_poison(e, "bus_lock"));
+        if res.timed_out() && *g {
+            return None;
+        }
+        *g = true;
+        Some(BusGuard { lock })
     }
 }
 
@@ -217,7 +281,10 @@ impl<T> TaskSlot<T> {
 
     pub(super) fn complete(&self, out: Result<T, ArbiterError>) {
         {
-            let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .result
+                .lock()
+                .unwrap_or_else(|e| recover_poison(e, "task_slot"));
             if guard.is_none() {
                 *guard = Some(out);
             }

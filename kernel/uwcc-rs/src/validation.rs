@@ -565,10 +565,29 @@ impl DeadmanState {
         val: u8,
         now_ns: u64,
     ) -> Result<(), DeadmanError> {
+        self.can_write_manual_fan_for_project(caller_id, addr, val, 0x1A, now_ns)
+    }
+
+    /// Checks whether `caller_id` is permitted to write `val` to manual fan EC register `addr`
+    /// on chassis `project_id`.
+    ///
+    /// Matches `acpi_shim.c` (`uwcc_ec_write_is_manual_fan`): on `0x1A` chassis only `0x0751 BIT(6)`
+    /// is gated, while non-`0x1A` legacy chassis also gate `0x0751 BIT(7)` (`0xC0`).
+    #[inline]
+    pub(crate) fn can_write_manual_fan_for_project(
+        &mut self,
+        caller_id: core::num::NonZeroU64,
+        addr: u16,
+        val: u8,
+        project_id: u8,
+        now_ns: u64,
+    ) -> Result<(), DeadmanError> {
         if self.suspending || self.rebooting || self.shutting_down {
             return Err(DeadmanError::Busy);
         }
-        if !is_manual_fan_write(addr, val) || is_safe_fan_auto_write(addr, val) {
+        if !is_manual_fan_write_for_project(addr, val, project_id)
+            || is_safe_fan_auto_write(addr, val)
+        {
             return Ok(());
         }
         if self.tripped || self.restore_pending {
@@ -1194,6 +1213,19 @@ mod tests {
                 Err(DeadmanError::BrokenLease)
             );
         }
+
+        // Non-0x1A legacy chassis gate 0x0751 BIT(7) (0x80) as manual fan control as well.
+        for val in [0x80u8, 0x90u8, 0xB0u8, 0xC0u8] {
+            assert!(is_manual_fan_write_for_project(0x0751, val, 0x18));
+            assert_eq!(
+                dm.can_write_manual_fan_for_project(nz(100), 0x0751, val, 0x18, 1_000),
+                Err(DeadmanError::BrokenLease)
+            );
+        }
+        assert_eq!(
+            dm.can_write_manual_fan_for_project(nz(100), 0x0751, 0x80, 0x1A, 1_000),
+            Ok(())
+        );
     }
 
     #[test]

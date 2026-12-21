@@ -2541,7 +2541,10 @@ pub fn atomic_write_bytes_nofollow(
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        if let Err(e) = check_parent_and_dest(parent, dest) {
+        // Residual non-Unix TOCTOU window between re-check and path-based `rename` (no unsafe NtCreateFile).
+        if let Err(e) =
+            check_parent_and_dest(parent, dest).and_then(|()| check_parent_and_dest(parent, &tmp))
+        {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }

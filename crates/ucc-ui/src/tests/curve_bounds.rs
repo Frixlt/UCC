@@ -260,3 +260,28 @@ fn curve_point_limits_split_ec_16_and_watercooler_64() {
     });
     assert!(!v.confirm_curve_point());
 }
+
+#[test]
+fn curve_add_on_non_monotonic_segment_does_not_underflow_or_wrap() -> Result<()> {
+    let mut v = vm(2, 0);
+    let fans = v.draft.fans.as_mut().ok_or("missing fan draft")?;
+    // Deliberately non-monotonic segment: (40°->60%, 50°->40%).
+    fans.table_cpu = [(0, 20), (40, 60), (50, 40), (100, 100)]
+        .into_iter()
+        .map(|(t, s)| ucc_core::FanPoint::new(t, s))
+        .collect();
+
+    let frac45 = (45.0 - 20.0) / 80.0;
+    assert!(v.prompt_add_curve_point(frac45, 100.0, 200.0, 800.0, 300.0));
+    let Some(CurvePointPrompt {
+        op: CurvePointOp::Add { temp, speed },
+        ..
+    }) = v.curve_prompt
+    else {
+        return Err("expected add prompt".into());
+    };
+    assert_eq!(temp, 45);
+    assert!(speed <= 100);
+    assert_eq!(speed, 40);
+    Ok(())
+}

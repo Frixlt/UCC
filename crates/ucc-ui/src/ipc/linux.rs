@@ -31,11 +31,19 @@ impl Live {
         self.bus.as_ref().ok_or_else(|| "bus".into())
     }
 
-    fn fetch_cpu_load_l2(&mut self) -> Option<Value> {
+    fn endpoint(&self) -> (&'static str, &'static str, &'static str) {
         use ucc_dbus::*;
+        if self.alt {
+            (DBUS_SERVICE_ALT, DBUS_PATH_ALT, DBUS_INTERFACE_ALT)
+        } else {
+            (DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE)
+        }
+    }
+
+    fn fetch_cpu_load_l2(&mut self) -> Option<Value> {
+        let (service, path, interface) = self.endpoint();
         let bus = self.ensure_bus().ok()?;
-        let proxy =
-            zbus::blocking::Proxy::new(bus, DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE).ok()?;
+        let proxy = zbus::blocking::Proxy::new(bus, service, path, interface).ok()?;
         let raw: String = proxy.call("GetCpuLoadL2JSON", &()).ok()?;
         let (load, l2_map) = parse_cpu_load_l2_json(&raw, now_epoch_ms())?;
         if !l2_map.is_empty() {
@@ -45,12 +53,7 @@ impl Live {
     }
 
     fn query(&self, q: &Call) -> Reply {
-        use ucc_dbus::*;
-        let (service, path, interface) = if self.alt {
-            (DBUS_SERVICE_ALT, DBUS_PATH_ALT, DBUS_INTERFACE_ALT)
-        } else {
-            (DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE)
-        };
+        let (service, path, interface) = self.endpoint();
         let bus = self.bus.as_ref().ok_or("bus")?;
         let run = || -> zbus::Result<Value> {
             let p = zbus::blocking::Proxy::new(bus, service, path, interface)?;

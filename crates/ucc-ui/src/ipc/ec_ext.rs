@@ -8,11 +8,7 @@ use serde_json::{json, Value};
 pub(super) fn is_bool_read(name: &str) -> bool {
     matches!(
         name,
-        "GetWinKeyLock"
-            | "GetTouchpadLocked"
-            | "GetAcAutoBoot"
-            | "GetHasDiscreteGpuEc"
-            | "SetTurboMode0x1A"
+        "GetWinKeyLock" | "GetTouchpadLocked" | "GetAcAutoBoot" | "GetHasDiscreteGpuEc"
     )
 }
 

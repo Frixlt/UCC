@@ -284,11 +284,9 @@ impl ProcessTerminator {
                             None
                         }
                     };
-                    if late_fd.is_some() {
-                        tracing::warn!(
-                            "PID {}: SIGTERM sent before timeout; escalation skipped",
-                            target.pid
-                        );
+                    if let Some(late_fd) = late_fd {
+                        tracing::warn!("PID {}: late after timeout; sending SIGKILL", target.pid);
+                        let _ = Self::pidfd_send_signal(&late_fd, nix::libc::SIGKILL);
                         break;
                     }
                 }

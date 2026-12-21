@@ -1,5 +1,13 @@
 ucc (1:1.3.0~rc.1) unstable; urgency=medium
 
+  * Release v1.3.0-rc.1: pure Rust/Slint UI (ucc-ui replacing legacy Qt6
+    ucc-gui), Schema v2 configuration with automatic v1->v2 migration via
+    ucc-cli on daemon start, and updated packaging and daemon hardening.
+
+ -- frixit <05mba0622@gmail.com>  Mon, 21 Dec 2026 12:00:00 -0500
+
+ucc (1:1.2.0) unstable; urgency=medium
+
   * Release v1.2.0: Phase 3 M16 core (ucc-contracts, ucc-daemon-core,
     HardwareArbiter P0-P4, ProfileTxEngine + durable TxJournal, TLA+ TLC),
     M15.9 event-driven runtime & UccdFacade (137 D-Bus methods, v1.0 <-> v1.2

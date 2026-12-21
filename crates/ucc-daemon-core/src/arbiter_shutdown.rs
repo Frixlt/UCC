@@ -230,6 +230,62 @@ pub(super) fn drop_tasks_safely(tasks: Vec<QueuedTask>) {
     }
 }
 
+impl HardwareArbiter {
+    pub(super) fn scan_domains_idle(
+        &self,
+        aborted_to_drop: &mut Vec<QueuedTask>,
+    ) -> (Option<HardwareDomain>, Option<HardwareDomain>) {
+        let (mut stopped, mut busy) = (None, None);
+        for domain in HardwareDomain::ALL {
+            let dom_idx = domain as usize;
+            let exec = &self.executors[dom_idx];
+            let (lock, _) = &*exec.queue;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (pruned_p0, aborted) = q.prune_aborted();
+            if pruned_p0 > 0 {
+                self.fence.p0_pending[dom_idx].fetch_sub(pruned_p0, Ordering::AcqRel);
+            }
+            aborted_to_drop.extend(aborted);
+            if q.stopped {
+                stopped = Some(domain);
+                break;
+            }
+            if q.total_len() > 0
+                || exec.in_flight.load(Ordering::SeqCst)
+                || exec.caller_in_flight.load(Ordering::SeqCst) > 0
+                || self.fence.p0_pending[dom_idx].load(Ordering::Acquire) > 0
+            {
+                busy = Some(domain);
+                break;
+            }
+        }
+        (stopped, busy)
+    }
+
+    pub(super) fn poison_on_timeout(
+        &self,
+        prev: u8,
+        domain: HardwareDomain,
+        priority: ArbiterPriority,
+    ) {
+        if prev == super::TASK_STARTED {
+            for d in HardwareDomain::ALL {
+                if super::PhysicalConflictSet::conflicts_with(domain, d) {
+                    self.mark_domain_poisoned(d);
+                }
+            }
+        } else if prev == super::TASK_PENDING
+            && domain == HardwareDomain::Ec
+            && priority == ArbiterPriority::P0Safety
+        {
+            eprintln!(
+                "ucc-daemon-core: Ec P0Safety timed out while TASK_PENDING; poisoning only Ec domain"
+            );
+            self.mark_domain_poisoned(HardwareDomain::Ec);
+        }
+    }
+}
+
 impl Drop for HardwareArbiter {
     fn drop(&mut self) {
         self.shutdown_workers();

@@ -4,8 +4,9 @@
 use crate::migrate_v1_to_v2::MigrationError;
 use crate::persistence::create_dir_all_no_reparse;
 #[cfg(not(unix))]
+use crate::persistence::{is_reparse_point_or_symlink, verify_ancestors_no_reparse};
+#[cfg(not(unix))]
 use std::fs;
-#[cfg(unix)]
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,51 @@ pub(crate) struct MigrationLock {
     #[cfg(unix)]
     _flock: nix::fcntl::Flock<File>,
     #[cfg(not(unix))]
-    lock_path: PathBuf,
+    _file: File,
+}
+
+#[cfg(not(unix))]
+fn check_dir_and_target_no_reparse(parent: &Path, target: &Path) -> Result<(), MigrationError> {
+    verify_ancestors_no_reparse(parent).map_err(|e| MigrationError::Config(e.to_string()))?;
+    let pmeta = fs::symlink_metadata(parent).map_err(|source| MigrationError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    if is_reparse_point_or_symlink(&pmeta) || !pmeta.is_dir() {
+        return Err(MigrationError::Config(format!(
+            "refusing symlink/reparse-point or non-directory parent {}",
+            parent.display()
+        )));
+    }
+    match fs::symlink_metadata(target) {
+        Ok(meta) if is_reparse_point_or_symlink(&meta) || !meta.file_type().is_file() => {
+            Err(MigrationError::Config(format!(
+                "refusing symlink/reparse-point or non-regular file {}",
+                target.display()
+            )))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(MigrationError::Io {
+            path: target.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+#[cfg(not(unix))]
+fn verify_open_file_regular(file: &File, path: &Path) -> Result<(), MigrationError> {
+    let meta = file.metadata().map_err(|source| MigrationError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if is_reparse_point_or_symlink(&meta) || !meta.is_file() {
+        return Err(MigrationError::Config(format!(
+            "refusing symlink/reparse-point or non-regular file {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 impl MigrationLock {
@@ -51,31 +96,30 @@ impl MigrationLock {
         }
         #[cfg(not(unix))]
         {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-                .map_err(|source| MigrationError::Io {
-                    path: lock_path.clone(),
-                    source,
-                })?;
-            writeln!(file, "{}", std::process::id()).map_err(|source| MigrationError::Io {
+            check_dir_and_target_no_reparse(backup_dir, &lock_path)?;
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true).write(true).create(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                opts.custom_flags(crate::persistence::FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            let file = opts.open(&lock_path).map_err(|source| MigrationError::Io {
                 path: lock_path.clone(),
                 source,
             })?;
-            file.sync_all().map_err(|source| MigrationError::Io {
+            verify_open_file_regular(&file, &lock_path)?;
+            file.try_lock().map_err(|e| MigrationError::Io {
                 path: lock_path.clone(),
-                source,
+                source: match e {
+                    fs::TryLockError::WouldBlock => {
+                        std::io::Error::new(std::io::ErrorKind::WouldBlock, "migration lock held")
+                    }
+                    fs::TryLockError::Error(io) => io,
+                },
             })?;
-            Ok(Self { lock_path })
+            Ok(Self { _file: file })
         }
-    }
-}
-
-#[cfg(not(unix))]
-impl Drop for MigrationLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
     }
 }
 
@@ -133,14 +177,19 @@ pub(crate) fn append_log(log_path: &Path, line: &str) -> Result<(), MigrationErr
     }
     #[cfg(not(unix))]
     {
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-            .map_err(|source| MigrationError::Io {
-                path: log_path.to_path_buf(),
-                source,
-            })?;
+        check_dir_and_target_no_reparse(parent, log_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            opts.custom_flags(crate::persistence::FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut f = opts.open(log_path).map_err(|source| MigrationError::Io {
+            path: log_path.to_path_buf(),
+            source,
+        })?;
+        verify_open_file_regular(&f, log_path)?;
         writeln!(f, "{line}").map_err(|source| MigrationError::Io {
             path: log_path.to_path_buf(),
             source,
@@ -162,6 +211,9 @@ pub(crate) fn write_unique_backup_nofollow(
 ) -> Result<PathBuf, MigrationError> {
     create_dir_all_no_reparse(backup_dir, 0o700)
         .map_err(|e| MigrationError::Config(e.to_string()))?;
+    #[cfg(unix)]
+    let dir = crate::persistence::unix_io::open_dir_nofollow(backup_dir)
+        .map_err(|e| MigrationError::Config(e.to_string()))?;
     for attempt in 0u32..64 {
         let name = if attempt == 0 {
             format!("{prefix}{stamp}{suffix}")
@@ -176,8 +228,6 @@ pub(crate) fn write_unique_backup_nofollow(
             use nix::sys::stat::Mode;
             use nix::unistd::fsync;
             use std::os::fd::AsFd;
-            let dir = crate::persistence::unix_io::open_dir_nofollow(backup_dir)
-                .map_err(|e| MigrationError::Config(e.to_string()))?;
             match openat(
                 dir.as_fd(),
                 name.as_str(),
@@ -275,22 +325,62 @@ pub(crate) fn list_backups_nofollow(
     }
     #[cfg(not(unix))]
     {
-        for d in fs::read_dir(backup_dir)
-            .map_err(|source| MigrationError::Io {
+        verify_ancestors_no_reparse(backup_dir)
+            .map_err(|e| MigrationError::Config(e.to_string()))?;
+        let dmeta = fs::symlink_metadata(backup_dir).map_err(|source| MigrationError::Io {
+            path: backup_dir.to_path_buf(),
+            source,
+        })?;
+        if is_reparse_point_or_symlink(&dmeta) || !dmeta.is_dir() {
+            return Err(MigrationError::Config(format!(
+                "refusing symlink/reparse-point or non-directory {}",
+                backup_dir.display()
+            )));
+        }
+        for entry in fs::read_dir(backup_dir).map_err(|source| MigrationError::Io {
+            path: backup_dir.to_path_buf(),
+            source,
+        })? {
+            let d = entry.map_err(|source| MigrationError::Io {
                 path: backup_dir.to_path_buf(),
                 source,
-            })?
-            .flatten()
-        {
+            })?;
             let p = d.path();
             if p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with(prefix) && n.ends_with(suffix))
             {
-                backups.push(p);
+                let meta = fs::symlink_metadata(&p).map_err(|source| MigrationError::Io {
+                    path: p.clone(),
+                    source,
+                })?;
+                if !is_reparse_point_or_symlink(&meta) && meta.is_file() {
+                    backups.push(p);
+                }
             }
         }
     }
     backups.sort();
     Ok(backups)
+}
+
+pub(crate) fn load_v1_json(
+    path: &Path,
+) -> Result<Option<(Vec<u8>, String, serde_json::Value)>, MigrationError> {
+    let (bytes, _) = match crate::persistence::read_bounded_nofollow_with_limit(
+        path,
+        crate::persistence::MAX_CONFIG_FILE_BYTES,
+    ) {
+        Ok(res) => res,
+        Err(crate::error::ConfigError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(e) => return Err(MigrationError::Config(e.to_string())),
+    };
+    let raw =
+        String::from_utf8(bytes.clone()).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
+    crate::migrate_v1_to_v2_helpers::check_depth(&raw)?;
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
+    Ok(Some((bytes, raw, val)))
 }

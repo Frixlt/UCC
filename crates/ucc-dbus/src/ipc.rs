@@ -1182,22 +1182,19 @@ pub fn dispatch_json_rpc_with_identity_and_clock(
             }
             Err(mut err) => {
                 if !caller.allows(IpcAccessLevel::ManageHardware) {
-                    let req_priv = parsed.best_effort_required_privilege();
-                    if req_priv != ucc_contracts::PrivilegeLevel::ManagePlugins {
-                        let required_level = match req_priv {
-                            ucc_contracts::PrivilegeLevel::Read => IpcAccessLevel::Read,
-                            ucc_contracts::PrivilegeLevel::Control => IpcAccessLevel::Control,
-                            ucc_contracts::PrivilegeLevel::ManageHardware => {
-                                IpcAccessLevel::ManageHardware
-                            }
-                            ucc_contracts::PrivilegeLevel::ManagePlugins => unreachable!(),
-                        };
-                        if !caller.allows(required_level) {
-                            return reject_json(ucc_contracts::ActionError::non_retryable(
-                                ucc_contracts::ActionErrorCode::AuthDenied,
-                                access_denied_message(&req.method, required_level),
-                            ));
+                    let required_level = match parsed.best_effort_required_privilege() {
+                        ucc_contracts::PrivilegeLevel::Read => Some(IpcAccessLevel::Read),
+                        ucc_contracts::PrivilegeLevel::Control => Some(IpcAccessLevel::Control),
+                        ucc_contracts::PrivilegeLevel::ManageHardware => {
+                            Some(IpcAccessLevel::ManageHardware)
                         }
+                        ucc_contracts::PrivilegeLevel::ManagePlugins => None,
+                    };
+                    if let Some(level) = required_level.filter(|l| !caller.allows(*l)) {
+                        return reject_json(ucc_contracts::ActionError::non_retryable(
+                            ucc_contracts::ActionErrorCode::AuthDenied,
+                            access_denied_message(&req.method, level),
+                        ));
                     }
                 }
                 if err.message.len() > 256 {

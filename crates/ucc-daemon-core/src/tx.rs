@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `ProfileTxEngine` Saga FSM, `TxStep`, composite `OdmTdpStep`, and conditional compensation
-//! (`M16.TRANS`, `ADR-10`, `C04`, `C05`).
+//! `ProfileTxEngine` Saga FSM, `TxStep`, `OdmTdpStep`, and compensation (`M16.TRANS`, `ADR-10`).
 
-use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-
-use ucc_contracts::{compute_tx_outcome, CasOutcome, JournalEntry, OpId, TxOutcome, WriteState};
-
-use crate::arbiter::HardwareDomain;
+use crate::arbiter::{arbiter_conflict::recover_poison, HardwareDomain};
 pub use crate::journal::{
     JournalReplayReport, TxJournal, MAX_JOURNAL_BYTES, TX_JOURNAL_SCHEMA_VERSION,
 };
 pub use crate::odm_tdp::{OdmTdpHardwarePort, OdmTdpStep};
 use crate::state::{HardwareHealth, StateStore, TransitionStatus};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use ucc_contracts::{compute_tx_outcome, CasOutcome, JournalEntry, OpId, TxOutcome, WriteState};
 
 #[path = "tx_types.rs"]
 mod tx_types;
@@ -144,7 +141,10 @@ impl ProfileTxEngine {
     where
         FP: FnOnce() -> PersistOutcome,
     {
-        let mut next_tx_id = self.tx_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next_tx_id = self
+            .tx_lock
+            .lock()
+            .unwrap_or_else(|e| recover_poison(e, "tx"));
 
         if req.read_only_preview {
             return self.early_rolled_back(

@@ -74,7 +74,6 @@ fn every_requested_wire_name_exists_on_both_dbus_interfaces() {
         "SetFanSwitchSpeed",
         "GetTccTargetTempAmd",
         "SetTccTargetTempAmd",
-        "SetTurboMode0x1A",
     ];
     let mut methods = std::collections::BTreeSet::new();
     for file in [

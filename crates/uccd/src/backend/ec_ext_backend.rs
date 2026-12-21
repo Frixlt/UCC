@@ -31,7 +31,7 @@ impl Drop for ReentrancyGuard {
 enum ArbitedPreCheck {
     Reentered,
     Denied,
-    FreeFastPath,
+    ExecuteFree(Option<(HardwareDomain, Option<u64>)>),
     ExecuteSync(Option<(HardwareDomain, Option<u64>)>),
 }
 
@@ -56,7 +56,9 @@ impl LiveUccdBackend {
             return ArbitedPreCheck::Denied;
         }
         if let Some((active, epoch)) = prev {
-            if active == dom {
+            if active == dom
+                || ucc_daemon_core::arbiter::PhysicalConflictSet::conflicts_with(active, dom)
+            {
                 return if self.is_arbited_epoch_admitted(epoch) {
                     ArbitedPreCheck::Reentered
                 } else {
@@ -67,78 +69,89 @@ impl LiveUccdBackend {
         if !self.was_hardware_activated()
             && matches!(self.facade.arbiter().ownership(), OwnershipState::Free)
         {
-            return ArbitedPreCheck::FreeFastPath;
+            return ArbitedPreCheck::ExecuteFree(prev);
         }
         ArbitedPreCheck::ExecuteSync(prev)
     }
 
-    fn run_free_fast_path<T>(&self, d: HardwareDomain, op: impl FnOnce() -> T) -> Option<T> {
-        let p = IN_ARBITED_WRITE.with(std::cell::Cell::get);
-        IN_ARBITED_WRITE.with(|s| s.set(Some((d, None))));
-        let _g = ReentrancyGuard(p);
-        self.allows_runtime_mutation().then(op)
+    fn exec_with_bus_guard<T>(
+        &self,
+        dom: HardwareDomain,
+        ep: Option<u64>,
+        prev: Option<(HardwareDomain, Option<u64>)>,
+        admitted: impl FnOnce(&Self) -> bool,
+        op: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _bus = self
+            .facade
+            .arbiter()
+            .try_lock_physical_bus_for(dom, ARBITER_WRITE_TIMEOUT)?;
+        if !admitted(self) {
+            return None;
+        }
+        IN_ARBITED_WRITE.with(|s| s.set(Some((dom, ep))));
+        let _g = ReentrancyGuard(prev);
+        Some(op())
     }
-    /// Admits and executes a synchronous hardware mutation through `HardwareArbiter::execute_sync`.
+
+    /// Admits and executes a synchronous hardware mutation under `HardwareArbiter` conflict lock.
     pub(super) fn run_arbited_write<T>(
         &self,
         domain: HardwareDomain,
         priority: ArbiterPriority,
         op: impl FnOnce() -> T,
     ) -> Option<T> {
-        let prev = match self.arbited_pre_check(domain) {
+        let (prev, ep) = match self.arbited_pre_check(domain) {
             ArbitedPreCheck::Reentered => return Some(op()),
             ArbitedPreCheck::Denied => return None,
-            ArbitedPreCheck::FreeFastPath => return self.run_free_fast_path(domain, op),
-            ArbitedPreCheck::ExecuteSync(p) => p,
+            ArbitedPreCheck::ExecuteFree(p) => (p, None),
+            ArbitedPreCheck::ExecuteSync(p) => {
+                let ep = self
+                    .facade
+                    .arbiter()
+                    .execute_sync(domain, priority, None, ARBITER_WRITE_TIMEOUT, |t| {
+                        (!t.is_cancelled()).then(|| t.issued_epoch())
+                    })
+                    .ok()??;
+                (p, Some(ep))
+            }
         };
-        let ep = self
-            .facade
-            .arbiter()
-            .execute_sync(domain, priority, None, ARBITER_WRITE_TIMEOUT, |t| {
-                (!t.is_cancelled()).then(|| t.issued_epoch())
-            })
-            .ok()??;
-        if !self.is_arbited_epoch_admitted(Some(ep)) {
-            return None;
-        }
-        IN_ARBITED_WRITE.with(|s| s.set(Some((domain, Some(ep)))));
-        let _g = ReentrancyGuard(prev);
-        Some(op())
+        self.exec_with_bus_guard(domain, ep, prev, |s| s.is_arbited_epoch_admitted(ep), op)
     }
 
-    /// Executes a `'static + Send` hardware mutation inside `HardwareArbiter::execute_sync`.
     pub(super) fn run_arbited_write_owned<T: Send + 'static>(
         &self,
         domain: HardwareDomain,
         priority: ArbiterPriority,
         op: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
-        match self.arbited_pre_check(domain) {
+        let prev = match self.arbited_pre_check(domain) {
             ArbitedPreCheck::Reentered => return Some(op()),
             ArbitedPreCheck::Denied => return None,
-            ArbitedPreCheck::FreeFastPath => return self.run_free_fast_path(domain, op),
-            ArbitedPreCheck::ExecuteSync(_) => {}
-        }
-        self.facade
-            .arbiter()
-            .execute_sync(domain, priority, None, ARBITER_WRITE_TIMEOUT, move |t| {
-                if t.is_cancelled() {
-                    return None;
-                }
-                let prev = IN_ARBITED_WRITE.with(std::cell::Cell::get);
-                IN_ARBITED_WRITE.with(|s| s.set(Some((domain, Some(t.issued_epoch())))));
-                let _g = ReentrancyGuard(prev);
-                Some(op())
-            })
-            .ok()
-            .flatten()
+            ArbitedPreCheck::ExecuteFree(prev) => prev,
+            ArbitedPreCheck::ExecuteSync(_) => {
+                return self
+                    .facade
+                    .arbiter()
+                    .execute_sync(domain, priority, None, ARBITER_WRITE_TIMEOUT, move |t| {
+                        if t.is_cancelled() {
+                            return None;
+                        }
+                        let p = IN_ARBITED_WRITE.with(std::cell::Cell::get);
+                        IN_ARBITED_WRITE.with(|s| s.set(Some((domain, Some(t.issued_epoch())))));
+                        let _g = ReentrancyGuard(p);
+                        Some(op())
+                    })
+                    .ok()
+                    .flatten();
+            }
+        };
+        self.exec_with_bus_guard(domain, None, prev, Self::allows_runtime_mutation, op)
     }
 
     fn hydrate_type_c_priority(&self, prio: TypeCPowerPriority) {
-        let mut slot = self.lock_mutex(&self.desired_type_c_priority);
-        if slot.is_none() {
-            *slot = Some(prio);
-        }
+        self.lock_mutex(&self.desired_type_c_priority)
+            .get_or_insert(prio);
     }
 
     fn run_ec_ext_write(
@@ -237,21 +250,17 @@ impl LiveUccdBackend {
                 ArbiterPriority::P1ProfileTx,
                 move || {
                     let ec = platform.ec_extended()?;
-                    let (prof, end) = {
-                        let s = settings.read().unwrap_or_else(|e| e.into_inner());
-                        let p = s
-                            .charging_profile
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|v| !v.is_empty())
-                            .map(ToOwned::to_owned);
-                        (
-                            p,
-                            s.charge_end_threshold.filter(|&v| (20..=100).contains(&v)),
-                        )
-                    };
+                    let s = settings.read().unwrap_or_else(|e| e.into_inner());
+                    let p = s
+                        .charging_profile
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToOwned::to_owned);
+                    let end = s.charge_end_threshold.filter(|&v| (20..=100).contains(&v));
+                    drop(s);
                     let prio = *desired_prio.lock().unwrap_or_else(|e| e.into_inner());
-                    Some(ec.reapply_volatile_ec_state(prof.as_deref(), end, prio))
+                    Some(ec.reapply_volatile_ec_state(p.as_deref(), end, prio))
                 },
             )
             .flatten();
@@ -260,7 +269,7 @@ impl LiveUccdBackend {
                 tracing::debug!("Volatile EC state re-applied after resume/adapter event")
             }
             Some(Err(PlatformError::Unsupported(msg))) => {
-                tracing::debug!(reason = msg, "Volatile EC state re-apply unsupported");
+                tracing::debug!(reason = msg, "Volatile EC state re-apply unsupported")
             }
             Some(Err(err)) => tracing::warn!(%err, "Failed to re-apply volatile EC state"),
             None => tracing::debug!("Volatile EC state re-apply skipped by HardwareArbiter"),
@@ -298,17 +307,20 @@ impl LiveUccdBackend {
             .to_string()
     }
 
-    pub(super) fn ec_ext_status_json_impl(&self) -> String {
-        let Some(ec) = self.platform.ec_extended() else {
-            return json!({ "supported": false }).to_string();
-        };
-        let type_c_prio = ec.read_type_c_power_priority().ok().map(|p| {
+    fn read_type_c_prio_str(&self, ec: &dyn EcExtendedFeatures) -> Option<&'static str> {
+        ec.read_type_c_power_priority().ok().map(|p| {
             self.hydrate_type_c_priority(p);
             match p {
                 TypeCPowerPriority::Charging => "charging",
                 TypeCPowerPriority::Performance => "performance",
             }
-        });
+        })
+    }
+
+    pub(super) fn ec_ext_status_json_impl(&self) -> String {
+        let Some(ec) = self.platform.ec_extended() else {
+            return json!({ "supported": false }).to_string();
+        };
         let fan_switch = ec
             .read_fan_switch_speed()
             .ok()
@@ -318,7 +330,7 @@ impl LiveUccdBackend {
             "has_discrete_gpu_ec": ec.has_discrete_gpu_ec().ok(),
             "ac_auto_boot": ec.read_ac_auto_boot().ok(),
             "supports_type_c_power_priority": ec.supports_type_c_power_priority(),
-            "type_c_power_priority": type_c_prio,
+            "type_c_power_priority": self.read_type_c_prio_str(ec),
             "fan_switch_speed": fan_switch,
             "lightbar_battery": ec.read_lightbar_battery_state().ok(),
             "touchpad_enabled": ec.read_touchpad_enabled().ok(),
@@ -330,12 +342,18 @@ impl LiveUccdBackend {
         .to_string()
     }
 
-    pub(super) fn ec_diagnostics_json_impl(&self) -> String {
+    fn ec_ext_json<T: serde::Serialize>(
+        &self,
+        f: impl FnOnce(&dyn EcExtendedFeatures) -> Result<T, PlatformError>,
+    ) -> String {
         self.platform
             .ec_extended()
-            .and_then(|ec| ec.read_extended_ec_telemetry().ok())
-            .and_then(|d| serde_json::to_string(&d).ok())
+            .and_then(|ec| f(ec).ok())
+            .and_then(|v| serde_json::to_string(&v).ok())
             .unwrap_or_else(|| "{}".to_string())
+    }
+    pub(super) fn ec_diagnostics_json_impl(&self) -> String {
+        self.ec_ext_json(|ec| ec.read_extended_ec_telemetry())
     }
     pub(super) fn ec_has_discrete_gpu_impl(&self) -> bool {
         self.platform
@@ -355,8 +373,7 @@ impl LiveUccdBackend {
         self.platform
             .ec_extended()
             .and_then(|ec| ec.read_touchpad_enabled().ok())
-            .map(|e| !e)
-            .unwrap_or(false)
+            == Some(false)
     }
     pub(super) fn ec_set_touchpad_locked_impl(&self, locked: bool) -> bool {
         self.run_ec_ext_op(ArbiterPriority::P2Interactive, move |ec| {
@@ -366,14 +383,7 @@ impl LiveUccdBackend {
     pub(super) fn ec_get_type_c_priority_impl(&self) -> String {
         self.platform
             .ec_extended()
-            .and_then(|ec| ec.read_type_c_power_priority().ok())
-            .map(|p| {
-                self.hydrate_type_c_priority(p);
-                match p {
-                    TypeCPowerPriority::Charging => "charging",
-                    TypeCPowerPriority::Performance => "performance",
-                }
-            })
+            .and_then(|ec| self.read_type_c_prio_str(ec))
             .unwrap_or("unsupported")
             .to_string()
     }
@@ -404,13 +414,8 @@ impl LiveUccdBackend {
         })
     }
     pub(super) fn ec_get_lightbar_battery_json_impl(&self) -> String {
-        self.platform
-            .ec_extended()
-            .and_then(|ec| ec.read_lightbar_battery_state().ok())
-            .and_then(|st| serde_json::to_string(&st).ok())
-            .unwrap_or_else(|| "{}".to_string())
+        self.ec_ext_json(|ec| ec.read_lightbar_battery_state())
     }
-
     pub(super) fn ec_set_lightbar_battery_json_impl(&self, json_str: &str) -> bool {
         let Ok(patch) = parse_lightbar_battery_patch(json_str) else {
             return false;
@@ -440,13 +445,8 @@ impl LiveUccdBackend {
         })
     }
     pub(super) fn ec_get_storage_drain_json_impl(&self) -> String {
-        self.platform
-            .ec_extended()
-            .and_then(|ec| ec.read_storage_drain().ok())
-            .and_then(|st| serde_json::to_string(&st).ok())
-            .unwrap_or_else(|| "{}".to_string())
+        self.ec_ext_json(|ec| ec.read_storage_drain())
     }
-
     pub(super) fn ec_set_storage_drain_json_impl(&self, json_str: &str) -> bool {
         let Ok(cmd) = parse_storage_drain_command(json_str) else {
             return false;
