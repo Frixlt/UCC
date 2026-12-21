@@ -296,6 +296,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     fn make_usb(sys: &Path, port: &str, vid: &str, pid: &str, serial: Option<&str>, ctrl: &str) {
         let dir = sys.join(format!("bus/usb/devices/{port}"));
         fs::create_dir_all(dir.join("power")).unwrap();
@@ -307,6 +308,7 @@ mod tests {
         fs::write(dir.join("power/control"), format!("{ctrl}\n")).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn live_pci_migration_in_apply_without_rescan() {
         let tmp = tempfile::tempdir().unwrap();
@@ -345,6 +347,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn usb_live_migration_and_mismatch_guard() {
         let tmp = tempfile::tempdir().unwrap();

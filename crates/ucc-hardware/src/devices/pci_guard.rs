@@ -232,13 +232,17 @@ pub(super) fn collect_nvidia_pci_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::devices::controller::ProcessRunner;
     use crate::devices::whitelist::validate_settings_json;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::sync::Arc;
     #[cfg(unix)]
     use std::sync::Mutex;
 
+    #[cfg(unix)]
     fn make_pci_device(sys: &Path, bdf: &str, vendor: &str, device: &str, control: &str) {
         let dir = sys.join(format!("bus/pci/devices/{bdf}"));
         fs::create_dir_all(dir.join("power")).unwrap();
@@ -248,6 +252,7 @@ mod tests {
         fs::write(dir.join("d3cold_allowed"), "1\n").unwrap();
     }
 
+    #[cfg(unix)]
     fn make_env(tmp: &Path) -> (std::path::PathBuf, PowerDeviceController) {
         let (sys, proc, bins) = (tmp.join("sys"), tmp.join("proc"), tmp.join("bin"));
         fs::create_dir_all(&proc).unwrap();
@@ -279,6 +284,7 @@ mod tests {
         assert!(validate_settings_json(&malformed).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn issue100_scan_stamps_pci_id_and_migrates_unique_renumbered_bdf() {
         let tmp = tempfile::tempdir().unwrap();
@@ -303,6 +309,7 @@ mod tests {
         assert_eq!(devs[0]["bat_val"], "on");
     }
 
+    #[cfg(unix)]
     #[test]
     fn issue100_scan_does_not_migrate_ambiguous_duplicate_pci_id() {
         let tmp = tempfile::tempdir().unwrap();
@@ -325,6 +332,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn issue100_apply_guards_against_pci_id_mismatch() {
         let tmp = tempfile::tempdir().unwrap();
