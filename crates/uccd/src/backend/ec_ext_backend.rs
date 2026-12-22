@@ -63,9 +63,7 @@ impl LiveUccdBackend {
             return ArbitedPreCheck::Denied;
         }
         if let Some((active, epoch)) = prev {
-            if active == dom
-                || ucc_daemon_core::arbiter::PhysicalConflictSet::conflicts_with(active, dom)
-            {
+            if active == dom {
                 return if self.is_arbited_epoch_admitted(epoch) {
                     ArbitedPreCheck::Reentered
                 } else {
@@ -102,7 +100,7 @@ impl LiveUccdBackend {
         Some(op())
     }
 
-    /// Admits and executes a synchronous hardware mutation under `HardwareArbiter` conflict lock.
+    /// Admits and executes a synchronous hardware mutation through `HardwareArbiter`.
     pub(super) fn run_arbited_write<T>(
         &self,
         domain: HardwareDomain,
@@ -124,7 +122,12 @@ impl LiveUccdBackend {
                 (p, Some(ep))
             }
         };
-        self.exec_with_bus_guard(domain, ep, prev, |s| s.is_arbited_epoch_admitted(ep), op)
+        if !self.is_arbited_epoch_admitted(ep) {
+            return None;
+        }
+        IN_ARBITED_WRITE.with(|s| s.set(Some((domain, ep))));
+        let _g = ReentrancyGuard(prev);
+        Some(op())
     }
 
     pub(super) fn run_arbited_write_owned<T: Send + 'static>(

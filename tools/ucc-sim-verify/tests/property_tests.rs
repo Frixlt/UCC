@@ -550,10 +550,17 @@ fn prop_production_config_and_hardware_validators_agree_on_bounds() {
     .expect("production config/contract/core charging property must hold across >= 512 cases");
     assert!(ran >= 512);
 
-    // Production ucc_hardware::RamFanCurve rejects all-zero curves and accepts valid monotonic curves.
+    // Production ucc_hardware::RamFanCurve rejects all-zero and SAFE-HW-003-violating curves
+    // (< 30% effective duty at 90 C) and accepts valid monotonic SAFE-HW-003-compliant curves.
     let zero_pts = [RamFanPoint::new(40, 0), RamFanPoint::new(95, 0)];
     assert!(RamFanCurve::from_points(&zero_pts, &zero_pts).is_err());
-    let valid_pts = [RamFanPoint::new(40, 20), RamFanPoint::new(95, 100)];
+    let unsafe_high_temp_pts = [RamFanPoint::new(40, 20), RamFanPoint::new(95, 100)];
+    assert!(RamFanCurve::from_points(&unsafe_high_temp_pts, &unsafe_high_temp_pts).is_err());
+    let valid_pts = [
+        RamFanPoint::new(40, 20),
+        RamFanPoint::new(80, 40),
+        RamFanPoint::new(95, 100),
+    ];
     assert!(RamFanCurve::from_points(&valid_pts, &valid_pts).is_ok());
 }
 

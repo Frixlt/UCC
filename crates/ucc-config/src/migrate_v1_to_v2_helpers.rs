@@ -238,16 +238,16 @@ pub(crate) fn resolve_fan_binding(
             fan_switch_speed: None,
         }));
     }
+    report.warnings.push(format!(
+        "profile '{}' referenced unknown fan_profile '{raw_name}'; defaulting to 'balanced'",
+        profile.id
+    ));
     if fan.manual_fan_speed.is_some() || !fan.auto_control_wc {
         let mut c = FanPresetV2::default_balanced().curves;
         (c.sync_cpu_gpu, c.wc_auto_control) = (fan.same_speed, fan.auto_control_wc);
         c.manual_speed_pct = fan.manual_fan_speed;
         return Ok(FanBinding::Inline(c));
     }
-    report.warnings.push(format!(
-        "profile '{}' referenced unknown fan_profile '{raw_name}'; defaulting to 'balanced'",
-        profile.id
-    ));
     Ok(FanBinding::Preset(FanPresetId::new("balanced")))
 }
 
@@ -321,6 +321,15 @@ pub(crate) fn migrate_fan_presets(
     Ok(presets)
 }
 
+#[rustfmt::skip]
+fn trim_usb_hex4(s: &str) -> Option<String> { let t = s.trim().trim_start_matches("0x").trim_start_matches("0X"); (t.len() == 4 && t.bytes().all(|b| b.is_ascii_hexdigit())).then(|| t.to_string()) }
+#[rustfmt::skip]
+fn parse_usb_match_key(key: &str, obj: &serde_json::Map<String, Value>) -> Option<DeviceMatchKey> {
+    let mut p = key.split(':');
+    let raw = p.next().zip(p.next()).or_else(|| obj.get("vid").and_then(Value::as_str).zip(obj.get("pid").and_then(Value::as_str)))?;
+    Some(DeviceMatchKey::UsbVidPid { vid: trim_usb_hex4(raw.0)?, pid: trim_usb_hex4(raw.1)? })
+}
+
 pub(crate) fn migrate_power_devices(
     v1: &UccSettings,
     profiles: &BTreeMap<ProfileId, ProfileV2>,
@@ -366,7 +375,7 @@ pub(crate) fn migrate_power_devices(
             for (idx, obj) in arr
                 .iter()
                 .enumerate()
-                .filter_map(|(i, v)| v.as_object().map(|o| (i, o)))
+                .filter_map(|(i, v)| Some((i, v.as_object()?)))
             {
                 let key_str = obj
                     .get("id")
@@ -378,21 +387,15 @@ pub(crate) fn migrate_power_devices(
                     continue;
                 }
                 let (kind, match_key) = match obj.get("kind").and_then(Value::as_str) {
-                    Some("usb") => {
-                        let (vid, pid) = key_str
-                            .split_once(':')
-                            .or_else(|| {
-                                Some((obj.get("vid")?.as_str()?, obj.get("pid")?.as_str()?))
-                            })
-                            .unwrap_or((key_str, ""));
-                        (
-                            DeviceRuleKind::UsbAutosuspend,
-                            DeviceMatchKey::UsbVidPid {
-                                vid: vid.trim().to_string(),
-                                pid: pid.trim().to_string(),
-                            },
-                        )
-                    }
+                    Some("usb") => match parse_usb_match_key(key_str, obj) {
+                        Some(mk) => (DeviceRuleKind::UsbAutosuspend, mk),
+                        None => {
+                            report
+                                .warnings
+                                .push(format!("skipped invalid USB power rule '{key_str}'"));
+                            continue;
+                        }
+                    },
                     Some("wifi") => (
                         DeviceRuleKind::WifiPowersave,
                         DeviceMatchKey::InterfaceName(key_str.to_string()),

@@ -210,7 +210,7 @@ impl Desktop {
             || cmd == "language"
             || cmd == "about"
             || cmd == "back";
-        if (local_removal
+        if local_removal
             || matches!(
                 cmd.split(':').next(),
                 Some(
@@ -247,7 +247,7 @@ impl Desktop {
                         | "save-swatch"
                         | "remove-swatch"
                 )
-            ))
+            )
         {
             if let Err(err) = vm.pref.save() {
                 eprintln!("ucc-ui: failed to save preferences: {err}");

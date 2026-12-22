@@ -307,8 +307,7 @@ fn validate_curve_points(points: &[RamFanPoint; RAMFAN_POINTS]) -> Result<(), Pl
     let duty_at = |t: u8| {
         points
             .iter()
-            .filter(|p| p.temp_c <= t)
-            .last()
+            .rfind(|p| p.temp_c <= t)
             .map_or(points[0].duty_percent, |p| p.duty_percent)
     };
     if duty_at(80) == 0 {

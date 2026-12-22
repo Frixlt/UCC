@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::system::{current_euid, unix_millis};
+#[cfg(unix)]
+use super::system::current_euid;
+use super::system::unix_millis;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

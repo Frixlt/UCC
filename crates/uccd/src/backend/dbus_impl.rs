@@ -49,9 +49,7 @@ impl LiveUccdBackend {
     }
 
     fn gate_profile_switch(&self) -> bool {
-        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
-            .is_ok()
-            && self.facade.active_temp_profile_lease_target().is_none()
+        self.facade.active_temp_profile_lease_target().is_none()
             && self.ensure_arbiter_admitted(HardwareDomain::Ec, ArbiterPriority::P1ProfileTx)
     }
 
@@ -1182,7 +1180,8 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_active_profile(&self, id: &str) -> bool {
-        if !self.gate_profile_switch() {
+        let gate = self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal);
+        if gate.is_err() || !self.gate_profile_switch() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {
@@ -1223,7 +1222,8 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn apply_profile(&self, profile_json: &str) -> bool {
-        if !self.gate_profile_switch() {
+        let gate = self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal);
+        if gate.is_err() || !self.gate_profile_switch() {
             return false;
         }
         let Some(_op_guard) = self.enter_hardware_op() else {

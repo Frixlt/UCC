@@ -2466,20 +2466,10 @@ pub fn atomic_write_bytes_nofollow(
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         if parent != Path::new(".") {
-            create_dir_all_no_reparse(parent, 0o700).map_err(|e| match e {
-                ConfigError::Io(io_err) => io_err,
-                other => {
-                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
-                }
-            })?;
+            create_dir_all_no_reparse(parent, 0o700).map_err(map_cfg_err)?;
         }
         let check_parent_and_dest = |parent: &Path, dest: &Path| -> std::io::Result<()> {
-            verify_ancestors_no_reparse(parent).map_err(|e| match e {
-                ConfigError::Io(io_err) => io_err,
-                other => {
-                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
-                }
-            })?;
+            verify_ancestors_no_reparse(parent).map_err(map_cfg_err)?;
             let meta = fs::symlink_metadata(parent)?;
             if is_reparse_point_or_symlink(&meta) {
                 return Err(std::io::Error::new(
