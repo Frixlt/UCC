@@ -174,8 +174,12 @@ fn spawn_gui_binary_tokio(
     let _ = activation_token;
     let mut child = cmd.spawn()?;
     handle.spawn(async move {
-        if let Err(err) = child.wait().await {
-            tracing::debug!("Failed to reap spawned GUI process: {err}");
+        match child.wait().await {
+            Ok(status) if !status.success() => {
+                tracing::warn!(?status, "Spawned ucc-ui exited with non-zero status");
+            }
+            Ok(_) => {}
+            Err(err) => tracing::debug!("Failed to reap spawned GUI process: {err}"),
         }
     });
     Ok(())

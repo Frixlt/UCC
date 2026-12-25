@@ -25,8 +25,12 @@ const FRAME_MS: u64 = 33;
 fn advance_icons(ui: &ucc_ui::Shell) {
     ui.set_anim_tick((ui.get_anim_tick() + 1) % 3600);
 }
+fn is_live_launch_arg(arg: Option<&std::ffi::OsStr>) -> bool {
+    arg.is_none() || arg == Some(std::ffi::OsStr::new("--show"))
+}
 fn main() -> Result<()> {
-    match std::env::args_os().nth(1) {
+    let first = std::env::args_os().nth(1);
+    match first.as_deref() {
         #[cfg(feature = "render-png")]
         Some(k) if k == "--render" => render::export(
             std::env::args_os()
@@ -46,8 +50,20 @@ fn main() -> Result<()> {
             },
             true,
         ),
-        None => desktop::run(ipc::Live::default(), false),
-        _ => Err("ucc-ui [--render DIR | --bench] (requires render-png)".into()),
+        arg if is_live_launch_arg(arg) => desktop::run(ipc::Live::default(), false),
+        _ => Err("ucc-ui [--show | --render DIR | --bench]".into()),
+    }
+}
+#[cfg(test)]
+mod main_arg_tests {
+    use super::is_live_launch_arg;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn accepts_none_and_show_for_live_launch() {
+        assert!(is_live_launch_arg(None));
+        assert!(is_live_launch_arg(Some(OsStr::new("--show"))));
+        assert!(!is_live_launch_arg(Some(OsStr::new("--bogus"))));
     }
 }
 #[cfg(test)]
