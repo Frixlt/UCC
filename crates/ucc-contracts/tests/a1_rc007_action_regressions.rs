@@ -495,3 +495,171 @@ fn rev8_p1_enable_water_cooler_default_false_remains_control_and_malformed_escal
         );
     }
 }
+
+fn temp_profile_lease_request(payload: Value) -> ActionRequest {
+    ActionRequest {
+        id: ActionId::new("core.lease.acquire"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::AcquireLease {
+            resource: LeaseResource::TempProfile,
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(60_000),
+            payload,
+        }),
+        lease: None,
+    }
+}
+
+#[test]
+fn p1_01_snake_case_fan_and_pump_aliases_enforce_safety_and_privilege() {
+    // 1. manual_pump_voltage V12 (1) must be rejected with SafetyRejected.
+    let v12_fan = json!({
+        "useControl": true,
+        "manual_pump_voltage": 1
+    });
+    let err = ucc_contracts::validate_fan_profile_pump_safety(&v12_fan, 0)
+        .expect_err("manual_pump_voltage=1 (V12) must be rejected");
+    assert_eq!(err.code, ActionErrorCode::SafetyRejected);
+    assert!(fan_profile_requires_manage_hardware(&v12_fan.to_string()));
+
+    // Non-V12 manual_pump_voltage escalates to ManageHardware; -1 stays Control.
+    assert!(fan_profile_requires_manage_hardware(
+        &json!({"useControl": true, "manual_pump_voltage": 2}).to_string()
+    ));
+    assert!(!fan_profile_requires_manage_hardware(
+        &json!({"useControl": true, "manual_pump_voltage": -1}).to_string()
+    ));
+
+    // 2. table_pump curve speed > 3 must be rejected with SafetyRejected.
+    let bad_table_pump = json!({
+        "useControl": true,
+        "table_pump": [{"temp": 40, "speed": 4}]
+    });
+    let err = ucc_contracts::validate_fan_profile_pump_safety(&bad_table_pump, 0)
+        .expect_err("table_pump speed=4 must be rejected");
+    assert_eq!(err.code, ActionErrorCode::SafetyRejected);
+
+    // Non-empty valid table_pump escalates to ManageHardware.
+    let valid_table_pump = json!({
+        "useControl": true,
+        "table_pump": [{"temp": 40, "speed": 2}]
+    });
+    assert!(fan_profile_requires_manage_hardware(
+        &valid_table_pump.to_string()
+    ));
+
+    // 3. table_cpu / table_gpu 0% speed must escalate to ManageHardware even with WC fan table.
+    let valid_wc_fan = json!([
+        {"temp": 40, "speed": 30},
+        {"temp": 80, "speed": 100}
+    ]);
+    for key in ["table_cpu", "table_gpu"] {
+        let fan = json!({
+            "useControl": true,
+            "tableWaterCoolerFan": valid_wc_fan,
+            key: [{"temp": 40, "speed": 0}, {"temp": 80, "speed": 80}]
+        });
+        assert!(
+            fan_profile_requires_manage_hardware(&fan.to_string()),
+            "{key} with 0% speed must escalate to ManageHardware"
+        );
+    }
+}
+
+#[test]
+fn p1_02_temp_profile_lease_inspects_nested_profile_json() {
+    // 1. Safe profile_id-only lease stays Control.
+    let req = temp_profile_lease_request(json!({"profile_id": "balanced-1"}));
+    assert_eq!(
+        req.validate_pre_auth_and_privilege().expect("valid lease"),
+        PrivilegeLevel::Control
+    );
+
+    // 2. Safe nested profile_json stays Control.
+    let safe_profile = json!({
+        "id": "safe",
+        "name": "Safe",
+        "fan": {"useControl": true, "tableCPU": [{"temp": 40, "speed": 40}]}
+    })
+    .to_string();
+    let req = temp_profile_lease_request(json!({"profile_json": safe_profile}));
+    assert_eq!(
+        req.validate_pre_auth_and_privilege().expect("valid nested"),
+        PrivilegeLevel::Control
+    );
+
+    // 3. Privileged nested profile_json escalates to ManageHardware.
+    let priv_profile = json!({
+        "id": "priv",
+        "name": "Priv",
+        "fan": {"useControl": true, "table_pump": [{"temp": 40, "speed": 2}]}
+    })
+    .to_string();
+    let req = temp_profile_lease_request(json!({"profile_json": priv_profile}));
+    assert_eq!(req.payload.required_privilege(), PrivilegeLevel::ManageHardware);
+    assert_eq!(
+        req.validate_pre_auth_and_privilege()
+            .expect("valid privileged nested"),
+        PrivilegeLevel::ManageHardware
+    );
+
+    // 4. V12 inside nested profile_json is rejected with SafetyRejected.
+    let v12_profile = json!({
+        "id": "v12",
+        "name": "V12",
+        "fan": {"useControl": true, "manual_pump_voltage": 1}
+    })
+    .to_string();
+    let req = temp_profile_lease_request(json!({"profile_json": v12_profile}));
+    let err = req
+        .validate_pre_auth_and_privilege()
+        .expect_err("V12 inside profile_json must be rejected");
+    assert_eq!(err.code, ActionErrorCode::SafetyRejected);
+    assert_eq!(
+        req.payload.validate_safety().expect_err("safety check").code,
+        ActionErrorCode::SafetyRejected
+    );
+
+    // 5. Non-string / non-object profile_json fails validation and escalates best-effort.
+    for bad in [json!(42), json!("[1,2]"), json!("not-json")] {
+        let req = temp_profile_lease_request(json!({"profile_json": bad}));
+        let err = req
+            .validate_pre_auth_and_privilege()
+            .expect_err("bad profile_json must fail validation");
+        assert_eq!(err.code, ActionErrorCode::ValidationError);
+        assert_eq!(
+            req.best_effort_required_privilege(),
+            PrivilegeLevel::ManageHardware
+        );
+    }
+}
+
+#[test]
+fn p1_03_get_capabilities_response_dto_display_refresh_rate_supported() {
+    use ucc_contracts::{CapabilitySnapshot, GetCapabilitiesResponseDto};
+
+    let dto = GetCapabilitiesResponseDto::from_snapshot(CapabilitySnapshot::default());
+    assert_eq!(dto.display_refresh_rate_supported, None);
+    let raw = serde_json::to_string(&dto).expect("serialize");
+    assert!(
+        !raw.contains("displayRefreshRateSupported"),
+        "None must be omitted on serialize: {raw}"
+    );
+
+    // Legacy payload without field deserializes cleanly.
+    let parsed_legacy: GetCapabilitiesResponseDto =
+        serde_json::from_str(&raw).expect("deserialize legacy");
+    assert_eq!(parsed_legacy.display_refresh_rate_supported, None);
+
+    // Payload with displayRefreshRateSupported=false deserializes and round-trips.
+    let mut val: Value = serde_json::from_str(&raw).expect("parse value");
+    val["displayRefreshRateSupported"] = json!(false);
+    let parsed_with_flag: GetCapabilitiesResponseDto =
+        serde_json::from_value(val).expect("deserialize with flag");
+    assert_eq!(parsed_with_flag.display_refresh_rate_supported, Some(false));
+    let roundtrip = serde_json::to_string(&parsed_with_flag).expect("roundtrip");
+    assert!(roundtrip.contains("\"displayRefreshRateSupported\":false"));
+}

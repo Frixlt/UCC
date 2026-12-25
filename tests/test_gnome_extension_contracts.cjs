@@ -403,6 +403,7 @@ async function f42_gnome_client_read_timeout_and_env_overrides() {
     // Custom UCCD_DBUS_SERVICE defaults to SESSION bus when UCCD_DBUS_SESSION is unset
     {
         const {client, busGetCalls, watchCalls, dbusCalls, BusType} = instantiateWithEnv({
+            UCCD_ALLOW_DBUS_OVERRIDE: '1',
             UCCD_DBUS_SERVICE: ' org.test.uccd.custom ',
         });
         client.watch(() => {});
@@ -415,6 +416,7 @@ async function f42_gnome_client_read_timeout_and_env_overrides() {
     // Explicit UCCD_DBUS_SESSION=0 keeps SYSTEM bus even with custom UCCD_DBUS_SERVICE
     {
         const {client, busGetCalls, watchCalls, BusType} = instantiateWithEnv({
+            UCCD_ALLOW_DBUS_OVERRIDE: '1',
             UCCD_DBUS_SERVICE: 'org.test.uccd.sys',
             UCCD_DBUS_SESSION: '0',
         });
@@ -426,6 +428,7 @@ async function f42_gnome_client_read_timeout_and_env_overrides() {
     // Explicit UCCD_DBUS_SESSION=1 uses SESSION bus with default com.uniwill.uccd
     {
         const {client, busGetCalls, watchCalls, BusType} = instantiateWithEnv({
+            UCCD_ALLOW_DBUS_OVERRIDE: '1',
             UCCD_DBUS_SESSION: '1',
         });
         client.watch(() => {});

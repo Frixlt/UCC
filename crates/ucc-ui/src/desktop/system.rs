@@ -47,6 +47,7 @@ pub(super) fn compositor() -> &'static str {
 
 /// Opens a regular file without following symlinks or blocking on FIFOs,
 /// verifying `is_file()` and bounding the read to `max_bytes`.
+// Justification: low-level open wrapper requiring Unix O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC flags.
 #[allow(clippy::disallowed_methods)]
 pub(super) fn read_regular_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     let mut opts = std::fs::OpenOptions::new();
@@ -230,6 +231,7 @@ pub(super) fn detect_igpu_available() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+// Justification: mutates GPU offload env vars single-threaded during startup before spawning threads.
 #[allow(clippy::disallowed_methods)]
 pub(super) fn apply_gpu_env(active_label: &str) {
     if active_label == "iGPU" {

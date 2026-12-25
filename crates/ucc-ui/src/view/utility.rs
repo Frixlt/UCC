@@ -335,10 +335,13 @@ fn build_diagnostics_sensor_rows(v: &Vm, dgpu_cold: bool) -> Vec<DiagPair> {
         }
     }
 
-    let bat = v.get("GetBatteryEcInfoJSON");
-    if let Some(pct) = bat["chargePercent"]
+    let bat_session = &v.get("session")["batteries"][0];
+    let bat_ec = &v.get("GetSystemInfoJSON")["batteryEc"];
+    if let Some(pct) = bat_session["chargePercent"]
         .as_f64()
-        .or_else(|| bat["percentage"].as_f64())
+        .or_else(|| bat_session["percentage"].as_f64())
+        .or_else(|| bat_ec["chargePercent"].as_f64())
+        .or_else(|| bat_ec["percentage"].as_f64())
     {
         rows.push(DiagPair {
             label: "Battery Charge".into(),
@@ -352,15 +355,22 @@ fn build_diagnostics_sensor_rows(v: &Vm, dgpu_cold: bool) -> Vec<DiagPair> {
             },
         });
     }
-    if let Some(mv) = bat["voltageMv"].as_u64() {
-        let ma = bat["currentMa"].as_i64().unwrap_or(0);
+    if let Some(mv) = bat_ec["packVoltageMv"]
+        .as_u64()
+        .filter(|&mv| mv > 0)
+        .or_else(|| bat_session["voltageMv"].as_u64().filter(|&mv| mv > 0))
+    {
+        let ma = bat_ec["currentMa"]
+            .as_i64()
+            .or_else(|| bat_session["currentMa"].as_i64())
+            .unwrap_or(0);
         rows.push(DiagPair {
             label: "Battery Pack".into(),
             value: format!("{:.2} V · {} mA", mv as f64 / 1000.0, ma).into(),
             tone: 0,
         });
     }
-    if let Some(cells) = bat["cellVoltagesMv"].as_array().filter(|a| !a.is_empty()) {
+    if let Some(cells) = bat_ec["cellVoltagesMv"].as_array().filter(|a| !a.is_empty()) {
         let joined: Vec<String> = cells
             .iter()
             .filter_map(Value::as_u64)

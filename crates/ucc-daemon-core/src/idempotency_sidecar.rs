@@ -343,6 +343,7 @@ impl IdempotencyCache {
                 std::process::id(),
                 self.tmp_counter
             ));
+            #[allow(clippy::disallowed_methods)] // O_NOFOLLOW/REPARSE_POINT temp file creation
             match opts.open(&candidate) {
                 Ok(file) => {
                     created = Some((candidate, file));

@@ -1,6 +1,6 @@
 # CLI Reference (`ucc-cli` и сопутствующие утилиты)
 
-Технический справочник командной строки `ucc-cli` (`crates/ucc-cli`, `v1.2.0-rc.2`) и вспомогательных бинарных файлов `ucc-rusted`.
+Технический справочник командной строки `ucc-cli` (`crates/ucc-cli`, `v1.3.0-rc.1`) и вспомогательных бинарных файлов `ucc-rusted`.
 
 ## 1. Общие сведения о `ucc-cli`
 
@@ -254,7 +254,7 @@ ucc-cli odm --json
 | `status` | — | — | `GetCurrentChargingProfile`, `GetChargingProfilesAvailable`, `GetCurrentChargingPriority`, `GetChargingPrioritiesAvailable`, `GetChargeType`, `GetChargeStartThreshold`, `GetChargeEndThreshold`, `GetChargeEndAvailableThresholds` | Текущее состояние зарядки. При `--json`: `{"available", "profile", "priority", "type", "startThreshold", "endThreshold", "availableProfiles", "availablePriorities"}`. |
 | `set-profile` | `set_profile` | `<PROFILE>` | `SetChargingProfile` | Установка профиля зарядки. |
 | `set-priority` | `set_priority` | `<PRIORITY>` | `SetChargingPriority` | Установка приоритета зарядки. |
-| `set-thresholds` | `set_thresholds` | `<START> <END>` | `SetChargeStartThreshold`, `SetChargeEndThreshold` | Установка порогов (`start` в `20..=95`, `end` в `20..=100`, `start < end`). Применяет пороги в безопасном порядке относительно предыдущих `start`/`end` (с fallback, если предыдущие пороги недоступны) и откатывает первый порог при ошибке второго. Требует Polkit `manage-hardware`. |
+| `set-thresholds` | `set_thresholds` | `<START> <END>` | `SetChargeStartThreshold`, `SetChargeEndThreshold` | Установка порогов (`start` в `20..=95`, `end` в `20..=100`, `start < end`). Применяет пороги в безопасном порядке относительно предыдущих `start`/`end` (с fallback, если предыдущие пороги недоступны) и откатывает первый порог при ошибке второго. На оборудовании, поддерживающем только верхний порог (`end-only`), выводит предупреждение в `stderr`, пропускает `start`, применяет `end`, завершается с кодом `0` и в режиме `--json` возвращает `{"ok":true,"partial":true,"appliedStart":false,"appliedEnd":true,"warning":"..."}` (в текстовом режиме — `OK`). Требует Polkit `manage-hardware`. |
 
 ```bash
 ucc-cli charging status --json
@@ -293,6 +293,8 @@ ucc-cli keyboard activate night-amber
 | `set` | `<JSON>` | `SetLightbarSettingsJSON` | Применение настроек Lightbar из JSON (JSON валидируется локально до обращения к D-Bus). |
 | `test` | — | `TriggerLightbarAnimation(true)` | Принудительный запуск тестовой анимации. |
 | `notify` | — | `TriggerLightbarAnimation(false)` | Запуск анимации уведомления (с учётом `managed`/`silent_mode`). |
+| `power-limit` | `get` / `set <PCT>` | `GetLightbarPowerLimitPercent` / `SetLightbarPowerLimitPercent` | Ограничитель мощности Lightbar (`10..=100%`, по умолчанию `39%`). На Windows возвращает ошибку с кодом `1`. |
+| `battery` | — | EC extension | Состояние батареи Lightbar. На Windows возвращает ошибку с кодом `1`. |
 
 ```bash
 ucc-cli lightbar get --json
@@ -390,7 +392,21 @@ ucc-cli hotkeys set fn_f4 emit_key_f13
 | `import` | `<INPUT> [--config <PATH>] [--downgrade-to-v1-0] [--dry-run]` | Импортирует переносимый пакет конфигурации или `settings.json` с валидацией (поддерживает `--dry-run` и явный даунгрейд до `v1.0` с проверкой журнала транзакций и `revocation_floor.json`). При `--json` выводит `{"ok":true,"dryRun":false,"sourcePlatform":"...","targetPlatform":"...","schemaVersion":"..."}`. |
 | `reset` | `--safe` | Сбрасывает ручные переопределения вентиляторов и переводит систему в безопасный сбалансированный профиль (`__office__`; флаг `--safe` обязателен для подтверждения, иначе код `1`). При `--json` выводит `{"ok":true,"mode":"safe","fanProfilesReverted":true,"activeProfileId":"__office__"}`. |
 
-### 2.20. `completions`, `man`, `version`
+### 2.20. `diagnostics`
+
+Комбинированная диагностика демона (`GetDiagnosticsJSON`) и расширенного EC-интерфейса (`GetEcDiagnosticsJSON`).
+
+```bash
+ucc-cli diagnostics
+ucc-cli diagnostics --json
+```
+
+Поведение и обработка ошибок:
+- **Успех (Linux):** возвращает `{"diagnostics":{...},"ec_diagnostics":{...}}` без верхнеуровневых полей `ok`/`error` и завершается с кодом `0`.
+- **Ошибка EC-диагностики (Linux):** если не удалось создать EC-клиент или завершился ошибкой вызов `GetEcDiagnosticsJSON` (либо вернулся невалидный JSON), основная диагностика демона `diagnostics` **сохраняется**, а JSON содержит верхнеуровневые поля `"ok":false` и `"error":"..."` вместе с `"ec_diagnostics":{"ok":false,"error":"..."}`. Сообщение также пишется в `stderr`, код выхода классифицируется стандартно: `2` для транспортных ошибок D-Bus, `1` для `AccessDenied`, невалидного JSON и прочих ошибок.
+- **Асимметрия заглушек на Windows:** на Windows подкоманда `diagnostics` **не** возвращает ошибку и завершается с кодом **`0`**, выводя `ec_diagnostics: {"ok":false,"error":"unsupported on Windows"}`. Для сравнения, заглушки `ucc-cli ec`, `ucc-cli lightbar power-limit` и `ucc-cli lightbar battery` на Windows завершаются с кодом **`1`** (`{"ok":false,"error":"... not supported on Windows"}`).
+
+### 2.21. `completions`, `man`, `version`
 
 Локальные подкоманды (не требуют запущенного `uccd` и подключения к D-Bus):
 

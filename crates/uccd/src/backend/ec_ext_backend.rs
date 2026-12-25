@@ -10,9 +10,12 @@ use super::LiveUccdBackend;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{atomic::Ordering, Arc, OnceLock, RwLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock, RwLock,
+};
 use ucc_contracts::OwnershipState;
-use ucc_daemon_core::{ArbiterPriority, HardwareDomain, HardwareHealth};
+use ucc_daemon_core::{ArbiterPriority, HardwareDomain, HardwareHealth, TransitionStatus};
 use ucc_dbus::ec_ext_dbus::{
     parse_lightbar_battery_patch, parse_storage_drain_command, StorageDrainCommand,
 };
@@ -38,6 +41,15 @@ impl LiveUccdBackend {
         self.thermal_watchdog_fenced.load(Ordering::SeqCst)
             || self.cooler_suspending.load(Ordering::SeqCst)
             || self.write_aborted_by_shutdown()
+    }
+    pub(super) fn enter_ec_ext_read(&self) -> Option<super::HardwareOpGuard> {
+        if self.is_ec_poisoned()
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
+        {
+            return None;
+        }
+        self.enter_worker_hw_op()
     }
     fn is_arbited_epoch_admitted(&self, epoch: Option<u64>) -> bool {
         if self.is_runtime_fenced() {
@@ -92,7 +104,7 @@ impl LiveUccdBackend {
             .facade
             .arbiter()
             .try_lock_physical_bus_for(dom, ARBITER_WRITE_TIMEOUT)?;
-        if !admitted(self) {
+        if !admitted(self) || self.facade.arbiter().domain_health(dom) == HardwareHealth::Poisoned {
             return None;
         }
         IN_ARBITED_WRITE.with(|s| s.set(Some((dom, ep))));
@@ -122,7 +134,9 @@ impl LiveUccdBackend {
                 (p, Some(ep))
             }
         };
-        if !self.is_arbited_epoch_admitted(ep) {
+        if !self.is_arbited_epoch_admitted(ep)
+            || self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned
+        {
             return None;
         }
         IN_ARBITED_WRITE.with(|s| s.set(Some((domain, ep))));
@@ -141,11 +155,12 @@ impl LiveUccdBackend {
             ArbitedPreCheck::Denied => return None,
             ArbitedPreCheck::ExecuteFree(prev) => prev,
             ArbitedPreCheck::ExecuteSync(_) => {
-                let (wf, cs, sd, se) = (
+                let (wf, cs, sd, se, arb) = (
                     Arc::clone(&self.thermal_watchdog_fenced),
                     Arc::clone(&self.cooler_suspending),
                     Arc::clone(&self.shutting_down),
                     Arc::clone(&self.shutdown_wait_expired),
+                    Arc::clone(self.facade.arbiter()),
                 );
                 return self
                     .facade
@@ -156,6 +171,7 @@ impl LiveUccdBackend {
                             || cs.load(Ordering::SeqCst)
                             || sd.load(Ordering::SeqCst)
                             || se.load(Ordering::SeqCst)
+                            || arb.domain_health(domain) == HardwareHealth::Poisoned
                         {
                             return None;
                         }
@@ -217,6 +233,13 @@ impl LiveUccdBackend {
         }
         let platform = Arc::clone(&self.platform);
         let desired = Arc::clone(&self.desired_type_c_priority);
+        let (wf, cs, sd, se, arb) = (
+            Arc::clone(&self.thermal_watchdog_fenced),
+            Arc::clone(&self.cooler_suspending),
+            Arc::clone(&self.shutting_down),
+            Arc::clone(&self.shutdown_wait_expired),
+            Arc::clone(self.facade.arbiter()),
+        );
         let res = self
             .run_arbited_write_owned(
                 HardwareDomain::Ec,
@@ -224,11 +247,19 @@ impl LiveUccdBackend {
                 move || {
                     let ec = platform.ec_extended()?;
                     let res = ec.activate_ec_handshake(true);
-                    if let Ok(prio) = ec.read_type_c_power_priority() {
-                        desired
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get_or_insert(prio);
+                    if res.is_ok()
+                        && arb.domain_health(HardwareDomain::Ec) != HardwareHealth::Poisoned
+                        && !wf.load(Ordering::SeqCst)
+                        && !cs.load(Ordering::SeqCst)
+                        && !sd.load(Ordering::SeqCst)
+                        && !se.load(Ordering::SeqCst)
+                    {
+                        if let Ok(prio) = ec.read_type_c_power_priority() {
+                            desired
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert(prio);
+                        }
                     }
                     Some(res)
                 },
@@ -333,6 +364,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn ec_ext_status_json_impl(&self) -> String {
+        let Some(_g) = self.enter_ec_ext_read() else {
+            return json!({ "supported": false }).to_string();
+        };
         let Some(ec) = self.platform.ec_extended() else {
             return json!({ "supported": false }).to_string();
         };
@@ -361,6 +395,9 @@ impl LiveUccdBackend {
         &self,
         f: impl FnOnce(&dyn EcExtendedFeatures) -> Result<T, PlatformError>,
     ) -> String {
+        let Some(_g) = self.enter_ec_ext_read() else {
+            return "{}".to_string();
+        };
         self.platform
             .ec_extended()
             .and_then(|ec| f(ec).ok())
@@ -371,12 +408,18 @@ impl LiveUccdBackend {
         self.ec_ext_json(|ec| ec.read_extended_ec_telemetry())
     }
     pub(super) fn ec_has_discrete_gpu_impl(&self) -> bool {
+        let Some(_g) = self.enter_ec_ext_read() else {
+            return false;
+        };
         self.platform
             .ec_extended()
             .and_then(|ec| ec.has_discrete_gpu_ec().ok())
             .unwrap_or(false)
     }
     pub(super) fn ec_get_win_key_lock_impl(&self) -> bool {
+        let Some(_g) = self.enter_ec_ext_read() else {
+            return false;
+        };
         self.platform.read_win_lock().unwrap_or(false)
     }
     pub(super) fn ec_set_win_key_lock_impl(&self, locked: bool) -> bool {
@@ -385,6 +428,9 @@ impl LiveUccdBackend {
         })
     }
     pub(super) fn ec_get_touchpad_locked_impl(&self) -> bool {
+        let Some(_g) = self.enter_ec_ext_read() else {
+            return false;
+        };
         self.platform
             .ec_extended()
             .and_then(|ec| ec.read_touchpad_enabled().ok())
@@ -396,6 +442,9 @@ impl LiveUccdBackend {
         })
     }
     pub(super) fn ec_get_type_c_priority_impl(&self) -> String {
+        let Some(_g) = self.enter_ec_ext_read() else {
+            return "unsupported".to_string();
+        };
         self.platform
             .ec_extended()
             .and_then(|ec| self.read_type_c_prio_str(ec))
@@ -418,6 +467,9 @@ impl LiveUccdBackend {
         })
     }
     pub(super) fn ec_get_ac_auto_boot_impl(&self) -> bool {
+        let Some(_g) = self.enter_ec_ext_read() else {
+            return false;
+        };
         self.platform
             .ec_extended()
             .and_then(|ec| ec.read_ac_auto_boot().ok())
@@ -440,7 +492,9 @@ impl LiveUccdBackend {
             (None, None, None) => None,
             _ => return false,
         };
-        self.run_ec_ext_op(ArbiterPriority::P2Interactive, move |ec| {
+        let needs_reapply = Arc::new(AtomicBool::new(false));
+        let needs_reapply_inner = Arc::clone(&needs_reapply);
+        let ok = self.run_ec_ext_op(ArbiterPriority::P2Interactive, move |ec| {
             let prev = ec.read_lightbar_battery_state().ok().map(|s| s.enabled);
             if ec.set_lightbar_battery_power(patch.enabled).is_err() {
                 return false;
@@ -448,16 +502,38 @@ impl LiveUccdBackend {
             if let Some((r, g, b)) = rgb {
                 if ec.set_lightbar_battery_rgb(r, g, b).is_err() {
                     match prev {
-                        Some(v) => if let Err(e) = ec.set_lightbar_battery_power(v) {
-                            tracing::warn!(prev = v, err = %e, "Failed rolling back lightbar battery power");
-                        },
-                        None => tracing::warn!("Cannot roll back lightbar battery power: previous state unavailable"),
+                        Some(v) => {
+                            if let Err(e) = ec.set_lightbar_battery_power(v) {
+                                tracing::warn!(
+                                    prev = v,
+                                    err = %e,
+                                    "Failed rolling back lightbar battery power; marking mode_reapply_pending and PartialDegraded"
+                                );
+                                needs_reapply_inner.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        None => {
+                            tracing::warn!(
+                                "Cannot roll back lightbar battery power: previous state unavailable; marking mode_reapply_pending and PartialDegraded"
+                            );
+                            needs_reapply_inner.store(true, Ordering::SeqCst);
+                        }
                     }
                     return false;
                 }
             }
             true
-        })
+        });
+        if !ok && needs_reapply.load(Ordering::SeqCst) {
+            self.set_mode_reapply_pending(true);
+            self.facade.state_store().commit_transition(|st| {
+                st.applied.mode_reapply_pending = true;
+                if *st.transition_status != TransitionStatus::Unknown {
+                    *st.transition_status = TransitionStatus::PartialDegraded;
+                }
+            });
+        }
+        ok
     }
     pub(super) fn ec_get_storage_drain_json_impl(&self) -> String {
         self.ec_ext_json(|ec| ec.read_storage_drain())
@@ -475,6 +551,9 @@ impl LiveUccdBackend {
         })
     }
     pub(super) fn ec_get_fan_switch_speed_json_impl(&self) -> String {
+        let Some(_g) = self.enter_ec_ext_read() else {
+            return "{}".to_string();
+        };
         self.platform
             .ec_extended()
             .and_then(|ec| ec.read_fan_switch_speed().ok())

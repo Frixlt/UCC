@@ -803,7 +803,8 @@ impl CpuController {
                         .and_then(|v| v.iter().copied().max())
                         .unwrap_or(max_frequency);
                     match set_max_frequency {
-                        None | Some(-2) => true,
+                        None => true,
+                        Some(req) if req < 0 => false,
                         Some(req) => req > maximum_available as i64,
                     }
                 } else {
@@ -955,11 +956,15 @@ impl CpuController {
             return Ok(());
         };
         let mut applied: Vec<(&LogicalCpu, Option<String>)> = Vec::new();
+        let mut any_online = false;
+        let mut any_supported = false;
         for core in &self.cores {
             if !core.read_online().unwrap_or(false) {
                 continue;
             }
+            any_online = true;
             if core.has_available_epp(pref) {
+                any_supported = true;
                 let prev = core.read_energy_performance_preference();
                 if prev.as_deref() == Some(pref) {
                     continue;
@@ -982,6 +987,14 @@ impl CpuController {
                 }
                 applied.push((core, prev));
             }
+        }
+        if any_online && !any_supported {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Energy performance preference '{pref}' is not supported by any online core"
+                ),
+            ));
         }
         Ok(())
     }

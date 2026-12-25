@@ -418,6 +418,34 @@ async fn classify_fan_points_json_async(points_json: &str) -> Result<bool, Strin
     .map_err(|e| format!("pre-auth fan points classification join error: {e}"))?
 }
 
+async fn validate_ec_ext_json_offloaded<F>(
+    payload: &str,
+    oversized_msg: &'static str,
+    parser: F,
+) -> Result<(), zbus::fdo::Error>
+where
+    F: FnOnce(&str) -> Result<(), &'static str> + Send + 'static,
+{
+    if payload.len() > MAX_DBUS_JSON_PAYLOAD_BYTES {
+        return Err(zbus::fdo::Error::InvalidArgs(oversized_msg.into()));
+    }
+    let permit = tokio::time::timeout(
+        Duration::from_millis(250),
+        Arc::clone(pre_auth_classify_semaphore()).acquire_owned(),
+    )
+    .await
+    .map_err(|_| zbus::fdo::Error::LimitsExceeded("JSON validation busy".into()))?
+    .map_err(|_| zbus::fdo::Error::Failed("JSON validation semaphore closed".into()))?;
+    let owned = payload.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        parser(&owned)
+    })
+    .await
+    .map_err(|e| zbus::fdo::Error::Failed(format!("JSON validation join error: {e}")))?
+    .map_err(|msg| zbus::fdo::Error::InvalidArgs(msg.into()))
+}
+
 fn sanitize_log_arg(s: &str) -> String {
     const MAX_LOG_CHARS: usize = 64;
     let mut chars = s.chars();
@@ -4723,14 +4751,15 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<bool> {
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         if !crate::ec_ext_dbus::is_valid_type_c_power_priority(&priority) {
             return Err(zbus::fdo::Error::InvalidArgs(
                 "expected charging or performance".into(),
             ));
         }
-        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
+        let trimmed = priority.trim().to_owned();
         self.offload_try(OffloadLane::Charging, None, move |b| {
-            b.set_type_c_power_priority(&priority)
+            b.set_type_c_power_priority(&trimmed)
         })
         .await
         .map_err(zbus::fdo::Error::Failed)
@@ -4796,10 +4825,13 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<bool> {
-        if let Err(msg) = crate::ec_ext_dbus::parse_lightbar_battery_patch(&json) {
-            return Err(zbus::fdo::Error::InvalidArgs(msg.into()));
-        }
         require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
+        validate_ec_ext_json_offloaded(
+            &json,
+            "lightbar battery JSON payload exceeds max size",
+            |s| crate::ec_ext_dbus::parse_lightbar_battery_patch(s).map(|_| ()),
+        )
+        .await?;
         self.offload_try(OffloadLane::Lighting, None, move |b| {
             b.set_lightbar_battery_state_json(&json)
         })
@@ -4832,10 +4864,13 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<bool> {
-        if let Err(msg) = crate::ec_ext_dbus::parse_storage_drain_command(&json) {
-            return Err(zbus::fdo::Error::InvalidArgs(msg.into()));
-        }
         require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
+        validate_ec_ext_json_offloaded(
+            &json,
+            "storage drain JSON payload exceeds max size",
+            |s| crate::ec_ext_dbus::parse_storage_drain_command(s).map(|_| ()),
+        )
+        .await?;
         self.offload_try(OffloadLane::Charging, None, move |b| {
             b.set_storage_drain_json(&json)
         })
@@ -4869,12 +4904,12 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<bool> {
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         if !crate::ec_ext_dbus::is_valid_fan_switch_speed(level) {
             return Err(zbus::fdo::Error::InvalidArgs(
                 "level must be 0..=127".into(),
             ));
         }
-        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         self.offload_try(OffloadLane::PowerGpu, None, move |b| {
             b.set_fan_switch_speed(enabled, level)
         })
@@ -4907,12 +4942,12 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<bool> {
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         if !crate::ec_ext_dbus::is_valid_amd_tcc_temp(temp_c) {
             return Err(zbus::fdo::Error::InvalidArgs(
                 "temp_c must be 80..=120".into(),
             ));
         }
-        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
         self.offload_try(OffloadLane::PowerGpu, None, move |b| {
             b.set_tcc_target_temp_amd(temp_c)
         })

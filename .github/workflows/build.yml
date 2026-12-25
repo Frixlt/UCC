@@ -153,11 +153,15 @@ jobs:
         run: |
           cargo audit
           cargo audit --file tools/Cargo.lock
+          cargo audit --file crates/ucc-i18n/Cargo.lock
+          cargo audit --file crates/ucc-ui/Cargo.lock
       - name: Run cargo deny check
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           cargo deny --locked check
           cargo deny --config deny.toml --manifest-path tools/Cargo.toml --locked check
+          cargo deny --config deny.toml --manifest-path crates/ucc-i18n/Cargo.toml --locked check
+          cargo deny --config deny.toml --manifest-path crates/ucc-ui/Cargo.toml --locked check
 
   uwcc-kernel-uapi:
     name: uwcc-rs UAPI ABI (C11/C++20), no_std tests & packaging
@@ -304,6 +308,11 @@ jobs:
           target/debug/xtask phase3-check
           target/debug/xtask semantic-check --inventory-only
           target/debug/xtask parser-check
+          target/debug/xtask formal-check
+          target/debug/xtask coverage-check
+          target/debug/xtask test-hygiene
+          target/debug/xtask layer-freeze
+          target/debug/xtask arch-docs
       - name: Phase 2/3 simulation workspace (fmt, sim-mode-a clippy & tests)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
@@ -314,7 +323,9 @@ jobs:
           UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 -m unittest tests/test_arch_docs.py -v
       - name: Clippy
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings -A clippy::disallowed_methods
+        run: |
+          cargo clippy --workspace --lib --bins --locked -- -D warnings -D clippy::disallowed_methods
+          cargo clippy --workspace --tests --locked -- -D warnings -A clippy::disallowed_methods
       - name: Workspace tests
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash

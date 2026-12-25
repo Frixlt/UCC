@@ -69,11 +69,13 @@ fn resolve_trusted_program(program: &str) -> Option<&'static str> {
     };
     if let Ok(guard) = cache.read() {
         if let Some(cached) = *guard {
+            #[allow(clippy::disallowed_methods)] // cached absolute binary path check for exec
             if Path::new(cached).exists() {
                 return Some(cached);
             }
         }
     }
+    #[allow(clippy::disallowed_methods)] // binary lookup from static candidate allowlist
     let found = candidates.iter().copied().find(|p| Path::new(p).exists())?;
     if let Ok(mut guard) = cache.write() {
         *guard = Some(found);
@@ -618,6 +620,7 @@ impl PowerDeviceController {
         }
 
         // 3. Enumerate nvidia-powerd service (skip if nvidia-powerd.service alias already registered)
+        #[allow(clippy::disallowed_methods)] // binary presence check for service enumeration
         let has_nvidia_powerd = self.programs_path.join("nvidia-powerd").exists()
             || (self.programs_path == Path::new("/usr/bin")
                 && Path::new("/run/current-system/sw/bin/nvidia-powerd").exists());
@@ -727,6 +730,7 @@ mod tests {
         let gpu_dir = sys.join("bus/pci/devices/0000:01:00.0");
         fs::create_dir_all(gpu_dir.join("power")).unwrap();
         fs::write(gpu_dir.join("vendor"), "0x10de\n").unwrap();
+        fs::write(gpu_dir.join("device"), "0x2860\n").unwrap();
         fs::write(gpu_dir.join("class"), "0x030000\n").unwrap();
         fs::write(gpu_dir.join("power/runtime_status"), "unsupported\n").unwrap();
         fs::write(gpu_dir.join("power/control"), "on\n").unwrap();
@@ -754,6 +758,7 @@ mod tests {
                 "cpu": {},
                 "devices": [{
                     "type": "pci",
+                    "pci_id": "0x10de:0x2860",
                     "path": "/sys/bus/pci/devices/0000:01:00.0/power/control",
                     "name": "NVIDIA dGPU",
                     "ac_val": "on",
@@ -915,6 +920,7 @@ mod tests {
                 "cpu": {},
                 "devices": [{
                     "type": "pci",
+                    "pci_id": "0x10de:0x28e0",
                     "path": "/sys/bus/pci/devices/0000:0A:00.0/power/control",
                     "name": "NVIDIA dGPU",
                     "ac_val": "on",

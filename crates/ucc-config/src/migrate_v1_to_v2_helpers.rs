@@ -251,6 +251,41 @@ pub(crate) fn resolve_fan_binding(
     Ok(FanBinding::Preset(FanPresetId::new("balanced")))
 }
 
+fn parse_fan_profile_json_object<'a>(
+    id: &FanPresetId,
+    raw: &'a Value,
+) -> Result<std::borrow::Cow<'a, serde_json::Map<String, Value>>, MigrationError> {
+    match raw {
+        Value::Object(map) => Ok(std::borrow::Cow::Borrowed(map)),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(std::borrow::Cow::Owned(serde_json::Map::new()));
+            }
+            let parsed: Value =
+                serde_json::from_str(trimmed).map_err(|e| MigrationError::InvalidFanCurve {
+                    context: format!("{id}.json"),
+                    reason: format!("malformed stringified custom fan profile JSON: {e}"),
+                })?;
+            match parsed {
+                Value::Object(map) => Ok(std::borrow::Cow::Owned(map)),
+                other => Err(MigrationError::InvalidFanCurve {
+                    context: format!("{id}.json"),
+                    reason: format!(
+                        "expected JSON object in stringified custom fan profile, got {}",
+                        other
+                    ),
+                }),
+            }
+        }
+        Value::Null => Ok(std::borrow::Cow::Owned(serde_json::Map::new())),
+        other => Err(MigrationError::InvalidFanCurve {
+            context: format!("{id}.json"),
+            reason: format!("expected JSON object or string for custom fan profile, got {other}"),
+        }),
+    }
+}
+
 pub(crate) fn migrate_fan_presets(
     v1: &UccSettings,
     report: &mut MigrationReport,
@@ -269,8 +304,22 @@ pub(crate) fn migrate_fan_presets(
             let id = FanPresetId::new(raw_id.unwrap_or(key));
             let name = Some(entry.name.as_str()).filter(|s| !s.trim().is_empty());
             let name = name.unwrap_or(&id.0).to_string();
+            let obj = parse_fan_profile_json_object(&id, &entry.json)?;
             let pts = |k: &str| -> Result<Vec<FanPoint>, MigrationError> {
-                entry.json.get(k).map_or_else(
+                obj.get(k).map_or_else(
+                    || Ok(Vec::new()),
+                    |v| {
+                        serde_json::from_value(v.clone()).map_err(|e| {
+                            MigrationError::InvalidFanCurve {
+                                context: format!("{id}.{k}"),
+                                reason: e.to_string(),
+                            }
+                        })
+                    },
+                )
+            };
+            let pump_pts = |k: &str| -> Result<Vec<PumpPoint>, MigrationError> {
+                obj.get(k).map_or_else(
                     || Ok(Vec::new()),
                     |v| {
                         serde_json::from_value(v.clone()).map_err(|e| {
@@ -284,6 +333,20 @@ pub(crate) fn migrate_fan_presets(
             };
             let cpu_opt = convert_ec_curve(&pts("tableCPU")?, &id.0, "tableCPU", report)?;
             let gpu_opt = convert_ec_curve(&pts("tableGPU")?, &id.0, "tableGPU", report)?;
+            let (wc_fan, wc_pump) = convert_wc_curves(
+                &pts("tableWaterCoolerFan")?,
+                &pump_pts("tablePump")?,
+                &id.0,
+                report,
+            )?;
+            let manual_speed_pct = obj
+                .get("manualFanSpeed")
+                .and_then(Value::as_u64)
+                .and_then(|v| u8::try_from(v).ok());
+            let wc_auto_control = obj
+                .get("autoControlWC")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let cpu = cpu_opt
                 .or_else(|| gpu_opt.clone())
                 .unwrap_or_else(|| FanPresetV2::default_balanced().curves.cpu);
@@ -300,17 +363,16 @@ pub(crate) fn migrate_fan_presets(
                     name,
                     builtin: false,
                     curves: FanCurvesV2 {
-                        sync_cpu_gpu: entry
-                            .json
+                        sync_cpu_gpu: obj
                             .get("sameSpeed")
                             .and_then(Value::as_bool)
                             .unwrap_or(true),
                         cpu,
                         gpu,
-                        wc_fan: None,
-                        wc_pump: None,
-                        wc_auto_control: true,
-                        manual_speed_pct: None,
+                        wc_fan,
+                        wc_pump,
+                        wc_auto_control,
+                        manual_speed_pct,
                         fan_switch_speed: None,
                     },
                 },
@@ -431,9 +493,7 @@ pub(crate) fn migrate_power_devices(
     )])
 }
 
-pub(crate) use crate::legacy_kb::{
-    deserialize_settings_with_legacy_kb_brightness, normalize_legacy_keyboard_brightness,
-};
+pub(crate) use crate::legacy_kb::normalize_legacy_keyboard_brightness;
 
 pub(crate) fn check_depth(raw: &str) -> Result<(), MigrationError> {
     ucc_contracts::check_json_depth(raw, ucc_contracts::MAX_ACTION_JSON_DEPTH)

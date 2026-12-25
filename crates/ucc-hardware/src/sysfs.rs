@@ -350,6 +350,7 @@ impl SysfsRoot {
             opts.read(true);
             #[cfg(unix)]
             opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_NONBLOCK SysfsRoot reader
             let mut file = opts.open(full_path.as_ref())?;
             if !file.metadata()?.is_file() {
                 return Err(io::Error::new(
@@ -431,6 +432,7 @@ impl SysfsRoot {
             opts.read(true);
             #[cfg(unix)]
             opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_NONBLOCK SysfsRoot prefix reader
             let mut file = opts.open(full_path.as_ref())?;
             if !file.metadata()?.is_file() {
                 return Err(io::Error::new(
@@ -480,6 +482,7 @@ impl SysfsRoot {
             opts.write(true);
             #[cfg(unix)]
             opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_NONBLOCK SysfsRoot writer
             let mut file = opts.open(full_path.as_ref())?;
             if !file.metadata()?.is_file() {
                 return Err(io::Error::new(
@@ -537,6 +540,7 @@ impl SysfsRoot {
                 libc::O_PATH | libc::O_NOFOLLOW
             };
             opts.custom_flags(flags);
+            #[allow(clippy::disallowed_methods)] // O_PATH(+O_NOFOLLOW) SysfsRoot containment probe
             let Ok(file) = opts.open(p.as_ref()) else {
                 return false;
             };
@@ -580,6 +584,7 @@ impl SysfsRoot {
             #[cfg(not(target_os = "linux"))]
             let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
             opts.custom_flags(flags);
+            #[allow(clippy::disallowed_methods)] // O_DIRECTORY(+O_NOFOLLOW) SysfsRoot read_dir
             let dir_file = opts
                 .open(full_path.as_ref())
                 .map_err(|e| SysfsError::from_io(e, full_path.as_ref().to_path_buf()))?;

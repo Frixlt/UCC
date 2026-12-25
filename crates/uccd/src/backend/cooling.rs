@@ -625,6 +625,7 @@ pub fn load_saved_cooler_config(path: &Path) -> Option<SavedCoolerConfig> {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(ucc_config::FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[allow(clippy::disallowed_methods)] // O_NOFOLLOW/REPARSE_POINT sysfs read wrapper
     let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
     #[cfg(windows)]

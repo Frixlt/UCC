@@ -44,8 +44,9 @@ pub fn check_firmware_leak_guard(repo_root: &Path) -> Vec<String> {
 }
 
 fn list_tracked_files(repo_root: &Path) -> Result<Vec<String>, String> {
+    #[allow(clippy::disallowed_methods)] // git worktree metadata probe before git ls-files
     if !repo_root.join(".git").exists() {
-        return Ok(Vec::new());
+        return Err("missing .git metadata (refusing to skip Leak-Guard)".to_string());
     }
     let out = Command::new("git")
         .args(["-c", "safe.directory=*", "ls-files", "-z"])
@@ -75,8 +76,17 @@ fn check_tracked_file(repo_root: &Path, rel: &str, errors: &mut Vec<String>) {
         return;
     }
     let full = repo_root.join(rel);
-    let Ok(data) = crate::read_regular_bytes_nofollow(&full, None) else {
-        return;
+    let data = match crate::read_regular_bytes_nofollow(&full, None) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return;
+            }
+            errors.push(format!(
+                "Leak-Guard B5: failed to safely read tracked file `{rel}`: {err}."
+            ));
+            return;
+        }
     };
     if rel.starts_with(CLEANROOM_PREFIX) && data.len() >= CLEANROOM_MAX_BYTES {
         errors.push(format!(
@@ -120,9 +130,6 @@ fn check_tracked_file(repo_root: &Path, rel: &str, errors: &mut Vec<String>) {
 pub fn has_acpi_or_asl_signature(data: &[u8]) -> bool {
     if find_acpi_binary_signature(data).is_some() {
         return true;
-    }
-    if data.contains(&0) {
-        return false;
     }
     let lower: Vec<u8> = data.iter().map(u8::to_ascii_lowercase).collect();
     has_asl_definition_block(&lower) || has_asl_operation_region_ec(&lower)

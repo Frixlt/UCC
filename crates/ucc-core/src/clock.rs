@@ -273,6 +273,7 @@ pub fn read_linux_boot_id() -> Option<[u8; 16]> {
     if let Some(&id) = LINUX_BOOT_ID.get() {
         return Some(id);
     }
+    #[allow(clippy::disallowed_methods)] // low-level procfs boot_id read (cached once)
     let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let id = parse_boot_id_uuid(&raw).filter(|&id| !is_zero_boot_id(id))?;
     let _ = LINUX_BOOT_ID.set(id);
@@ -389,6 +390,7 @@ impl MonotonicDeterministicClock {
 
     fn origin() -> std::time::Instant {
         static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+        #[allow(clippy::disallowed_methods)] // centralized monotonic clock origin
         // CLOCK_HYGIENE: RealClock adapter
         *ORIGIN.get_or_init(std::time::Instant::now)
     }
@@ -410,6 +412,7 @@ impl DeterministicClock for MonotonicDeterministicClock {
 
     fn calendar_now(&self) -> CalendarTimestamp {
         // CLOCK_HYGIENE: RealClock adapter
+        #[allow(clippy::disallowed_methods)] // centralized wall-clock adapter
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()

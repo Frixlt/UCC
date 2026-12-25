@@ -288,6 +288,7 @@ const fn unix_read_nofollow_flags() -> i32 {
     libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC
 }
 
+#[allow(clippy::disallowed_methods)] // Audited O_NOFOLLOW / FILE_FLAG_OPEN_REPARSE_POINT read wrapper.
 fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let file = {
@@ -1110,45 +1111,43 @@ where
     #[cfg(unix)]
     async fn forward_signal(child: &mut tokio::process::Child, sig_name: &str) -> ForwardOutcome {
         if let Some(pid) = child.id() {
-            let kill_bin = if std::path::Path::new("/bin/kill").exists() {
-                "/bin/kill"
-            } else if std::path::Path::new("/usr/bin/kill").exists() {
-                "/usr/bin/kill"
-            } else if std::path::Path::new("/run/current-system/sw/bin/kill").exists() {
-                "/run/current-system/sw/bin/kill"
-            } else {
-                crate::format::write_stderr_line(&format!(
-                    "Warning: neither /bin/kill, /usr/bin/kill, nor /run/current-system/sw/bin/kill found to forward SIG{sig_name} to child PID {pid}; falling back to SIGKILL via start_kill()"
-                ));
-                return ForwardOutcome::Failed;
-            };
-            match tokio::process::Command::new(kill_bin)
-                .args(["-s", sig_name, &pid.to_string()])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await
-            {
-                Ok(status) => {
-                    if status.success() {
-                        ForwardOutcome::Sent
-                    } else if let Ok(Some(exit)) = child.try_wait() {
-                        ForwardOutcome::Exited(exit)
-                    } else {
+            const KILL_CANDIDATES: &[&str] =
+                &["/bin/kill", "/usr/bin/kill", "/run/current-system/sw/bin/kill"];
+            let pid_str = pid.to_string();
+            for &kill_bin in KILL_CANDIDATES {
+                match tokio::process::Command::new(kill_bin)
+                    .args(["-s", sig_name, &pid_str])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await
+                {
+                    Ok(status) => {
+                        return if status.success() {
+                            ForwardOutcome::Sent
+                        } else if let Ok(Some(exit)) = child.try_wait() {
+                            ForwardOutcome::Exited(exit)
+                        } else {
+                            crate::format::write_stderr_line(&format!(
+                                "Warning: '{kill_bin}' exited with status {status} while forwarding SIG{sig_name} to child PID {pid}; falling back to SIGKILL via start_kill()"
+                            ));
+                            ForwardOutcome::Failed
+                        };
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
                         crate::format::write_stderr_line(&format!(
-                            "Warning: '{kill_bin}' exited with status {status} while forwarding SIG{sig_name} to child PID {pid}; falling back to SIGKILL via start_kill()"
+                            "Warning: failed to spawn '{kill_bin}' to forward SIG{sig_name} to child PID {pid} ({err}); falling back to SIGKILL via start_kill()"
                         ));
-                        ForwardOutcome::Failed
+                        return ForwardOutcome::Failed;
                     }
                 }
-                Err(err) => {
-                    crate::format::write_stderr_line(&format!(
-                        "Warning: failed to spawn '{kill_bin}' to forward SIG{sig_name} to child PID {pid} ({err}); falling back to SIGKILL via start_kill()"
-                    ));
-                    ForwardOutcome::Failed
-                }
             }
+            crate::format::write_stderr_line(&format!(
+                "Warning: neither /bin/kill, /usr/bin/kill, nor /run/current-system/sw/bin/kill found to forward SIG{sig_name} to child PID {pid}; falling back to SIGKILL via start_kill()"
+            ));
+            ForwardOutcome::Failed
         } else if let Ok(Some(exit)) = child.try_wait() {
             ForwardOutcome::Exited(exit)
         } else {

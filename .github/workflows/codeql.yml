@@ -42,10 +42,9 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           config-file: ./.github/codeql/codeql-config.yml
-          # Intentionally use buildless extraction (`build-mode: none`) for c-cpp and rust to avoid
-          # heavy Rust/Slint/Cargo build dependencies on the CodeQL runner; full compiled checks
-          # (`-Werror`, `clippy -D warnings`, and test suites) are enforced in build.yml.
-          build-mode: ${{ (matrix.language == 'c-cpp' || matrix.language == 'rust') && 'none' || '' }}
+          # Use compiled extraction (`autobuild`) for rust for full type/taint resolution;
+          # keep buildless (`none`) for c-cpp to avoid heavy kernel-header setup on the CodeQL runner.
+          build-mode: ${{ matrix.language == 'c-cpp' && 'none' || (matrix.language == 'rust' && 'autobuild' || '') }}
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4

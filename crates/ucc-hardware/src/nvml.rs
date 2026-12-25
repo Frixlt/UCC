@@ -704,6 +704,7 @@ impl NvidiaPowerGuard {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
         }
+        #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK sysfs token reader
         let mut file = opts.open(path).ok()?;
         if !file.metadata().ok()?.is_file() {
             return None;
@@ -1084,7 +1085,15 @@ impl NvApiState {
             .map(Library::from)
         };
         #[cfg(not(windows))]
-        let load_res = unsafe { Library::new(path) };
+        let load_res = unsafe {
+            match Library::new(path) {
+                Ok(lib) => Ok(lib),
+                Err(err) if path == Path::new("libnvidia-api.so.1") => {
+                    Library::new("libnvidia-api.so").or(Err(err))
+                }
+                Err(err) => Err(err),
+            }
+        };
         let Ok(lib) = load_res else {
             self.attempted = true;
             return;
@@ -1568,9 +1577,15 @@ impl NvmlWrapper {
     pub fn new(power_guard: NvidiaPowerGuard) -> Result<Self, NvmlError> {
         #[cfg(unix)]
         {
-            Self::new_with_loader(power_guard, || unsafe {
+            Self::check_pre_load_power_guard(&power_guard)?;
+            let lib = unsafe {
                 Library::new("libnvidia-ml.so.1").or_else(|_| Library::new("libnvidia-ml.so"))
-            })
+            }?;
+            Self::from_library(
+                power_guard,
+                lib,
+                Some(PathBuf::from("libnvidia-api.so.1")),
+            )
         }
         #[cfg(windows)]
         {

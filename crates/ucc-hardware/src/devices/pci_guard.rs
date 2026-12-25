@@ -22,15 +22,15 @@ pub(super) fn read_pci_id(ctrl: &PowerDeviceController, dev_prefix: &str) -> Opt
     is_valid_pci_id(&combined).then_some(combined)
 }
 
-/// Returns `true` if `dev` has no `pci_id` (legacy config) or its `pci_id` matches the live PCI
-/// device currently at `normalized_path`.
+/// Returns `true` if `dev` carries a `pci_id` that matches the live PCI device currently at
+/// `normalized_path`. Missing or non-string `pci_id` fails closed.
 pub(super) fn pci_id_matches_live(
     ctrl: &PowerDeviceController,
     dev: &Value,
     normalized_path: &str,
 ) -> bool {
     let Some(expected) = dev.get("pci_id").and_then(|v| v.as_str()) else {
-        return true;
+        return false;
     };
     let Some(dev_prefix) = normalized_path.strip_suffix("/power/control") else {
         return false;
@@ -78,6 +78,7 @@ pub(super) fn resolve_wifi_pci_control_path(
     }
 
     let direct = format!("/sys/class/net/{iface}/device/power/control");
+    #[allow(clippy::disallowed_methods)] // sysfs vendor node presence check via canonical path
     if ctrl.path_exists(&direct) && dev_canon.join("vendor").is_file() {
         return Some(direct);
     }

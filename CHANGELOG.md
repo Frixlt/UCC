@@ -2,6 +2,25 @@
 
 ## В разработке
 
+## 1.3.0-rc.1 — 2026-12-25
+
+Кандидат-релиз **ucc-rusted `1.3.0-rc.1`**: полный переход на чистый стек **Rust / Slint** (`ucc-ui` вместо удалённого C++20/Qt6 `ucc-gui`), добавление крейта локализации **`ucc-i18n`** (ICU4X `2.4`), расширение D-Bus API до **158 методов и 7 сигналов**, синхронизация всех **10** версионируемых манифестов и исправления поведения `ucc-cli` и `run-preview.sh`. Подробные заметки о релизе:
+[English](docs/releases/1.3.0-rc.1.md) | [Русский](docs/releases/1.3.0-rc.1.ru.md).
+
+- **Чистый Rust / Slint GUI (`crates/ucc-ui`, `crates/ucc-i18n`, `third_party/softbuffer`):**
+  - Удалены устаревшие C++20/Qt6 директории (`ucc-gui/`, `ucc-desktop/`, `libucc-dbus/`, `CMakeLists.txt`, `libucc-dbus/CMakeLists.txt`).
+  - Добавлен автономный интерфейс **`ucc-ui`** (`1.3.0-rc.1`, `rust-version = "1.95"`, `#![forbid(unsafe_code)]`) на базе **Slint `=1.19.1`**, `i-slint-backend-winit` (`gpu-femtovg` + `renderer-software`) и вендоризованного `softbuffer 0.4.8` (`third_party/softbuffer`).
+  - Добавлен крейт интернационализации **`ucc-i18n`** (`1.3.0-rc.1`, `rust-version = "1.89"`, `#![forbid(unsafe_code)]`) на базе **ICU4X `2.4`** (`icu_locale_core`, `icu_plurals`).
+  - Скрипт `scripts/check_gui_ldd.sh` обновлён под проверку `ucc-ui` (запрет `libQt6*`, `KF6`, `Qt6Qml`, `Qt6Quick`, `Qt6Bluetooth` и разделяемого `libucc-dbus.so`).
+- **D-Bus API (`crates/ucc-dbus`):** интерфейс `com.uniwill.uccd` / `de.uniwill.uccd` расширен до **158 `#[zbus(name)]` методов** и **7 сигналов** (при сохранении потолка IPC `256 KiB` и запрета `PumpVoltage::V12`).
+- **CLI и предпросмотр (`crates/ucc-cli`, `run-preview.sh`):**
+  - Документированы все **29 подкоманд `ucc-cli`** (включая `ec`, `mux`, `diagnostics`, `migrate`, `lightbar`, `hotkeys`, `run`, `export`, `import`, `reset`).
+  - `charging set-thresholds` на железе только с верхним порогом (`end-only`) предупреждает в `stderr`, пропускает `start`, применяет `end` и возвращает JSON `{"ok":true,"partial":true,"appliedStart":false,"appliedEnd":true,"warning":"..."}` с кодом `0`.
+  - `diagnostics` на Linux возвращает `{"diagnostics":...,"ec_diagnostics":...}` (при ошибке EC сохраняет `diagnostics`, выставляет верхнеуровневый `ok: false` / `error` и возвращает код `2` для транспортных ошибок / `1` для остальных). На Windows зафиксирована асимметрия заглушек (`ec`, `lightbar power-limit`, `lightbar battery` завершаются с кодом `1`; `diagnostics` — с кодом `0`).
+  - `run-preview.sh` выставляет `UCC_READ_ONLY_PREVIEW=1` и предупреждает, если не переданы флаги `--mock-window` / `--mock-battery` (доступные только с `--features render-png`).
+- **Упаковка и 10 манифестов:** все **10** версионируемых манифестов (`Cargo.toml`, `tools/Cargo.toml`, `crates/ucc-i18n/Cargo.toml`, `crates/ucc-ui/Cargo.toml`, `PKGBUILD`, `ucc.spec`, `package.nix`, `debian/changelog`, `kernel/uwcc-rs/dkms.conf`, `kernel/uwcc-rs/packaging/arch/PKGBUILD`) синхронизированы на `1.3.0-rc.1`; команда `xtask capture-gallery` помечена как выведенная из эксплуатации (retired).
+- **Документация:** обновлены `README.md`, `README.ru.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD_PARTY.md`, `PROJECT_ORIGINS.md`, `docs/CLI_REFERENCE.md`, добавлены `docs/releases/1.3.0-rc.1.{md,ru.md}`, восстановлен паритет заголовков в `docs/releases/1.0.0-rc2.ru.md`.
+
 ## 1.2.0-rc.3 — 2026-12-20
 
 Кандидат-релиз (canary) **ucc-rusted `1.2.0-rc.3`**: полная синхронизация документации репозитория под `v1.2.0`, исправление таймаута сборки Arch-пакетов в `PKGBUILD` `check()`, отвязка PR-теста `tests/test_arch_docs.py` от дрейфа `Git HEAD` при сохранении полной проверки PQC-подписей и переподписанная гибридная аттестация (`ML-DSA-87 + Ed25519`) **`40/47`** требований (`7/47` остаются `open`). Подробные заметки о релизе:

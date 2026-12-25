@@ -456,6 +456,48 @@ impl TryFrom<RawDevicePolicyV2> for DevicePolicyV2 {
 }
 
 #[derive(Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub(super) enum RawLeaseLifetime {
+    UntilReleased,
+    TtlSeconds(u64),
+    UntilPowerSlotChange,
+}
+
+impl TryFrom<RawLeaseLifetime> for LeaseLifetime {
+    type Error = String;
+    fn try_from(r: RawLeaseLifetime) -> Result<Self, Self::Error> {
+        let s = match r {
+            RawLeaseLifetime::UntilReleased => Self::UntilReleased,
+            RawLeaseLifetime::TtlSeconds(v) => Self::TtlSeconds(v),
+            RawLeaseLifetime::UntilPowerSlotChange => Self::UntilPowerSlotChange,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub(super) enum RawLeaseTarget {
+    Profile(ProfileId),
+    FanBinding(FanBinding),
+    DevicePolicy(DevicePolicyId),
+}
+
+impl TryFrom<RawLeaseTarget> for LeaseTarget {
+    type Error = String;
+    fn try_from(r: RawLeaseTarget) -> Result<Self, Self::Error> {
+        let s = match r {
+            RawLeaseTarget::Profile(id) => Self::Profile(id),
+            RawLeaseTarget::FanBinding(binding) => Self::FanBinding(binding),
+            RawLeaseTarget::DevicePolicy(id) => Self::DevicePolicy(id),
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct RawLeaseV2 {
     lease_id: String,
     owner: String,
@@ -476,6 +518,154 @@ impl TryFrom<RawLeaseV2> for LeaseV2 {
             lifetime: r.lifetime,
             target: r.target,
             reason: r.reason,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct RawStateSnapshotV2Dto {
+    schema_version: u32,
+    revision: u64,
+    active_profile_id: ProfileId,
+    effective_power_slot: PowerSlot,
+    profiles: BTreeMap<ProfileId, ProfileV2>,
+    state_map: BTreeMap<PowerSlot, ProfileId>,
+    fan_presets: BTreeMap<FanPresetId, FanPresetV2>,
+    #[serde(default)]
+    leases: Vec<LeaseV2>,
+    #[serde(default)]
+    ec_features: EcFeaturesStatusDto,
+    #[serde(default)]
+    ec_telemetry: EcExtendedTelemetryDto,
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+impl TryFrom<RawStateSnapshotV2Dto> for StateSnapshotV2Dto {
+    type Error = String;
+    fn try_from(r: RawStateSnapshotV2Dto) -> Result<Self, Self::Error> {
+        let s = Self {
+            schema_version: r.schema_version,
+            revision: r.revision,
+            active_profile_id: r.active_profile_id,
+            effective_power_slot: r.effective_power_slot,
+            profiles: r.profiles,
+            state_map: r.state_map,
+            fan_presets: r.fan_presets,
+            leases: r.leases,
+            ec_features: r.ec_features,
+            ec_telemetry: r.ec_telemetry,
+            capabilities: r.capabilities,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct RawConfigPatchV2Dto {
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    power_routing: Option<PowerRoutingV2>,
+    #[serde(default)]
+    charging: Option<ChargingConfigV2>,
+    #[serde(default)]
+    hardware: Option<HardwareConfigV2>,
+    #[serde(default)]
+    hotkeys: Option<HotkeyConfigV2>,
+    #[serde(default)]
+    ui: Option<UiPreferencesV2>,
+    #[serde(default)]
+    upsert_profiles: Vec<ProfileV2>,
+    #[serde(default)]
+    delete_profiles: Vec<ProfileId>,
+    #[serde(default)]
+    upsert_fan_presets: Vec<FanPresetV2>,
+    #[serde(default)]
+    delete_fan_presets: Vec<FanPresetId>,
+}
+
+impl TryFrom<RawConfigPatchV2Dto> for ConfigPatchV2Dto {
+    type Error = String;
+    fn try_from(r: RawConfigPatchV2Dto) -> Result<Self, Self::Error> {
+        let s = Self {
+            expected_revision: r.expected_revision,
+            power_routing: r.power_routing,
+            charging: r.charging,
+            hardware: r.hardware,
+            hotkeys: r.hotkeys,
+            ui: r.ui,
+            upsert_profiles: r.upsert_profiles,
+            delete_profiles: r.delete_profiles,
+            upsert_fan_presets: r.upsert_fan_presets,
+            delete_fan_presets: r.delete_fan_presets,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct RawEventEnvelopeV2 {
+    event_seq: u64,
+    timestamp_unix_ms: u64,
+    event: SystemEventV2,
+}
+
+impl TryFrom<RawEventEnvelopeV2> for EventEnvelopeV2 {
+    type Error = String;
+    fn try_from(r: RawEventEnvelopeV2) -> Result<Self, Self::Error> {
+        let s = Self {
+            event_seq: r.event_seq,
+            timestamp_unix_ms: r.timestamp_unix_ms,
+            event: r.event,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+pub(super) enum RawSystemEventV2 {
+    SnapshotInvalidated {
+        revision: u64,
+    },
+    ActiveProfileChanged {
+        profile_id: ProfileId,
+        slot: PowerSlot,
+    },
+    PowerSlotChanged {
+        slot: PowerSlot,
+    },
+    LeaseUpdated {
+        lease_id: String,
+    },
+    LeaseReleased {
+        lease_id: String,
+    },
+    EcFeaturesChanged,
+    SystemResumed,
+}
+
+impl TryFrom<RawSystemEventV2> for SystemEventV2 {
+    type Error = String;
+    fn try_from(r: RawSystemEventV2) -> Result<Self, Self::Error> {
+        let s = match r {
+            RawSystemEventV2::SnapshotInvalidated { revision } => {
+                Self::SnapshotInvalidated { revision }
+            }
+            RawSystemEventV2::ActiveProfileChanged { profile_id, slot } => {
+                Self::ActiveProfileChanged { profile_id, slot }
+            }
+            RawSystemEventV2::PowerSlotChanged { slot } => Self::PowerSlotChanged { slot },
+            RawSystemEventV2::LeaseUpdated { lease_id } => Self::LeaseUpdated { lease_id },
+            RawSystemEventV2::LeaseReleased { lease_id } => Self::LeaseReleased { lease_id },
+            RawSystemEventV2::EcFeaturesChanged => Self::EcFeaturesChanged,
+            RawSystemEventV2::SystemResumed => Self::SystemResumed,
         };
         s.validate()?;
         Ok(s)

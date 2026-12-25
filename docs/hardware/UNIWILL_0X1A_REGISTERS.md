@@ -42,7 +42,7 @@
 | `0x0727` | `BIT(6)` (`0x40`) | **`CUME`** — включение режима **Custom** в прошивке `0x1A`. **ВНИМАНИЕ:** `BIT(7)` — это `PL4D` (отключение PL4), **никогда не изменять `BIT(7)`!** |
 | `0x0751` | `BIT(0..2)` (`0x07`)<br>`BIT(4)` (`0x10`)<br>`BIT(5)` (`0x20`)<br>`BIT(6)` (`0x40`)<br>`BIT(7)` (`0x80`) | `EC_ADDR_MANUAL_FAN_CTRL`:<br>• `FAN_LEVEL_MASK` (`GENMASK(2, 0)`)<br>• `FAN_MODE_TURBO` (`TBME`) — Игровой / Turbo<br>• `FAN_MODE_HIGH` — в комбинации `0xA0` (`0x80 \| 0x20`) включает Office (зелёный индикатор, подтверждено вживую)<br>• `FAN_MODE_BOOST` — оба вентилятора на максимум<br>• `FAN_MODE_USER` (`UFME`) — **без `CUME` трактуется как Office (45 Вт)!** С активным `CUME` (`0x0727` `BIT(6)`) + `0x07C6` `BIT(2)` включает пользовательский режим Custom без отката в Office. |
 | `0x0752` | R (`0x6C` на `X6AR55xY`) | **НЕ является индексом профиля `1..=3` на `0x1A`!** Не перезаписывать произвольно. |
-| `0x0753` / `0x0754` | R/W | **НЕ является `MODE_ENABLE` на `0x1A`!** По данным `MechControl-RE`, это предел тока VRM CPU / максимальный предел тока. |
+| `0x0753` / `0x0754` | R/W | **`CPU_VRM_CURRENT_LIMIT` (переименовано в Batch 1):** не является `MODE_ENABLE` на `0x1A`. По данным `MechControl-RE`, это предел тока VRM CPU / максимальный предел тока; запись `0`/`1` запрещена. |
 
 ### Почему раньше CPU упирался в 45 Вт (даже при `intel-rapl = 210 W`)
 
@@ -145,7 +145,7 @@
 - `0x00CF` / `0x00D0` (`WEBCAM_TOGGLE` / `WEBCAM_OFF`): переключение камеры на `X6AR55xY` (включение и выключение; `wmi_events.rs:68-70, 129` → `KEY_CAMERA`).
 
 ### Переназначение кнопки в UCC (реализовано)
-Поскольку при активном `uccd` бит `0x0741` `BIT(0)` всё равно включён (он нужен для удержания `0x0783..0x0785`), событие `0x00B0` поступает напрямую в обработчик WMI-событий `uccd`. Настройка действия кнопки режима реализована в `uccd` (`experimental.modeButton0x00b0Action` / `experimental.hotkeyActions["mode_button"]`), `ucc-cli hotkeys` и `ucc-gui` (вкладка *Experimental*, `m_modeButtonCard`):
+Поскольку при активном `uccd` бит `0x0741` `BIT(0)` всё равно включён (он нужен для удержания `0x0783..0x0785`), событие `0x00B0` поступает напрямую в обработчик WMI-событий `uccd`. Настройка действия кнопки режима реализована в `uccd` (`experimental.modeButton0x00b0Action` / `experimental.hotkeyActions["mode_button"]`), `ucc-cli hotkeys` и `ucc-ui` (Slint; легаси Qt6 `ucc-gui`/`m_modeButtonCard` удалён `4ebc8e10`):
 - **Циклическое переключение профилей UCC** (включая пользовательский `Custom` с белой лампой, который аппаратная кнопка сама по себе выбрать не умеет).
 - **Быстрое переключение на закреплённый профиль** (например, `Silent ↔ Custom Max` или `Turbo`).
 - **Переназначение на произвольную клавишу / шорткат** через `uinput` (по умолчанию `KEY_F14`, как в upstream `uniwill-acpi.c`, или отключение `uinput`-эмиссии, если действие обрабатывает сам `uccd`).
@@ -159,10 +159,10 @@
 2. **[Исправлено] `crates/ucc-hardware/src/uwcc/wmi_events.rs`:** исправлен маппинг `0x00B0` → `PerformanceModeCycle`, синхронизированы коды `0x0004`/`0x0005`, `0x0040`/`0x0041`/`0x00A5`, `0x00A4`, `0x00A7`, `0x00B1`/`0x00B2`, `0x00CF`/`0x00D0`.
 3. **[Частично исправлено] `crates/ucc-hardware/src/uwcc/mod.rs`:**
    - **исправлено:** убрана запись `0x0753` в `set_mode_enable()` (переведена на `0x0741 BIT(0)`), добавлен `enable_custom_mode_0x1a()` в `set_tdp()`, реализован cleanup в `UwccBackend::drop()` (`0x07C6 BIT(2)`, `0x0751`, `0x0726`/`0x0727`, `0x0741 BIT(0)`), поддержаны `pl4_doubled` и `0x0743..=0x0746`;
-   - **остаётся:** выбор заводского `Turbo` (`0x0751 BIT(4)` с `CUME = 0`) в `set_perf_profile()`, полная активация EC (`0x0709`/`0x0708`, рукопожатие `0x0741 BIT(2)` ACK, очистка Whisper Mode), подключение `ChassisProfile` и исправление сдвига `Duty[]` в `ramfan.rs:173-204`.
-4. **[Реализовано] Dashboard (`M16.05`):** живые лимиты EC (`PL1/PL2/PL4`, `tccLimitC` из `0x0463`, активный аппаратный режим `pmscMode`: `Office / Gaming / Turbo / Custom`) публикуются `uccd` (`dbus_impl.rs`, `system_info.rs`) и отображаются в `ucc-gui` (`DashboardTab::formatCpuLimitsSummary`).
-5. **[Реализовано] Пользовательский лимит температуры CPU (`TCC` `0x0786` / `0x0463`):** бэкенд Intel (`read_tcc_offset`/`set_tcc_offset`, `0..=40`) и UI-слайдер в редакторе профиля (`MainWindow`, *Max CPU temperature (TCC)*) реализованы; остаётся ветка AMD `direct` (`80..=120 °C`).
-6. **[Реализовано] Переназначение физической кнопки режима (`0x00B0`):** реализовано в `uccd` (`experimental.modeButton0x00b0Action` / `experimental.hotkeyActions`), `ucc-cli hotkeys` и `ucc-gui` (вкладка *Experimental*).
+   - **остаётся:** выбор заводского `Turbo` (`0x0751 BIT(4)` с `CUME = 0`) в `set_perf_profile()`, полная активация EC (`0x0709`/`0x0708`, рукопожатие `0x0741 BIT(2)` ACK, очистка Whisper Mode), подключение `ChassisProfile` (сдвиг `Duty[]` уже **исправлен** в `crates/ucc-hardware/src/uwcc/ramfan.rs:212-246`).
+4. **[Реализовано] Dashboard (`M16.05`):** живые лимиты EC (`PL1/PL2/PL4`, `tccLimitC` из `0x0463`, активный аппаратный режим `pmscMode`: `Office / Gaming / Turbo / Custom`) публикуются `uccd` (`dbus_impl.rs`, `system_info.rs`) и отображаются в `ucc-ui` (страница `overview`, Slint; легаси Qt6 `ucc-gui` удалён `4ebc8e10`).
+5. **[Реализовано] Пользовательский лимит температуры CPU (`TCC` `0x0786` / `0x0463`):** бэкенд Intel (`read_tcc_offset`/`set_tcc_offset`, `0..=40`) и UI-слайдер в редакторе профиля (`ucc-ui`, *Max CPU temperature (TCC)*; легаси Qt6 `MainWindow` удалён `4ebc8e10`) реализованы; остаётся ветка AMD `direct` (`80..=120 °C`).
+6. **[Реализовано] Переназначение физической кнопки режима (`0x00B0`):** реализовано в `uccd` (`experimental.modeButton0x00b0Action` / `experimental.hotkeyActions`), `ucc-cli hotkeys` и `ucc-ui` (Slint; легаси Qt6 `ucc-gui` удалён `4ebc8e10`).
 
 ---
 

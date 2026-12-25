@@ -306,6 +306,7 @@ mod linux_ioctl {
     }
 
     pub(super) fn open_drm_card_readonly(path: &Path) -> Option<File> {
+        #[allow(clippy::disallowed_methods)] // O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK char device open
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)

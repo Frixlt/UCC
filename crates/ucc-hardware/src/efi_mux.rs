@@ -109,6 +109,7 @@ fn open_read_nofollow(root: &SysfsRoot, path: &Path) -> io::Result<std::fs::File
     opts.read(true);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK efivar reader
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -125,6 +126,7 @@ fn open_write_nofollow(root: &SysfsRoot, path: &Path) -> io::Result<std::fs::Fil
     opts.write(true);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK efivar writer
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(

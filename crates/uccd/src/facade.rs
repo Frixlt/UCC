@@ -48,19 +48,48 @@ pub struct M16HardwareEnvelope {
     pub reply: mpsc::SyncSender<Result<serde_json::Value, ActionError>>,
 }
 
+#[derive(Clone)]
+struct ScopedDispatchCtx {
+    tx: mpsc::SyncSender<M16HardwareEnvelope>,
+    deadline_awake_ns: Option<u64>,
+    clock: Option<Arc<dyn DeterministicClock>>,
+}
+
 thread_local! {
-    static SCOPED_M16_DISPATCH_TX: RefCell<Option<mpsc::SyncSender<M16HardwareEnvelope>>> =
+    static SCOPED_M16_DISPATCH_TX: RefCell<Option<ScopedDispatchCtx>> =
         const { RefCell::new(None) };
 }
 
 /// Re-entrant RAII guard installing a scoped hardware dispatch channel on the current worker thread (`#61`).
 pub struct ScopedM16DispatchGuard {
-    prev: Option<mpsc::SyncSender<M16HardwareEnvelope>>,
+    prev: Option<ScopedDispatchCtx>,
 }
 
 impl ScopedM16DispatchGuard {
     pub fn enter(tx: mpsc::SyncSender<M16HardwareEnvelope>) -> Self {
-        let prev = SCOPED_M16_DISPATCH_TX.with(|cell| cell.borrow_mut().replace(tx));
+        let prev = SCOPED_M16_DISPATCH_TX.with(|cell| {
+            cell.borrow_mut().replace(ScopedDispatchCtx {
+                tx,
+                deadline_awake_ns: None,
+                clock: None,
+            })
+        });
+        Self { prev }
+    }
+
+    /// Installs a scoped hardware dispatch channel bounded by `deadline_awake_ns` using `clock`.
+    pub fn enter_with_deadline(
+        tx: mpsc::SyncSender<M16HardwareEnvelope>,
+        deadline_awake_ns: Option<u64>,
+        clock: Arc<dyn DeterministicClock>,
+    ) -> Self {
+        let prev = SCOPED_M16_DISPATCH_TX.with(|cell| {
+            cell.borrow_mut().replace(ScopedDispatchCtx {
+                tx,
+                deadline_awake_ns,
+                clock: Some(clock),
+            })
+        });
         Self { prev }
     }
 }
@@ -79,28 +108,60 @@ impl Drop for ScopedM16DispatchGuard {
 struct ScopedLiveHardwarePort;
 
 impl ScopedLiveHardwarePort {
+    fn remaining_budget_ms(
+        fallback_remaining_ms: u64,
+        deadline_awake_ns: Option<u64>,
+        clock: Option<&Arc<dyn DeterministicClock>>,
+    ) -> (u64, bool) {
+        if let (Some(dl_ns), Some(clk)) = (deadline_awake_ns, clock) {
+            let now_ns = clk.awake_now().as_nanos();
+            if now_ns >= dl_ns {
+                return (0, true);
+            }
+            let dl_ms = dl_ns.saturating_sub(now_ns).div_ceil(1_000_000);
+            if dl_ms <= fallback_remaining_ms {
+                return (dl_ms, true);
+            }
+        }
+        (fallback_remaining_ms, false)
+    }
+
     fn send_req(&self, req: M16HardwareDispatchReq) -> Result<serde_json::Value, ActionError> {
-        let tx_opt = SCOPED_M16_DISPATCH_TX.with(|cell| cell.borrow().clone());
-        let Some(tx) = tx_opt else {
+        let ctx_opt = SCOPED_M16_DISPATCH_TX.with(|cell| cell.borrow().clone());
+        let Some(ctx) = ctx_opt else {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::CapabilityUnavailable,
                 "action requires live hardware controller binding",
             ));
         };
+        let ScopedDispatchCtx {
+            tx,
+            deadline_awake_ns,
+            clock,
+        } = ctx;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         const TOTAL_TIMEOUT_MS: u64 = 10_000;
         const RETRY_SLEEP_MS: u64 = 1;
-        let mut remaining_ms = TOTAL_TIMEOUT_MS;
+        let mut fallback_remaining_ms = TOTAL_TIMEOUT_MS;
         let mut env = M16HardwareEnvelope {
             req,
             reply: reply_tx,
         };
         loop {
+            let (remaining_ms, hit_deadline) =
+                Self::remaining_budget_ms(fallback_remaining_ms, deadline_awake_ns, clock.as_ref());
             if remaining_ms == 0 {
-                return Err(ActionError::retryable(
-                    ActionErrorCode::HardwareUnavailable,
-                    "hardware dispatch channel full; timed out before enqueue",
-                ));
+                let code = if hit_deadline {
+                    ActionErrorCode::DeadlineExceeded
+                } else {
+                    ActionErrorCode::HardwareUnavailable
+                };
+                let msg = if hit_deadline {
+                    "action deadline expired before hardware dispatch enqueue"
+                } else {
+                    "hardware dispatch channel full; timed out before enqueue"
+                };
+                return Err(ActionError::retryable(code, msg));
             }
             match tx.try_send(env) {
                 Ok(()) => break,
@@ -114,12 +175,14 @@ impl ScopedLiveHardwarePort {
                     env = returned;
                     let step_ms = remaining_ms.min(RETRY_SLEEP_MS);
                     std::thread::sleep(std::time::Duration::from_millis(step_ms));
-                    remaining_ms = remaining_ms.saturating_sub(step_ms);
+                    fallback_remaining_ms = fallback_remaining_ms.saturating_sub(step_ms);
                 }
             }
         }
+        let (reply_timeout_ms, _) =
+            Self::remaining_budget_ms(fallback_remaining_ms, deadline_awake_ns, clock.as_ref());
         reply_rx
-            .recv_timeout(std::time::Duration::from_millis(remaining_ms))
+            .recv_timeout(std::time::Duration::from_millis(reply_timeout_ms))
             .map_err(|err| match err {
                 mpsc::RecvTimeoutError::Timeout => ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
@@ -603,7 +666,8 @@ impl UccdFacade {
     /// Lock-free `GetCapabilitiesJSON() -> s`.
     #[must_use]
     pub fn get_capabilities_json(&self) -> String {
-        let dto = self.executor.get_capabilities_dto();
+        let mut dto = self.executor.get_capabilities_dto();
+        dto.display_refresh_rate_supported = Some(false);
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 
@@ -2436,5 +2500,36 @@ fn build_caller_principal(caller: &str, uid: Option<u32>) -> CallerPrincipal {
             pid: None,
             transport_id: Some(caller.to_string()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FixedClock(u64);
+
+    impl DeterministicClock for FixedClock {
+        fn awake_now(&self) -> AwakeInstant {
+            AwakeInstant::from_nanos(self.0)
+        }
+        fn boot_now(&self) -> BootTimestamp {
+            BootTimestamp::new([1; 16], self.0)
+        }
+        fn calendar_now(&self) -> CalendarTimestamp {
+            CalendarTimestamp::from_nanos(self.0 as i64)
+        }
+    }
+
+    #[test]
+    fn scoped_live_hardware_port_honors_expired_deadline_awake_ns() {
+        let (tx, _rx) = mpsc::sync_channel::<M16HardwareEnvelope>(1);
+        let clk: Arc<dyn DeterministicClock> = Arc::new(FixedClock(5_000_000));
+        let _guard = ScopedM16DispatchGuard::enter_with_deadline(tx, Some(4_000_000), clk);
+
+        let err = ScopedLiveHardwarePort
+            .set_display_brightness(50)
+            .expect_err("expired deadline must fail before enqueue");
+        assert_eq!(err.code, ActionErrorCode::DeadlineExceeded);
     }
 }

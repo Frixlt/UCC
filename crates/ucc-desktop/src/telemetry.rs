@@ -172,6 +172,7 @@ impl SessionReader {
                     | nix::libc::O_NOCTTY,
             );
         }
+        #[allow(clippy::disallowed_methods)] // O_NOFOLLOW/O_NOCTTY telemetry sysfs open wrapper
         opts.open(path)
     }
 
@@ -714,6 +715,7 @@ impl SessionReader {
             }
         }
 
+        #[allow(clippy::disallowed_methods)] // wall-clock telemetry snapshot timestamp
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)

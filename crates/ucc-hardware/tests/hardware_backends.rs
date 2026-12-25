@@ -28,7 +28,8 @@ fn whitelisted_device_path_cannot_write_via_external_symlink() {
         dir.path().join("bin"),
     );
     c.set_settings(json!({"enabled":true,"devices":[{
-        "type":"pci","path":"/sys/bus/pci/devices/0000:02:00.0/power/control",
+        "type":"pci","pci_id":"0x10de:0x2860",
+        "path":"/sys/bus/pci/devices/0000:02:00.0/power/control",
         "name":"GPU", "ac_val":"on", "type_c_val":"auto", "bat_val":"auto"
     }]}))
     .unwrap();

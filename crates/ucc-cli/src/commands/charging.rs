@@ -49,6 +49,18 @@ pub enum RollbackStatus {
     Failed,
 }
 
+/// Build the JSON payload emitted when `charging set-thresholds` runs on end-only hardware
+/// and skips applying the requested start threshold.
+pub fn end_only_partial_apply_json(warning: &str) -> Value {
+    json!({
+        "ok": true,
+        "partial": true,
+        "appliedStart": false,
+        "appliedEnd": true,
+        "warning": warning,
+    })
+}
+
 /// Format an accurate error message reflecting the second-write failure and rollback outcome.
 pub fn format_threshold_rollback_error(
     failed_label: &str,
@@ -400,12 +412,17 @@ pub async fn run_charging(
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()));
             if start_avail_empty && end_avail_nonempty {
-                write_stderr_line(&format!(
-                    "Warning: hardware does not support charge start threshold; start threshold ({start}) was not applied"
-                ));
-                return client
-                    .run_write_rpc(client.proxy().set_charge_end_threshold(*end), json_mode)
-                    .await;
+                let warning = format!(
+                    "hardware does not support charge start threshold; start threshold ({start}) was not applied"
+                );
+                write_stderr_line(&format!("Warning: {warning}"));
+                client
+                    .run_write_rpc_quiet(client.proxy().set_charge_end_threshold(*end), json_mode)
+                    .await?;
+                if json_mode {
+                    return print_json(&end_only_partial_apply_json(&warning));
+                }
+                return outln!("OK");
             }
 
             let prev_start = prev_start_res.ok().filter(|&v| v >= 0);
@@ -518,5 +535,17 @@ mod tests {
 
         let generic: zbus::Result<bool> = Err(zbus::Error::Failure("deadline exceeded".into()));
         assert_eq!(second_write_exit_code(&generic), 1);
+    }
+
+    #[test]
+    fn test_end_only_partial_apply_json_payload() {
+        let warning =
+            "hardware does not support charge start threshold; start threshold (40) was not applied";
+        let payload = end_only_partial_apply_json(warning);
+        assert_eq!(payload["ok"], json!(true));
+        assert_eq!(payload["partial"], json!(true));
+        assert_eq!(payload["appliedStart"], json!(false));
+        assert_eq!(payload["appliedEnd"], json!(true));
+        assert_eq!(payload["warning"], json!(warning));
     }
 }

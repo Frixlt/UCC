@@ -163,6 +163,21 @@ impl SleepState {
     }
 }
 
+fn current_boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        #[allow(clippy::disallowed_methods)] // procfs boot_id read
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SleepStatePayload {
@@ -170,6 +185,8 @@ struct SleepStatePayload {
     was_active: bool,
     manual_mode: String,
     cooler_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +223,13 @@ impl SleepStateStore {
     }
 
     fn decode_snapshot(file: File) -> Result<SleepState, String> {
+        Self::decode_snapshot_for_boot(file, current_boot_id().as_deref())
+    }
+
+    fn decode_snapshot_for_boot(
+        file: File,
+        expected_boot_id: Option<&str>,
+    ) -> Result<SleepState, String> {
         let mut buf = Vec::new();
         file.take(MAX_SLEEP_SNAPSHOT_BYTES + 1)
             .read_to_end(&mut buf)
@@ -218,6 +242,12 @@ impl SleepStateStore {
             serde_json::from_slice(&buf).map_err(|_| "Invalid sleep snapshot".to_string())?;
         if payload.version != 1 || !SleepState::valid_mode(&payload.manual_mode) {
             return Err("Invalid sleep snapshot".to_string());
+        }
+
+        if let (Some(saved_boot), Some(cur_boot)) = (payload.boot_id.as_deref(), expected_boot_id) {
+            if saved_boot != cur_boot {
+                return Ok(SleepState::default());
+            }
         }
 
         Ok(SleepState {
@@ -304,6 +334,7 @@ impl SleepStateStore {
             was_active: state.was_active,
             manual_mode: state.manual_mode.clone(),
             cooler_enabled: state.cooler_enabled,
+            boot_id: current_boot_id(),
         };
         let bytes =
             serde_json::to_vec(&payload).map_err(|_| "Cannot encode sleep snapshot".to_string())?;
@@ -315,7 +346,8 @@ impl SleepStateStore {
                 ".sleep-state.tmp.{}.{}.{}",
                 std::process::id(),
                 seq,
-                std::time::SystemTime::now()
+                { #[allow(clippy::disallowed_methods)] // unique temp filename entropy
+                std::time::SystemTime::now() }
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos())
                     .unwrap_or(0)
@@ -519,6 +551,7 @@ impl SleepStateStore {
                 }
             }
         }
+        #[allow(clippy::disallowed_methods)] // O_DIRECTORY|O_NOFOLLOW parent dir sync
         let dir_file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -623,6 +656,7 @@ pub fn resolve_systemctl_bin(env_override: Option<&str>, allow_test_override: bo
         "/bin/systemctl",
         "/run/current-system/sw/bin/systemctl",
     ] {
+        #[allow(clippy::disallowed_methods)] // static systemctl path lookup
         if Path::new(candidate).exists() {
             return candidate.to_string();
         }
@@ -715,5 +749,33 @@ mod tests {
             store.save(&SleepState::default()).unwrap_err(),
             "Unsafe sleep snapshot ownership, permissions or size"
         );
+    }
+
+    #[test]
+    fn decode_snapshot_rejects_mismatched_boot_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sleep-state.json");
+        let payload = serde_json::json!({
+            "version": 1,
+            "wasActive": true,
+            "manualMode": "ac",
+            "coolerEnabled": true,
+            "bootId": "old-boot-1234"
+        });
+        std::fs::write(&path, serde_json::to_vec(&payload).unwrap()).expect("write");
+
+        let file = File::open(&path).expect("open");
+        let decoded = SleepStateStore::decode_snapshot_for_boot(file, Some("new-boot-5678"))
+            .expect("decode mismatch");
+        assert!(!decoded.was_active);
+        assert_eq!(decoded, SleepState::default());
+
+        let file_same = File::open(&path).expect("open same");
+        let decoded_same =
+            SleepStateStore::decode_snapshot_for_boot(file_same, Some("old-boot-1234"))
+                .expect("decode match");
+        assert!(decoded_same.was_active);
+        assert_eq!(decoded_same.manual_mode, "ac");
+        assert!(decoded_same.cooler_enabled);
     }
 }

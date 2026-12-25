@@ -263,7 +263,7 @@ Every queue, cache, buffer, thread pool, file descriptor pool, retry loop, and t
 No speculative abstractions were added in v1.2.0. Four concrete future-milestone blockers are documented for scheduled roadmap work:
 
 1. **Plugin Runtime (v1.3.0 / M17):** `ActionPayload::action_id_str(&self) -> &'static str` will need `&str`/`Cow<'_, str>` before freezing M17 SDK; `Zone2Extension` currently maps to `LeasePriority::Auto` (leaving `Plugin` unreachable); `CapabilityRegistry` needs `remove`/`revoke` + owner provenance for plugin unload/quarantine.
-2. **Windows GA (v1.4–v1.5 / `ADR-06`):** `TxJournal::sync_parent_dir` is a no-op under `#[cfg(not(unix))]` (`C05`); `CallerPrincipal` lacks structured Windows `logon_session_id`/`integrity_level` (`C06`); `ucc-core::clock` needs native Windows boot-epoch UUID; `HardwareHealth` should converge with `ucc_core::execution::HealthState::Unsupported`.
+2. **Windows GA (v1.4–v1.5 / `ADR-06`):** `journal_guard.rs` (`crates/ucc-daemon-core/src/journal_guard.rs:58-97`) now provides a `#[cfg(windows)]` `dir.sync_all()` implementation that treats `ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED | ERROR_NOT_SUPPORTED` as best-effort / filesystem-dependent (not a pure no-op; still pending native Windows volume-flush verification for `C05`); `CallerPrincipal` lacks structured Windows `logon_session_id`/`integrity_level` (`C06`); `ucc-core::clock` needs native Windows boot-epoch UUID; `HardwareHealth` should converge with `ucc_core::execution::HealthState::Unsupported`.
 3. **Slint GUI (v1.3–v2.0 / `ADR-14`):** Wire enums (`SystemEvent`, `ActionOutcome`, `CapabilityAvailability`, `LeaseResource`) lack `#[serde(other)]` / `#[non_exhaustive]`; add versioned `GetStateSnapshotResponseDto` and monotonic `event_seq` on `EventBus` for `C06` `ResyncRequired` recovery.
 4. **Device Broker (v1.4 / M18) & Automation Engine (v1.5 / M19):** `HardwareArbiter` is fixed at `[DomainExecutor; 6]` and `DomainMask(u8)`; `ActionExecutor::dispatch_lock` serializes all domains across I/O (`C02`); `IdempotencyCache` needs durable pinning of `OutcomeUnknown` against FIFO eviction (`C06`) and `BootTimestamp` lease expiry.
 
@@ -311,3 +311,10 @@ All HA-11 baseline regressions were verified fixed and covered by automated test
 3. **CI Gate — `cargo-mutants` & `fsync` Fault Injection (`M16`):** Run `cargo-mutants` on `ucc-contracts`, `ucc-core`, and `ucc-daemon-core`, plus an `strace`/`dm-flakey` durability test verifying `TxJournal` `fsync` + parent-dir `fsync` ordering.
 4. **CI Gate — HA-08 Benchmark Regression Tracking:** Run `cargo test --release -p ucc-daemon-core --test ha_perf_bench -- --ignored --nocapture` on a dedicated runner to track P99/P99.9 latency and `lifecycle_safe_state_shutdown <= 250 ms` across commits.
 5. **E6 Hardware-in-the-Loop Evidence:** Collect real-hardware E6 logs on Uniwill `0x1A` + `uwcc-rs` kernel module confirming `SAFE-HW-003` (`80°C` fan floor), deadman auto-restore on `SIGKILL`, and Windows runner verification of `windows_wmi` / `windows_display` / `windows_hid`.
+
+
+## v1.3.0-rc.1 Status Addendum
+- **Kani harnesses:** `8` inline `#[kani::proof]` harnesses under `#[cfg(kani)]` (`5` in `crates/ucc-core/src/kani_proofs.rs`, `3` in `crates/ucc-daemon-core/src/kani_proofs.rs`); no separate `verification/` workspace yet.
+- **Fuzz corpus:** `0` `cargo-fuzz`/LibFuzzer targets; `2` static corpus tests (`crates/ucc-config/tests/config_and_import_fuzz_corpus.rs`, `crates/ucc-hardware/tests/metrics_and_ble_fuzz_corpus.rs`).
+- **Windows journal sync:** `crates/ucc-daemon-core/src/journal_guard.rs` uses best-effort `dir.sync_all()` on Windows (ignoring `ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED | ERROR_NOT_SUPPORTED`).
+- **Watchdog clock boundary:** `telemetry.rs` `Awake` uses strict `>`, `OpDeadline::Boot::is_expired` uses `>=`.

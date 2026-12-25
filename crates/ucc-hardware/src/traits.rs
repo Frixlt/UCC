@@ -1734,10 +1734,12 @@ impl RealClock {
     ///
     /// This is the single centralized `Instant::now()` call-site in `ucc-hardware` production code.
     pub fn monotonic_now() -> Instant {
+        #[allow(clippy::disallowed_methods)] // centralized RealClock adapter
         Instant::now()
     }
 
     pub fn system_time_now() -> SystemTime {
+        #[allow(clippy::disallowed_methods)] // centralized RealClock adapter
         SystemTime::now()
     }
 

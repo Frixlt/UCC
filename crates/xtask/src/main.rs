@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![allow(clippy::disallowed_methods)] // build-time/CI CLI; audited file reads use read_regular_bytes_nofollow
 //! Workspace automation CLI dispatcher (`cargo xtask`).
 #![forbid(unsafe_code)]
 use clap_complete::Shell;

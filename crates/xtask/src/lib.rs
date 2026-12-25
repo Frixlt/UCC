@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![allow(clippy::disallowed_methods)] // build-time/CI verifier; audited file reads use read_regular_bytes_nofollow
 #![forbid(unsafe_code)]
 pub mod arch_check;
 pub mod arch_docs;

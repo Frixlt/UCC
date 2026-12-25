@@ -79,6 +79,18 @@ pub trait ActionHardwarePort: Send + Sync {
         let _ = (auth, session, lease, now_awake_ns);
         Err(unbound_error(cmd.action_id_str()))
     }
+
+    /// Classifies whether an error returned by this port represents an ambiguous/partial hardware
+    /// mutation (`ActionOutcome::OutcomeUnknown`).
+    ///
+    /// Returning `Some(true)` forces `OutcomeUnknown` without relying on the thread-local or
+    /// global `unknown_outcome_epoch` side channel. Returning `Some(false)` marks the error as a
+    /// known clean rejection even if another thread bumped `external_unknown_outcome_epoch`.
+    /// Returning `None` (default) preserves the legacy epoch-cursor classification for
+    /// implementations that have not yet opted into explicit ambiguity reporting.
+    fn classify_outcome_unknown(&self, _err: &ActionError) -> Option<bool> {
+        None
+    }
 }
 
 /// Fail-closed default [`ActionHardwarePort`] that rejects every hardware-backed command with

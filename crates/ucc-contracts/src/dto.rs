@@ -19,6 +19,12 @@ use crate::version::ContractVersion;
 pub struct GetCapabilitiesResponseDto {
     pub contract_version: ContractVersion,
     pub snapshot: CapabilitySnapshot,
+    #[serde(
+        rename = "displayRefreshRateSupported",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub display_refresh_rate_supported: Option<bool>,
 }
 
 impl GetCapabilitiesResponseDto {
@@ -28,6 +34,7 @@ impl GetCapabilitiesResponseDto {
         Self {
             contract_version: snapshot.contract_version,
             snapshot,
+            display_refresh_rate_supported: None,
         }
     }
 }

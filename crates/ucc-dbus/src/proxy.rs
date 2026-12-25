@@ -467,6 +467,70 @@ pub mod primary {
 
         #[zbus(name = "GetDiagnosticsJSON")]
         fn get_diagnostics_json(&self) -> zbus::Result<String>;
+
+        // Phase 2 EcExtendedFeatures + cpu_load_l2 (21 methods, primary only)
+        #[zbus(name = "GetEcExtendedStatusJSON")]
+        fn get_ec_extended_status_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "GetEcDiagnosticsJSON")]
+        fn get_ec_diagnostics_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "GetCpuLoadL2JSON")]
+        fn get_cpu_load_l2_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "GetHasDiscreteGpuEc")]
+        fn get_has_discrete_gpu_ec(&self) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetWinKeyLock")]
+        fn get_win_key_lock(&self) -> zbus::Result<bool>;
+
+        #[zbus(name = "SetWinKeyLock")]
+        fn set_win_key_lock(&self, locked: bool) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetTouchpadLocked")]
+        fn get_touchpad_locked(&self) -> zbus::Result<bool>;
+
+        #[zbus(name = "SetTouchpadLocked")]
+        fn set_touchpad_locked(&self, locked: bool) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetTypeCPowerPriority")]
+        fn get_type_c_power_priority(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "SetTypeCPowerPriority")]
+        fn set_type_c_power_priority(&self, priority: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetAcAutoBoot")]
+        fn get_ac_auto_boot(&self) -> zbus::Result<bool>;
+
+        #[zbus(name = "SetAcAutoBoot")]
+        fn set_ac_auto_boot(&self, enabled: bool) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetLightbarBatteryStateJSON")]
+        fn get_lightbar_battery_state_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "SetLightbarBatteryStateJSON")]
+        fn set_lightbar_battery_state_json(&self, json: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetStorageDrainJSON")]
+        fn get_storage_drain_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "SetStorageDrainJSON")]
+        fn set_storage_drain_json(&self, json: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetFanSwitchSpeedJSON")]
+        fn get_fan_switch_speed_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "SetFanSwitchSpeed")]
+        fn set_fan_switch_speed(&self, enabled: bool, level: u8) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetTccTargetTempAmd")]
+        fn get_tcc_target_temp_amd(&self) -> zbus::Result<i32>;
+
+        #[zbus(name = "SetTccTargetTempAmd")]
+        fn set_tcc_target_temp_amd(&self, temp_c: i32) -> zbus::Result<bool>;
+
+        #[zbus(name = "SetTurboMode0x1A")]
+        fn set_turbo_mode_0x1a(&self) -> zbus::Result<bool>;
     }
 }
 

@@ -125,6 +125,29 @@ fn validate_hidiocsfeature_result(ret: i32, total_len: usize) -> Result<(), Ligh
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn validate_hidiocgfeature_result(ret: i32, total_len: usize) -> Result<usize, LightingError> {
+    if ret < 0 {
+        return Err(LightingError::Io(std::io::Error::last_os_error()));
+    }
+    let received = ret as usize;
+    if received <= 1 {
+        return Err(LightingError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "empty HID feature report",
+        )));
+    }
+    if received < total_len {
+        return Err(LightingError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "HIDIOCGFEATURE short read: received {received} of {total_len} total report bytes"
+            ),
+        )));
+    }
+    Ok(received.min(total_len))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn write_hidraw_output_report<W: std::io::Write>(
     writer: &mut W,
     slice: &[u8],
@@ -308,6 +331,7 @@ pub(crate) fn read_sysfs_attr_bounded(
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
+        #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_CLOEXEC hidraw descriptor read
         fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -539,6 +563,7 @@ impl HidrawDeviceTransport {
         opts.read(true)
             .write(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC hidraw char device open
         let file = opts.open(&target).map_err(LightingError::Io)?;
         let meta = file.metadata().map_err(LightingError::Io)?;
         if !meta.file_type().is_char_device() {
@@ -926,13 +951,7 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 }
                 return Err(LightingError::Io(err));
             };
-            let received = (ret as usize).min(total_len);
-            if received <= 1 {
-                return Err(LightingError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "empty HID feature report",
-                )));
-            }
+            let received = validate_hidiocgfeature_result(ret, total_len)?;
             if total_len <= stack_buf.len() {
                 Ok(stack_buf[1..received].to_vec())
             } else {
@@ -992,6 +1011,39 @@ mod tests {
 
         assert!(validate_hidiocsfeature_result(total_len as i32, total_len).is_ok());
         assert!(validate_hidiocsfeature_result((total_len + 1) as i32, total_len).is_ok());
+    }
+
+    #[test]
+    fn validate_hidiocgfeature_result_rejects_empty_and_truncated_reads() {
+        let total_len = 9; // 1 Report ID byte + 8 payload bytes
+
+        for short in [0, 1] {
+            match validate_hidiocgfeature_result(short, total_len) {
+                Err(LightingError::Io(err)) => {
+                    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+                }
+                other => panic!("expected UnexpectedEof for ret == {short}, got {other:?}"),
+            }
+        }
+
+        for truncated in [2, 5, total_len as i32 - 1] {
+            match validate_hidiocgfeature_result(truncated, total_len) {
+                Err(LightingError::Io(err)) => {
+                    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+                    assert!(err.to_string().contains("short read"));
+                }
+                other => panic!("expected UnexpectedEof for ret == {truncated}, got {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            validate_hidiocgfeature_result(total_len as i32, total_len).unwrap(),
+            total_len
+        );
+        assert_eq!(
+            validate_hidiocgfeature_result((total_len + 1) as i32, total_len).unwrap(),
+            total_len
+        );
     }
 
     #[cfg(unix)]

@@ -688,6 +688,7 @@ impl TxJournal {
                 "injected ENOSPC on TxJournal::compact",
             ));
         }
+        #[allow(clippy::disallowed_methods)] // skip compacting when no journal file exists yet
         if report.valid_entries.is_empty() && !self.path.exists() && extra_barrier.is_none() {
             return Ok(());
         }

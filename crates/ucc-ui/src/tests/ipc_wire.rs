@@ -4,20 +4,29 @@ use super::*;
 #[test]
 fn bounded_ipc_and_native_endian_history() -> Result<()> {
     let mut m = Mock::default();
-    let huge = "x".repeat(ucc_dbus::MAX_JSON_PAYLOAD_BYTES + 1);
-    assert!(Call::Text("SaveCustomProfile", "profileJson", huge.clone())
-        .checked(&mut m)
+    let huge_req = "x".repeat(ucc_dbus::MAX_JSON_PAYLOAD_BYTES + 1);
+    assert!(Call::Text("SaveCustomProfile", "profileJson", huge_req)
+        .checked_with_mode(&mut m, false)
         .is_err());
     assert!(m.calls.is_empty());
-    struct Oversized(String);
-    impl Client for Oversized {
+
+    struct FixedReply(String);
+    impl Client for FixedReply {
         fn call(&mut self, _: &Call) -> Reply {
             Ok(Value::String(self.0.clone()))
         }
     }
+    // Responses above 256 KiB (up to 16 MiB) must succeed.
+    let medium_resp = format!("\"{}\"", "y".repeat(ucc_dbus::MAX_JSON_PAYLOAD_BYTES + 4096));
     assert!(Call::Read("GetProfilesJSON")
-        .checked(&mut Oversized(huge))
+        .checked_with_mode(&mut FixedReply(medium_resp), false)
+        .is_ok());
+    // Responses above 16 MiB must still be rejected.
+    let huge_resp = "x".repeat(ucc_dbus::ipc::MAX_IPC_RESPONSE_BYTES + 1);
+    assert!(Call::Read("GetProfilesJSON")
+        .checked_with_mode(&mut FixedReply(huge_resp), false)
         .is_err());
+
     let mut buf = vec![0];
     buf.extend(1u32.to_ne_bytes());
     buf.extend(42i64.to_ne_bytes());
@@ -25,6 +34,40 @@ fn bounded_ipc_and_native_endian_history() -> Result<()> {
     assert_eq!(ipc::decode(&buf)?, json!([{"t":42,"0":68.5}]));
     assert!(ipc::decode(&buf[..buf.len() - 1]).is_err());
     Ok(())
+}
+
+#[test]
+fn read_only_preview_blocks_mutating_calls_and_allows_reads() {
+    assert!(ipc::parse_read_only_preview_env(Some("1")));
+    assert!(ipc::parse_read_only_preview_env(Some(" true ")));
+    assert!(ipc::parse_read_only_preview_env(Some("YES")));
+    assert!(!ipc::parse_read_only_preview_env(Some("0")));
+    assert!(!ipc::parse_read_only_preview_env(None));
+
+    let mut m = Mock::default();
+    assert!(Call::Read("GetProfilesJSON")
+        .checked_with_mode(&mut m, true)
+        .is_ok());
+    assert_eq!(m.calls.len(), 1);
+
+    let mut blocked = Mock::default();
+    for call in [
+        Call::Text("ApplyFanProfiles", "json", "{}".into()),
+        Call::Int("SetChargeEndThreshold", "threshold", 80),
+        Call::Switch("SetWaterCoolerEnabled", "enabled", true),
+        Call::Read("RevertFanProfiles"),
+        Call::Read("ScanPowerDevices"),
+        Call::Read("TurnOffWaterCoolerLED"),
+        Call::Terminate(1234, 5678),
+    ] {
+        assert!(call.is_mutating(), "expected mutating: {:?}", call);
+        assert!(
+            call.checked_with_mode(&mut blocked, true).is_err(),
+            "expected blocked in read-only preview: {:?}",
+            call
+        );
+    }
+    assert!(blocked.calls.is_empty());
 }
 
 #[test]

@@ -78,11 +78,13 @@ impl LiveUccdBackend {
                 }
             }
             let drm_sub = cursor.join("drm");
+            #[allow(clippy::disallowed_methods)] // sysfs drm subdir presence check before read_dir
             if drm_sub.is_dir() {
                 let mut best = -1;
                 let mut found = false;
                 if let Ok(cards) = std::fs::read_dir(&drm_sub) {
                     for card in cards.flatten() {
+                        #[allow(clippy::disallowed_methods)] // sysfs drm card subdir check before read_dir
                         if !card.path().is_dir() {
                             continue;
                         }
@@ -544,6 +546,7 @@ impl LiveUccdBackend {
                     .bits(),
             );
         }
+        #[allow(clippy::disallowed_methods)] // O_NOFOLLOW sysfs read wrapper
         let file = opts.open(path).ok()?;
         if !file.metadata().ok()?.is_file() {
             return None;
@@ -1366,7 +1369,7 @@ impl LiveUccdBackend {
                 PathBuf::from("/run/current-system/sw/bin/prime-select"),
             ]
             .into_iter()
-            .find(|p| p.is_file())
+            .find(|p| { #[allow(clippy::disallowed_methods)] { p.is_file() } })
         } else {
             [
                 self.sys_root.join("usr/bin/prime-select"),
@@ -1375,7 +1378,8 @@ impl LiveUccdBackend {
                 self.sys_root.join("run/current-system/sw/bin/prime-select"),
             ]
             .into_iter()
-            .find(|p| p.is_file())
+            .find(|p| { #[allow(clippy::disallowed_methods)] // static prime-select binary lookup
+            { p.is_file() } })
         };
         if let Some(cmd) = prime_cmd {
             let mut prime_cmd_failed = false;

@@ -42,15 +42,27 @@ pub(crate) fn sample_at(samples: ModelRc<ChartSample>, cursor: i32) -> ChartSamp
     let Some(left) = lo.checked_sub(1).and_then(|i| samples.row_data(i)) else {
         return absent;
     };
+    if !left.value.is_finite() {
+        return if cursor == left.offset_ms {
+            left
+        } else {
+            absent
+        };
+    }
     if left.value < 0. || cursor == left.offset_ms {
         return left;
     }
     match samples.row_data(lo) {
-        Some(right) if right.offset_ms - left.offset_ms > MAX_SAMPLE_GAP_MS => absent,
-        Some(right) if right.value >= 0. && right.offset_ms - cursor < cursor - left.offset_ms => {
+        Some(right) if right.offset_ms.saturating_sub(left.offset_ms) > MAX_SAMPLE_GAP_MS => absent,
+        Some(right)
+            if right.value.is_finite()
+                && right.value >= 0.
+                && i64::from(right.offset_ms) - i64::from(cursor)
+                    < i64::from(cursor) - i64::from(left.offset_ms) =>
+        {
             right
         }
-        _ if cursor - left.offset_ms > MAX_SAMPLE_GAP_MS => absent,
+        _ if cursor.saturating_sub(left.offset_ms) > MAX_SAMPLE_GAP_MS => absent,
         _ => left,
     }
 }
@@ -66,7 +78,7 @@ pub(crate) fn tip_rows(
         let pt = sample_at(s.samples.clone(), cursor);
         let row = TipRow {
             label: s.label.clone(),
-            value: if pt.value < 0.0 {
+            value: if !pt.value.is_finite() || pt.value < 0.0 {
                 "—".into()
             } else {
                 format!("{:.0}{}", pt.value, s.unit).into()
@@ -107,14 +119,14 @@ fn series_path(samples: &[ChartSample], duration: i64, scale: f64, dashed: bool)
     let mut prev: Option<(i32, f64, f64)> = None;
     let mut phase: f64 = 0.;
     for sample in samples {
-        if sample.value < 0. {
+        if !sample.value.is_finite() || sample.value < 0. {
             prev = None;
             continue;
         }
         let time = sample.offset_ms;
         let x = 800. * f64::from(time) / duration.max(1) as f64;
         let y = 138. - 134. * (f64::from(sample.value) / scale.max(1.)).clamp(0., 1.);
-        if let Some((_, x0, y0)) = prev.filter(|(t, ..)| time - t <= MAX_SAMPLE_GAP_MS) {
+        if let Some((_, x0, y0)) = prev.filter(|(t, ..)| time.saturating_sub(*t) <= MAX_SAMPLE_GAP_MS) {
             if dashed {
                 // Split in plot space so sparsely sampled metrics don't lose entire segments.
                 let len = (x - x0).hypot(y - y0);
@@ -180,15 +192,17 @@ fn sleep_bands(data: &[&Value], start: i64, duration: i64, cold_now: bool) -> Ve
 }
 
 pub(super) fn spark_paths(vals: &[f64], max_val: f64) -> (String, String) {
-    if vals.len() < 2 {
+    let finite: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.len() < 2 {
         return (String::new(), String::new());
     }
-    let max_v = vals.iter().copied().fold(max_val.max(10.0), f64::max);
-    let min_v = vals.iter().copied().fold(max_v, f64::min).min(max_v - 10.0);
+    let base_max = if max_val.is_finite() { max_val } else { 10.0 };
+    let max_v = finite.iter().copied().fold(base_max.max(10.0), f64::max);
+    let min_v = finite.iter().copied().fold(max_v, f64::min).min(max_v - 10.0);
     let span = (max_v - min_v).max(10.0);
-    let n = vals.len() - 1;
+    let n = finite.len() - 1;
     let mut line = String::new();
-    for (i, &val) in vals.iter().enumerate() {
+    for (i, &val) in finite.iter().enumerate() {
         let x = 140.0 * i as f64 / n as f64;
         let y = 44.0 - 38.0 * ((val - min_v) / span).clamp(0.0, 1.0);
         line.push_str(&format!("{}{x:.1} {y:.1}", if i == 0 { 'M' } else { 'L' }));
@@ -198,7 +212,7 @@ pub(super) fn spark_paths(vals: &[f64], max_val: f64) -> (String, String) {
 }
 
 pub(super) fn fmt_hms(ms: i64) -> String {
-    let secs = (ms / 1000).rem_euclid(86400);
+    let secs = ms.div_euclid(1000).rem_euclid(86400);
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
     let s = secs % 60;
@@ -231,6 +245,36 @@ pub(crate) fn metric_scale(id: usize) -> f64 {
     }
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct ChartCacheKey {
+    title: String,
+    series_ids: Vec<(usize, String, String, i32, bool)>,
+    horizon_min: i64,
+    scale_max_bits: u64,
+    unified: bool,
+    cold: bool,
+    history_len: usize,
+    history_front_t: Option<i64>,
+    history_back_t: Option<i64>,
+    history_back_hash: u64,
+}
+
+const CHART_CACHE_MAX_ENTRIES: usize = 16;
+
+thread_local! {
+    static CHART_CACHE: std::cell::RefCell<std::collections::HashMap<ChartCacheKey, ChartCardData>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn hash_back_row(row: Option<&Value>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(v) = row {
+        v.to_string().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 pub(super) fn build_chart_card(
     v: &Vm,
     title: impl Into<SharedString>,
@@ -238,11 +282,27 @@ pub(super) fn build_chart_card(
     horizon_min: i64,
     scale_max: f64,
 ) -> ChartCardData {
-    let end = v
-        .history
-        .back()
-        .and_then(|r| r["t"].as_i64())
-        .unwrap_or(600_000);
+    let title: SharedString = title.into();
+    let unified = v.route == Route(0, 1) && v.monitor_mode == 1;
+    let cold = sleeping(&v.data);
+    let back = v.history.back();
+    let key = ChartCacheKey {
+        title: title.to_string(),
+        series_ids: series_ids.to_vec(),
+        horizon_min,
+        scale_max_bits: scale_max.to_bits(),
+        unified,
+        cold,
+        history_len: v.history.len(),
+        history_front_t: v.history.front().and_then(|r| r["t"].as_i64()),
+        history_back_t: back.and_then(|r| r["t"].as_i64()),
+        history_back_hash: hash_back_row(back),
+    };
+    if let Some(cached) = CHART_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return cached;
+    }
+
+    let end = back.and_then(|r| r["t"].as_i64()).unwrap_or(600_000);
     let duration = horizon_min.max(1) * 60_000;
     let start = end.saturating_sub(duration);
     let data: Vec<_> = v
@@ -250,7 +310,6 @@ pub(super) fn build_chart_card(
         .iter()
         .filter(|r| r["t"].as_i64().is_some_and(|t| t >= start))
         .collect();
-    let unified = v.route == Route(0, 1) && v.monitor_mode == 1;
     let max_val = if unified {
         100.
     } else {
@@ -259,10 +318,10 @@ pub(super) fn build_chart_card(
                 series_ids
                     .iter()
                     .filter_map(|(_, k, ..)| r[k.as_str()].as_f64())
+                    .filter(|val| val.is_finite())
             })
             .fold(scale_max, f64::max)
     };
-    let cold = sleeping(&v.data);
     let series: Vec<TimeSeriesItem> = series_ids
         .iter()
         .map(|(id, key, label, color_kind, dashed)| {
@@ -271,6 +330,7 @@ pub(super) fn build_chart_card(
                 samples
                     .iter()
                     .map(|p| f64::from(p.value))
+                    .filter(|val| val.is_finite())
                     .fold(metric_scale(*id), f64::max)
             } else {
                 max_val
@@ -278,8 +338,10 @@ pub(super) fn build_chart_card(
             let cur = samples
                 .last()
                 .filter(|p| {
-                    p.value >= 0.
-                        && duration - i64::from(p.offset_ms) <= i64::from(MAX_SAMPLE_GAP_MS)
+                    p.value.is_finite()
+                        && p.value >= 0.
+                        && duration.saturating_sub(i64::from(p.offset_ms))
+                            <= i64::from(MAX_SAMPLE_GAP_MS)
                 })
                 .map(|p| format!("{:.0}", p.value))
                 .unwrap_or_else(|| "—".into());
@@ -299,16 +361,16 @@ pub(super) fn build_chart_card(
         .collect();
     let bands = if series_ids
         .iter()
-        .any(|(_, k, ..)| matches!(k.as_str(), "4" | "5" | "6" | "7" | "8"))
+        .any(|(_, k, ..)| matches!(k.as_str(), "4" | "5" | "6" | "7" | "8" | "9"))
     {
         sleep_bands(&data, start, duration, cold)
     } else {
         vec![]
     };
-    ChartCardData {
+    let card = ChartCardData {
         start_ms: start.rem_euclid(86_400_000) as i32,
         duration_ms: duration as i32,
-        title: title.into(),
+        title,
         x0: fmt_hms(start).into(),
         x1: fmt_hms(start + duration / 4).into(),
         x2: fmt_hms(start + duration / 2).into(),
@@ -319,7 +381,15 @@ pub(super) fn build_chart_card(
         y2: format!("{:.0}", max_val).into(),
         series: list(series),
         bands: list(bands),
-    }
+    };
+    CHART_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= CHART_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, card.clone());
+    });
+    card
 }
 
 #[cfg(test)]
@@ -392,5 +462,66 @@ mod chart_tests {
         let cpu = series_path(&samples_for(&rows, "0", 0), 20000, 100., false);
         assert_eq!(cpu.matches('M').count(), 1);
         assert_eq!(cpu.matches('L').count(), 5);
+    }
+
+    #[test]
+    fn non_finite_values_and_extreme_timestamps_are_safe() {
+        let samples = list(vec![
+            ChartSample {
+                offset_ms: i32::MIN + 10,
+                value: 50.0,
+            },
+            ChartSample {
+                offset_ms: 0,
+                value: f32::NAN,
+            },
+            ChartSample {
+                offset_ms: 1000,
+                value: f32::INFINITY,
+            },
+            ChartSample {
+                offset_ms: i32::MAX - 10,
+                value: 75.0,
+            },
+        ]);
+        let pt_nan = sample_at(samples.clone(), 0);
+        assert!(pt_nan.value.is_nan());
+        let pt_gap = sample_at(samples.clone(), i32::MAX - 20_000);
+        assert_eq!(pt_gap.value, -1.0);
+        let pt_min = sample_at(samples.clone(), i32::MIN + 20);
+        // Next sample is at 0 (gap > MAX_SAMPLE_GAP_MS), so gap guard returns absent without overflow.
+        assert_eq!(pt_min.value, -1.0);
+        let pt_min_exact = sample_at(samples.clone(), i32::MIN + 10);
+        assert_eq!(pt_min_exact.value, 50.0);
+
+        let raw = [
+            ChartSample {
+                offset_ms: i32::MIN + 10,
+                value: 50.0,
+            },
+            ChartSample {
+                offset_ms: 0,
+                value: f32::NAN,
+            },
+            ChartSample {
+                offset_ms: 1000,
+                value: f32::INFINITY,
+            },
+            ChartSample {
+                offset_ms: i32::MAX - 10,
+                value: 75.0,
+            },
+        ];
+        let path = series_path(&raw, 20_000, 100.0, false);
+        assert!(!path.contains("NaN"), "path contained NaN: {path}");
+        assert!(!path.contains("inf"), "path contained inf: {path}");
+
+        let (fill, line) = spark_paths(&[f64::NAN, 40.0, f64::INFINITY, 60.0], f64::NAN);
+        assert!(!fill.contains("NaN") && !line.contains("NaN"));
+        assert!(!fill.contains("inf") && !line.contains("inf"));
+        assert!(!line.is_empty());
+
+        let (empty_fill, empty_line) = spark_paths(&[f64::NAN, f64::INFINITY], 100.0);
+        assert!(empty_fill.is_empty() && empty_line.is_empty());
     }
 }

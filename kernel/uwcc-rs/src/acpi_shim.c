@@ -30,6 +30,7 @@
 #include <linux/fs.h>
 #include <linux/hwmon.h>
 #include <linux/io.h>
+#include <linux/ioport.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/limits.h>
@@ -891,6 +892,7 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 
 	spin_lock(&uwcc_deadman_lock);
 	uwcc_bounded_restore_active = false;
+	uwcc_bounded_restore_cancel = false;
 	atomic64_inc(&uwcc_bounded_restore_seq);
 	spin_unlock(&uwcc_deadman_lock);
 	wake_up_all(&uwcc_bounded_restore_wq);
@@ -900,16 +902,22 @@ static DECLARE_WORK(uwcc_bounded_restore_work, uwcc_bounded_restore_work_fn);
 
 /*
  * Bounded-wait restore helper for PM suspend/hibernation and reboot notifiers:
- * offloads the synchronous ACPI EC restore onto `system_freezable_wq` and waits
- * at most `max_retries * 10 ms` via `wait_event_timeout()`, ensuring that a
- * wedged ACPICA evaluator can never hang a reboot or suspend notifier.
+ * offloads the synchronous ACPI EC restore onto `wq` (callers pass
+ * `system_freezable_wq` for PM suspend/hibernation and `UWCC_SYSTEM_WQ` for
+ * reboot/poweroff) and waits at most `max_retries * 10 ms` via
+ * `wait_event_timeout()`, ensuring that a wedged ACPICA evaluator can never
+ * hang a reboot or suspend notifier.
  */
-static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
+static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries,
+						 struct workqueue_struct *wq)
 {
 	unsigned long timeout_ms = max(10U, max_retries * 10U);
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
 	unsigned long rem = 0;
 	bool queued = false;
+
+	if (!wq)
+		wq = UWCC_SYSTEM_WQ;
 
 	for (;;) {
 		unsigned long now, budget;
@@ -923,6 +931,8 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 			uwcc_deadman.restore_epoch++;
 			uwcc_deadman.backoff_step = 0;
 		}
+		if (!uwcc_deadman.suspending)
+			uwcc_bounded_restore_cancel = false;
 		start_seq = atomic64_read(&uwcc_bounded_restore_seq);
 		if (!uwcc_bounded_restore_active) {
 			uwcc_bounded_restore_active = true;
@@ -934,7 +944,7 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 		spin_unlock(&uwcc_deadman_lock);
 
 		if (queued)
-			queue_work(system_freezable_wq, &uwcc_bounded_restore_work);
+			queue_work(wq, &uwcc_bounded_restore_work);
 
 		now = jiffies;
 		if (time_after_eq(now, deadline)) {
@@ -1755,6 +1765,15 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 			return -ENODEV;
 		}
 
+		if (region_intersects((resource_size_t)uwcc_tpnv_phys,
+				      (resource_size_t)uwcc_tpnv_len,
+				      IORESOURCE_SYSTEM_RAM,
+				      IORES_DESC_NONE) != REGION_DISJOINT) {
+			mutex_unlock(&uwcc_ec_lock);
+			pr_warn("uwcc_rs: refusing DSDT TPNV write overlapping System RAM\n");
+			return -EPERM;
+		}
+
 		if (ACPI_FAILURE(acpi_evaluate_integer(uwcc_vend_handle, NULL, NULL, &vend_val)) ||
 		    ACPI_FAILURE(acpi_evaluate_integer(uwcc_dpmf_handle, NULL, NULL, &dpmf_val))) {
 			mutex_unlock(&uwcc_ec_lock);
@@ -2245,6 +2264,7 @@ static struct miscdevice uwcc_miscdev = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = UWCC_DEVICE_NAME,
 	.fops = &uwcc_fops,
+	.mode = 0600,
 };
 
 int uwcc_misc_register(void)
@@ -2609,7 +2629,7 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 		 */
 		cancel_delayed_work_sync(&uwcc_deadman_work);
 		/* Use a bounded budget on suspend/hibernation to minimize latched manual fan risk. */
-		uwcc_deadman_trigger_restore_bounded(20);
+		uwcc_deadman_trigger_restore_bounded(20, system_freezable_wq);
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
@@ -2678,21 +2698,15 @@ static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, v
 		 */
 		cancel_delayed_work_sync(&uwcc_deadman_work);
 		/* Use the same 200 ms (20-step) bounded budget as uwcc_pm_notify on reboot/poweroff to minimize latched manual fan risk. */
-		uwcc_deadman_trigger_restore_bounded(20);
+		uwcc_deadman_trigger_restore_bounded(20, UWCC_SYSTEM_WQ);
 
 		if (action == SYS_RESTART && atomic_read(&uwcc_mux_cold_reboot_pending)) {
+			/*
+			 * Request a cold reboot via kernel reboot_mode without mutating
+			 * ACPICA's global acpi_gbl_FADT.reset_value in place.
+			 */
 			reboot_mode = REBOOT_COLD;
-#ifdef CONFIG_X86
-			if (acpi_gbl_FADT.reset_register.space_id == ACPI_ADR_SPACE_SYSTEM_IO &&
-			    acpi_gbl_FADT.reset_register.address == UWCC_CF9_RESET_PORT &&
-			    acpi_gbl_FADT.reset_value == UWCC_CF9_RESET_HARD) {
-				acpi_gbl_FADT.reset_value = UWCC_CF9_RESET_FULL;
-				pr_info("uwcc_rs: upgraded ACPI FADT CF9 reset_value 0x06 -> 0x0e (FULL_RST) for pending Display MUX change\n");
-			} else
-#endif
-			{
-				pr_info("uwcc_rs: forcing REBOOT_COLD for pending Display MUX boot mode transition\n");
-			}
+			pr_info("uwcc_rs: forcing REBOOT_COLD for pending Display MUX boot mode transition\n");
 		}
 		break;
 	default:
@@ -2841,6 +2855,9 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 		    tpnb <= (u64)PHYS_ADDR_MAX && tpnb <= (u64)PHYS_ADDR_MAX - tpnl &&
 		    dpmf >= UWCC_MUX_MODE_IGPU_ONLY && dpmf <= UWCC_MUX_MODE_DYNAMIC &&
 		    sdmf <= 0xFFULL &&
+		    region_intersects((resource_size_t)tpnb, (resource_size_t)tpnl,
+				      IORESOURCE_SYSTEM_RAM,
+				      IORES_DESC_NONE) == REGION_DISJOINT &&
 		    !security_locked_down(LOCKDOWN_DEV_MEM) &&
 		    !security_locked_down(LOCKDOWN_IOPORT)) {
 			void __iomem *tpnv = acpi_os_map_iomem((phys_addr_t)tpnb, (size_t)tpnl);

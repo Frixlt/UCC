@@ -11,9 +11,10 @@ pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 
 pub use launcher::{
     activate_gui_dbus, activate_gui_dbus_on, activate_or_launch_gui, find_gui_binary, launch_gui,
-    GUI_DBUS_INTERFACE, GUI_DBUS_PATH, GUI_DBUS_PREVIEW_PATH, GUI_DBUS_PREVIEW_SERVICE,
-    GUI_DBUS_SERVICE,
+    GUI_DBUS_ACTIVATION_TIMEOUT, GUI_DBUS_INTERFACE, GUI_DBUS_PATH, GUI_DBUS_PREVIEW_PATH,
+    GUI_DBUS_PREVIEW_SERVICE, GUI_DBUS_SERVICE,
 };
+pub use reaper::drain_finished_children;
 pub use pidfd::{ProcessTerminator, TerminationReport, TerminationTarget};
 pub use telemetry::{
     battery_summary, BatterySample, GpuCardSample, ProcessIdentity, SessionPaths, SessionReader,
@@ -39,6 +40,7 @@ pub fn open_user_file(path: &std::path::Path) -> Option<std::fs::File> {
     if excluded(&path.canonicalize().ok()?) || !path.symlink_metadata().ok()?.is_file() {
         return None;
     }
+    #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC path canonicalizer
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)

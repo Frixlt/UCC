@@ -1874,7 +1874,6 @@ fn zone1_lightbar_power_limit_and_nvml_ctgp_respect_domain_poison_and_suspend() 
 #[test]
 fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
     use std::sync::mpsc;
-    use std::time::Instant;
 
     struct RecordingLimitTransport {
         inner: Arc<MockLightingTransport>,
@@ -1959,8 +1958,10 @@ fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
     backend.activate_hardware();
     recorded_limits.lock().unwrap().clear();
 
-    // The arbiter only checks admission. The first call holds lightbar_ctrl
-    // during I/O, so subsequent settings can be published but cannot reach HID.
+    // Fix bee17 F-05: `set_lightbar_power_limit_percent` applies HW and persists settings.json
+    // inside the single `HidLighting` arbiter write slot and `_op_guard`, eliminating the
+    // persist-before-HW-apply TOCTOU. Concurrent callers must NOT publish settings out from
+    // under `t0` while `t0` holds `lightbar_ctrl`.
     let spawn_write = |percent| {
         let backend = Arc::clone(&backend);
         std::thread::spawn(move || {
@@ -1972,23 +1973,20 @@ fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
         .recv_timeout(Duration::from_secs(2))
         .expect("first call must hold lightbar_ctrl");
 
-    // update_settings_with_commit_deferred publishes settings after saving.
-    // Wait for that observable state, independent of the arbiter queue depth.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let wait_for_limit = |expected| {
-        while backend.get_lightbar_power_limit_percent() != expected {
-            assert!(
-                Instant::now() < deadline,
-                "lightbar setting {expected} was not published"
-            );
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    };
     let t1 = spawn_write(40);
-    wait_for_limit(40);
     let t2 = spawn_write(90);
-    wait_for_limit(90);
+    std::thread::sleep(Duration::from_millis(50));
     assert_eq!(recorded_limits.lock().unwrap().as_slice(), &[50]);
+    assert_ne!(
+        backend.get_lightbar_power_limit_percent(),
+        40,
+        "concurrent caller 40 must not persist before first write releases lightbar_ctrl"
+    );
+    assert_ne!(
+        backend.get_lightbar_power_limit_percent(),
+        90,
+        "concurrent caller 90 must not persist before first write releases lightbar_ctrl"
+    );
 
     release_tx.send(()).unwrap();
     t0.join().unwrap();
@@ -1996,13 +1994,17 @@ fn zone1_set_lightbar_power_limit_re_reads_latest_persisted_value_under_lock() {
     t2.join().unwrap();
 
     let limits = recorded_limits.lock().unwrap();
-    assert!(
-        !limits.contains(&40),
-        "stale persisted value 40 must never be applied once 90 was persisted: {limits:?}"
-    );
     assert_eq!(
-        limits.as_slice(),
-        &[50, 90, 90],
-        "both queued callers must converge to latest persisted setting 90: {limits:?}"
+        limits.len(),
+        3,
+        "all three serialized writes must reach HID in order: {limits:?}"
+    );
+    assert_eq!(limits[0], 50);
+    assert!(limits.contains(&40));
+    assert!(limits.contains(&90));
+    assert_eq!(
+        backend.get_lightbar_power_limit_percent(),
+        i32::from(*limits.last().unwrap()),
+        "persisted lightbar setting must match the last HW limit written: {limits:?}"
     );
 }

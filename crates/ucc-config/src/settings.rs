@@ -424,7 +424,7 @@ impl Default for UccSettings {
 impl UccSettings {
     /// Deserializes settings directly from a JSON string in a single pass.
     pub fn from_json(json_str: &str) -> Result<Self, serde_json::Error> {
-        crate::migrate_v1_to_v2_helpers::deserialize_settings_with_legacy_kb_brightness(json_str)
+        crate::legacy_kb::deserialize_settings_with_legacy_kb_brightness(json_str)
     }
 
     /// Serializes settings into a pretty-printed JSON string.

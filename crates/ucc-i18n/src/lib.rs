@@ -45,12 +45,32 @@ mod tests {
     use super::*;
     use PluralCategory::*;
 
+    fn extract_placeholders(s: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = s;
+        while let Some(open) = rest.find('{') {
+            rest = &rest[open..];
+            let Some(close) = rest.find('}') else {
+                break;
+            };
+            out.push(&rest[..=close]);
+            rest = &rest[close + 1..];
+        }
+        out.sort_unstable();
+        out
+    }
+
     #[test]
     fn catalogs_and_fallback() {
         for &key in catalog::KEYS {
             for lang in [Language::En, Language::Ru] {
                 assert!(!lang.text(key).trim().is_empty());
             }
+            assert_eq!(
+                extract_placeholders(Language::En.text(key)),
+                extract_placeholders(Language::Ru.text(key)),
+                "placeholder mismatch for {key:?}"
+            );
         }
         for tag in ["ru", "RU-ru", "ru_RU.UTF-8"] {
             assert_eq!(Language::from_tag(tag), Language::Ru);

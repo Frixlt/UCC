@@ -126,6 +126,7 @@ fn t_hw_06_power_devices_skips_nvidia_smi_when_dgpu_suspended_in_d3cold() {
             "devices": [
                 {
                     "type": "pci",
+                    "pci_id": "0x10de:0x2860",
                     "name": "NVIDIA dGPU",
                     "path": "/sys/bus/pci/devices/0000:01:00.0/power/control",
                     "ac_val": "auto",

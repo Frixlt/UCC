@@ -3577,103 +3577,99 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let pct = percent as u8;
-        let mut prev_pct = pct;
-        {
-            let Some(_op_guard) = self.enter_hardware_op() else {
-                return false;
-            };
-            let (persisted_opt, durability_unknown) = self.update_settings_with_commit_deferred(
-                |s| {
-                    if !self.allows_runtime_mutation()
-                        || self.cooler_suspending.load(Ordering::SeqCst)
-                    {
+        let res = self
+            .run_arbited_write(
+                HardwareDomain::HidLighting,
+                ArbiterPriority::P2Interactive,
+                || {
+                    let Some(_op_guard) = self.enter_hardware_op() else {
                         return None;
-                    }
-                    prev_pct = s.experimental.lightbar_power_limit_percent;
-                    s.experimental.lightbar_power_limit_percent = pct;
-                    Some(())
-                },
-                || {},
-            );
-            if durability_unknown {
-                self.facade.mark_journal_durability_unknown();
-            }
-            if persisted_opt.is_none() || self.is_tx_journal_blocked() {
-                return false;
-            }
-        }
-        let applied = match self.run_arbited_write(
-            HardwareDomain::HidLighting,
-            ArbiterPriority::P2Interactive,
-            || {
-                let Some(_op_guard) = self.enter_hardware_op() else {
-                    return false;
-                };
-                if self.is_vendor_unsupported() {
-                    return true;
-                }
-                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-                if self
-                    .check_mutation_gate(MutationGatePolicy::UnderHwLock)
-                    .is_err()
-                    || self.is_hid_lighting_poisoned()
-                {
-                    return false;
-                }
-                let live_pct = self
-                    .read_rw(&self.settings)
-                    .experimental
-                    .lightbar_power_limit_percent;
-                match lb.set_power_limit_percent(live_pct) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        tracing::warn!(
-                            percent = live_pct,
-                            error = %err,
-                            "set_lightbar_power_limit_percent: live lightbar re-apply failed"
-                        );
-                        false
-                    }
-                }
-            },
-        ) {
-            Some(ok) => ok,
-            None => {
-                tracing::warn!(
-                    percent = pct,
-                    "set_lightbar_power_limit_percent: arbiter rejected HidLighting write"
-                );
-                false
-            }
-        };
-        if !applied {
-            let mut rolled_back = false;
-            if prev_pct != pct
-                && self.allows_runtime_mutation()
-                && !self.cooler_suspending.load(Ordering::SeqCst)
-                && !self.is_tx_journal_blocked()
-            {
-                let (rb_opt, rb_dur_unknown) = self.update_settings_with_commit_deferred(
-                    |s| {
-                        if s.experimental.lightbar_power_limit_percent == pct {
-                            s.experimental.lightbar_power_limit_percent = prev_pct;
-                            Some(())
-                        } else {
-                            None
+                    };
+                    let prev_pct = self
+                        .read_rw(&self.settings)
+                        .experimental
+                        .lightbar_power_limit_percent;
+                    let mut hw_applied = false;
+                    if !self.is_vendor_unsupported() {
+                        let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                        if self
+                            .check_mutation_gate(MutationGatePolicy::UnderHwLock)
+                            .is_err()
+                            || self.is_hid_lighting_poisoned()
+                        {
+                            return None;
                         }
-                    },
-                    || {},
-                );
-                if rb_dur_unknown {
-                    self.facade.mark_journal_durability_unknown();
-                }
-                rolled_back = rb_opt.is_some();
-            }
-            if !rolled_back {
-                self.set_mode_reapply_pending(true);
-            }
+                        if let Err(err) = lb.set_power_limit_percent(pct) {
+                            tracing::warn!(
+                                percent = pct,
+                                error = %err,
+                                "set_lightbar_power_limit_percent: live lightbar apply failed"
+                            );
+                            return Some((false, false, false));
+                        }
+                        hw_applied = true;
+                    }
+                    let (persisted_opt, durability_unknown) = self
+                        .update_settings_with_commit_deferred(
+                            |s| {
+                                if !self.allows_runtime_mutation()
+                                    || self.cooler_suspending.load(Ordering::SeqCst)
+                                {
+                                    return None;
+                                }
+                                s.experimental.lightbar_power_limit_percent = pct;
+                                Some(())
+                            },
+                            || {},
+                        );
+                    let mut rollback_failed = false;
+                    if persisted_opt.is_none() && hw_applied && prev_pct != pct {
+                        let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                        if self.rollback_aborted() || self.is_hid_lighting_poisoned() {
+                            rollback_failed = true;
+                        } else if let Err(err) = lb.set_power_limit_percent(prev_pct) {
+                            tracing::warn!(
+                                prev_percent = prev_pct,
+                                error = %err,
+                                "set_lightbar_power_limit_percent: failed rolling back hardware limit"
+                            );
+                            rollback_failed = true;
+                        }
+                    }
+                    Some((
+                        persisted_opt.is_some(),
+                        durability_unknown,
+                        rollback_failed,
+                    ))
+                },
+            )
+            .flatten();
+        let Some((persisted, durability_unknown, rollback_failed)) = res else {
+            tracing::warn!(
+                percent = pct,
+                "set_lightbar_power_limit_percent: arbiter rejected HidLighting write"
+            );
+            return false;
+        };
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
         }
-        applied
+        if !persisted {
+            if rollback_failed
+                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                && !self.cooler_suspending.load(Ordering::SeqCst)
+            {
+                self.set_mode_reapply_pending(true);
+                self.facade.state_store().commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    if *st.transition_status != ucc_daemon_core::TransitionStatus::Unknown {
+                        *st.transition_status = ucc_daemon_core::TransitionStatus::PartialDegraded;
+                    }
+                });
+            }
+            return false;
+        }
+        !self.is_tx_journal_blocked()
     }
 
     fn set_hotkey_action(&self, key: String, action: String) -> bool {
@@ -3724,28 +3720,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_capabilities_json(&self) -> String {
-        let mut raw = self.facade.get_capabilities_json();
-        if raw.starts_with('{')
-            && raw.ends_with('}')
-            && !raw.contains("\"displayRefreshRateSupported\"")
-        {
-            raw.pop();
-            if raw.len() > 1 {
-                raw.push(',');
-            }
-            raw.push_str("\"displayRefreshRateSupported\":false}");
-            return raw;
-        }
-        if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(obj) = val.as_object_mut() {
-                obj.entry("displayRefreshRateSupported".to_string())
-                    .or_insert(Value::Bool(false));
-            }
-            if let Ok(serialized) = serde_json::to_string(&val) {
-                return serialized;
-            }
-        }
-        raw
+        self.facade.get_capabilities_json()
     }
 
     fn execute_action_json(
@@ -4060,7 +4035,11 @@ impl UccdBackend for LiveUccdBackend {
             let handle = match std::thread::Builder::new()
                 .name("uccd-m16-exec".to_string())
                 .spawn_scoped(scope, move || {
-                    let _guard = ScopedM16DispatchGuard::enter(req_tx);
+                    let _guard = ScopedM16DispatchGuard::enter_with_deadline(
+                        req_tx,
+                        deadline_awake_ns,
+                        std::sync::Arc::clone(facade.clock()),
+                    );
                     facade.execute_envelope_with_deadline(env, deadline_awake_ns)
                 }) {
                 Ok(h) => h,

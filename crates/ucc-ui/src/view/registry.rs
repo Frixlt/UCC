@@ -36,20 +36,25 @@ pub struct SlotContribution {
 pub struct PageRegistry {
     pages: Vec<PageDescriptor>,
     slots: BTreeMap<SlotAnchor, Vec<SlotContribution>>,
+    next_route_index: usize,
 }
 
 impl PageRegistry {
     pub fn builtin() -> Self {
+        // Must stay aligned 1:1 with `settings::HUBS` (indices 0..=9).
         let builtin_ids = [
             "overview",
             "profiles",
             "cooling",
             "power",
-            "dgpu",
             "peripherals",
+            "extensions",
             "settings",
             "utility",
+            "messages",
+            "dgpu",
         ];
+        let next_route_index = builtin_ids.len();
         let pages = builtin_ids
             .iter()
             .enumerate()
@@ -63,6 +68,7 @@ impl PageRegistry {
         Self {
             pages,
             slots: BTreeMap::new(),
+            next_route_index,
         }
     }
 
@@ -83,7 +89,8 @@ impl PageRegistry {
         if self.pages.iter().any(|p| p.id == id) {
             return Err(format!("duplicate page id `{id}`"));
         }
-        let route_index = self.pages.len();
+        let route_index = self.next_route_index;
+        self.next_route_index += 1;
         self.pages.push(PageDescriptor {
             id,
             route_index,
@@ -132,12 +139,20 @@ mod tests {
     #[test]
     fn builtin_registry_and_slot_ordering_work() {
         let mut reg = PageRegistry::builtin();
-        assert_eq!(reg.pages().len(), 8);
+        assert_eq!(reg.pages().len(), crate::settings::HUBS.len());
+        assert_eq!(reg.pages()[4].id, "peripherals");
+        assert_eq!(reg.pages()[5].id, "extensions");
+        assert_eq!(reg.pages()[8].id, "messages");
+        assert_eq!(reg.pages()[9].id, "dgpu");
         assert!(reg.register_plugin_page("overview", "acme.p1").is_err());
-        let idx = reg
+        let idx_a = reg
             .register_plugin_page("plugin.thermal", "acme.p1")
-            .expect("register page");
-        assert_eq!(idx, 8);
+            .expect("register page a");
+        assert_eq!(idx_a, 10);
+        let idx_b = reg
+            .register_plugin_page("plugin.extra", "acme.p2")
+            .expect("register page b");
+        assert_eq!(idx_b, 11);
 
         reg.register_slot(SlotContribution {
             id: "s2".into(),
@@ -160,7 +175,11 @@ mod tests {
         assert_eq!(slots[0].id, "s1");
 
         reg.unregister_plugin("acme.p1");
-        assert_eq!(reg.pages().len(), 8);
+        assert_eq!(reg.pages().len(), 11);
         assert!(reg.slots_for(SlotAnchor::CoolingControls).is_empty());
+        let idx_c = reg
+            .register_plugin_page("plugin.new", "acme.p3")
+            .expect("register page c");
+        assert_eq!(idx_c, 12);
     }
 }

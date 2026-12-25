@@ -327,11 +327,12 @@ run_build_only() {
   if [[ "$SKIP_MAKEPKG_CHECK" -eq 1 ]]; then
     makepkg_flags+=(--nocheck)
   fi
-  local q_ucc_dir q_ucc_pkgdest
+  local q_ucc_dir q_ucc_pkgdest q_makepkg_flags
   printf -v q_ucc_dir '%q' "${WORK_DIR}/ucc-rusted"
   printf -v q_ucc_pkgdest '%q' "${WORK_DIR}/pkgs/ucc-rusted"
+  printf -v q_makepkg_flags '%q ' "${makepkg_flags[@]}"
   env -u ARCH_REPO_GPG_KEY -u ARCH_REPO_GPG_PASSPHRASE -u UCC_LDD_OUTPUT -u UCC_LDD_OUTPUT_FILE -u UCC_LDD_BIN su -s /bin/bash builder -c \
-    "cd ${q_ucc_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_ucc_pkgdest} BUILDDIR=${q_ucc_dir} SRCDEST=${q_ucc_dir} PKGEXT='.pkg.tar.zst' makepkg ${makepkg_flags[*]}"
+    "cd ${q_ucc_dir} && unset PKGDEST DESTDIR BUILDDIR SRCDEST UCC_SOURCE_DIR && PKGDEST=${q_ucc_pkgdest} BUILDDIR=${q_ucc_dir} SRCDEST=${q_ucc_dir} PKGEXT='.pkg.tar.zst' makepkg ${q_makepkg_flags}"
 
   if [[ "$SKIP_MAKEPKG_CHECK" -eq 1 ]]; then
     local built_gui="${WORK_DIR}/ucc-rusted/src/rust-ui/release/ucc-ui"

@@ -78,10 +78,55 @@ pub struct MigrationPaths {
 impl MigrationPaths {
     #[must_use]
     pub fn default_system() -> Self {
+        let settings_path = Self::discover_system_settings_path();
+        let backup_dir = settings_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/etc/ucc"));
+        #[cfg(unix)]
+        let log_path = PathBuf::from("/var/lib/ucc/migration-1.3.log");
+        #[cfg(not(unix))]
+        let log_path = backup_dir.join("migration-1.3.log");
         Self {
-            settings_path: PathBuf::from("/etc/ucc/settings"),
-            backup_dir: PathBuf::from("/etc/ucc"),
-            log_path: PathBuf::from("/var/lib/ucc/migration-1.3.log"),
+            settings_path,
+            backup_dir,
+            log_path,
+        }
+    }
+
+    /// Discovers the active system settings path, supporting both `/etc/ucc/settings`
+    /// and `/etc/ucc/settings.json` on Unix (preferring whichever exists, defaulting
+    /// to `/etc/ucc/settings` on Unix).
+    #[must_use]
+    pub fn discover_system_settings_path() -> PathBuf {
+        #[cfg(unix)]
+        {
+            Self::resolve_dual_settings_path(
+                std::path::Path::new("/etc/ucc/settings"),
+                std::path::Path::new("/etc/ucc/settings.json"),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            crate::platform_paths::default_system_settings_path()
+        }
+    }
+
+    pub(crate) fn resolve_dual_settings_path(
+        primary: &std::path::Path,
+        json_alt: &std::path::Path,
+    ) -> PathBuf {
+        #[allow(clippy::disallowed_methods)] // dual-path existence probe before nofollow read
+        if primary.exists() {
+            primary.to_path_buf()
+        } else {
+            #[allow(clippy::disallowed_methods)] // dual-path existence probe before nofollow read
+            if json_alt.exists() {
+                json_alt.to_path_buf()
+            } else {
+                primary.to_path_buf()
+            }
         }
     }
 }
@@ -119,6 +164,8 @@ pub enum MigrationError {
     ValidationFailed(String),
     #[error("no settings.v1.backup-*.json found in '{0}'")]
     NoBackupFound(PathBuf),
+    #[error("downgrade blocked: {0}")]
+    DowngradeBlocked(String),
     #[error("I/O error at '{path}': {source}")]
     Io {
         path: PathBuf,
@@ -251,9 +298,23 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
                     None
                 })
             });
+        if !p.odm_power_limits.is_empty() {
+            report.warnings.push(format!(
+                "profile '{id}' dropped odm_power_limits during v1->v2 migration"
+            ));
+        }
+        if p.selected_keyboard_profile
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            report.warnings.push(format!(
+                "profile '{id}' dropped selectedKeyboardProfile during v1->v2 migration"
+            ));
+        }
         profiles.insert(
             id.clone(),
             ProfileV2 {
+                builtin: id.0.starts_with("__"),
                 id,
                 name: if p.name.trim().is_empty() {
                     key.clone()
@@ -261,7 +322,6 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
                     p.name.clone()
                 },
                 description: (!p.description.trim().is_empty()).then(|| p.description.clone()),
-                builtin: key.starts_with("__"),
                 cpu: CpuPolicyV2 {
                     factory_turbo_0x1a: false,
                     power_limits_w: None,
@@ -315,6 +375,74 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
         profiles = ConfigV2::default_v2().profiles;
     }
 
+    // Warn on any non-default v1 global fields not represented in ConfigV2.
+    let warn_dropped = |report: &mut MigrationReport, field: &str| {
+        report
+            .warnings
+            .push(format!("v1 global field '{field}' not mapped in ConfigV2"));
+    };
+    if v1.charge_type.is_some() {
+        warn_dropped(&mut report, "chargeType");
+    }
+    if v1.charging_profile.is_some() {
+        warn_dropped(&mut report, "chargingProfile");
+    }
+    if v1.keyboard_layout.is_some() {
+        warn_dropped(&mut report, "keyboardLayout");
+    }
+    if v1.keyboard_backlight_states.is_some() {
+        warn_dropped(&mut report, "keyboardBacklightStates");
+    }
+    if v1.custom_keyboard_profiles.is_some() {
+        warn_dropped(&mut report, "customKeyboardProfiles");
+    }
+    if v1.lightbar.is_some() {
+        warn_dropped(&mut report, "lightbar");
+    }
+    if v1.water_cooler_enabled.is_some() {
+        warn_dropped(&mut report, "waterCoolerEnabled");
+    }
+    if v1.water_cooler_led.is_some() {
+        warn_dropped(&mut report, "waterCoolerLed");
+    }
+    if v1.fahrenheit.is_some() {
+        warn_dropped(&mut report, "fahrenheit");
+    }
+    if v1.shutdown_time.is_some() {
+        warn_dropped(&mut report, "shutdownTime");
+    }
+    if v1.ycbcr420_workaround.is_some() {
+        warn_dropped(&mut report, "ycbcr420Workaround");
+    }
+    if v1.platform_backend.is_some() {
+        warn_dropped(&mut report, "platformBackend");
+    }
+    if v1.sensor_data_collection.is_some() {
+        warn_dropped(&mut report, "sensorDataCollection");
+    }
+    if v1.dgpu_d0_metrics.is_some() {
+        warn_dropped(&mut report, "dgpuD0Metrics");
+    }
+    if v1.monitor_history_horizon_seconds.is_some() {
+        warn_dropped(&mut report, "monitorHistoryHorizonSeconds");
+    }
+    if v1.cpu_settings_enabled.is_some() {
+        warn_dropped(&mut report, "cpuSettingsEnabled");
+    }
+    if v1.fan_control_enabled.is_some() {
+        warn_dropped(&mut report, "fanControlEnabled");
+    }
+    if v1.keyboard_backlight_control_supported.is_some() {
+        warn_dropped(&mut report, "keyboardBacklightControlSupported");
+    }
+    for extra_key in v1.extra.keys() {
+        if extra_key != "schemaVersion" {
+            report.warnings.push(format!(
+                "v1 extra field '{extra_key}' not mapped in ConfigV2"
+            ));
+        }
+    }
+
     let mut state_map = BTreeMap::new();
     for (raw_key, raw_prof) in &v1.state_map {
         match map_v1_state_key(raw_key) {
@@ -358,7 +486,16 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
             end_threshold_pct: v1.charge_end_threshold,
             charge_type: None,
             type_c_power_priority: v1.charging_priority.as_deref().and_then(|s| match s {
-                "charging" => Some(TypeCPowerPriority::Charging),
+                "charging" | "charge_battery" => {
+                    if s == "charge_battery" {
+                        report.resolved_conflicts.push(
+                            "mapped legacy chargingPriority 'charge_battery' -> 'charging'"
+                                .to_string(),
+                        );
+                        report.stats.conflicts_resolved += 1;
+                    }
+                    Some(TypeCPowerPriority::Charging)
+                }
                 "performance" => Some(TypeCPowerPriority::Performance),
                 other => {
                     report
@@ -386,8 +523,13 @@ pub fn run_auto_migration(
     paths: &MigrationPaths,
     dry_run: bool,
 ) -> Result<MigrationOutcome, MigrationError> {
+    if !dry_run && crate::persistence::is_read_only_preview() {
+        return Err(MigrationError::Config(
+            crate::ConfigError::ReadOnlyPreview.to_string(),
+        ));
+    }
     let _lock = (!dry_run)
-        .then(|| MigrationLock::acquire(&paths.backup_dir))
+        .then(|| MigrationLock::acquire_for(&paths.settings_path, &paths.backup_dir))
         .transpose()?;
     let Some((bytes, raw, parsed)) = load_v1_json(&paths.settings_path)? else {
         return Ok(MigrationOutcome::SkippedMissing);
@@ -407,6 +549,7 @@ pub fn run_auto_migration(
     if dry_run {
         return Ok(MigrationOutcome::DryRun(output.report));
     }
+    #[allow(clippy::disallowed_methods)] // UTC timestamp for backup filename
     let stamp = format_utc_stamp(SystemTime::now());
     let backup_path = write_unique_backup_nofollow(
         &paths.backup_dir,
@@ -449,10 +592,46 @@ pub fn rollback_migration(paths: &MigrationPaths) -> Result<PathBuf, MigrationEr
     Ok(latest)
 }
 
+/// Checks C05 / #54 durable revocation floor sidecars in `settings_path.parent()` and `backup_dir`.
+fn read_max_durable_revocation_floor(paths: &MigrationPaths) -> Result<Option<u64>, MigrationError> {
+    let settings_dir = paths
+        .settings_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut candidates = vec![settings_dir.join(crate::migration::REVOCATION_FLOOR_FILENAME)];
+    if paths.backup_dir != settings_dir {
+        candidates.push(paths.backup_dir.join(crate::migration::REVOCATION_FLOOR_FILENAME));
+    }
+    let mut max_floor: Option<u64> = None;
+    for sidecar in candidates {
+        if let Some(f) = crate::migration::read_durable_revocation_floor(&sidecar)
+            .map_err(|e| MigrationError::DowngradeBlocked(e.to_string()))?
+        {
+            max_floor = Some(max_floor.map_or(f, |cur| cur.max(f)));
+        }
+    }
+    Ok(max_floor)
+}
+
 pub fn rollback_migration_with_warnings(
     paths: &MigrationPaths,
 ) -> Result<(PathBuf, Vec<String>), MigrationError> {
-    let _lock = MigrationLock::acquire(&paths.backup_dir)?;
+    let durable_floor = read_max_durable_revocation_floor(paths)?.unwrap_or(0);
+    let guard = crate::migration::MigrationGuardState::clean(durable_floor);
+    rollback_migration_guarded(paths, &guard)
+}
+
+/// Executes a `v2 -> v1` migration rollback guarded by explicit C05/#54 [`MigrationGuardState`]
+/// checks (torn transaction journal and durable revocation floor).
+pub fn rollback_migration_guarded(
+    paths: &MigrationPaths,
+    guard: &crate::migration::MigrationGuardState,
+) -> Result<(PathBuf, Vec<String>), MigrationError> {
+    guard
+        .validate_downgrade()
+        .map_err(|e| MigrationError::DowngradeBlocked(e.to_string()))?;
+    let _lock = MigrationLock::acquire_for(&paths.settings_path, &paths.backup_dir)?;
     let mut backups = list_backups_nofollow(&paths.backup_dir, BACKUP_PREFIX, BACKUP_SUFFIX)?;
     let latest = backups
         .pop()
@@ -463,18 +642,43 @@ pub fn rollback_migration_with_warnings(
         return Err(MigrationError::ExpectedJsonObject);
     }
     normalize_legacy_keyboard_brightness(&mut val, &mut Vec::new());
-    let _: UccSettings =
+    let backup_settings: UccSettings =
         serde_json::from_value(val).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
+    let sidecar_floor = read_max_durable_revocation_floor(paths)?.unwrap_or(0);
+    let required_floor = guard.durable_revocation_floor.max(sidecar_floor);
+    let target_floor = crate::migration::extract_settings_revocation_floor(&backup_settings)
+        .unwrap_or(0)
+        .min(guard.target_revocation_floor);
+    if required_floor > 0 && target_floor < required_floor {
+        return Err(MigrationError::DowngradeBlocked(format!(
+            "backup revocation floor {target_floor} is below durable floor {required_floor}"
+        )));
+    }
+    let effective_guard = crate::migration::MigrationGuardState {
+        has_torn_journal: guard.has_torn_journal,
+        durable_revocation_floor: required_floor,
+        target_revocation_floor: target_floor,
+    };
+    effective_guard
+        .validate_downgrade()
+        .map_err(|e| MigrationError::DowngradeBlocked(e.to_string()))?;
+    #[allow(clippy::disallowed_methods)] // UTC timestamp for rollback backup filename
     let stamp = format_utc_stamp(SystemTime::now());
     match read_bounded_nofollow_with_limit(&paths.settings_path, MAX_SETTINGS_BYTES) {
         Ok((cur, _)) => {
-            write_unique_backup_nofollow(
-                &paths.backup_dir,
-                PRE_ROLLBACK_PREFIX,
-                &stamp,
-                BACKUP_SUFFIX,
-                &cur,
-            )?;
+            let is_v2 = serde_json::from_slice::<Value>(&cur)
+                .ok()
+                .and_then(|v| v.get("schema_version").and_then(Value::as_u64))
+                == Some(u64::from(SCHEMA_VERSION_V2));
+            if is_v2 {
+                write_unique_backup_nofollow(
+                    &paths.backup_dir,
+                    PRE_ROLLBACK_PREFIX,
+                    &stamp,
+                    BACKUP_SUFFIX,
+                    &cur,
+                )?;
+            }
         }
         Err(crate::ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(MigrationError::Config(e.to_string())),

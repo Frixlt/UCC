@@ -1286,6 +1286,9 @@ impl DaemonRuntime {
                                 activate_timeout
                             );
                         }
+                        if !backend.is_shutting_down() {
+                            backend.clear_consumed_sleep_state();
+                        }
                     }
                 }
             }
@@ -1849,6 +1852,7 @@ impl DaemonRuntime {
                         | nix::fcntl::OFlag::O_NOFOLLOW)
                         .bits();
                     match (
+                        #[allow(clippy::disallowed_methods)] // /dev/uwcc event char device open
                         std::fs::OpenOptions::new()
                             .read(true)
                             .custom_flags(flags)

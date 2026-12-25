@@ -730,6 +730,14 @@ impl LiveUccdBackend {
                     return Err(Box::new(rb));
                 }
 
+                // Enforce `start < live_end` when `end` is `None` so single-sided profile configs
+                // never write an invalid `start >= cur_end` threshold to sysfs (`bee16 P1-1`).
+                if let (Some(s), Some(live_e)) = (start, prev_end_u8) {
+                    if end.is_none() && has_start && s >= live_e {
+                        return Err(Box::new(rb));
+                    }
+                }
+
                 if start.is_some_and(|s| has_start && end.is_none_or(|e| s < e)) {
                     _start_in_flight = Some(ChargingFieldInFlightGuard::enter(
                         &self.charging_op_seq.start_threshold,

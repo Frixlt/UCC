@@ -799,21 +799,10 @@ impl SessionState {
             self.refresh_queued = true;
             return;
         }
-        if let Some(mut handle) = self.refresh_task.take() {
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            match std::future::Future::poll(std::pin::Pin::new(&mut handle), &mut cx) {
-                std::task::Poll::Ready(Err(err)) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Previous refresh check task failed; clearing stale handle"
-                    );
-                }
-                std::task::Poll::Ready(Ok(())) | std::task::Poll::Pending => {
-                    tracing::debug!(
-                        "Previous refresh check task finished before comp_rx drained; clearing stale handle"
-                    );
-                }
-            }
+        if let Some(_handle) = self.refresh_task.take() {
+            tracing::debug!(
+                "Previous refresh check task finished before comp_rx drained; clearing stale handle"
+            );
         }
         self.refresh_gen = self.refresh_gen.wrapping_add(1);
         let generation = self.refresh_gen;
@@ -1556,7 +1545,10 @@ async fn main() {
                                     closed_stream = c_stream;
                                     notif_owner_stream = o_stream;
                                     notif_owner = Some(owner_name);
-                                    notif_connected_at = Some(Instant::now());
+                                    #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
+                                    {
+                                        notif_connected_at = Some(Instant::now());
+                                    }
                                     connected = true;
                                 }
                                 Some(Err(err)) => {
@@ -1728,7 +1720,10 @@ async fn main() {
                                     sleep_stream = s_stream;
                                     login_owner_stream = o_stream;
                                     login_owner = Some(owner_name);
-                                    login_connected_at = Some(Instant::now());
+                                    #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
+                                    {
+                                        login_connected_at = Some(Instant::now());
+                                    }
                                     if login1_active {
                                         deactivate_upower!();
                                     }
@@ -1838,7 +1833,10 @@ async fn main() {
                                     upower_lid_stream = l_stream;
                                     upower_owner_stream = o_stream;
                                     upower_owner = Some(owner_name);
-                                    upower_connected_at = Some(Instant::now());
+                                    #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
+                                    {
+                                        upower_connected_at = Some(Instant::now());
+                                    }
                                     connected = true;
                                 }
                                 Some(Err(err)) => {
@@ -2104,7 +2102,10 @@ async fn main() {
                             owner_stream = own_stream;
                             uccd_owner = owner_name;
                             uccd_conn = Some((conn, proxy));
-                            uccd_connected_at = Some(Instant::now());
+                            #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
+                            {
+                                uccd_connected_at = Some(Instant::now());
+                            }
                             policy_dirty = !hr.policy_ok;
                             profile_dirty = !hr.profile_ok;
                             dev_settings_dirty = !hr.dev_settings_ok;
@@ -2171,26 +2172,42 @@ async fn main() {
 
     let spawn_monitor =
         || -> std::io::Result<(tokio::process::Child, tokio::process::ChildStdout)> {
-            let mut child = Command::new("dbus-monitor")
-                .args([
-                    "--session",
-                    "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
+            let mut cmd = Command::new("dbus-monitor");
+            cmd.args([
+                "--session",
+                "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+            #[cfg(unix)]
+            cmd.process_group(0);
+            let mut child = cmd.spawn()?;
             let stdout = child
                 .stdout
                 .take()
                 .ok_or_else(|| std::io::Error::other("dbus-monitor stdout unavailable"))?;
             Ok((child, stdout))
         };
+    async fn kill_monitor_child(mut child: tokio::process::Child) {
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            if pid > 0 && pid <= i32::MAX as u32 {
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(pid as i32),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+    }
 
     let mut monitor_backoff =
         ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(60));
     let (mut monitor_state, mut monitor_started_at, mut restart_at) = match spawn_monitor() {
+        #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
         Ok(state) => (Some(state), Some(Instant::now()), None),
         Err(err) => {
             let delay = monitor_backoff.next_delay();
@@ -2514,7 +2531,10 @@ async fn main() {
                                     owner_stream = own_stream;
                                     uccd_owner = owner_name;
                                     uccd_conn = Some((conn, proxy));
-                                    uccd_connected_at = Some(Instant::now());
+                                    #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
+                                    {
+                                        uccd_connected_at = Some(Instant::now());
+                                    }
                                     policy_dirty = !hr.policy_ok;
                                     profile_dirty = !hr.profile_ok;
                                     dev_settings_dirty = !hr.dev_settings_ok;
@@ -3330,7 +3350,10 @@ async fn main() {
                 match spawn_monitor() {
                     Ok(state) => {
                         monitor_state = Some(state);
-                        monitor_started_at = Some(Instant::now());
+                        #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
+                        {
+                            monitor_started_at = Some(Instant::now());
+                        }
                     }
                     Err(err) => {
                         monitor_state = None;
@@ -3356,13 +3379,8 @@ async fn main() {
                         {
                             monitor_backoff.reset();
                         }
-                        if let Some((mut child, _)) = monitor_state.take() {
-                            let _ = child.start_kill();
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(200),
-                                child.wait(),
-                            )
-                            .await;
+                        if let Some((child, _)) = monitor_state.take() {
+                            kill_monitor_child(child).await;
                         }
                         let delay = monitor_backoff.next_delay();
                         if let Some(err) = read_err {
@@ -3378,6 +3396,7 @@ async fn main() {
                         {
                             monitor_backoff.reset();
                         }
+                        #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
                         if parser.feed_bytes(&buf[..n], Instant::now()) > 0 {
                             let Some((_, ref proxy)) = uccd_conn else {
                                 continue;
@@ -3544,9 +3563,8 @@ async fn main() {
         }
     }
 
-    if let Some((mut child, _)) = monitor_state.take() {
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+    if let Some((child, _)) = monitor_state.take() {
+        kill_monitor_child(child).await;
     }
     if let Some(t) = state.refresh_task.take() {
         t.abort();

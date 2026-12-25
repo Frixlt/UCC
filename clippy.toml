@@ -12,6 +12,7 @@ disallowed-methods = [
 
     # --- TOCTOU-prone Path existence probes ---
     { path = "std::path::Path::is_file", reason = "Avoid TOCTOU check-then-open probes; open with O_NOFOLLOW and inspect fstat/ErrorKind on the open handle." },
+    { path = "std::path::Path::is_dir", reason = "Avoid TOCTOU check-then-open probes; open with O_DIRECTORY|O_NOFOLLOW and inspect fstat/ErrorKind on the open handle." },
     { path = "std::path::Path::exists", reason = "Avoid TOCTOU check-then-open probes; open directly and handle ErrorKind::NotFound explicitly." },
 
     # --- Raw wall/monotonic clocks (use injected Clock trait) ---

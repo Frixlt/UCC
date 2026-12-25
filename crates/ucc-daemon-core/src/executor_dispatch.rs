@@ -43,13 +43,26 @@ impl ActionExecutor {
             });
             let expected_rev = env.request.expected_revision;
             let mut in_flight = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut holding_pending_cas = false;
+            let release_pending_cas =
+                |g: &mut crate::executor::DispatchInFlight, held: &mut bool| {
+                    if *held {
+                        *held = false;
+                        g.pending_cas = g.pending_cas.saturating_sub(1);
+                        if g.pending_cas == 0 && g.active_cas_rev.is_none() {
+                            self.dispatch_cv.notify_all();
+                        }
+                    }
+                };
             loop {
                 if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
+                    release_pending_cas(&mut in_flight, &mut holding_pending_cas);
                     return ActionOutcome::Rejected(err);
                 }
                 if self.read_only_preview.load(Ordering::Acquire)
                     && !env.request.payload.is_read_only_preview_exempt()
                 {
+                    release_pending_cas(&mut in_flight, &mut holding_pending_cas);
                     return ActionOutcome::Rejected(ActionError::non_retryable(
                         ActionErrorCode::ReadOnlyPreview,
                         "mutations are blocked in ReadOnlyPreview mode",
@@ -58,54 +71,59 @@ impl ActionExecutor {
 
                 let snap = self.state_store.load();
                 if self.is_exec_blocked(&snap) {
+                    release_pending_cas(&mut in_flight, &mut holding_pending_cas);
                     return ActionOutcome::Rejected(hardware_unavailable_error());
                 }
                 if snap.applied.durability_unknown && is_profile_mutation(&env.request.payload) {
+                    release_pending_cas(&mut in_flight, &mut holding_pending_cas);
                     return ActionOutcome::Rejected(journal_recovery_blocked_error());
                 }
 
                 if let Some(exp) = expected_rev {
                     if in_flight.active_cas_rev.is_some() {
+                        release_pending_cas(&mut in_flight, &mut holding_pending_cas);
                         return stale_rev_outcome(exp, snap.published_revision);
                     }
                     if snap.published_revision != exp {
+                        release_pending_cas(&mut in_flight, &mut holding_pending_cas);
                         return stale_rev_outcome(exp, snap.published_revision);
                     }
                     if in_flight.active_non_cas > 0 {
                         drop(snap);
                         let now_ns = self.clock.awake_now().as_nanos();
                         if now_ns >= wait_deadline_ns {
+                            release_pending_cas(&mut in_flight, &mut holding_pending_cas);
                             return ActionOutcome::Rejected(ActionError::retryable(
                                 ActionErrorCode::DeadlineExceeded,
                                 "action deadline expired while waiting for in-flight mutations before CAS",
                             ));
                         }
+                        // Note: Condvar::wait_timeout sleeps on OS real CLOCK_MONOTONIC while
+                        // wait_deadline_ns is derived from self.clock.awake_now().
                         let remaining = std::time::Duration::from_nanos(wait_deadline_ns - now_ns);
                         in_flight.waiters = in_flight.waiters.saturating_add(1);
-                        in_flight.pending_cas = in_flight.pending_cas.saturating_add(1);
+                        if !holding_pending_cas {
+                            in_flight.pending_cas = in_flight.pending_cas.saturating_add(1);
+                            holding_pending_cas = true;
+                        }
                         let (mut next_guard, wait_res) = self
                             .dispatch_cv
                             .wait_timeout(in_flight, remaining)
                             .unwrap_or_else(|e| e.into_inner());
-                        next_guard.pending_cas = next_guard.pending_cas.saturating_sub(1);
                         next_guard.waiters = next_guard.waiters.saturating_sub(1);
                         in_flight = next_guard;
-                        if wait_res.timed_out() && in_flight.active_non_cas > 0 {
-                            if in_flight.pending_cas == 0 && in_flight.active_cas_rev.is_none() {
-                                self.dispatch_cv.notify_all();
-                            }
+                        if in_flight.active_non_cas > 0 && wait_res.timed_out() {
+                            release_pending_cas(&mut in_flight, &mut holding_pending_cas);
                             return ActionOutcome::Rejected(ActionError::retryable(
                                 ActionErrorCode::DeadlineExceeded,
                                 "action deadline expired while waiting for in-flight mutations before CAS",
                             ));
-                        }
-                        if in_flight.pending_cas == 0 && in_flight.active_cas_rev.is_none() {
-                            self.dispatch_cv.notify_all();
                         }
                         continue;
                     }
                     let now_ns = self.clock.awake_now().as_nanos();
                     in_flight.active_cas_rev = Some(exp);
+                    release_pending_cas(&mut in_flight, &mut holding_pending_cas);
                     break (now_ns, Some(exp));
                 } else {
                     if in_flight.active_cas_rev.is_some() || in_flight.pending_cas > 0 {
@@ -117,6 +135,8 @@ impl ActionExecutor {
                                 "action deadline expired while waiting for in-flight CAS operation",
                             ));
                         }
+                        // Note: Condvar::wait_timeout sleeps on OS real CLOCK_MONOTONIC while
+                        // wait_deadline_ns is derived from self.clock.awake_now().
                         let remaining = std::time::Duration::from_nanos(wait_deadline_ns - now_ns);
                         in_flight.waiters = in_flight.waiters.saturating_add(1);
                         let (mut next_guard, wait_res) = self

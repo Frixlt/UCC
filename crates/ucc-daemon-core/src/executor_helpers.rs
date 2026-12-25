@@ -295,8 +295,19 @@ impl ActionExecutor {
     }
 
     /// Checks whether a hardware I/O error corresponds to an ambiguous/unknown outcome (`R5-1`, `W2-02`, `W3-01`).
+    ///
+    /// Prefers explicit classification from [`ActionHardwarePort::classify_outcome_unknown`] when
+    /// provided (`Some(is_unknown)`), falling back to the legacy epoch-cursor heuristic only when
+    /// the port returns `None`.
     #[inline]
     pub(crate) fn is_outcome_unknown(&self, err: &ActionError, prev_cursor: (u64, u64)) -> bool {
+        if let Some(explicit) = self
+            .hardware_port
+            .as_ref()
+            .and_then(|port| port.classify_outcome_unknown(err))
+        {
+            return is_ambiguous_io_error(err) && explicit;
+        }
         is_ambiguous_io_error(err)
             && (crate::state::thread_unknown_outcome_epoch() != prev_cursor.0
                 || self.state_store.external_unknown_outcome_epoch() != prev_cursor.1)

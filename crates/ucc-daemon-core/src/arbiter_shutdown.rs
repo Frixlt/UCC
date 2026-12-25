@@ -152,12 +152,14 @@ impl HardwareArbiter {
                 {
                     let _ = st_cv
                         .wait_timeout_while(st, Duration::from_millis(200), |s| {
-                            !matches!(*s, ShutdownState::Completed)
+                            !matches!(*s, ShutdownState::Completed | ShutdownState::TimedOut)
                         })
                         .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
                     None
                 }
-                ShutdownState::InProgress(_) | ShutdownState::Completed => None,
+                ShutdownState::InProgress(_)
+                | ShutdownState::Completed
+                | ShutdownState::TimedOut => None,
             }
         };
         if let Some(to_cancel) = to_cancel_opt {
@@ -183,15 +185,37 @@ impl HardwareArbiter {
             let guard = cnt_lock
                 .lock()
                 .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
-            let _ = cnt_cv
+            let (guard, wait_res) = cnt_cv
                 .wait_timeout_while(guard, Duration::from_millis(200), |cnt| {
                     *cnt < target_exited
                 })
                 .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
+            let all_workers_exited = *guard >= target_exited;
+            drop(guard);
+            let mut callers_drained = self
+                .executors
+                .iter()
+                .all(|exec| exec.caller_in_flight.load(Ordering::Acquire) == 0);
+            if !wait_res.timed_out() {
+                for _ in 0..200u32 {
+                    if callers_drained {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                    callers_drained = self
+                        .executors
+                        .iter()
+                        .all(|exec| exec.caller_in_flight.load(Ordering::Acquire) == 0);
+                }
+            }
             let mut st = st_lock
                 .lock()
                 .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
-            *st = ShutdownState::Completed;
+            *st = if all_workers_exited && callers_drained {
+                ShutdownState::Completed
+            } else {
+                ShutdownState::TimedOut
+            };
             st_cv.notify_all();
         }
         let mut retired_domains = DomainMask::NONE;

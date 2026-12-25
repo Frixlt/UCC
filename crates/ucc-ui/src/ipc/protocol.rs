@@ -2,7 +2,8 @@
 use crate::removal::Removal;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use ucc_dbus::MAX_JSON_PAYLOAD_BYTES as MAX;
+use ucc_dbus::ipc::MAX_IPC_RESPONSE_BYTES as MAX_RESPONSE;
+use ucc_dbus::MAX_JSON_PAYLOAD_BYTES as MAX_REQUEST;
 
 pub type Data = BTreeMap<&'static str, Value>;
 pub type Reply = Result<Value, String>;
@@ -82,7 +83,36 @@ impl Call {
         }
     }
 
+    /// Returns `true` for calls that mutate daemon/hardware/process state.
+    ///
+    /// Note: `RevertFanProfiles`, `ScanPowerDevices`, and `TurnOffWaterCoolerLED`
+    /// are legacy `Call::Read(...)` variants that perform mutations on `uccd`.
+    pub fn is_mutating(&self) -> bool {
+        match self {
+            Self::Read("RevertFanProfiles" | "ScanPowerDevices" | "TurnOffWaterCoolerLED") => true,
+            Self::Read(_) | Self::History(_) | Self::Fan(_) | Self::Session(_) => false,
+            Self::Text(..)
+            | Self::Int(..)
+            | Self::Switch(..)
+            | Self::Pair(..)
+            | Self::SaveFan(..)
+            | Self::SaveKeys(..)
+            | Self::WcLed(..)
+            | Self::FanSwitch(..)
+            | Self::Profile { .. }
+            | Self::Terminate(..)
+            | Self::Catalog { .. } => true,
+        }
+    }
+
     pub fn checked(&self, c: &mut impl Client) -> Reply {
+        self.checked_with_mode(c, super::is_read_only_preview())
+    }
+
+    pub fn checked_with_mode(&self, c: &mut impl Client, read_only_preview: bool) -> Reply {
+        if read_only_preview && self.is_mutating() {
+            return Err("Read-only preview mode: mutating action blocked".into());
+        }
         if let Self::Catalog { item, restore } = self {
             return item.execute(c, *restore);
         }
@@ -110,17 +140,17 @@ impl Call {
         if ucc_dbus::encode_frame(&request)
             .map_err(|e| e.to_string())?
             .len()
-            > MAX
+            > MAX_REQUEST
         {
             return Err("IPC payload".into());
         }
         if let Self::Profile { method, json, keys } = self {
             ucc_dbus::validate_profile_json(json).map_err(|e| e.to_string())?;
             if let Some(keys) = keys {
-                keys.checked(c)?;
+                keys.checked_with_mode(c, read_only_preview)?;
             }
             return Self::Text(method, "profileJson", json.clone())
-                .checked(c)
+                .checked_with_mode(c, read_only_preview)
                 .map_err(|err| {
                     if let Some(id) = keys.as_deref().and_then(|k| match k {
                         Self::SaveKeys(id, ..) => Some(id),
@@ -134,7 +164,7 @@ impl Call {
         }
         let v = c.call(self)?;
         if let Value::String(ref s) = v {
-            if s.len() > MAX {
+            if s.len() > MAX_RESPONSE {
                 return Err("IPC payload".into());
             }
             if super::ec_ext::is_json_read(self.name())
@@ -155,7 +185,7 @@ impl Call {
                 return serde_json::from_str(s).map_err(|e| e.to_string());
             }
         } else if !matches!(self, Self::History(_))
-            && serde_json::to_vec(&v).map_err(|e| e.to_string())?.len() > MAX
+            && serde_json::to_vec(&v).map_err(|e| e.to_string())?.len() > MAX_RESPONSE
         {
             // History is checked on the actual binary frame in decode(), before JSON expansion.
             return Err("IPC payload".into());
@@ -417,7 +447,7 @@ pub fn decode(mut bytes: &[u8]) -> Reply {
         *b = tail;
         p.try_into().map_err(|_| "frame".into())
     }
-    if bytes.len() > MAX {
+    if bytes.len() > MAX_RESPONSE {
         return Err("IPC payload".into());
     }
     let mut seen = [false; 10];

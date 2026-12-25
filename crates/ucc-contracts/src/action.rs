@@ -371,14 +371,7 @@ impl ActionPayload {
                         }
                     }
                     LeaseResource::TempProfile => {
-                        if payload.as_object().is_some_and(|m| {
-                            m.len() == 1
-                                && m.get("profile_id")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|s| !s.is_empty() && s.len() <= MAX_IDENTIFIER_LEN)
-                        }) {
-                            PrivilegeLevel::Control
-                        } else if profile_value_requires_manage_hardware(payload) {
+                        if temp_profile_payload_requires_manage_hardware(payload) {
                             PrivilegeLevel::ManageHardware
                         } else {
                             PrivilegeLevel::Control
@@ -556,6 +549,24 @@ impl ActionPayload {
                         };
                         validate_identifier(s, "AcquireLease(TempProfile) payload.profile_id")?;
                     }
+                    if let Some(pj_val) = payload.as_object().and_then(|m| m.get("profile_json")) {
+                        let Some(raw) = pj_val.as_str() else {
+                            return Err(ActionError::non_retryable(
+                                ActionErrorCode::ValidationError,
+                                "AcquireLease(TempProfile) payload.profile_json must be a JSON string",
+                            ));
+                        };
+                        validate_nested_json_str(
+                            raw,
+                            "AcquireLease(TempProfile) payload.profile_json",
+                        )?;
+                        if !matches!(raw.trim_start().as_bytes().first(), Some(b'{')) {
+                            return Err(ActionError::non_retryable(
+                                ActionErrorCode::ValidationError,
+                                "AcquireLease(TempProfile) payload.profile_json must be a JSON object",
+                            ));
+                        }
+                    }
                 }
                 if *resource == LeaseResource::TempFanCurves {
                     if let Some(fp_val) =
@@ -715,6 +726,17 @@ impl ActionPayload {
                 ..
             } => {
                 validate_profile_pump_safety(payload)?;
+                if let Some(raw) = payload
+                    .as_object()
+                    .and_then(|m| m.get("profile_json"))
+                    .and_then(Value::as_str)
+                {
+                    let parsed = parse_nested_json_str(
+                        raw,
+                        "AcquireLease(TempProfile) payload.profile_json",
+                    )?;
+                    validate_profile_pump_safety(&parsed)?;
+                }
             }
             _ => {}
         }
@@ -773,6 +795,68 @@ fn validate_temp_fan_curves_lease_and_parse(
         validate_fan_profile_pump_safety(parsed, 0)?;
     }
     Ok(parsed_fp)
+}
+
+fn validate_temp_profile_lease_and_parse(
+    ttl_ms: Option<u64>,
+    payload: &Value,
+) -> Result<Option<Value>, ActionError> {
+    if let Some(ttl) = ttl_ms {
+        if ttl == 0 || ttl > crate::lease::MAX_LEASE_TTL_MS {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                format!(
+                    "AcquireLease ttl_ms={ttl} out of range 1..={}",
+                    crate::lease::MAX_LEASE_TTL_MS
+                ),
+            ));
+        }
+    }
+    if !payload.is_object() {
+        return Err(ActionError::non_retryable(
+            ActionErrorCode::ValidationError,
+            format!(
+                "AcquireLease({:?}) payload must be a JSON object",
+                LeaseResource::TempProfile
+            ),
+        ));
+    }
+    if let Some(pid_val) = payload.as_object().and_then(|m| m.get("profile_id")) {
+        let Some(s) = pid_val.as_str() else {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                format!("AcquireLease(TempProfile) payload.profile_id must be a 1..={MAX_IDENTIFIER_LEN} byte string"),
+            ));
+        };
+        validate_identifier(s, "AcquireLease(TempProfile) payload.profile_id")?;
+    }
+    let parsed_profile = if let Some(pj_val) =
+        payload.as_object().and_then(|m| m.get("profile_json"))
+    {
+        let Some(raw) = pj_val.as_str() else {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                "AcquireLease(TempProfile) payload.profile_json must be a JSON string",
+            ));
+        };
+        let parsed =
+            parse_nested_json_str(raw, "AcquireLease(TempProfile) payload.profile_json")?;
+        if !parsed.is_object() {
+            return Err(ActionError::non_retryable(
+                ActionErrorCode::ValidationError,
+                "AcquireLease(TempProfile) payload.profile_json must be a JSON object",
+            ));
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+    check_value_depth(payload, MAX_ACTION_JSON_DEPTH, 0)?;
+    validate_profile_pump_safety(payload)?;
+    if let Some(ref parsed) = parsed_profile {
+        validate_profile_pump_safety(parsed)?;
+    }
+    Ok(parsed_profile)
 }
 
 fn validate_identifier(s: &str, field_name: &str) -> Result<(), ActionError> {
@@ -938,16 +1022,20 @@ pub fn validate_fan_profile_pump_safety(val: &Value, depth: usize) -> Result<(),
     }
     match val {
         Value::Object(obj) => {
-            if let Some(mv) = obj.get("manualPumpVoltage") {
-                validate_manual_pump_voltage_field(mv)?;
+            for key in ["manualPumpVoltage", "manual_pump_voltage"] {
+                if let Some(mv) = obj.get(key) {
+                    validate_manual_pump_voltage_field(mv)?;
+                }
             }
-            for key in ["tablePump", "pump"] {
+            for key in ["tablePump", "table_pump", "pump"] {
                 if let Some(tbl) = obj.get(key) {
                     validate_pump_table_safety(tbl)?;
                 }
             }
             for (k, v) in obj {
-                if k.as_str() != "manualPumpVoltage" && (v.is_object() || v.is_array()) {
+                if !matches!(k.as_str(), "manualPumpVoltage" | "manual_pump_voltage")
+                    && (v.is_object() || v.is_array())
+                {
                     validate_fan_profile_pump_safety(v, depth + 1)?;
                 }
             }
@@ -1117,6 +1205,23 @@ impl ActionRequest {
                     PrivilegeLevel::Control
                 })
             }
+            ActionPayload::Core(CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                ttl_ms,
+                payload,
+                ..
+            }) => {
+                let parsed_profile = validate_temp_profile_lease_and_parse(*ttl_ms, payload)?;
+                let privileged = temp_profile_payload_requires_manage_hardware(payload)
+                    || parsed_profile
+                        .as_ref()
+                        .is_some_and(profile_value_requires_manage_hardware);
+                Ok(if privileged {
+                    PrivilegeLevel::ManageHardware
+                } else {
+                    PrivilegeLevel::Control
+                })
+            }
             ActionPayload::Core(CoreCommand::SetPowerDeviceSettings { settings_json }) => {
                 let privileged = validate_and_classify_power_device_settings_json(settings_json)?;
                 Ok(if privileged {
@@ -1159,6 +1264,11 @@ impl ActionRequest {
                 payload,
                 ..
             }) => temp_fan_curves_payload_requires_manage_hardware(payload),
+            ActionPayload::Core(CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                payload,
+                ..
+            }) => temp_profile_payload_requires_manage_hardware(payload),
             ActionPayload::Core(CoreCommand::SetPowerDeviceSettings { settings_json }) => {
                 validate_and_classify_power_device_settings_json(settings_json).unwrap_or(true)
             }
@@ -1204,6 +1314,12 @@ impl ActionRequest {
                 payload,
                 ..
             }) => validate_temp_fan_curves_lease_and_parse(*ttl_ms, payload).map(|_| ()),
+            ActionPayload::Core(CoreCommand::AcquireLease {
+                resource: LeaseResource::TempProfile,
+                ttl_ms,
+                payload,
+                ..
+            }) => validate_temp_profile_lease_and_parse(*ttl_ms, payload).map(|_| ()),
             ActionPayload::Core(CoreCommand::SetPowerDeviceSettings { settings_json }) => {
                 validate_and_classify_power_device_settings_json(settings_json).map(|_| ())
             }
@@ -1532,15 +1648,19 @@ fn fan_profile_value_requires_manage_hardware_inner(
                 || obj
                     .get("manualFanSpeed")
                     .is_some_and(manual_fan_speed_requires_manage_hardware)
-                || obj.get("manualPumpVoltage").is_some_and(|v| match v {
-                    Value::Null => false,
-                    Value::Number(n) => n.as_i64().is_none_or(|c| c != -1),
-                    _ => true,
-                })
+                || ["manualPumpVoltage", "manual_pump_voltage"]
+                    .iter()
+                    .any(|k| {
+                        obj.get(*k).is_some_and(|v| match v {
+                            Value::Null => false,
+                            Value::Number(n) => n.as_i64().is_none_or(|c| c != -1),
+                            _ => true,
+                        })
+                    })
             {
                 return true;
             }
-            if ["tablePump", "pump"]
+            if ["tablePump", "table_pump", "pump"]
                 .iter()
                 .any(|k| obj.get(*k).is_some_and(wc_pump_table_non_empty))
             {
@@ -1554,7 +1674,7 @@ fn fan_profile_value_requires_manage_hardware_inner(
             }
             // F-07 / A1-RC-007: 0% speed in CPU/GPU fan tables ALWAYS requires ManageHardware,
             // regardless of whether a water-cooler fan table is present or non-empty.
-            for k in ["tableCPU", "cpu", "tableGPU", "gpu"] {
+            for k in ["tableCPU", "table_cpu", "cpu", "tableGPU", "table_gpu", "gpu"] {
                 if let Some(v) = obj.get(k) {
                     if root_is_ucc_profile && depth == 0 && k == "cpu" && v.is_object() {
                         continue;
@@ -1571,8 +1691,10 @@ fn fan_profile_value_requires_manage_hardware_inner(
                 !matches!(
                     k.as_str(),
                     "tablePump"
+                        | "table_pump"
                         | "pump"
                         | "manualPumpVoltage"
+                        | "manual_pump_voltage"
                         | "useControl"
                         | "autoControlWC"
                         | "enableWaterCooler"
@@ -1605,6 +1727,29 @@ fn temp_fan_curves_payload_requires_manage_hardware(payload: &Value) -> bool {
         };
     }
     false
+}
+
+fn temp_profile_payload_requires_manage_hardware(payload: &Value) -> bool {
+    if let Some(obj) = payload.as_object() {
+        if obj.len() == 1
+            && obj
+                .get("profile_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty() && s.len() <= MAX_IDENTIFIER_LEN)
+        {
+            return false;
+        }
+        if let Some(pj_val) = obj.get("profile_json") {
+            let nested_priv = match pj_val.as_str() {
+                Some(raw) => profile_requires_manage_hardware(raw),
+                None => true,
+            };
+            if nested_priv {
+                return true;
+            }
+        }
+    }
+    profile_value_requires_manage_hardware(payload)
 }
 
 /// Fail-closed check whether a raw JSON fan profile payload requires `ManageHardware`.

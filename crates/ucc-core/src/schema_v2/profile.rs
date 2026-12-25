@@ -3,7 +3,7 @@
 
 use super::fan::FanBinding;
 use super::{validate_display_text, DevicePolicyId, FanPresetId, KeyboardPresetId, ProfileId};
-use crate::profile::{NVIDIA_CTGP_OFFSET_MAX, NVIDIA_CTGP_OFFSET_MIN};
+use crate::profile::{NVIDIA_CTGP_OFFSET_MAX, NVIDIA_CTGP_OFFSET_MIN, NVIDIA_DYNAMIC_BOOST_MAX_W};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -15,6 +15,38 @@ pub const INTEL_TCC_OFFSET_MAX_C: u8 = 40;
 pub const AMD_TCC_DIRECT_MIN_C: u8 = 80;
 /// Maximum allowed AMD direct TCC target temperature in degrees Celsius.
 pub const AMD_TCC_DIRECT_MAX_C: u8 = 120;
+/// Minimum allowed CPU package power limit in Watts.
+pub const CPU_POWER_LIMIT_MIN_W: u16 = 1;
+/// Maximum allowed CPU package power limit in Watts.
+pub const CPU_POWER_LIMIT_MAX_W: u16 = 500;
+/// Minimum allowed CPU scaling frequency in kHz.
+pub const CPU_FREQ_MIN_KHZ: u32 = 100_000;
+/// Maximum allowed CPU scaling frequency in kHz.
+pub const CPU_FREQ_MAX_KHZ: u32 = 10_000_000;
+/// Maximum allowed logical CPU core count.
+pub const CPU_MAX_CORES: usize = 4096;
+/// Maximum length of a CPU governor or EPP policy token in bytes.
+pub const CPU_POLICY_TOKEN_MAX_LEN: usize = 64;
+
+fn validate_cpu_policy_token_v2(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{field} must not be empty"));
+    }
+    if value.len() > CPU_POLICY_TOKEN_MAX_LEN {
+        return Err(format!(
+            "{field} exceeds max length of {CPU_POLICY_TOKEN_MAX_LEN} bytes"
+        ));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "invalid {field} '{value}': must contain only ASCII alphanumeric, '_' or '-'"
+        ));
+    }
+    Ok(())
+}
 
 /// Platform-specific Thermal Control Circuit target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -68,6 +100,19 @@ pub struct CpuPowerLimitsW {
 
 impl CpuPowerLimitsW {
     pub fn validate(&self) -> Result<(), String> {
+        for (label, limit) in [
+            ("PL1", self.pl1_w),
+            ("PL2", self.pl2_w),
+            ("PL4", self.pl4_w),
+        ] {
+            if let Some(w) = limit {
+                if !(CPU_POWER_LIMIT_MIN_W..=CPU_POWER_LIMIT_MAX_W).contains(&w) {
+                    return Err(format!(
+                        "{label} ({w} W) must be in {CPU_POWER_LIMIT_MIN_W}..={CPU_POWER_LIMIT_MAX_W}"
+                    ));
+                }
+            }
+        }
         if let (Some(pl1), Some(pl2)) = (self.pl1_w, self.pl2_w) {
             if pl1 > pl2 {
                 return Err(format!("PL1 ({pl1} W) must not exceed PL2 ({pl2} W)"));
@@ -76,6 +121,11 @@ impl CpuPowerLimitsW {
         if let (Some(pl2), Some(pl4)) = (self.pl2_w, self.pl4_w) {
             if pl2 > pl4 {
                 return Err(format!("PL2 ({pl2} W) must not exceed PL4 ({pl4} W)"));
+            }
+        }
+        if let (Some(pl1), Some(pl4)) = (self.pl1_w, self.pl4_w) {
+            if pl1 > pl4 {
+                return Err(format!("PL1 ({pl1} W) must not exceed PL4 ({pl4} W)"));
             }
         }
         Ok(())
@@ -111,19 +161,43 @@ pub struct CpuPolicyV2 {
 impl CpuPolicyV2 {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref g) = self.governor {
-            validate_display_text("cpu.governor", g, 64, false)?;
+            validate_cpu_policy_token_v2("cpu.governor", g)?;
         }
         if let Some(ref e) = self.epp {
-            validate_display_text("cpu.epp", e, 64, false)?;
+            validate_cpu_policy_token_v2("cpu.epp", e)?;
         }
         if let Some(ref l) = self.power_limits_w {
             l.validate()?;
         }
+        if let Some(min) = self.min_freq_khz {
+            if !(CPU_FREQ_MIN_KHZ..=CPU_FREQ_MAX_KHZ).contains(&min) {
+                return Err(format!(
+                    "min_freq_khz ({min}) must be in {CPU_FREQ_MIN_KHZ}..={CPU_FREQ_MAX_KHZ}"
+                ));
+            }
+        }
+        if let Some(max) = self.max_freq_khz {
+            if !(CPU_FREQ_MIN_KHZ..=CPU_FREQ_MAX_KHZ).contains(&max) {
+                return Err(format!(
+                    "max_freq_khz ({max}) must be in {CPU_FREQ_MIN_KHZ}..={CPU_FREQ_MAX_KHZ}"
+                ));
+            }
+        }
         if matches!((self.min_freq_khz, self.max_freq_khz), (Some(a), Some(b)) if a > b) {
             return Err("min_freq_khz must not exceed max_freq_khz".to_string());
         }
-        if self.enabled_cores.as_ref().is_some_and(BTreeSet::is_empty) {
-            return Err("enabled_cores must not be empty when specified".to_string());
+        if let Some(ref cores) = self.enabled_cores {
+            if cores.is_empty() {
+                return Err("enabled_cores must not be empty when specified".to_string());
+            }
+            if cores.len() > CPU_MAX_CORES {
+                return Err(format!(
+                    "enabled_cores exceeds maximum supported {CPU_MAX_CORES} cores"
+                ));
+            }
+            if !cores.contains(&0) {
+                return Err("core 0 is mandatory and cannot be disabled".to_string());
+            }
         }
         if let Some(tcc) = self.tcc {
             tcc.validate()?;
@@ -150,8 +224,13 @@ impl GpuPolicyV2 {
                 return Err(format!("gpu.ctgp_offset_w out of range: {offset}"));
             }
         }
-        if self.dynamic_boost_w.is_some_and(|w| w > 100) {
-            return Err("gpu.dynamic_boost_w must be in 0..=100".to_string());
+        if self
+            .dynamic_boost_w
+            .is_some_and(|w| w > u16::from(NVIDIA_DYNAMIC_BOOST_MAX_W))
+        {
+            return Err(format!(
+                "gpu.dynamic_boost_w must be in 0..={NVIDIA_DYNAMIC_BOOST_MAX_W}"
+            ));
         }
         Ok(())
     }
@@ -217,6 +296,9 @@ pub struct ProfileKeyboardV2 {
 
 impl ProfileKeyboardV2 {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref id) = self.preset_id {
+            validate_display_text("keyboard.preset_id", id.as_str(), 128, false)?;
+        }
         if let Some(b) = self.brightness_pct {
             if b > 100 {
                 return Err(format!(
@@ -443,20 +525,55 @@ pub enum LeasePriority {
 
 /// Lifetime semantics for a temporary override lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    try_from = "super::raw_de::RawLeaseLifetime"
+)]
 pub enum LeaseLifetime {
     UntilReleased,
     TtlSeconds(u64),
     UntilPowerSlotChange,
 }
 
+impl LeaseLifetime {
+    pub fn validate(self) -> Result<(), String> {
+        if let Self::TtlSeconds(s) = self {
+            if !(1..=86_400).contains(&s) {
+                return Err(format!("lease ttl_s must be in 1..=86400, got {s}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Resource overridden by a [`LeaseV2`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    try_from = "super::raw_de::RawLeaseTarget"
+)]
 pub enum LeaseTarget {
     Profile(ProfileId),
     FanBinding(FanBinding),
     DevicePolicy(DevicePolicyId),
+}
+
+impl LeaseTarget {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Profile(id) => {
+                validate_display_text("lease profile id", id.as_str(), 128, false)
+            }
+            Self::DevicePolicy(id) => {
+                validate_display_text("lease device policy id", id.as_str(), 128, false)
+            }
+            Self::FanBinding(binding) => binding.validate(),
+        }
+    }
 }
 
 /// Unified temporary override lease replacing legacy ad-hoc temp fields.
@@ -479,19 +596,7 @@ impl LeaseV2 {
         if let Some(ref reason) = self.reason {
             validate_display_text("lease reason", reason, 512, true)?;
         }
-        if let LeaseLifetime::TtlSeconds(s) = self.lifetime {
-            if !(1..=86_400).contains(&s) {
-                return Err(format!("lease ttl_s must be in 1..=86400, got {s}"));
-            }
-        }
-        match &self.target {
-            LeaseTarget::Profile(id) => {
-                validate_display_text("lease profile id", id.as_str(), 128, false)
-            }
-            LeaseTarget::DevicePolicy(id) => {
-                validate_display_text("lease device policy id", id.as_str(), 128, false)
-            }
-            LeaseTarget::FanBinding(binding) => binding.validate(),
-        }
+        self.lifetime.validate()?;
+        self.target.validate()
     }
 }

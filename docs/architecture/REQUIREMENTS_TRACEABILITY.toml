@@ -98,7 +98,7 @@ gate = "G-PROCESS"
 
 [[requirement]]
 id = "M16.IPC"
-requirement = "Сохранить 130 legacy-методов + 4 add-only M16-метода + TriggerLightbarNotification + Get/SetLightbarPowerLimitPercent (итого 137 методов/7 сигналов) на двух Linux-именах."
+requirement = "Сохранить совместимость всех 158 #[zbus(name)] D-Bus методов (165 pub async fn реализаций, 177 pub fn всего) и 7 сигналов на двух Linux-именах (расширено с 137 методов в phase4/v1.3.0)."
 adr = ["ADR-12"]
 component = "ucc-contracts"
 release = "1.2.0"
@@ -713,9 +713,9 @@ gate = "G-RELEASE"
 
 [[requirement]]
 id = "V2.GUI.RUST"
-requirement = "Полная production GUI на Rust, вывод C++/Qt6."
+requirement = "Полная production GUI на Rust/Slint (crates/ucc-ui, default = [\"gpu-femtovg\"] с автоматическим software/CPU fallback и dGPU battery protection); легаси C++/Qt6 (ucc-gui/, libucc-dbus/, CMakeLists.txt) полностью удалён (4ebc8e10)."
 adr = ["ADR-14"]
-component = "ucc-gui"
+component = "ucc-ui"
 release = "2.0.0"
 dependencies = ["M16.IPC"]
 invariants = ["C06","C13"]
@@ -743,7 +743,7 @@ gate = "G-GUI"
 
 [[requirement]]
 id = "V2.GUI.UX"
-requirement = "Локализация i18n/l10n через общий клиентский крейт ucc-i18n для Rust GUI, меню ucc-desktop-tray и уведомлений ucc-session-agent без uccd (RU/EN + расширяемые каталоги с plural-формами, fallback на EN и переключением на лету без перезапуска демона), Light/Dark/Auto, accessibility, IME, multi-monitor, hotplug и resync."
+requirement = "Локализация i18n/l10n через реализованный общий клиентский крейт crates/ucc-i18n (ICU4X 2.4) для Rust GUI (crates/ucc-ui), меню ucc-desktop-tray и уведомлений ucc-session-agent без uccd (RU/EN + расширяемые каталоги с plural-формами, fallback на EN и переключением на лету без перезапуска демона), Light/Dark/Auto, accessibility, IME, multi-monitor, hotplug и resync."
 adr = ["ADR-14"]
 component = "Rust GUI"
 release = "2.0.0"
@@ -1061,7 +1061,7 @@ gate = "G-HIL"
 
 [[requirement]]
 id = "V2.THERMAL.PID"
-requirement = "Opt-in (default: false) замкнутый PI/PID-контур терморегуляции CPU в PowerThermalController: динамическое регулирование RAPL PL1 (intel-rapl-mmio:0 с сохранением PL1_profile в intel-rapl:0 и EC как верхнего потолка), сжатие constraint_0_time_window_us (1–5 s) и опциональное поджатие PL2 на время регулирования по x86_pkg_temp/coretemp (0 Hz в простое, пробуждение по thermal netlink или быстрый цикл 250–500 ms при T >= T_target - 10 °C, асимметричный шаг с deadband |ΔPL1| >= 2 W), проактивный backoff PL1 по EC WMI 0x00c1, аддитивный feed-forward кулеров/СЖО по RAPL energy_uj в CoolingController строго при fan.useControl == true (под защитой C03) или для СЖО, мягкий runtime-детект конфликта thermald.service (без systemd Conflicts=, диагностический статус ConflictExternalDaemon), runtime-probe с readback в CapabilityDescriptor (Unsupported/LockedByFirmware на AMD/Windows/залоченном BIOS) и гарантированный откат (PL1_profile, constraint_0_time_window_us) в P0 HardwareArbiter (Suspending/ShuttingDown/смена профиля) и через /run/ucc/ + ExecStopPost (ucc-hardware --restore-rapl) при SIGKILL."
+requirement = "Opt-in (default: false) замкнутый PI/PID-контур терморегуляции CPU (модуль ThermalPidController реализован в crates/ucc-daemon-core/src/thermal_pid.rs, подключение в PowerThermalController/uccd запланировано) в PowerThermalController: динамическое регулирование RAPL PL1 (intel-rapl-mmio:0 с сохранением PL1_profile в intel-rapl:0 и EC как верхнего потолка), сжатие constraint_0_time_window_us (1–5 s) и опциональное поджатие PL2 на время регулирования по x86_pkg_temp/coretemp (0 Hz в простое, пробуждение по thermal netlink или быстрый цикл 250–500 ms при T >= T_target - 10 °C, асимметричный шаг с deadband |ΔPL1| >= 2 W), проактивный backoff PL1 по EC WMI 0x00c1, аддитивный feed-forward кулеров/СЖО по RAPL energy_uj в CoolingController строго при fan.useControl == true (под защитой C03) или для СЖО, мягкий runtime-детект конфликта thermald.service (без systemd Conflicts=, диагностический статус ConflictExternalDaemon), runtime-probe с readback в CapabilityDescriptor (Unsupported/LockedByFirmware на AMD/Windows/залоченном BIOS) и гарантированный откат (PL1_profile, constraint_0_time_window_us) в P0 HardwareArbiter (Suspending/ShuttingDown/смена профиля) и через /run/ucc/ + ExecStopPost (ucc-hardware --restore-rapl) при SIGKILL."
 adr = ["ADR-05","ADR-09"]
 component = "PowerThermalController, CoolingController, ucc-hardware"
 release = "2.0.0"
@@ -1194,3 +1194,63 @@ evidence_status = "required"
 status = "open"
 gate = "G-LAYER-FREEZE"
 
+
+[[requirement]]
+id = "V13.UI.SLINT"
+requirement = "[v1.3.0] Реализация production GUI на Rust/Slint (crates/ucc-ui, 82 .rs файла, max 485 LOC) с default = [\"gpu-femtovg\"], автоматическим software/CPU fallback и dGPU battery protection (21a08b4d), а также удаление легаси Qt6 (4ebc8e10)."
+adr = ["ADR-14"]
+component = "ucc-ui"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C06","C13"]
+acceptance_tests = ["V13.UI.SLINT-AC01 · Все .rs/.slint файлы crates/ucc-ui <= 500 LOC, gpu-femtovg default с fallback/dGPU battery protection, Qt6 полностью удалён."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["docs/design/UCC_SLINT_ARCHITECTURE.md","docs/architecture/ARCHITECTURE_CONTRACTS.md"]
+evidence_status = "required"
+status = "open"
+gate = "G-GUI"
+
+[[requirement]]
+id = "V13.UI.I18N"
+requirement = "[v1.3.0] Реализация клиентского крейта crates/ucc-i18n (ICU4X 2.4, 6 .rs файлов / 1,371 LOC), исключённого из привилегированного uccd и root workspace, с RU/EN каталогами, plural-формами и fallback на EN."
+adr = ["ADR-14"]
+component = "ucc-i18n"
+release = "2.0.0"
+dependencies = ["V13.UI.SLINT"]
+invariants = ["C13"]
+acceptance_tests = ["V13.UI.I18N-AC01 · 0 i18n-зависимостей в uccd; RU/EN ключи и plural-формы проверены юнит-тестами."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["docs/design/UCC_SLINT_ARCHITECTURE.md","docs/architecture/TECHNOLOGY_DECISIONS.md"]
+evidence_status = "required"
+status = "open"
+gate = "G-GUI"
+
+[[requirement]]
+id = "V13.FORMAL.KANI"
+requirement = "[v1.3.0] Базовый контур формальной верификации и fuzz-корпусов: 8 inline #[kani::proof] харнесов (5 в ucc-core/src/kani_proofs.rs, 3 в ucc-daemon-core/src/kani_proofs.rs под #[cfg(kani)]) и 2 статических fuzz-corpus теста (config_and_import_fuzz_corpus, metrics_and_ble_fuzz_corpus)."
+adr = ["ADR-18"]
+component = "ucc-core, ucc-daemon-core, ucc-config, ucc-hardware"
+release = "2.0.0"
+dependencies = ["M16.ARBITER"]
+invariants = ["C01","C02","C04","C14"]
+acceptance_tests = ["V13.FORMAL.KANI-AC01 · 8 inline Kani харнесов и 2 статических fuzz-corpus теста присутствуют и проходят CI (formal-and-assurance.yml)."]
+verification_method = "formal verification and fuzzing"
+evidence = ["docs/architecture/HIGH_ASSURANCE_CORE_PROOF_REPORT.md","docs/architecture/FEASIBILITY_AND_PROOF_MATRIX.md"]
+evidence_status = "required"
+status = "open"
+gate = "G-FORMAL"
+
+[[requirement]]
+id = "V13.DBUS.V2EC"
+requirement = "[v1.3.0] Расширение D-Bus интерфейса до 158 #[zbus(name)] методов (165 pub async fn реализаций, 177 pub fn всего) и 7 сигналов с сохранением обратной совместимости v1.2 (137 методов)."
+adr = ["ADR-12"]
+component = "ucc-dbus, ucc-contracts"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C06"]
+acceptance_tests = ["V13.DBUS.V2EC-AC01 · specs/perf-baseline-v1.0.json и xtask arch-check согласованы на 158 методах / 7 сигналах."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["specs/perf-baseline-v1.0.json","docs/architecture/FINAL_ROADMAP.md"]
+evidence_status = "required"
+status = "open"
+gate = "G-PROCESS"

@@ -145,7 +145,7 @@ pub(super) fn resolve_live_pci_path(
     explicit_pci_paths: &HashSet<String>,
 ) -> Result<(String, Option<String>), &'static str> {
     let Some(expected) = dev.get("pci_id").and_then(|v| v.as_str()) else {
-        return Ok((normalized_path.to_string(), None));
+        return Err("pci_id_missing");
     };
     let Some(dev_prefix) = normalized_path.strip_suffix("/power/control") else {
         return Err("pci_id_mismatch");
@@ -177,7 +177,7 @@ pub(super) fn resolve_live_usb_path(
     explicit_usb_paths: &HashSet<String>,
 ) -> Result<(String, Option<String>), &'static str> {
     let Some(expected) = dev.get("usb_id").and_then(|v| v.as_str()) else {
-        return Ok((path.to_string(), None));
+        return Err("usb_id_missing");
     };
     let Some(dev_prefix) = path.strip_suffix("/power/control") else {
         return Err("usb_id_mismatch");

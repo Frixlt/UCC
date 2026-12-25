@@ -6,15 +6,28 @@ use super::{
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use ucc_dbus::MAX_JSON_PAYLOAD_BYTES as MAX;
+use ucc_dbus::ipc::MAX_IPC_RESPONSE_BYTES as MAX_RESPONSE;
 
-#[derive(Default)]
 pub struct Live {
     bus: Option<zbus::blocking::Connection>,
     fallback_bus: Mutex<Option<zbus::blocking::Connection>>,
     terminate_rt: Option<tokio::runtime::Runtime>,
     alt: bool,
     l2_cache: BTreeMap<u32, u64>,
+    read_only_preview: bool,
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        Self {
+            bus: None,
+            fallback_bus: Mutex::new(None),
+            terminate_rt: None,
+            alt: false,
+            l2_cache: BTreeMap::new(),
+            read_only_preview: super::is_read_only_preview(),
+        }
+    }
 }
 
 impl Live {
@@ -128,7 +141,7 @@ impl Live {
                 Call::FanSwitch(enabled, level) => invoke!(bool, (*enabled, *level)),
                 Call::History(since) => {
                     let bytes: Vec<u8> = p.call(n, &(since,))?;
-                    if bytes.len() > MAX {
+                    if bytes.len() > MAX_RESPONSE {
                         return Err(zbus::Error::Failure("IPC payload".into()));
                     }
                     decode(&bytes).map_err(zbus::Error::Failure)?
@@ -175,6 +188,9 @@ impl Client for Live {
     }
 
     fn call(&mut self, q: &Call) -> Reply {
+        if self.read_only_preview && q.is_mutating() {
+            return Err("Read-only preview mode: mutating action blocked".into());
+        }
         use ucc_desktop::{ProcessTerminator, SessionReader, TerminationTarget};
         if let Call::Session(processes) = q {
             let mut val =

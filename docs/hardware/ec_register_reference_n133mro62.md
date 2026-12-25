@@ -2,7 +2,7 @@
 
 Complete, 100%-coverage register-by-register technical reference for `N133MRO62_ec_it5571_128k.bin` (`EC 2.06.00.00`, `ECVER = 0x86`, `ITE EC-V14.6`, SHA-256 `7a614426830e52b01691da1652dff1c8dd465262b93daf21847eca131a73e773`) covering **all 979 active addresses in `0x0400..0x18FF`** (plus indexed `0x0F00..0x0F5F` RamFan 1.5 and boardview `U27` netlist cross-references from `X6AR5XXX V1.1.cad`).
 
-> **Hardware Status: HOLD** — Read-only firmware interoperability documentation for `Frixlt/UCC` and Open EC research. Do not write undocumented internal EC RAM (`0x0800..0x0AFF`) or raw ITE hardware MMIO (`0x1000..0x18FF`) from userspace.
+> **Hardware Status: VERIFIED (`v1.2.0-rc.2` HIL PASS on `X6AR55xY` / `0x1A`) — HOLD on undocumented internal writes only.** Documented host-ABI registers verified by HIL and `uwcc-dkms 1.2.0` are safe via `uwcc-rs`; do **not** write undocumented internal EC RAM (`0x0800..0x0AFF`) or raw ITE hardware MMIO (`0x1000..0x18FF`) from userspace.
 
 ## Table of Contents
 
@@ -566,7 +566,7 @@ The following addresses have zero static code or table references in `N133MRO62_
 | `0x0708..0x0709` | Uniwill `0x1A` EC activation / Custom mode init | **Inactive (0 hits)** — completely unreferenced by EC firmware | **RO** on `N133MRO62` (or harmless no-op RW for cross-model `0x1A` compat) |
 | `0x0748..0x074B` | `EC_ADDR_LIGHTBAR_AC_CTRL` (`0x0748`) & Lightbar RGB (`0x0749..0x074B`) | **Inactive (0 hits)** — chassis has no EC-controlled lightbar on `0x0748..0x074B`; lid logo uses `0x0769..0x076E` / HID `048D:7001` | **RO** on `N133MRO62` (currently allowlisted in UCC for cross-model lightbar support; writes are no-ops on this EC) |
 | `0x0752` | Manual fan mode / secondary perf control | **Inactive (0 hits)** — fan manual/boost lives solely in `0x0751` (plus direct PWM override in `0x0759`/`0x075A`) | **RO** on `N133MRO62` (currently allowlisted in UCC; writes are no-ops on this EC) |
-| `0x0753` | Dangerous VRM limit register (other Uniwill models) | **Inactive (0 hits)** in `N133MRO62` | **RO / BLOCKED** — keep permanently denied for cross-model safety (matches `validation.rs`) |
+| `0x0753` | `CPU_VRM_CURRENT_LIMIT` (renamed in Batch 1; dangerous VRM limit on other Uniwill models) | **Inactive (0 hits)** in `N133MRO62` | **RO / BLOCKED** — keep permanently denied for cross-model safety (matches `validation.rs`) |
 | `0x0774..0x077D` | `ROMID[4..13]` tail | **Inactive (0 direct EC hits)** — only `0x0770..0x0773` are read by EC | **RO** (BIOS-populated ROMID region; matches `validation.rs`) |
 
 ### 2.2 Remaining Unreferenced / Reserved Gaps (0 Hits)

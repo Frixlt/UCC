@@ -787,7 +787,14 @@ impl CpuWorker {
                 "CpuWorker: Incorrect settings, reapplying profile (attempt {}/{})",
                 self.validation_failure_count, MAX_REAPPLY_ATTEMPTS
             );
-            let _ = self.apply_cpu_profile(profile);
+            if let Err(err) = self.apply_cpu_profile(profile) {
+                warn!(
+                    attempt = self.validation_failure_count,
+                    max_attempts = MAX_REAPPLY_ATTEMPTS,
+                    error = %err,
+                    "CpuWorker: failed to reapply CPU profile"
+                );
+            }
             false
         }
     }

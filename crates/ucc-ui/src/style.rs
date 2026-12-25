@@ -166,7 +166,7 @@ pub fn labels(lang: Language) -> Labels {
         render_dgpu: t(RenderDgpu),
         render_battery_eco: t(RenderBatteryEco),
         render_battery_hint: t(RenderBatteryHint),
-        render_restart_label: t(RenderRestartHint),
+        render_restart_label: t(RenderRestartNeeded),
         pkg_search_hint: t(PkgSearchHint),
         source_code: t(SourceCode),
         service_version: t(ServiceVersion),

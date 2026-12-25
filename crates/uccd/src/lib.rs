@@ -75,6 +75,7 @@ mod pid_lock_unix {
                 .file_name()
                 .ok_or_else(|| format!("Invalid PID file path {}", path.display()))?
                 .to_os_string();
+            #[allow(clippy::disallowed_methods)] // O_DIRECTORY|O_NOFOLLOW parent dir open
             let dir_file = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)

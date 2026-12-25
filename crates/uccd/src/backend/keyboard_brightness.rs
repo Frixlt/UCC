@@ -17,7 +17,10 @@ pub(super) fn profile_keyboard_brightness_pct(profile: &UccProfile) -> Option<u8
 
 /// Scales a percentage (`0..=100`) into the hardware `0..=max_brightness` range (clamped to `u8`).
 pub(super) fn scale_pct_to_raw(pct: u8, max_brightness: u32) -> u8 {
-    let max_b = max_brightness.clamp(1, u32::from(u8::MAX));
+    if max_brightness == 0 {
+        return 0;
+    }
+    let max_b = max_brightness.min(u32::from(u8::MAX));
     ((u32::from(pct.min(100)) * max_b + 50) / 100).min(max_b) as u8
 }
 
@@ -80,6 +83,9 @@ mod tests {
         assert_eq!(scale_pct_to_raw(50, 50), 25);
         assert_eq!(scale_pct_to_raw(100, 50), 50);
         assert_eq!(scale_pct_to_raw(150, 50), 50);
+        assert_eq!(scale_pct_to_raw(0, 0), 0);
+        assert_eq!(scale_pct_to_raw(50, 0), 0);
+        assert_eq!(scale_pct_to_raw(100, 0), 0);
     }
 
     #[test]

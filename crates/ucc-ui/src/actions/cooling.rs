@@ -81,7 +81,7 @@ fn handle_inner(
             *call = Some(Call::Fan(names[i].clone()));
         }
         "channel" => {
-            vm.channel = num()?.min(2);
+            vm.channel = num()?.min(3);
             vm.selected = 0;
             vm.curve_selected = None;
         }

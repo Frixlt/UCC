@@ -355,6 +355,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn ec_get_tcc_target_temp_amd_impl(&self) -> i32 {
+        let Some(_g) = self.enter_ec_ext_read() else {
+            return -1;
+        };
         self.platform
             .ec_extended()
             .and_then(|e| e.read_tcc_target_temp_amd().ok())

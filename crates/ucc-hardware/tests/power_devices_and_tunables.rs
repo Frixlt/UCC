@@ -25,6 +25,8 @@ fn test_power_devices_apply_every_mode_without_real_sysfs() {
     let sys = root.path().join("sys");
     let proc = root.path().join("proc");
 
+    write_file(&sys.join("bus/pci/devices/0000:02:00.0/vendor"), "0x10de");
+    write_file(&sys.join("bus/pci/devices/0000:02:00.0/device"), "0x2860");
     write_file(
         &sys.join("bus/pci/devices/0000:02:00.0/power/control"),
         "auto",
@@ -65,6 +67,7 @@ fn test_power_devices_apply_every_mode_without_real_sysfs() {
         "devices": [
             {
                 "type": "pci",
+                "pci_id": "0x10de:0x2860",
                 "path": "/sys/bus/pci/devices/0000:02:00.0/power/control",
                 "name": "Test PCI GPU",
                 "ac_val": "on",
@@ -191,6 +194,8 @@ fn test_rejects_arbitrary_paths_and_injection_attempts() {
 fn test_rescan_preserves_disconnected_devices_and_user_edits() {
     let root = TempDir::new().unwrap();
     let sys = root.path().join("sys");
+    write_file(&sys.join("bus/pci/devices/0000:00:00.0/vendor"), "0x8086");
+    write_file(&sys.join("bus/pci/devices/0000:00:00.0/device"), "0xa700");
     write_file(
         &sys.join("bus/pci/devices/0000:00:00.0/power/control"),
         "on",
@@ -199,6 +204,7 @@ fn test_rescan_preserves_disconnected_devices_and_user_edits() {
 
     let saved = json!({
         "type": "usb",
+        "usb_id": "1234:5678",
         "path": "/sys/bus/usb/devices/1-7/power/control",
         "name": "Custom External USB Keyboard",
         "ac_val": "on",
@@ -241,6 +247,7 @@ fn test_cpu_overlay_and_nvidia_blackwell_guard() {
     let sys = root.path().join("sys");
     let gpu_base = sys.join("bus/pci/devices/0000:02:00.0");
     write_file(&gpu_base.join("vendor"), "0x10de");
+    write_file(&gpu_base.join("device"), "0x2860");
     write_file(&gpu_base.join("class"), "0x030000");
     write_file(&gpu_base.join("power/control"), "auto");
     write_file(&sys.join("devices/system/cpu/intel_pstate/no_turbo"), "0");
@@ -261,6 +268,7 @@ fn test_cpu_overlay_and_nvidia_blackwell_guard() {
         "devices": [
             {
                 "type": "pci",
+                "pci_id": "0x10de:0x2860",
                 "path": "/sys/bus/pci/devices/0000:02:00.0/power/control",
                 "name": "NVIDIA GPU",
                 "ac_val": "on",
@@ -298,6 +306,7 @@ fn test_absent_hardware_reported_as_failure() {
         "devices": [
             {
                 "type": "pci",
+                "pci_id": "0x10de:0x2860",
                 "path": "/sys/bus/pci/devices/0000:02:00.0/power/control",
                 "name": "Missing PCI Device",
                 "ac_val": "on",
@@ -321,6 +330,7 @@ fn test_disabling_keep_awake_and_switching_to_battery_undoes_persistence() {
     let proc = sys.join("proc");
     let gpu = sys.join("bus/pci/devices/0000:02:00.0");
     write_file(&gpu.join("vendor"), "0x10de");
+    write_file(&gpu.join("device"), "0x2860");
     write_file(&gpu.join("class"), "0x030000");
     write_file(&gpu.join("power/control"), "auto");
     write_file(&gpu.join("power/runtime_status"), "active");
@@ -345,6 +355,7 @@ fn test_disabling_keep_awake_and_switching_to_battery_undoes_persistence() {
         "devices": [
             {
                 "type": "pci",
+                "pci_id": "0x10de:0x2860",
                 "path": "/sys/bus/pci/devices/0000:02:00.0/power/control",
                 "name": "NVIDIA GPU",
                 "ac_val": "on",

@@ -230,15 +230,20 @@ pub fn verify_signed_evidence_record(
 }
 
 fn resolve_evidence_path(repo_root: &Path, evidence_dir: Option<&Path>, ev_rel: &str) -> PathBuf {
+    let rel = Path::new(ev_rel);
     if let Some(dir) = evidence_dir {
-        if let Some(name) = Path::new(ev_rel).file_name() {
-            let oob = dir.join(name);
-            if oob.is_file() {
-                return oob;
-            }
+        // Preserve relative structure under OOB evidence_dir and never fall back to repo_root
+        // (rejecting absolute paths or parent-dir traversal components).
+        if !rel.is_absolute()
+            && !rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return dir.join(rel);
         }
+        return dir.join("__invalid_evidence_rel_path__");
     }
-    repo_root.join(ev_rel)
+    repo_root.join(rel)
 }
 
 fn verify_revision_binding(
@@ -270,6 +275,10 @@ fn verify_revision_binding(
                 "{label}: tested_source_tree_sha `{ev_sha}` != Git HEAD `{head}`."
             ));
         }
+    } else {
+        errors.push(format!(
+            "{label}: cannot verify revision binding (neither expected_revision nor Git HEAD could be resolved)."
+        ));
     }
 }
 
@@ -318,6 +327,7 @@ fn verify_signature_binding(
 }
 
 fn git_head_sha(repo_root: &Path) -> Option<String> {
+    #[allow(clippy::disallowed_methods)] // git worktree metadata probe before rev-parse
     if !repo_root.join(".git").exists() {
         return None;
     }

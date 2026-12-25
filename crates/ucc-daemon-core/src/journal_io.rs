@@ -69,6 +69,7 @@ pub(super) fn open_journal_read(path: &Path) -> io::Result<(File, Metadata)> {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC wrapper
     let file = opts.open(path)?;
     let meta = verify_regular_file(&file, path)?;
     Ok((file, meta))
@@ -90,6 +91,7 @@ pub(super) fn open_journal_append(path: &Path) -> io::Result<(File, Metadata)> {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_NONBLOCK wrapper
     let file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -108,6 +110,7 @@ pub(super) fn open_journal_append(path: &Path) -> io::Result<(File, Metadata)> {
                     }
                 }
             }
+            #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_NONBLOCK wrapper retry after mkdir
             opts.open(path)?
         }
         Err(e) => return Err(e),
@@ -131,6 +134,7 @@ pub(super) fn open_journal_write_existing(path: &Path) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_NONBLOCK wrapper
     let file = opts.open(path)?;
     verify_regular_file(&file, path)?;
     Ok(file)
@@ -158,6 +162,7 @@ pub(super) fn create_compact_temp(path: &Path) -> io::Result<(PathBuf, File)> {
         let mut tmp_os = path.as_os_str().to_os_string();
         tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
         let candidate = PathBuf::from(tmp_os);
+        #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_NONBLOCK temp file creation
         match opts.open(&candidate) {
             Ok(f) => {
                 verify_regular_file(&f, &candidate)?;
@@ -182,6 +187,7 @@ pub(super) fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_DIRECTORY parent dir sync
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(
@@ -278,6 +284,7 @@ pub(crate) fn rename_in_parent_dir(from: &Path, to: &Path) -> io::Result<()> {
                 "destination path missing file name",
             )
         })?;
+        #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_DIRECTORY dirfd for renameat
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(
@@ -306,6 +313,7 @@ pub(crate) fn unlink_in_parent_dir(path: &Path) -> io::Result<()> {
         let name = path
             .file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path missing file name"))?;
+        #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_DIRECTORY dirfd for unlinkat
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(

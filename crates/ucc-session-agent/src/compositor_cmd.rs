@@ -51,8 +51,40 @@ pub(crate) async fn run_compositor_command(
     const MAX_COMPOSITOR_STDOUT_BYTES: u64 = 1024 * 1024;
     const MAX_COMPOSITOR_STDERR_BYTES: u64 = 4096;
 
+    struct ProcessGroupKillGuard {
+        #[cfg(unix)]
+        pgid: Option<u32>,
+    }
+
+    impl ProcessGroupKillGuard {
+        fn disarm(&mut self) {
+            #[cfg(unix)]
+            {
+                self.pgid = None;
+            }
+        }
+    }
+
+    impl Drop for ProcessGroupKillGuard {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            if let Some(pid) = self.pgid.take() {
+                if pid > 0 && pid <= i32::MAX as u32 {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(pid as i32),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+            }
+        }
+    }
+
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
+    let mut pg_guard = ProcessGroupKillGuard {
+        #[cfg(unix)]
+        pgid: child_pid,
+    };
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let has_stdout = stdout_pipe.is_some();
@@ -142,15 +174,21 @@ pub(crate) async fn run_compositor_command(
 
     let result = tokio::time::timeout(timeout, wait_and_read).await;
     match result {
-        Ok(res) => res,
+        Ok(res) => {
+            pg_guard.disarm();
+            res
+        }
         Err(_) => {
             #[cfg(unix)]
             if let Some(pid) = child_pid {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+                if pid > 0 && pid <= i32::MAX as u32 {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(pid as i32),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
             }
+            pg_guard.disarm();
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
             warn!(

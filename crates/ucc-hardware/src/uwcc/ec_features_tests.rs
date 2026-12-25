@@ -67,3 +67,12 @@ fn storage_drain_and_turbo_and_ro_telemetry() {
     assert_eq!(t.ssd_temp_c, Some(42));
     assert_eq!(t.factory_gaming.unwrap().pl4_w, 300);
 }
+
+#[test]
+fn reapply_volatile_ec_state_reads_valid_start_threshold() {
+    let (tr, b) = mock_backend();
+    tr.set_reg(uwcc_ec_reg::CHARGE_LIMIT_DOWN, 70);
+    tr.set_reg(uwcc_ec_reg::CHARGE_CTRL, 85);
+    b.reapply_volatile_ec_state(None, Some(80), None).unwrap();
+    assert_eq!(tr.get_reg(uwcc_ec_reg::CHARGE_CTRL), Some(80));
+}

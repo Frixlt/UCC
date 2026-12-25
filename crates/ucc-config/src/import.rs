@@ -1553,12 +1553,14 @@ pub fn convert_offline_import(
     });
 
     let settings_val = Value::Object(result_map);
-    let parsed =
-        <crate::UccSettings as serde::Deserialize>::deserialize(&settings_val).map_err(|err| {
-            ConfigError::Validation(format!(
-                "Converted settings failed schema validation: {err}"
-            ))
-        })?;
+    let parsed = crate::legacy_kb::deserialize_settings_value_with_legacy_kb_brightness(
+        settings_val.clone(),
+    )
+    .map_err(|err| {
+        ConfigError::Validation(format!(
+            "Converted settings failed schema validation: {err}"
+        ))
+    })?;
     crate::ConfigManager::validate_settings(&parsed)?;
 
     Ok(OfflineImportOutput {
@@ -2046,7 +2048,10 @@ pub fn convert_mechrevo_tcc(
     }
 
     let result_val = Value::Object(result_map);
-    let parsed = crate::UccSettings::deserialize(&result_val).map_err(|err| {
+    let parsed = crate::legacy_kb::deserialize_settings_value_with_legacy_kb_brightness(
+        result_val.clone(),
+    )
+    .map_err(|err| {
         ConfigError::Validation(format!(
             "Converted settings failed schema validation: {err}"
         ))

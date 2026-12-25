@@ -517,6 +517,15 @@ impl ActionExecutor {
             let needs_reset = !revoked.is_empty() || cur_active != cur_base;
             (cur_ns, cur_active, needs_reset, revoked)
         };
+        let nonempty_id = |v: &serde_json::Value, k: &str| {
+            v.get(k).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+        };
+        let requested_profile_id = match &cmd {
+            CoreCommand::ApplyProfile { profile_json } => {
+                serde_json::from_str::<serde_json::Value>(profile_json).ok().and_then(|v| nonempty_id(&v, "id"))
+            }
+            _ => None,
+        };
         let (pre_key, pre_epoch) = self.applied_temp_fan_snapshot();
         let prev_unknown = self.snapshot_unknown_cursor();
         match port.execute_domain_command(
@@ -527,6 +536,9 @@ impl ActionExecutor {
             cmd_now_ns,
         ) {
             Ok(data) => {
+                let applied_profile_id = nonempty_id(&data, "profile_id")
+                    .or_else(|| nonempty_id(&data, "active_profile_id"))
+                    .or(requested_profile_id);
                 let (post_ns, post_boot) =
                     (self.clock.awake_now().as_nanos(), self.clock.boot_now());
                 let no_temp_lease = self
@@ -534,16 +546,26 @@ impl ActionExecutor {
                     .effective_lease_dual(&LeaseResource::TempProfile, post_ns, post_boot)
                     .is_none();
                 let mut new_active = String::new();
+                let mut should_publish = false;
                 let (rev, _) = self.state_store.commit_transition(|st| {
-                    if needs_active_reset
-                        && no_temp_lease
-                        && st.desired.active_profile_id == cur_active
-                    {
-                        st.desired.active_profile_id = st.desired.base_profile_id.clone();
+                    if no_temp_lease && st.desired.active_profile_id == cur_active {
+                        if let Some(ref pid) = applied_profile_id {
+                            if st.desired.active_profile_id != *pid || needs_active_reset {
+                                st.desired.active_profile_id = pid.clone();
+                                should_publish = true;
+                            }
+                        } else if needs_active_reset {
+                            st.desired.active_profile_id = st.desired.base_profile_id.clone();
+                            should_publish = true;
+                        }
                     }
-                    if no_temp_lease && st.desired.active_profile_id == st.desired.base_profile_id {
+                    if no_temp_lease
+                        && (applied_profile_id.is_some()
+                            || st.desired.active_profile_id == st.desired.base_profile_id)
+                    {
                         self.degraded_resources
                             .fetch_and(!DEGRADED_TEMP_PROFILE, Ordering::AcqRel);
+                        self.maybe_mark_converged(st, false);
                     }
                     new_active = st.desired.active_profile_id.clone();
                     st.desired.revisions.profile_gen =
@@ -551,7 +573,7 @@ impl ActionExecutor {
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(post_ns);
                 });
-                if needs_active_reset && no_temp_lease {
+                if should_publish && no_temp_lease {
                     self.publish_profile_applied(new_active, rev);
                 }
                 drop(_profile_io);
@@ -742,6 +764,8 @@ impl ActionExecutor {
                                 "action deadline expired while waiting on in-flight idempotency key",
                             ));
                         }
+                        // Note: Condvar::wait_timeout sleeps on OS real CLOCK_MONOTONIC while
+                        // wait_deadline_ns is derived from self.clock.awake_now().
                         let remaining = Duration::from_nanos(wait_deadline_ns - now_ns);
                         cache.inc_waiters();
                         let (mut guard_next, wait_res) = self

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod activation;
 mod events;
 pub(crate) mod respawn;
 mod shortcuts;
@@ -39,11 +40,28 @@ struct Desktop {
     refresh: Cell<bool>,
     blur: Cell<Option<bool>>,
     power_stale: Cell<bool>,
+    read_only_preview: bool,
+    pending_token: activation::PendingToken,
 }
 
 impl Desktop {
     fn visible(&self) -> bool {
         self.focused.get() && !self.covered.get()
+    }
+
+    fn activate_window(&self, ui: &Shell) {
+        let _token = activation::take_pending_token(&self.pending_token);
+        let _ = ui.show();
+        ui.window().with_winit_window(|win| {
+            win.set_minimized(false);
+            win.set_visible(true);
+            win.focus_window();
+        });
+        self.focused.set(true);
+        self.covered.set(false);
+        self.request(true, None);
+        self.paint(ui);
+        self.schedule(ui);
     }
 
     fn paint(&self, ui: &Shell) {
@@ -70,6 +88,11 @@ impl Desktop {
 
     fn request(&self, full: bool, write: Option<ipc::Call>) {
         let mut vm = self.vm.borrow_mut();
+        if self.read_only_preview && write.as_ref().is_some_and(ipc::Call::is_mutating) {
+            vm.failure = "Read-only preview mode: mutating action blocked".into();
+            vm.message = Some(Message::Failed);
+            return;
+        }
         if vm.pending {
             if full {
                 self.refresh.set(true)
@@ -267,6 +290,8 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
         vm_init.failure = "Failed to restore respawn state".into();
         vm_init.message = Some(Message::Failed);
     }
+    let read_only_preview = !mock && ipc::is_read_only_preview();
+    let pending_token = activation::PendingToken::default();
     let controller = Rc::new(Desktop {
         vm: RefCell::new(vm_init),
         view: Rc::new(RefCell::new(View::new(compositor())?)),
@@ -281,6 +306,8 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
         refresh: Cell::default(),
         blur: Cell::default(),
         power_stale: Cell::default(),
+        read_only_preview,
+        pending_token: pending_token.clone(),
     });
     let c = controller.clone();
     ui.on_received(move || {
@@ -388,8 +415,12 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
             c.act(&ui, &a)
         }
     });
+    let has_startup_token = activation::read_startup_activation_token().is_some();
     controller.paint(&ui);
     ui.show()?;
+    if has_startup_token {
+        activation::clear_startup_activation_token();
+    }
     if let Some(y) = pending_scroll_y.filter(|v| v.is_finite()) {
         ui.invoke_set_scroll_y(y.clamp(-1_000_000.0, 0.0));
     }
@@ -402,11 +433,17 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
             .map(|ui| c.on_event(&ui, e))
             .unwrap_or(EventResult::Propagate)
     });
+    let _activation = if mock {
+        activation::ActivationHandle::none(false)
+    } else {
+        activation::register(ui.as_weak(), pending_token, read_only_preview)
+    };
     #[cfg(target_os = "linux")]
     if !mock {
         ipc::watch_power(ui.as_weak());
     }
     controller.request(true, None);
     slint::run_event_loop()?;
+    drop(_activation);
     Ok(())
 }

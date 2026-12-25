@@ -44,6 +44,12 @@ function parseEnvBool(raw) {
 
 function resolveDbusTarget() {
     const getenv = typeof GLib?.getenv === 'function' ? name => GLib.getenv(name) : () => null;
+    if (parseEnvBool(getenv('UCCD_ALLOW_DBUS_OVERRIDE')) !== true) {
+        return {
+            busName: DEFAULT_BUS_NAME,
+            busType: Gio.BusType.SYSTEM,
+        };
+    }
     const rawService = getenv('UCCD_DBUS_SERVICE');
     const customService = typeof rawService === 'string' ? rawService.trim() : '';
     const sessionOverride = parseEnvBool(getenv('UCCD_DBUS_SESSION'));

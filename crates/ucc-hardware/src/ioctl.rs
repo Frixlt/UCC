@@ -256,6 +256,7 @@ impl TuxedoIoDevice {
     #[cfg(unix)]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, IoctlError> {
         let path_buf = path.as_ref().to_path_buf();
+        #[allow(clippy::disallowed_methods)] // O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC char device open
         let file = OpenOptions::new()
             .read(true)
             .write(true)

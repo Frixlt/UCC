@@ -149,6 +149,9 @@ pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), Va
         0x07B9 if (val & 0x7F) != 0 && ((val & 0x7F) < 20 || (val & 0x7F) > 100) => {
             Err(ValidationError::InvalidArgument)
         }
+        // Note: 0x0748..=0x074B, 0x07D0, and 0x07E2..=0x07E5 have 0 firmware references
+        // on N133MRO62 (X6AR55xY); kept writable in validation_gen.rs strictly for legacy
+        // Tongfang chassis compatibility until chassis-scoped gating lands in n133mro62.toml.
         0x07D0 if val != 0 && (val < 20 || val > 95) => Err(ValidationError::InvalidArgument),
         0x07F6 if val > 100 => Err(ValidationError::InvalidArgument),
         0x1804 | 0x1809 if val > UWCC_FAN_DUTY_MAX_RAW => Err(ValidationError::InvalidArgument),

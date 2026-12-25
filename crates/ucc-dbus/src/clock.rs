@@ -20,6 +20,7 @@ pub struct RealDbusClock;
 
 impl MonotonicClock for RealDbusClock {
     fn now(&self) -> Instant {
+        #[allow(clippy::disallowed_methods)] // centralized monotonic clock adapter
         // CLOCK_HYGIENE: RealClock adapter
         Instant::now()
     }

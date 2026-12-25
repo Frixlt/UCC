@@ -434,6 +434,7 @@ pub(crate) struct CpuDefaultsSnapshot {
     hwp_dynamic_boost: Option<String>,
 }
 
+#[allow(clippy::disallowed_methods)] // centralized unix_ms wall-clock helper
 pub(crate) fn unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -4022,6 +4023,7 @@ impl LiveUccdBackend {
                 ));
             }
             let owner_uid = geteuid().as_raw();
+            #[allow(clippy::disallowed_methods)] // O_DIRECTORY|O_CLOEXEC dirfd traversal anchor
             let anchor_file = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)

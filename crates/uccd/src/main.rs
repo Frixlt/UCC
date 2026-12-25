@@ -121,6 +121,7 @@ fn verify_daemon_process(
         ));
     }
 
+    #[allow(clippy::disallowed_methods)] // procfs UID verification
     let status = fs::read_to_string(format!("/proc/{pid}/status")).map_err(|e| {
         format!("Failed to verify /proc/{pid}/status UID: {e}; refusing to signal.")
     })?;
@@ -132,6 +133,7 @@ fn verify_daemon_process(
         ));
     }
 
+    #[allow(clippy::disallowed_methods)] // procfs comm verification
     let comm = fs::read_to_string(format!("/proc/{pid}/comm")).map_err(|e| {
         format!("Failed to verify /proc/{pid}/comm identity: {e}; refusing to signal.")
     })?;
@@ -142,6 +144,7 @@ fn verify_daemon_process(
         ));
     }
 
+    #[allow(clippy::disallowed_methods)] // procfs starttime verification
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|e| {
         format!("Failed to verify /proc/{pid}/stat starttime: {e}; refusing to signal.")
     })?;
@@ -220,6 +223,7 @@ fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_in
     let Some(file_name) = pid_path.file_name() else {
         return;
     };
+    #[allow(clippy::disallowed_methods)] // O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC parent dir open
     let Ok(dir_file) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -349,6 +353,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     opts.read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
 
+    #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK PID file open
     let Ok(file) = opts.open(pid_path) else {
         write_stderr_line(&format!(
             "PID file not found ({}). Daemon may not be running.",
@@ -504,6 +509,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
             return 0;
         }
         #[cfg(target_os = "linux")]
+        #[allow(clippy::disallowed_methods)] // procfs starttime verification
         let same_instance = fs::read_to_string(&proc_stat_path)
             .ok()
             .and_then(|stat| {

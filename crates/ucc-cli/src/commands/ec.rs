@@ -168,15 +168,22 @@ pub fn is_write_action(action: &EcAction) -> bool {
 }
 
 #[cfg(not(windows))]
-pub(crate) async fn build_ec_ext_client(
+pub(crate) async fn try_build_ec_ext_client(
     client: &CliClient,
-    json_mode: bool,
-) -> Result<UccdEcExtClient<'static>, i32> {
+) -> zbus::Result<UccdEcExtClient<'static>> {
     let proxy = client.proxy().inner();
     let conn = proxy.connection().clone();
     let dest = proxy.destination().to_owned();
     let path = proxy.path().to_owned();
-    UccdEcExtClient::with_target(&conn, dest, path)
+    UccdEcExtClient::with_target(&conn, dest, path).await
+}
+
+#[cfg(not(windows))]
+pub(crate) async fn build_ec_ext_client(
+    client: &CliClient,
+    json_mode: bool,
+) -> Result<UccdEcExtClient<'static>, i32> {
+    try_build_ec_ext_client(client)
         .await
         .map_err(|err| emit_rpc_error(&err, "Could not create EC extension client", json_mode))
 }

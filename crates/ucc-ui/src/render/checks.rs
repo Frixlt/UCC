@@ -372,9 +372,20 @@ fn chart_interaction(s: &mut Studio, clicked: &std::cell::RefCell<String>) -> Re
     assert!(readouts[0].0 < readouts[1].0);
     assert_ne!(readouts[0].1, readouts[1].1);
     // Refresh the model while the pointer remains over the plot.
+    // With CHART_CACHE active, unchanged history may skip re-evaluating sample_at;
+    // re-firing pointer motion at the same coordinate must still report readouts[1].
     hover.borrow_mut().clear();
     s.view.update(&s.ui, &s.vm)?;
     s.draw();
+    if hover.borrow().is_empty() {
+        s.ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(991., 390.),
+        });
+        s.ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(990., 390.),
+        });
+        s.draw();
+    }
     assert!(hover.borrow().contains(&readouts[1]));
     for (x, y, expected, count) in [
         (310., 316., "monitor-series:0", 6),

@@ -370,15 +370,21 @@ fn history_crafted_adversarial_inputs_never_panic_or_oom() {
         );
     }
 
-    // Exact cap (1_000_000) with short buffer must reject as TruncatedPayload before allocating
-    let capped_short = encode_raw_series(MetricId::GpuTemp as u8, 1_000_000, &[]);
+    // Exact cap (MAX_POINTS_PER_SERIES = 10_000) with short buffer must reject as TruncatedPayload before allocating
+    let capped_short = encode_raw_series(MetricId::GpuTemp as u8, 10_000, &[]);
     assert_eq!(
         decode_history_binary(&capped_short),
         Err(HistoryCodecError::TruncatedPayload {
             metric_id: MetricId::GpuTemp as u8,
-            expected_bytes: 1_000_000 * 16,
+            expected_bytes: 10_000 * 16,
             remaining_bytes: 0,
         })
+    );
+    // Count above MAX_POINTS_PER_SERIES (1_000_000) must reject as CountOverflow
+    let over_cap = encode_raw_series(MetricId::GpuTemp as u8, 1_000_000, &[]);
+    assert_eq!(
+        decode_history_binary(&over_cap),
+        Err(HistoryCodecError::CountOverflow(1_000_000))
     );
 
     // 4. Exhaustive unknown metric_id bytes (10..=255)

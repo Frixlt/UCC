@@ -49,3 +49,12 @@ ucc-lighting = { path = "crates/ucc-lighting" }
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+undocumented_unsafe_blocks = "deny"
+disallowed_methods = "deny"

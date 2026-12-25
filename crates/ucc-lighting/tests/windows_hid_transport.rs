@@ -403,31 +403,32 @@ fn windows_hid_unframe_edge_cases_empty_single_and_nonzero_id() {
     assert!(unframe_windows_feature_report(&[], 0).is_empty());
     assert_eq!(unframe_windows_feature_report(&[], 4), vec![0, 0, 0, 0]);
 
-    // Leading 0x00 Report ID is stripped and zero-padded to requested_len; non-zero leading byte is preserved.
+    // Leading Report ID byte is always stripped unconditionally, even when non-zero, so payload
+    // bytes are never shifted by +1 (e.g., query_ite_current_effect).
     assert_eq!(unframe_windows_feature_report(&[0x00], 1), vec![0x00]);
     assert_eq!(
         unframe_windows_feature_report(&[0x00], 3),
         vec![0x00, 0x00, 0x00]
     );
-    assert_eq!(unframe_windows_feature_report(&[0xAB], 1), vec![0xAB]);
+    assert_eq!(unframe_windows_feature_report(&[0xAB], 1), vec![0x00]);
     assert_eq!(
         unframe_windows_feature_report(&[0xAB], 3),
-        vec![0xAB, 0x00, 0x00]
+        vec![0x00, 0x00, 0x00]
     );
 
-    // Non-zero leading Report ID is preserved verbatim, with truncation or zero-padding.
+    // Non-zero leading Report ID is stripped verbatim, with truncation or zero-padding.
     let nonzero = [0x02, 0xAA, 0xBB, 0xCC];
     assert_eq!(
-        unframe_windows_feature_report(&nonzero, 4),
-        vec![0x02, 0xAA, 0xBB, 0xCC]
+        unframe_windows_feature_report(&nonzero, 3),
+        vec![0xAA, 0xBB, 0xCC]
     );
     assert_eq!(
         unframe_windows_feature_report(&nonzero, 2),
-        vec![0x02, 0xAA]
+        vec![0xAA, 0xBB]
     );
     assert_eq!(
-        unframe_windows_feature_report(&nonzero, 6),
-        vec![0x02, 0xAA, 0xBB, 0xCC, 0x00, 0x00]
+        unframe_windows_feature_report(&nonzero, 5),
+        vec![0xAA, 0xBB, 0xCC, 0x00, 0x00]
     );
     assert!(unframe_windows_feature_report(&[0x00, 0x11, 0x22], 0).is_empty());
 }

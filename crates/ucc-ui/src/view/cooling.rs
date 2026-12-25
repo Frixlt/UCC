@@ -41,7 +41,7 @@ pub(super) fn update_cooling(ui: &Shell, v: &Vm) {
     set_model(
         ui.get_channel_choices(),
         |m| ui.set_channel_choices(m),
-        choices(&["CPU", "dGPU", t(CoolerShort)], "channel", c),
+        choices(&["CPU", "dGPU", t(CoolerShort), t(Pump)], "channel", c),
     );
     let fan_base = v.fan_base().and_then(|f| f["name"].as_str()).unwrap_or("—");
     let fan_base_choices: Vec<Choice> = v

@@ -319,7 +319,9 @@ impl ProcessTerminator {
             return report;
         }
 
+        #[allow(clippy::disallowed_methods)] // monotonic escalation deadline in pidfd wait loop
         let term_deadline = safe_deadline(Instant::now(), self.escalation);
+        #[allow(clippy::disallowed_methods)] // monotonic escalation deadline in pidfd wait loop
         while Instant::now() < term_deadline {
             for t in &mut open_targets {
                 if !t.done && Self::pidfd_exited(&t.fd) {
@@ -355,7 +357,9 @@ impl ProcessTerminator {
             }
         }
 
+        #[allow(clippy::disallowed_methods)] // monotonic kill deadline in pidfd wait loop
         let kill_deadline = safe_deadline(Instant::now(), self.deadline);
+        #[allow(clippy::disallowed_methods)] // monotonic kill deadline in pidfd wait loop
         while Instant::now() < kill_deadline {
             for t in &mut open_targets {
                 if !t.done && Self::pidfd_exited(&t.fd) {

@@ -36,20 +36,11 @@ fn retain_active_children(children: &mut Vec<Child>) {
     });
 }
 
-pub(crate) fn drain_finished_children() {
-    let mut state = lock_state();
-    retain_active_children(&mut state.children);
-}
-
-pub(crate) fn enqueue_and_reap(child: Child) {
-    {
-        let mut state = lock_state();
-        state.children.push(child);
-        if state.running {
-            return;
-        }
-        state.running = true;
+fn try_spawn_reaper_thread_locked(state: &mut ReaperState) {
+    if state.running || state.children.is_empty() {
+        return;
     }
+    state.running = true;
     if let Err(err) = std::thread::Builder::new()
         .name("ucc-ui-reaper".to_string())
         .spawn(|| loop {
@@ -64,8 +55,21 @@ pub(crate) fn enqueue_and_reap(child: Child) {
             std::thread::sleep(Duration::from_millis(100));
         })
     {
-        let mut state = lock_state();
         state.running = false;
         tracing::warn!("Spawned ucc-ui; reaper thread unavailable (queued for later reap): {err}");
     }
+}
+
+pub fn drain_finished_children() {
+    let mut state = lock_state();
+    retain_active_children(&mut state.children);
+    if !state.children.is_empty() && !state.running {
+        try_spawn_reaper_thread_locked(&mut state);
+    }
+}
+
+pub(crate) fn enqueue_and_reap(child: Child) {
+    let mut state = lock_state();
+    state.children.push(child);
+    try_spawn_reaper_thread_locked(&mut state);
 }

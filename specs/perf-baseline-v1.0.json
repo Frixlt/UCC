@@ -1,9 +1,9 @@
 {
   "schema_version": "1.0.0",
   "status": "provisional_budget_pending_hil",
-  "baseline_commit": "0e1640a0",
+  "baseline_commit": "36d013a7",
   "reference_master_plan_baseline": "9164703",
-  "notes": "Reference v1.2.0-dev performance budget and workspace inventory baseline updated to match all 12 workspace crates (including ucc-contracts and ucc-daemon-core), 10 versioned manifests, and 135 D-Bus methods.",
+  "notes": "Reference v1.3.0-rc.1 performance budget and workspace inventory baseline updated to match all 12 root workspace crates (ucc-ui and ucc-i18n excluded from root workspace), 10 versioned manifests, 158 #[zbus(name)] D-Bus methods (165 pub async fn impl fns), and 7 signals.",
   "metrics": {
     "idle_cpu_pct": 0.25,
     "rss_kib": 14336,
@@ -26,73 +26,73 @@
   },
   "workspace_counts": {
     "workspace_crates": 12,
-    "rust_source_files": 348,
-    "rust_loc": 255095,
-    "rust_tests": 1703,
+    "rust_source_files": 466,
+    "rust_loc": 375212,
+    "rust_tests": 2409,
     "kernel_uwcc_rs_files": 4,
-    "dbus_methods": 135,
+    "dbus_methods": 158,
     "dbus_signals": 7,
     "versioned_manifests": 10,
     "crates": {
       "ucc-cli": {
-        "rs_files": 35,
-        "loc": 12814,
-        "tests": 97
+        "rs_files": 45,
+        "loc": 21075,
+        "tests": 145
       },
       "ucc-config": {
-        "rs_files": 28,
-        "loc": 14869,
-        "tests": 165
+        "rs_files": 38,
+        "loc": 22111,
+        "tests": 236
       },
       "ucc-contracts": {
-        "rs_files": 8,
-        "loc": 2718,
-        "tests": 10
+        "rs_files": 9,
+        "loc": 5157,
+        "tests": 28
       },
       "ucc-core": {
-        "rs_files": 26,
-        "loc": 11278,
-        "tests": 118
+        "rs_files": 36,
+        "loc": 15568,
+        "tests": 152
       },
       "ucc-daemon-core": {
-        "rs_files": 43,
-        "loc": 22910,
-        "tests": 88
+        "rs_files": 63,
+        "loc": 47689,
+        "tests": 255
       },
       "ucc-dbus": {
-        "rs_files": 23,
-        "loc": 19454,
-        "tests": 80
+        "rs_files": 32,
+        "loc": 30658,
+        "tests": 135
       },
       "ucc-desktop": {
-        "rs_files": 14,
-        "loc": 6228,
-        "tests": 50
+        "rs_files": 18,
+        "loc": 10132,
+        "tests": 76
       },
       "ucc-hardware": {
-        "rs_files": 79,
-        "loc": 53989,
-        "tests": 363
+        "rs_files": 92,
+        "loc": 72720,
+        "tests": 543
       },
       "ucc-lighting": {
-        "rs_files": 18,
-        "loc": 13067,
-        "tests": 95
+        "rs_files": 22,
+        "loc": 22117,
+        "tests": 183
       },
       "ucc-session-agent": {
-        "rs_files": 13,
-        "loc": 7786,
-        "tests": 55
+        "rs_files": 17,
+        "loc": 12134,
+        "tests": 79
       },
       "uccd": {
-        "rs_files": 50,
-        "loc": 55352,
-        "tests": 290
+        "rs_files": 66,
+        "loc": 108168,
+        "tests": 536
       },
       "xtask": {
-        "rs_files": 11,
-        "loc": 34630,
-        "tests": 292
+        "rs_files": 28,
+        "loc": 7683,
+        "tests": 41
       }
     }
   }

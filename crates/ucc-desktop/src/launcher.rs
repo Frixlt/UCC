@@ -121,6 +121,7 @@ pub const GUI_DBUS_PREVIEW_SERVICE: &str = "com.uniwill.UccGuiPreview";
 pub const GUI_DBUS_PATH: &str = "/com/uniwill/UccGui";
 pub const GUI_DBUS_PREVIEW_PATH: &str = "/com/uniwill/UccGuiPreview";
 pub const GUI_DBUS_INTERFACE: &str = "com.uniwill.UccGui";
+pub const GUI_DBUS_ACTIVATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn is_dbus_unknown_method(err: &zbus::Error) -> bool {
     ucc_dbus::is_unknown_method(err)
@@ -265,7 +266,7 @@ pub async fn activate_or_launch_gui(
     preview: bool,
 ) -> std::io::Result<()> {
     match tokio::time::timeout(
-        std::time::Duration::from_secs(3),
+        GUI_DBUS_ACTIVATION_TIMEOUT,
         activate_gui_dbus(activation_token, preview),
     )
     .await

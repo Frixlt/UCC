@@ -13,7 +13,9 @@ use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH};
-use ucc_desktop::{activate_or_launch_gui, spawn_tray_bounded_with_quit, TrayAction};
+use ucc_desktop::{
+    activate_or_launch_gui, spawn_tray_bounded_with_quit, TrayAction, GUI_DBUS_ACTIVATION_TIMEOUT,
+};
 use zbus::export::futures_core::Stream;
 use zbus::Connection;
 
@@ -30,7 +32,10 @@ use ucc_dbus::{
 use ucc_dbus::{MAX_RPC_TIMEOUT_MS, MIN_RPC_TIMEOUT_MS};
 
 const CONNECTED_REFRESH_PERIOD: Duration = Duration::from_secs(60);
+const DISCONNECTED_REFRESH_INITIAL: Duration = Duration::from_secs(2);
+const DISCONNECTED_REFRESH_MAX: Duration = Duration::from_secs(30);
 const DISCONNECTED_REFRESH_PERIOD: Duration = Duration::from_secs(5);
+const WC_UNSUPPORTED_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_FAN_CURVES_JSON: &str = r#"{"cpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"gpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"waterCoolerFan":[{"temp":20,"speed":100},{"temp":100,"speed":100}]}"#;
 
 fn rpc_timeout_duration() -> Duration {
@@ -544,6 +549,7 @@ async fn connect_uccd() -> Result<(Connection, UccdProxy<'static>), String> {
 struct SnapshotCache {
     default_profiles: Option<Vec<(String, String)>>,
     wc_supported: Option<bool>,
+    wc_supported_negative_at: Option<std::time::Instant>,
     has_temp_fan_curves_unsupported: bool,
 }
 
@@ -551,7 +557,24 @@ impl SnapshotCache {
     fn clear(&mut self) {
         self.default_profiles = None;
         self.wc_supported = None;
+        self.wc_supported_negative_at = None;
         self.has_temp_fan_curves_unsupported = false;
+    }
+
+    fn effective_wc_supported(&self) -> Option<bool> {
+        match self.wc_supported {
+            Some(false) => {
+                if self
+                    .wc_supported_negative_at
+                    .is_some_and(|at| at.elapsed() >= WC_UNSUPPORTED_CACHE_TTL)
+                {
+                    None
+                } else {
+                    Some(false)
+                }
+            }
+            other => other,
+        }
     }
 }
 
@@ -822,17 +845,21 @@ struct ActiveProfileIdWire<'a> {
     name: Option<Cow<'a, str>>,
 }
 
+fn make_refresh_interval_with_period(period: Duration) -> tokio::time::Interval {
+    let now = tokio::time::Instant::now();
+    let start = now.checked_add(period).unwrap_or(now);
+    let mut interval = tokio::time::interval_at(start, period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    interval
+}
+
 fn make_refresh_interval(connected: bool) -> tokio::time::Interval {
     let period = if connected {
         CONNECTED_REFRESH_PERIOD
     } else {
         DISCONNECTED_REFRESH_PERIOD
     };
-    let now = tokio::time::Instant::now();
-    let start = now.checked_add(period).unwrap_or(now);
-    let mut interval = tokio::time::interval_at(start, period);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    interval
+    make_refresh_interval_with_period(period)
 }
 
 async fn next_optional_stream<S: Stream + Unpin>(stream: &mut Option<S>) -> Option<S::Item> {
@@ -988,7 +1015,7 @@ async fn fetch_snapshot(
     cache: &mut SnapshotCache,
 ) -> Result<DaemonSnapshot, SnapshotError> {
     let need_default_profiles = cache.default_profiles.is_none();
-    let cached_wc_supported = cache.wc_supported;
+    let cached_wc_supported = cache.effective_wc_supported();
     let need_wc_supported = cached_wc_supported.is_none();
     let skip_wc_status = cached_wc_supported == Some(false);
     let skip_temp_fan_curves = cache.has_temp_fan_curves_unsupported;
@@ -1321,8 +1348,12 @@ async fn fetch_snapshot(
     if let Some(defaults) = fetched_defaults {
         cache.default_profiles = Some(defaults);
     }
-    if cache.wc_supported.is_none() {
+    if cached_wc_supported.is_none() {
         cache.wc_supported = wc_supported;
+        #[allow(clippy::disallowed_methods)] // local negative-cache TTL stamp
+        {
+            cache.wc_supported_negative_at = (wc_supported == Some(false)).then(std::time::Instant::now);
+        }
     }
 
     let profiles_complete = ((default_ok && custom_ok) || fallback_ok) && settings_ok;
@@ -1750,7 +1781,12 @@ async fn main() {
 
     let mut slow_refresh =
         connected && profile_stream.is_some() && wc_stream.is_some() && owner_stream.is_some();
-    let mut refresh = make_refresh_interval(slow_refresh);
+    let mut disconnected_backoff = DISCONNECTED_REFRESH_INITIAL;
+    let mut refresh = if slow_refresh {
+        make_refresh_interval(true)
+    } else {
+        make_refresh_interval_with_period(disconnected_backoff)
+    };
     let mut fan_auto = state.fan_auto.unwrap_or(true);
     let mut tray_dirty = false;
     if connected && !fan_auto {
@@ -1810,7 +1846,7 @@ async fn main() {
             owner_lookup_pending = false;
             snapshot_cache.clear();
             slow_refresh = false;
-            refresh = make_refresh_interval(false);
+            refresh = make_refresh_interval_with_period(disconnected_backoff);
         }};
     }
 
@@ -1919,9 +1955,16 @@ async fn main() {
                             && profile_stream.is_some()
                             && wc_stream.is_some()
                             && owner_stream.is_some();
+                        if reconnected {
+                            disconnected_backoff = DISCONNECTED_REFRESH_INITIAL;
+                        }
                         if want_slow != slow_refresh {
                             slow_refresh = want_slow;
-                            refresh = make_refresh_interval(slow_refresh);
+                            refresh = if slow_refresh {
+                                make_refresh_interval(true)
+                            } else {
+                                make_refresh_interval_with_period(disconnected_backoff)
+                            };
                         }
                         state = next;
                         write_tasks.note_snapshot_refresh();
@@ -2361,6 +2404,7 @@ async fn main() {
                 }
             }
             _ = refresh.tick() => {
+                ucc_desktop::drain_finished_children();
                 if conn_pair.is_none() {
                     let mut inner_stop_rx = shutdown_rx.clone();
                     conn_pair = tokio::select! {
@@ -2379,8 +2423,14 @@ async fn main() {
                         }
                     };
                     if let Some((ref conn, ref proxy)) = conn_pair {
+                        disconnected_backoff = DISCONNECTED_REFRESH_INITIAL;
                         snapshot_cache.clear();
                         subscribe_uccd_signals!(conn, proxy, break);
+                    } else {
+                        disconnected_backoff = disconnected_backoff
+                            .saturating_mul(2)
+                            .min(DISCONNECTED_REFRESH_MAX);
+                        refresh = make_refresh_interval_with_period(disconnected_backoff);
                     }
                 } else if profile_stream.is_none() || wc_stream.is_none() || owner_stream.is_none() {
                     if let Some((ref conn, ref proxy)) = conn_pair {
@@ -2432,11 +2482,17 @@ async fn main() {
                         }
                         let mut open_stop_rx = shutdown_rx.clone();
                         open_gui_task = Some(tokio::spawn(async move {
+                            let outer_timeout = rpc_timeout_duration()
+                                .saturating_add(Duration::from_secs(2))
+                                .max(
+                                    GUI_DBUS_ACTIVATION_TIMEOUT
+                                        .saturating_add(Duration::from_secs(2)),
+                                );
                             let res = tokio::select! {
                                 biased;
                                 _ = open_stop_rx.wait_for(|&stop| stop) => return,
                                 r = tokio::time::timeout(
-                                    rpc_timeout_duration().saturating_add(Duration::from_secs(2)),
+                                    outer_timeout,
                                     activate_or_launch_gui(token.as_deref(), preview),
                                 ) => r,
                             };
@@ -2610,6 +2666,7 @@ async fn main() {
         }
     }
     write_tasks.abort_all().await;
+    ucc_desktop::drain_finished_children();
     if tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
         .await
         .is_err()

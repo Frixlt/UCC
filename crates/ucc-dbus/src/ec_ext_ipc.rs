@@ -90,7 +90,7 @@ pub(crate) fn dispatch_ec_ext(
             }
             IpcResponse::success(
                 req.id,
-                Value::Bool(backend.set_type_c_power_priority(priority)),
+                Value::Bool(backend.set_type_c_power_priority(priority.trim())),
             )
         }
         "SetAcAutoBoot" => {
@@ -231,5 +231,36 @@ mod tests {
                 priv_resp.error
             );
         }
+    }
+
+    #[test]
+    fn set_type_c_power_priority_trims_before_backend_call() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingBackend {
+            seen: Arc<Mutex<Option<String>>>,
+        }
+        impl crate::backend::UccdBackend for RecordingBackend {
+            fn get_device_name(&self) -> String {
+                "test".to_string()
+            }
+            fn set_type_c_power_priority(&self, priority: &str) -> bool {
+                *self.seen.lock().unwrap() = Some(priority.to_string());
+                true
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(None));
+        let backend = RecordingBackend {
+            seen: Arc::clone(&seen),
+        };
+        let req = IpcRequest {
+            id: 202,
+            method: "SetTypeCPowerPriority".to_string(),
+            params: json!({ "priority": "  performance  " }),
+        };
+        let resp = dispatch_json_rpc_authorized(&backend, &req, true);
+        assert!(resp.ok, "expected ok: {:?}", resp.error);
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("performance"));
     }
 }

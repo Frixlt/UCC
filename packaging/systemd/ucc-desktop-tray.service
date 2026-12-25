@@ -18,6 +18,9 @@ RestartSec=3s
 # enable PR_SET_NO_NEW_PRIVS=1, which is inherited by child ucc-ui processes
 # (breaking pkexec / polkit-agent-helper-1) and RestrictNamespaces=yes breaks
 # sandboxed browsers/Flatpaks opened via desktop URL launchers.
+# Directives below do NOT implicitly set PR_SET_NO_NEW_PRIVS=1.
+SystemCallArchitectures=native
+RestrictRealtime=yes
 
 [Install]
 WantedBy=graphical-session.target

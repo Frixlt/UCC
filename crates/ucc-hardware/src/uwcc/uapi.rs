@@ -455,6 +455,7 @@ impl UwccDevice {
     #[cfg(unix)]
     pub fn open(path: impl AsRef<Path>) -> Result<Self, PlatformError> {
         let path_buf = path.as_ref().to_path_buf();
+        #[allow(clippy::disallowed_methods)] // UWCC_DEVICE_OPEN_FLAGS char device open
         let file = OpenOptions::new()
             .read(true)
             .write(true)

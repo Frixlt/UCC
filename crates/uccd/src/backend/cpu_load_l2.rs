@@ -134,6 +134,7 @@ fn read_bounded_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<String>
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK);
     }
+    #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK procfs read wrapper
     let file = opts.open(path)?;
     let mut buf = String::new();
     file.take(max_bytes.saturating_add(1))

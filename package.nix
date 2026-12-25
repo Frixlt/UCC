@@ -278,6 +278,10 @@ stdenv.mkDerivation {
       substituteInPlace "$out/lib/systemd/user/ucc-session-agent.service" \
         --replace-fail "/usr/bin/ucc-session-agent" "$out/bin/ucc-session-agent"
     fi
+    if [ -f "$out/share/applications/ucc-ui.desktop" ]; then
+      substituteInPlace "$out/share/applications/ucc-ui.desktop" \
+        --replace-fail "/usr/bin/ucc-ui" "$out/bin/ucc-ui"
+    fi
   '';
 
   meta = with lib; {

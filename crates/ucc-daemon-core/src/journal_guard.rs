@@ -41,6 +41,7 @@ pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        #[allow(clippy::disallowed_methods)]
         let dir = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -131,6 +132,7 @@ pub(crate) fn read_regular_file_bounded(
         const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[allow(clippy::disallowed_methods)]
     let file = opts.open(path)?;
     let meta = file.metadata()?;
     #[cfg(windows)]

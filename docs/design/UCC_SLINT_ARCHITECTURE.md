@@ -34,17 +34,11 @@ render/    (#[cfg(any(test, feature = "render-png"))]: Mock client, PNG export, 
 | `render/` | Headless mock transport, PNG snapshot export (`--render`), frame benchmark (`--bench`) | Feature-gated `#[cfg(any(test, feature = "render-png"))]` | Shipping in default release binary behavior |
 | `ui/` | Declarative Slint components (`shell.slint`, `theme.slint`, `widgets.slint`, `charts.slint`, `pages/*.slint`) | Theme tokens and callback signatures only | Business rules or hardcoded unlocalized copy |
 
-### v1.3 Baseline Audit (`> 500` LOC Items to Split)
+### v1.3.0-rc.1 File-Size Compliance (All Splits Completed)
 
-- **Production Rust (`src/**/*.rs`):** already compliant. Largest files are `src/render/checks.rs` (475 LOC), `src/view/overview.rs` (468 LOC), and `src/actions/profiles.rs` (455 LOC).
-- **Tests (split required):** `src/tests.rs` (2,167 LOC) → split into `src/tests/{navigation,profiles,cooling,telemetry,i18n,layout}.rs`, each `<= 500` LOC.
-- **Slint files (split required):**
-  - `ui/shell.slint` (1,807 LOC) → extract sidebar, topbar, command-palette/search, toast/dialog overlays, and status bar.
-  - `ui/pages/profiles.slint` (962 LOC) → extract profile comparison panel, power-budget editor, and auto-activation matrix.
-  - `ui/pages/overview.slint` (943 LOC) → extract layout editor, sensor card grid, and pinned-profiles block.
-  - `ui/charts.slint` (846 LOC) → split fan-curve editor from telemetry time-series chart components.
-  - `ui/pages/utility.slint` (645 LOC) → extract diagnostics/Doctor view from settings/renderer panel.
-  - `ui/pages/peripherals.slint` (637 LOC) → split keyboard preview/palette editor from lightbar/water-cooler panels.
+- **Production & Test Rust (`src/**/*.rs`):** **100% compliant** (`82` `.rs` files, `20,556` LOC total). `src/tests/` is split into 12 files; largest `.rs` file is `src/tests/layout.rs` (`485` LOC).
+- **Slint files (`ui/**/*.slint`):** **100% compliant** (`9,571` LOC total, 0 files > `500` LOC). Largest files are `ui/shell.slint` (`458` LOC), `ui/charts/curve_editor.slint` (`449` LOC), and `ui/pages/overview.slint` (`445` LOC).
+- **Renderer default:** `crates/ucc-ui/Cargo.toml` intentionally enables `default = ["gpu-femtovg"]` (`i-slint-backend-winit/renderer-femtovg`) with automatic software/CPU fallback and dGPU battery protection (`21a08b4d`).
 
 ## 2. Typed DTO / ViewModel Roadmap
 
@@ -59,32 +53,28 @@ Currently `crates/ucc-ui/src/ipc/protocol.rs` exchanges untyped payloads:
 1. **Phase A — Shared versioned DTOs (`ucc-core` / `ucc-contracts`):**
    - Introduce `GetStateSnapshotResponseDto` and versioned request/response structs with `schema_version` for telemetry, profiles, cooling, dGPU, and system info.
    - Mark cross-process wire enums (`SystemEvent`, `ActionOutcome`, `CapabilityAvailability`, `LeaseResource`) with `#[non_exhaustive]` and `#[serde(other)]` where appropriate so older GUIs tolerate newer daemons cleanly.
-   - Add monotonic `event_seq` on `EventBus` to support `C06` `ResyncRequired` recovery without losing state transitions.
+   - **[Implemented]** Monotonic `event_seq: u64` (`crates/ucc-core/src/schema_v2/dto.rs:102`) and `ResyncRequired` (`crates/ucc-contracts/src/dto.rs:125`) are implemented; `ipc/protocol.rs:7-8` still uses untyped `Data`/`Reply` pending Phase B migration.
 2. **Phase B — Typed `ipc::Client` trait in `ucc-ui`:**
    - Replace `Call::Read(&'static str)` string keys with typed enum variants returning concrete DTOs (`Result<StateSnapshotDto, IpcError>`, `Result<SystemInfoDto, IpcError>`, etc.).
    - Retain a thin backward-compatibility adapter only while talking to older `v1.2.x` daemons lacking newly added optional fields (`powerAdapter`, `enforcedPowerLimit`, `dynamicBoostW`).
 3. **Phase C — Pure typed ViewModels:**
    - Remove `serde_json::Value` from `model/` and `view/`. Every UI field maps directly from a typed DTO or domain value with explicit `Option<T>` semantics (for example, `dynamicBoostW: Some(0)` is distinct from `None`).
 
-## 3. Moving Host Telemetry Reads from `ucc-ui` to `uccd` (Windows L6 Symmetry)
+## 3. Host Telemetry Reads Moved from `ucc-ui` to `uccd` (Completed)
 
-Two Linux-specific direct filesystem reads currently exist inside `crates/ucc-ui/src/ipc/linux.rs`:
+Both legacy Linux direct filesystem reads previously inside `crates/ucc-ui/src/ipc/linux.rs` have been removed:
 
-1. **`/proc/stat` CPU load calculation** (`ipc/linux.rs:144`): reads `/proc/stat` in-process during `Call::Session` to compute `cpuLoad`.
-2. **`/sys/devices/system/cpu` L2 cache enrichment** (`ipc/linux.rs:197`): calls `enrich_topology_l2_json` directly against host sysfs after `GetCpuTopologyJSON`.
+1. **`/proc/stat` CPU load calculation:** removed from `ipc/linux.rs`. `ipc/telemetry.rs` now parses `GetCpuLoadL2JSON()` returned by `uccd` (`parse_proc_stat` remains `#[cfg(test)]`-only).
+2. **`/sys/devices/system/cpu` L2 cache enrichment:** `enrich_topology_l2_json` is removed from `ipc/linux.rs` and served by `uccd`.
 
-**Target v1.4+ design:**
-
-- Move both reads behind `ucc-hardware` (`SysfsRoot`-backed and unit-testable with zero host I/O) and expose them inside `uccd` (`GetMonitorDataSince` / `GetStateSnapshot` for CPU load, and `GetCpuTopologyJSON` / `CpuTopologyDto` for L2 cache metadata).
-- Delete `crates/ucc-ui/src/ipc/telemetry.rs` direct-read enrichment paths once `uccd` provides the fields natively.
-- Result: `ipc/linux.rs` (D-Bus) and `ipc/windows.rs` (Named Pipe) implement the exact same thin IPC contract (Windows L6 symmetry), and `ucc-ui` performs zero privileged or OS-specific `/proc`/`/sys` reads.
+Result: `ipc/linux.rs` (D-Bus) and `ipc/windows.rs` (Named Pipe) share the same thin IPC contract without direct `/proc`/`/sys` reads in production `ucc-ui`.
 
 ## 4. Extensible `PageRegistry` / `SlotModel` Contract (`V2.GUI.PLUGIN`, M17)
 
-To support M17 extensions (isolated out-of-process `ucc-extension-host` with permissions and quarantine) without coupling core pages to plugin code:
+To support M17 extensions (isolated out-of-process `ucc-extension-host` with permissions and quarantine) without coupling core pages to plugin code (**core DTOs implemented** in `crates/ucc-ui/src/view/registry.rs:2,36`):
 
-- **`PageRegistry`:** ordered registry mapping a stable `PageId` (`&'static str` for built-in routes, namespaced `ext.<plugin_id>.<page>` for extensions) to route metadata: localized title key, icon ID, required capability bitset, and `ExtensionTrustState` (`BuiltIn`, `Verified`, `Quarantined`).
-- **`SlotModel`:** declarative UI extension points hosted inside built-in pages (for example, `overview.cards`, `cooling.aux_panel`, `settings.diagnostics`, `sidebar.plugins`). Each slot renders a bounded, schema-validated card descriptor (`SlotItem`: title, summary value, badge/status, action callback ID) rather than executing arbitrary UI code inside `ucc-ui`.
+- **`PageRegistry` *(implemented)*:** ordered registry mapping a stable `PageId` (`&'static str` for built-in routes, namespaced `ext.<plugin_id>.<page>` for extensions) to route metadata: localized title key, icon ID, required capability bitset, and `ExtensionTrustState` (`BuiltIn`, `Verified`, `Quarantined`).
+- **`SlotModel` *(implemented)*:** declarative UI extension points hosted inside built-in pages (for example, `overview.cards`, `cooling.aux_panel`, `settings.diagnostics`, `sidebar.plugins`). Each slot renders a bounded, schema-validated card descriptor (`SlotItem`: title, summary value, badge/status, action callback ID) rather than executing arbitrary UI code inside `ucc-ui`.
 - **Failure isolation & permissions:**
   - Extension items run in `ucc-extension-host`, never inside the `ucc-ui` process.
   - Missing capabilities or quarantined plugins automatically degrade to a read-only status badge or hide the slot without crashing the shell.

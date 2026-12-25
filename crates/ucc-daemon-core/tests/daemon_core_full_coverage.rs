@@ -417,14 +417,30 @@ fn lifecycle_reconciliation_gates_and_ec_poisoned_resume() {
         Err(LifecycleError::ReconciliationBlocked { reason }) if reason.contains("sysfs_cpu")
     ));
 
-    // Suspend, resume, poison EC, and verify mark_running_from_resume returns EcPoisoned
+    // Suspend, resume, verify non-EC poison blocks claim_ownership (aligned with release_ownership).
     let hw = Arc::new(ConfigurableP0Port::default());
     coord.suspend(Arc::clone(&hw)).expect("suspend");
     coord.begin_resume().expect("begin_resume");
-    let _ = arbiter.claim_ownership();
-    poison_domain(&arbiter, HardwareDomain::Ec);
     assert!(matches!(
-        coord.mark_running_from_resume(
+        arbiter.claim_ownership(),
+        Err(ArbiterError::DomainPoisoned { domain: "sysfs_cpu" })
+    ));
+
+    // Fresh arbiter: poison EC and verify mark_running_from_resume returns EcPoisoned.
+    let arbiter_ec = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
+    let store_ec = Arc::new(StateStore::new(StateSnapshot::default()));
+    let coord_ec = LifecycleCoordinator::new(
+        Arc::clone(&arbiter_ec),
+        Arc::clone(&store_ec),
+        Duration::from_millis(100),
+    );
+    coord_ec.mark_running(true).expect("Running");
+    coord_ec.suspend(Arc::clone(&hw)).expect("suspend");
+    coord_ec.begin_resume().expect("begin_resume");
+    arbiter_ec.claim_ownership().expect("claim ownership");
+    poison_domain(&arbiter_ec, HardwareDomain::Ec);
+    assert!(matches!(
+        coord_ec.mark_running_from_resume(
             false,
             ResumePreconditions {
                 safety_check: ResumeSafetyCheck::AutoVerified,

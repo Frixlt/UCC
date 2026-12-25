@@ -135,6 +135,7 @@ fn nvidia_panel(name: &str, drm_root: &Path) -> bool {
                         | nix::libc::O_CLOEXEC,
                 );
             }
+            #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_CLOEXEC vendor sysfs open
             if let Ok(file) = opts.open(&vendor_path) {
                 if file.metadata().is_ok_and(|m| m.is_file()) {
                     let mut vendor = String::new();
@@ -603,11 +604,13 @@ impl RefreshAdvisor {
             let trimmed = xdg.trim();
             let path = Path::new(trimmed);
             if !trimmed.is_empty() && path.is_absolute() {
+                #[allow(clippy::disallowed_methods)] // advisory hyprland.lua presence probe
                 return path.join("hypr/hyprland.lua").is_file();
             }
         }
         if let Ok(home) = std::env::var("HOME") {
             let trimmed = home.trim();
+            #[allow(clippy::disallowed_methods)] // advisory hyprland.lua presence probe
             if !trimmed.is_empty()
                 && Path::new(trimmed)
                     .join(".config/hypr/hyprland.lua")

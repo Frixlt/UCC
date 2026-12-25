@@ -64,6 +64,7 @@ fn r04_missing_runtime_status_must_not_invoke_nvidia_smi() {
             "devices": [
                 {
                     "type": "pci",
+                    "pci_id": "0x10de:0x2860",
                     "name": "NVIDIA dGPU",
                     "path": "/sys/bus/pci/devices/0000:01:00.0/power/control",
                     "ac_val": "auto",

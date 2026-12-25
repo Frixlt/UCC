@@ -132,6 +132,7 @@ pub async fn send_notify(
         return None;
     }
     let proxy = proxy?;
+    let escaped_summary = escape_pango_markup(summary);
     let escaped_body = escape_pango_markup(body);
     let res = tokio::select! {
         biased;
@@ -142,7 +143,7 @@ pub async fn send_notify(
                 "ucc-rusted",
                 0,
                 app_icon,
-                summary,
+                &escaped_summary,
                 &escaped_body,
                 actions,
                 HashMap::new(),

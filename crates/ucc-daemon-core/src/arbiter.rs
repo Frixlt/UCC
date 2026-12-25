@@ -147,6 +147,7 @@ enum ShutdownState {
     NotStarted,
     InProgress(thread::ThreadId),
     Completed,
+    TimedOut,
 }
 /// Synchronous Single-Writer `HardwareArbiter` (`M16.ARBITER`).
 pub struct HardwareArbiter {
@@ -468,8 +469,14 @@ impl HardwareArbiter {
         let mut aborted_to_drop = Vec::new();
         let res = {
             let _tx = self.own_write();
-            if self.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned {
-                Err(ArbiterError::DomainPoisoned { domain: "ec" })
+            let poisoned_domain = HardwareDomain::ALL
+                .iter()
+                .copied()
+                .find(|&d| self.domain_health(d) == HardwareHealth::Poisoned);
+            if let Some(domain) = poisoned_domain {
+                Err(ArbiterError::DomainPoisoned {
+                    domain: domain.as_str(),
+                })
             } else if self.fence.shutting_down.load(Ordering::SeqCst) {
                 Err(ArbiterError::WorkerStopped { domain: "ec" })
             } else {

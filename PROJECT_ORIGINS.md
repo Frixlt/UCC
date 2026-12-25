@@ -1,19 +1,22 @@
 # ucc-rusted (formerly Frixit Control Center): project origins
 
-This project combines two historical codebases and their behavior before migrating the background runtime to Rust:
+This project combines two historical codebases and their behavior before migrating both the background runtime and the desktop UI to pure Rust:
 
 1. **Frixit's original ControlCenter** — the personal power/device policy model,
    AC / Type-C / Battery behavior, calibrated physical keyboard, front lightbar,
    notification animations, desktop tray, battery/GPU process tools and KDE
    refresh suggestions. Personal settings and LED calibration take priority.
-2. **UCC Revorked by noteMASTER11** — the Qt/C++ interface, system daemon and
+2. **UCC Revorked by noteMASTER11** — the historical Qt/C++ interface, system daemon and
    D-Bus architecture, profile editor, monitoring, fan and water-cooler controls,
    Mechrevo hardware integration and Fluent-style presentation.
 
-The original Python behavior has been ported into the native suite. The combined
-project uses `uccd`, `ucc-gui`, `ucc-desktop-tray`, `ucc-session-agent` and `ucc-cli`.
-Executable names, D-Bus identifiers and preference paths remain compatible with
-UCC so existing settings and integrations keep working.
+The original Python behavior has been ported into the native Rust suite, and in
+`v1.3` (`1.3.0-rc.1`) the desktop configuration window was cut over from legacy
+C++20/Qt6 (`ucc-gui`) to pure Rust/Slint (`ucc-ui`, powered by Slint `1.19.1`,
+`i-slint-backend-winit`, vendored `softbuffer`, and `ucc-i18n` with ICU4X).
+The combined project uses `uccd`, `ucc-ui`, `ucc-desktop-tray`, `ucc-session-agent`
+and `ucc-cli`. D-Bus identifiers and preference paths remain compatible with UCC
+so existing settings and integrations keep working.
 
 ## Source snapshots
 
@@ -22,7 +25,7 @@ UCC so existing settings and integrations keep working.
 | Original ControlCenter root | `55a1d5c` | Source/configuration snapshot and `SOURCE_SNAPSHOT.json` |
 | Original Python daemon | `4cedca2` | Power policies, devices, lightbar and desktop behavior |
 | Original Python GUI | `53a493b` | Personal interface behavior and physical LED calibration |
-| UCC Revorked | `eb98bfa` | Native application/backend foundation before the port |
+| UCC Revorked | `eb98bfa` | Native application/backend foundation before the Rust port |
 
 The original Python sources are published at
 [Frixlt/ControlCenter-Python](https://github.com/Frixlt/ControlCenter-Python),

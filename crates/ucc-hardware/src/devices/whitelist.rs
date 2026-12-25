@@ -382,31 +382,31 @@ pub fn validate_settings_json(settings: &Value) -> Result<(), String> {
                 return Err("Invalid device name".to_string());
             }
 
-            if let Some(pci_id_val) = dev_obj.get("pci_id") {
+            if dev_type == "pci" {
+                let pci_id = dev_obj
+                    .get("pci_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("Missing or null pci_id for {}", path))?;
+                if !is_valid_pci_id(pci_id) {
+                    return Err(format!("Invalid pci_id for {}", path));
+                }
+            } else if let Some(pci_id_val) = dev_obj.get("pci_id") {
                 if !pci_id_val.is_null() {
-                    if dev_type != "pci" {
-                        return Err(format!("pci_id is only allowed for pci devices: {}", path));
-                    }
-                    let pci_id = pci_id_val
-                        .as_str()
-                        .ok_or_else(|| format!("Invalid pci_id for {}", path))?;
-                    if !is_valid_pci_id(pci_id) {
-                        return Err(format!("Invalid pci_id for {}", path));
-                    }
+                    return Err(format!("pci_id is only allowed for pci devices: {}", path));
                 }
             }
 
-            if let Some(usb_id_val) = dev_obj.get("usb_id") {
+            if dev_type == "usb" {
+                let usb_id = dev_obj
+                    .get("usb_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("Missing or null usb_id for {}", path))?;
+                if !is_valid_usb_id(usb_id) {
+                    return Err(format!("Invalid usb_id for {}", path));
+                }
+            } else if let Some(usb_id_val) = dev_obj.get("usb_id") {
                 if !usb_id_val.is_null() {
-                    if dev_type != "usb" {
-                        return Err(format!("usb_id is only allowed for usb devices: {}", path));
-                    }
-                    let usb_id = usb_id_val
-                        .as_str()
-                        .ok_or_else(|| format!("Invalid usb_id for {}", path))?;
-                    if !is_valid_usb_id(usb_id) {
-                        return Err(format!("Invalid usb_id for {}", path));
-                    }
+                    return Err(format!("usb_id is only allowed for usb devices: {}", path));
                 }
             }
 
@@ -454,6 +454,7 @@ mod tests {
             "devices": [
                 {
                     "type": "pci",
+                    "pci_id": "0x10de:0x2860",
                     "path": "/sys/bus/pci/devices/0000:0A:00.0/power/control",
                     "name": "GPU upper",
                     "ac_val": "on",
@@ -462,6 +463,7 @@ mod tests {
                 },
                 {
                     "type": "pci",
+                    "pci_id": "0x10de:0x2860",
                     "path": "/sys/bus/pci/devices/0000:0a:00.0/power/control",
                     "name": "GPU lower",
                     "ac_val": "on",

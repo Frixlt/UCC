@@ -144,14 +144,10 @@ pub fn frame_windows_output_report(
     frame_windows_report(report, report_byte_length, "output", "report byte length")
 }
 
-/// Strips the leading `0x00` Report ID byte from a `HidD_GetFeature` buffer and resizes
-/// cleanly to `requested_len` (truncating or zero-padding as needed).
+/// Unconditionally strips the leading Report ID byte (`raw[0]`) from a `HidD_GetFeature` buffer
+/// and resizes cleanly to `requested_len` (truncating or zero-padding as needed).
 pub fn unframe_windows_feature_report(raw: &[u8], requested_len: usize) -> Vec<u8> {
-    let payload = if raw.first() == Some(&0x00) {
-        &raw[1..]
-    } else {
-        raw
-    };
+    let payload = if raw.is_empty() { raw } else { &raw[1..] };
     let mut out = vec![0u8; requested_len];
     let copy_len = payload.len().min(requested_len);
     out[..copy_len].copy_from_slice(&payload[..copy_len]);

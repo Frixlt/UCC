@@ -781,7 +781,11 @@ impl TelemetryCollector {
                                     } else if prev_uj <= u64::from(u32::MAX)
                                         && curr_uj <= u64::from(u32::MAX)
                                     {
-                                        Some(u64::from(u32::MAX) - prev_uj + 1 + curr_uj)
+                                        // Guard against non-wrap driver resets (e.g. energy1_input -> 0
+                                        // after long dt): only accept plausible 32-bit rollovers.
+                                        const MAX_IGPU_WRAP_DELTA_UJ: u64 = 500_000_000;
+                                        let wrapped = u64::from(u32::MAX) - prev_uj + 1 + curr_uj;
+                                        (wrapped <= MAX_IGPU_WRAP_DELTA_UJ).then_some(wrapped)
                                     } else {
                                         None
                                     };

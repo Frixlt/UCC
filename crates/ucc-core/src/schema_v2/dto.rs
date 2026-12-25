@@ -5,7 +5,7 @@ use super::fan::{FanPresetV2, FanSwitchSpeedV2};
 use super::profile::{LeaseV2, ProfileV2};
 use super::{
     ChargingConfigV2, FanPresetId, HardwareConfigV2, HotkeyConfigV2, LightbarBatteryStateV2,
-    PowerRoutingV2, PowerSlot, ProfileId, TypeCPowerPriority, UiPreferencesV2,
+    PowerRoutingV2, PowerSlot, ProfileId, TypeCPowerPriority, UiPreferencesV2, SCHEMA_VERSION_V2,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -53,6 +53,7 @@ pub struct EcFeaturesStatusDto {
 
 /// Unified state snapshot returned by `GetStateSnapshot()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "super::raw_de::RawStateSnapshotV2Dto")]
 pub struct StateSnapshotV2Dto {
     pub schema_version: u32,
     pub revision: u64,
@@ -71,8 +72,68 @@ pub struct StateSnapshotV2Dto {
     pub capabilities: Vec<String>,
 }
 
+impl StateSnapshotV2Dto {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != SCHEMA_VERSION_V2 {
+            return Err(format!(
+                "unsupported schema_version: expected {SCHEMA_VERSION_V2}, got {}",
+                self.schema_version
+            ));
+        }
+        validate_display_text(
+            "active_profile_id",
+            self.active_profile_id.as_str(),
+            128,
+            false,
+        )?;
+        if self.profiles.is_empty() {
+            return Err("snapshot profiles must not be empty".to_string());
+        }
+        if !self.profiles.contains_key(&self.active_profile_id) {
+            return Err(format!(
+                "active_profile_id '{}' is missing from snapshot profiles",
+                self.active_profile_id
+            ));
+        }
+        for (key, preset) in &self.fan_presets {
+            if key.is_empty() || key != &preset.id {
+                return Err(format!(
+                    "snapshot fan preset key '{key}' does not match preset id '{}'",
+                    preset.id
+                ));
+            }
+            preset.validate()?;
+        }
+        for (key, profile) in &self.profiles {
+            if key.is_empty() || key != &profile.id {
+                return Err(format!(
+                    "snapshot profile key '{key}' does not match profile id '{}'",
+                    profile.id
+                ));
+            }
+            profile.validate()?;
+        }
+        for (slot, profile_id) in &self.state_map {
+            if !self.profiles.contains_key(profile_id) {
+                return Err(format!(
+                    "snapshot state_map[{}] references missing profile '{profile_id}'",
+                    slot.as_str()
+                ));
+            }
+        }
+        for lease in &self.leases {
+            lease.validate()?;
+        }
+        for cap in &self.capabilities {
+            validate_display_text("capability", cap, 128, false)?;
+        }
+        Ok(())
+    }
+}
+
 /// Transactional configuration patch passed to `ApplyConfigV2(patch)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(try_from = "super::raw_de::RawConfigPatchV2Dto")]
 pub struct ConfigPatchV2Dto {
     #[serde(default)]
     pub expected_revision: Option<u64>,
@@ -96,17 +157,53 @@ pub struct ConfigPatchV2Dto {
     pub delete_fan_presets: Vec<FanPresetId>,
 }
 
+impl ConfigPatchV2Dto {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(ref charging) = self.charging {
+            charging.validate()?;
+        }
+        if let Some(ref hardware) = self.hardware {
+            hardware.validate()?;
+        }
+        for profile in &self.upsert_profiles {
+            profile.validate()?;
+        }
+        for id in &self.delete_profiles {
+            validate_display_text("delete_profiles id", id.as_str(), 128, false)?;
+        }
+        for preset in &self.upsert_fan_presets {
+            preset.validate()?;
+        }
+        for id in &self.delete_fan_presets {
+            validate_display_text("delete_fan_presets id", id.as_str(), 128, false)?;
+        }
+        Ok(())
+    }
+}
+
 /// Ordered event envelope delivered over IPC/D-Bus `EventStream`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "super::raw_de::RawEventEnvelopeV2")]
 pub struct EventEnvelopeV2 {
     pub event_seq: u64,
     pub timestamp_unix_ms: u64,
     pub event: SystemEventV2,
 }
 
+impl EventEnvelopeV2 {
+    pub fn validate(&self) -> Result<(), String> {
+        self.event.validate()
+    }
+}
+
 /// Domain events emitted by `uccd`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+#[serde(
+    tag = "kind",
+    content = "payload",
+    rename_all = "snake_case",
+    try_from = "super::raw_de::RawSystemEventV2"
+)]
 pub enum SystemEventV2 {
     SnapshotInvalidated {
         revision: u64,
@@ -126,6 +223,23 @@ pub enum SystemEventV2 {
     },
     EcFeaturesChanged,
     SystemResumed,
+}
+
+impl SystemEventV2 {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::ActiveProfileChanged { profile_id, .. } => {
+                validate_display_text("event profile_id", profile_id.as_str(), 128, false)
+            }
+            Self::LeaseUpdated { lease_id } | Self::LeaseReleased { lease_id } => {
+                validate_display_text("event lease_id", lease_id, 128, false)
+            }
+            Self::SnapshotInvalidated { .. }
+            | Self::PowerSlotChanged { .. }
+            | Self::EcFeaturesChanged
+            | Self::SystemResumed => Ok(()),
+        }
+    }
 }
 
 /// Validates free-form display/label text for byte length and control characters.

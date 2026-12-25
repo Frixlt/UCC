@@ -2170,6 +2170,61 @@ impl LightingTransport for UniwillHidTransport {
                         rows[row][1 + ITE_KEYBOARD_COLS + col] = c.g;
                         rows[row][1 + 2 * ITE_KEYBOARD_COLS + col] = c.r;
                     }
+                    let rollback_rows = |cached_colors: &[RgbColor], rows_written: usize| -> bool {
+                        if rows_written == 0 {
+                            return true;
+                        }
+                        if cached_colors.len() < ITE_KEYBOARD_COLS {
+                            eprintln!(
+                                "ucc-lighting: PerKey126 rollback incomplete: {rows_written} row(s) written with only {} cached color(s) (< {ITE_KEYBOARD_COLS})",
+                                cached_colors.len()
+                            );
+                            return false;
+                        }
+                        let rollback_count =
+                            rows_written.min(cached_colors.len() / ITE_KEYBOARD_COLS);
+                        let mut full_rollback = rollback_count == rows_written;
+                        if !full_rollback {
+                            eprintln!(
+                                "ucc-lighting: PerKey126 rollback incomplete: restoring {rollback_count} of {rows_written} written row(s) from {} cached color(s)",
+                                cached_colors.len()
+                            );
+                        }
+                        let mut prev_rows =
+                            [[0u8; ITE_KEYBOARD_ROW_REPORT_LEN]; ITE_KEYBOARD_ROWS];
+                        for (idx, c) in cached_colors
+                            .iter()
+                            .take(rollback_count * ITE_KEYBOARD_COLS)
+                            .enumerate()
+                        {
+                            let row = idx / ITE_KEYBOARD_COLS;
+                            let col = idx % ITE_KEYBOARD_COLS;
+                            prev_rows[row][1 + col] = c.b;
+                            prev_rows[row][1 + ITE_KEYBOARD_COLS + col] = c.g;
+                            prev_rows[row][1 + 2 * ITE_KEYBOARD_COLS + col] = c.r;
+                        }
+                        let mut rb_fail = |rb_err| {
+                            eprintln!("ucc-lighting: PerKey126 rollback failed: {rb_err}");
+                            full_rollback = false;
+                        };
+                        for (prev_idx, prev_buf) in prev_rows[..rollback_count].iter().enumerate() {
+                            let sel = [0x16, 0x00, prev_idx as u8, 0, 0, 0, 0, 0];
+                            if let Err(e) = self
+                                .hid
+                                .send_feature_report(&dev.path, &sel)
+                                .and_then(|()| self.hid.send_output_report(&dev.path, prev_buf))
+                            {
+                                rb_fail(e);
+                            }
+                        }
+                        if level > 0 {
+                            let cmd = [0x08, 0x02, 0x33, 0x00, level, 0, 0, 0];
+                            if let Err(e) = self.hid.send_feature_report(&dev.path, &cmd) {
+                                rb_fail(e);
+                            }
+                        }
+                        full_rollback
+                    };
                     for (row_idx, row_buf) in rows.iter().enumerate() {
                         let select_row = [0x16, 0x00, row_idx as u8, 0x00, 0x00, 0x00, 0x00, 0x00];
                         let write_res = self
@@ -2177,51 +2232,7 @@ impl LightingTransport for UniwillHidTransport {
                             .send_feature_report(&dev.path, &select_row)
                             .and_then(|()| self.hid.send_output_report(&dev.path, row_buf));
                         if let Err(err) = write_res {
-                            let mut full_rollback = row_idx == 0;
-                            if row_idx > 0 && state.cached_colors.len() >= ITE_KEYBOARD_COLS {
-                                let rollback_rows =
-                                    row_idx.min(state.cached_colors.len() / ITE_KEYBOARD_COLS);
-                                full_rollback = rollback_rows == row_idx;
-                                let mut prev_rows =
-                                    [[0u8; ITE_KEYBOARD_ROW_REPORT_LEN]; ITE_KEYBOARD_ROWS];
-                                for (idx, c) in state
-                                    .cached_colors
-                                    .iter()
-                                    .take(rollback_rows * ITE_KEYBOARD_COLS)
-                                    .enumerate()
-                                {
-                                    let row = idx / ITE_KEYBOARD_COLS;
-                                    let col = idx % ITE_KEYBOARD_COLS;
-                                    prev_rows[row][1 + col] = c.b;
-                                    prev_rows[row][1 + ITE_KEYBOARD_COLS + col] = c.g;
-                                    prev_rows[row][1 + 2 * ITE_KEYBOARD_COLS + col] = c.r;
-                                }
-                                let mut rb_fail = |rb_err| {
-                                    eprintln!("ucc-lighting: PerKey126 rollback failed: {rb_err}");
-                                    full_rollback = false;
-                                };
-                                for (prev_idx, prev_buf) in
-                                    prev_rows[..rollback_rows].iter().enumerate()
-                                {
-                                    let sel = [0x16, 0x00, prev_idx as u8, 0, 0, 0, 0, 0];
-                                    if let Err(e) = self
-                                        .hid
-                                        .send_feature_report(&dev.path, &sel)
-                                        .and_then(|()| {
-                                            self.hid.send_output_report(&dev.path, prev_buf)
-                                        })
-                                    {
-                                        rb_fail(e);
-                                    }
-                                }
-                                if level > 0 {
-                                    let cmd = [0x08, 0x02, 0x33, 0x00, level, 0, 0, 0];
-                                    if let Err(e) = self.hid.send_feature_report(&dev.path, &cmd) {
-                                        rb_fail(e);
-                                    }
-                                }
-                            }
-                            if !full_rollback {
+                            if !rollback_rows(&state.cached_colors, row_idx) {
                                 state.cached_colors.clear();
                             }
                             return Err(err);
@@ -2230,7 +2241,9 @@ impl LightingTransport for UniwillHidTransport {
                     if level > 0 {
                         let commit_user = [0x08, 0x02, 0x33, 0x00, level, 0x00, 0x00, 0x00];
                         if let Err(err) = self.hid.send_feature_report(&dev.path, &commit_user) {
-                            state.cached_colors.clear();
+                            if !rollback_rows(&state.cached_colors, ITE_KEYBOARD_ROWS) {
+                                state.cached_colors.clear();
+                            }
                             return Err(err);
                         }
                     }
@@ -3306,6 +3319,137 @@ mod tests {
                 .iter()
                 .any(|(_, pkt)| pkt.len() >= 5 && pkt[0] == 0x08 && pkt[1] == 0x22 && pkt[4] > 0),
             "reconnect retry must preserve saved_brightness=0 and never blast 100% brightness"
+        );
+    }
+
+    #[test]
+    fn per_key_126_commit_user_failure_rolls_back_and_preserves_cache() {
+        struct FailCommitOnceHid {
+            inner: MockHidTransport,
+            fail_next_commit: std::sync::atomic::AtomicBool,
+        }
+        impl HidDeviceTransport for FailCommitOnceHid {
+            fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+                self.inner.enumerate_devices()
+            }
+            fn send_feature_report(&self, path: &str, data: &[u8]) -> Result<(), LightingError> {
+                if data.len() >= 3
+                    && data[0] == 0x08
+                    && data[1] == 0x02
+                    && data[2] == 0x33
+                    && self.fail_next_commit.swap(false, Ordering::SeqCst)
+                {
+                    return Err(LightingError::InvalidConfig("simulated commit failure".into()));
+                }
+                self.inner.send_feature_report(path, data)
+            }
+            fn get_feature_report(&self, path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+                self.inner.get_feature_report(path, len)
+            }
+            fn send_output_report(&self, path: &str, data: &[u8]) -> Result<(), LightingError> {
+                self.inner.send_output_report(path, data)
+            }
+        }
+
+        let dev = HidDeviceInfo {
+            path: "/dev/hidraw9".to_string(),
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_ID,
+        };
+        let hid = Arc::new(FailCommitOnceHid {
+            inner: MockHidTransport::new(vec![dev]),
+            fail_next_commit: std::sync::atomic::AtomicBool::new(false),
+        });
+        let transport = UniwillHidTransport::new(hid.clone());
+        let blue = RgbColor::new(0, 0, 200);
+        let red = RgbColor::new(200, 0, 0);
+        let initial = vec![blue; ITE_KEYBOARD_ROWS * ITE_KEYBOARD_COLS];
+        transport.write_keyboard_zones(&initial).expect("initial write succeeds");
+        let before = hid.inner.recorded_reports().len();
+
+        hid.fail_next_commit.store(true, Ordering::SeqCst);
+        let update = vec![red; ITE_KEYBOARD_ROWS * ITE_KEYBOARD_COLS];
+        assert!(transport.write_keyboard_zones(&update).is_err());
+
+        // Cached colors must be preserved because all 6 rows rolled back and re-committed.
+        assert_eq!(transport.read_keyboard_colors().unwrap(), initial);
+
+        let reports = hid.inner.recorded_reports();
+        let after = &reports[before..];
+        let rollback_commits = after
+            .iter()
+            .filter(|(_, pkt)| pkt.len() >= 3 && pkt[0] == 0x08 && pkt[1] == 0x02 && pkt[2] == 0x33)
+            .count();
+        assert_eq!(rollback_commits, 1, "expected rollback commit_user packet");
+        let rollback_blue_rows = after
+            .iter()
+            .filter(|(_, pkt)| pkt.len() == ITE_KEYBOARD_ROW_REPORT_LEN && pkt[1] == blue.b)
+            .count();
+        assert_eq!(
+            rollback_blue_rows, ITE_KEYBOARD_ROWS,
+            "expected all 6 previous blue rows to be restored on commit failure"
+        );
+    }
+
+    #[test]
+    fn per_key_126_row_failure_with_short_cache_clears_cache() {
+        struct FailRow2Hid {
+            inner: MockHidTransport,
+            fail_row2: std::sync::atomic::AtomicBool,
+        }
+        impl HidDeviceTransport for FailRow2Hid {
+            fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+                self.inner.enumerate_devices()
+            }
+            fn send_feature_report(&self, path: &str, data: &[u8]) -> Result<(), LightingError> {
+                if data.len() >= 3
+                    && data[0] == 0x16
+                    && data[2] == 2
+                    && self.fail_row2.swap(false, Ordering::SeqCst)
+                {
+                    return Err(LightingError::InvalidConfig("simulated row 2 failure".into()));
+                }
+                self.inner.send_feature_report(path, data)
+            }
+            fn get_feature_report(&self, path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+                self.inner.get_feature_report(path, len)
+            }
+            fn send_output_report(&self, path: &str, data: &[u8]) -> Result<(), LightingError> {
+                self.inner.send_output_report(path, data)
+            }
+        }
+
+        let dev = HidDeviceInfo {
+            path: "/dev/hidraw10".to_string(),
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_ID,
+        };
+        let hid = Arc::new(FailRow2Hid {
+            inner: MockHidTransport::new(vec![dev]),
+            fail_row2: std::sync::atomic::AtomicBool::new(false),
+        });
+        let transport = UniwillHidTransport::new(hid.clone());
+
+        // Seed fewer than ITE_KEYBOARD_COLS (21) cached colors.
+        let short_initial = vec![RgbColor::new(0, 100, 0); 5];
+        transport
+            .write_keyboard_zones(&short_initial)
+            .expect("short initial write succeeds");
+        assert_eq!(transport.read_keyboard_colors().unwrap().len(), 5);
+        let before = hid.inner.recorded_reports().len();
+
+        hid.fail_row2.store(true, Ordering::SeqCst);
+        let update = vec![RgbColor::new(200, 0, 0); ITE_KEYBOARD_ROWS * ITE_KEYBOARD_COLS];
+        assert!(transport.write_keyboard_zones(&update).is_err());
+
+        // Incomplete rollback must clear stale cache and must not send a bogus commit packet.
+        assert!(transport.read_keyboard_colors().unwrap().is_empty());
+        let reports = hid.inner.recorded_reports();
+        assert!(
+            !reports[before..]
+                .iter()
+                .any(|(_, pkt)| pkt.len() >= 3 && pkt[0] == 0x08 && pkt[1] == 0x02 && pkt[2] == 0x33),
+            "must not commit partial rollback when cached_colors.len() < 21"
         );
     }
 }

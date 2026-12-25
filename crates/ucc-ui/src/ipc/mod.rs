@@ -21,6 +21,21 @@ pub use linux::{watch_power, Live};
 #[cfg(windows)]
 pub use windows::Live;
 
+/// Returns `true` when `UCC_READ_ONLY_PREVIEW` enables read-only preview mode.
+pub(crate) fn parse_read_only_preview_env(val: Option<&str>) -> bool {
+    val.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+/// Checks the process environment for `UCC_READ_ONLY_PREVIEW=1`.
+pub fn is_read_only_preview() -> bool {
+    parse_read_only_preview_env(std::env::var("UCC_READ_ONLY_PREVIEW").ok().as_deref())
+}
+
 /// Centralized wall-clock helper so timestamps come from one replaceable source.
 pub(crate) fn now_epoch_ms() -> i64 {
     std::time::SystemTime::now()

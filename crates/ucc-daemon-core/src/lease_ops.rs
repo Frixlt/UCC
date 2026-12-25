@@ -535,10 +535,19 @@ impl LeaseManager {
             Self::prune_expired_opt_locked_dual(&mut st, now_awake_ns, now_boot);
             return;
         }
+        let session_revoked = snapshot.handle.scope == ucc_contracts::LeaseScope::SessionBound
+            && snapshot.handle.priority != LeasePriority::Safety
+            && snapshot.handle.session.as_ref().is_some_and(|sess| {
+                st.revoked_sessions
+                    .get(sess.connection_id.as_str())
+                    .is_some_and(|&(revoked_gen, _)| sess.generation <= revoked_gen)
+            });
+        let power_revoked = snapshot.handle.revoke_on_power_state_change
+            && snapshot.handle.priority <= LeasePriority::HardwareKey
+            && snapshot.captured_power_epoch < st.power_state_revocation_epoch;
         if Self::is_snapshot_expired(&snapshot, now_awake_ns, now_boot)
-            || (snapshot.handle.revoke_on_power_state_change
-                && snapshot.handle.priority <= LeasePriority::HardwareKey
-                && snapshot.captured_power_epoch < st.power_state_revocation_epoch)
+            || power_revoked
+            || session_revoked
         {
             st.leases.remove(&lease_id);
             st.core_lease_ids.remove(&lease_id);

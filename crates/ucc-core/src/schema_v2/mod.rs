@@ -39,10 +39,18 @@ macro_rules! id_newtype {
     ($name:ident, $doc:literal) => {
         #[doc = $doc]
         #[derive(
-            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Default,
         )]
         #[serde(transparent)]
         pub struct $name(pub String);
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let raw = String::deserialize(deserializer)?;
+                validate_display_text(stringify!($name), &raw, 128, false)
+                    .map_err(serde::de::Error::custom)?;
+                Ok(Self(raw))
+            }
+        }
         impl $name {
             pub fn new(id: impl Into<String>) -> Self {
                 Self(id.into())

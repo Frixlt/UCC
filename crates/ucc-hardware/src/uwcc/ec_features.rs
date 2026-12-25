@@ -157,8 +157,22 @@ impl UwccBackend {
         }
         let raw = if enabled { 0x80 | level } else { 0x00 };
         if raw != 0 {
-            let _ = self.ensure_deadman_claimed()?;
+            if !self.capabilities.device.fan_control {
+                return Err(PlatformError::Unsupported(
+                    "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed)",
+                ));
+            }
+            let _ec_guard = self.lock_ec_rmw();
+            let deadman_gen = self.ensure_deadman_claimed()?;
+            if let Err(err) = self.transport.ec_write(ext_reg::FAN_SWITCH_SPEED, raw) {
+                if Self::is_deadman_lease_lost(&err) {
+                    self.invalidate_deadman_lease_if_gen(deadman_gen);
+                }
+                return Err(err);
+            }
+            return Ok(());
         }
+        let _ec_guard = self.lock_ec_rmw();
         self.transport.ec_write(ext_reg::FAN_SWITCH_SPEED, raw)
     }
 
@@ -196,9 +210,19 @@ impl UwccBackend {
             ));
         }
         let _ec_guard = self.lock_ec_rmw();
+        let prev_r = self.read_ec_ctrl(ext_reg::LIGHTBAR_BAT_R)?;
+        let prev_g = self.read_ec_ctrl(ext_reg::LIGHTBAR_BAT_G)?;
         self.transport.ec_write(ext_reg::LIGHTBAR_BAT_R, red)?;
-        self.transport.ec_write(ext_reg::LIGHTBAR_BAT_G, green)?;
-        self.transport.ec_write(ext_reg::LIGHTBAR_BAT_B, blue)
+        if let Err(err) = self.transport.ec_write(ext_reg::LIGHTBAR_BAT_G, green) {
+            let _ = self.transport.ec_write(ext_reg::LIGHTBAR_BAT_R, prev_r);
+            return Err(err);
+        }
+        if let Err(err) = self.transport.ec_write(ext_reg::LIGHTBAR_BAT_B, blue) {
+            let _ = self.transport.ec_write(ext_reg::LIGHTBAR_BAT_G, prev_g);
+            let _ = self.transport.ec_write(ext_reg::LIGHTBAR_BAT_R, prev_r);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Reads hardware touchpad enabled status via `0x0768 BIT(1)` (`1` = disabled/locked on EC).
@@ -253,19 +277,42 @@ impl UwccBackend {
             return Err(PlatformError::Unavailable);
         }
         let _ec_guard = self.lock_ec_rmw();
+        let prev_target = self.read_ec_ctrl(ext_reg::STORAGE_DRAIN_TARGET_PCT)?;
+        let prev_hi = self.read_ec_ctrl(ext_reg::STORAGE_DRAIN_MIN_HI)?;
         let [hi, lo] = minutes.to_be_bytes();
         self.transport
             .ec_write(ext_reg::STORAGE_DRAIN_TARGET_PCT, target_percent)?;
-        self.transport.ec_write(ext_reg::STORAGE_DRAIN_MIN_HI, hi)?;
-        self.transport.ec_write(ext_reg::STORAGE_DRAIN_MIN_LO, lo)
+        if let Err(err) = self.transport.ec_write(ext_reg::STORAGE_DRAIN_MIN_HI, hi) {
+            let _ = self
+                .transport
+                .ec_write(ext_reg::STORAGE_DRAIN_TARGET_PCT, prev_target);
+            return Err(err);
+        }
+        if let Err(err) = self.transport.ec_write(ext_reg::STORAGE_DRAIN_MIN_LO, lo) {
+            let _ = self
+                .transport
+                .ec_write(ext_reg::STORAGE_DRAIN_MIN_HI, prev_hi);
+            let _ = self
+                .transport
+                .ec_write(ext_reg::STORAGE_DRAIN_TARGET_PCT, prev_target);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Stops hardware storage drain (`0x07F5 = 0 -> 0x07F4 = 0` strict write order).
     pub fn stop_storage_drain(&self) -> Result<(), PlatformError> {
         self.require_ec()?;
         let _ec_guard = self.lock_ec_rmw();
+        let prev_lo = self.read_ec_ctrl(ext_reg::STORAGE_DRAIN_MIN_LO)?;
         self.transport.ec_write(ext_reg::STORAGE_DRAIN_MIN_LO, 0)?;
-        self.transport.ec_write(ext_reg::STORAGE_DRAIN_MIN_HI, 0)
+        if let Err(err) = self.transport.ec_write(ext_reg::STORAGE_DRAIN_MIN_HI, 0) {
+            let _ = self
+                .transport
+                .ec_write(ext_reg::STORAGE_DRAIN_MIN_LO, prev_lo);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Activates factory Turbo mode (`0x0751 BIT(4)` `TBME` with `CUME = 0` and custom fan disarmed)
@@ -277,36 +324,97 @@ impl UwccBackend {
                 "factory Turbo mode requires Uniwill 0x1A chassis",
             ));
         }
+        if !self.capabilities.device.fan_control {
+            return Err(PlatformError::Unsupported(
+                "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed)",
+            ));
+        }
         let mut targets_guard = self
             .manual_fan_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let deadman_gen = self.ensure_deadman_claimed()?;
         self.ramfan
             .with_state_and_ec_lock(|ramfan_state, ec_guard| {
+                let prev_oem6 = self.read_ec_ctrl(uwcc_ec_reg::AP_OEM_6)?;
+                let prev_cume = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_ENABLE)?;
+                let prev_shadow = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW).ok();
+                let prev_ctrl = self.read_ec_ctrl(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
+
+                let mut entries: [(u16, u8, u8); 4] = [(0, 0, 0); 4];
+                let mut len = 0usize;
+
+                let rollback_on_err = |err: PlatformError, mutated: &[(u16, u8, u8)]| -> PlatformError {
+                    if Self::is_deadman_lease_lost(&err) {
+                        self.invalidate_deadman_lease_if_gen(deadman_gen);
+                    }
+                    if !mutated.is_empty() && !self.rollback_ec_rmw_entries(ec_guard, mutated) {
+                        tracing::warn!("set_turbo_mode_0x1a: EC rollback incomplete");
+                    }
+                    err
+                };
+
                 self.rmw_ec_bits_locked(
                     ec_guard,
                     uwcc_ec_reg::AP_OEM_6,
                     0,
                     uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
-                )?;
+                )
+                .map_err(|err| rollback_on_err(err, &entries[..len]))?;
+                entries[len] = (
+                    uwcc_ec_reg::AP_OEM_6,
+                    uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+                    prev_oem6 & uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+                );
+                len += 1;
+
                 self.rmw_ec_bits_locked(
                     ec_guard,
                     uwcc_ec_reg::CUSTOM_MODE_ENABLE,
                     0,
                     uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
-                )?;
-                let _ = self.rmw_ec_bits_locked(
-                    ec_guard,
-                    uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
-                    0,
-                    uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                )
+                .map_err(|err| rollback_on_err(err, &entries[..len]))?;
+                entries[len] = (
+                    uwcc_ec_reg::CUSTOM_MODE_ENABLE,
+                    uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
+                    prev_cume & uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
                 );
+                len += 1;
+
+                if let Some(ps) = prev_shadow {
+                    if self
+                        .rmw_ec_bits_locked(
+                            ec_guard,
+                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                            0,
+                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                        )
+                        .is_ok()
+                    {
+                        entries[len] = (
+                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                            ps & uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                        );
+                        len += 1;
+                    }
+                }
+
                 self.rmw_ec_bits_locked(
                     ec_guard,
                     uwcc_ec_reg::CUSTOM_MODE_CTRL,
                     0,
                     uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
-                )?;
+                )
+                .map_err(|err| rollback_on_err(err, &entries[..len]))?;
+                entries[len] = (
+                    uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                    uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                    prev_ctrl & uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                );
+                len += 1;
+
                 let clear_bits = uwcc_ec_reg::FAN_MODE_USER_BIT
                     | uwcc_ec_reg::FAN_MODE_HIGH_BIT
                     | uwcc_ec_reg::FAN_MODE_BOOST_BIT;
@@ -315,7 +423,8 @@ impl UwccBackend {
                     uwcc_ec_reg::FAN_MANUAL_MODE,
                     uwcc_ec_reg::FAN_MODE_TURBO_BIT,
                     clear_bits,
-                )?;
+                )
+                .map_err(|err| rollback_on_err(err, &entries[..len]))?;
                 *targets_guard = [None, None];
                 self.explicit_fan_boost.store(false, Ordering::Release);
                 ramfan_state.clear_cached_state(true, true);
@@ -404,8 +513,17 @@ impl UwccBackend {
             }
         }
         if let Some(end) = charge_end_threshold {
-            if let Err(err) = self.set_charge_thresholds(0, end) {
-                tracing::warn!(charge_end_threshold = end, %err, "Failed to reapply volatile EC charge threshold");
+            let start = if end > 20 {
+                let max_start = end.saturating_sub(1).min(95);
+                self.read_charge_thresholds()
+                    .map(|(s, _)| s)
+                    .unwrap_or_else(|_| end.saturating_sub(5))
+                    .clamp(20, max_start)
+            } else {
+                20
+            };
+            if let Err(err) = self.set_charge_thresholds(start, end) {
+                tracing::warn!(charge_start_threshold = start, charge_end_threshold = end, %err, "Failed to reapply volatile EC charge threshold");
                 if first_err.is_none() {
                     first_err = Some(err);
                 }

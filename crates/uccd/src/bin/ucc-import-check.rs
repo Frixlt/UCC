@@ -51,6 +51,7 @@ fn read_json(path: &str) -> Result<Value, String> {
         use std::os::windows::fs::OpenOptionsExt as _;
         opts.custom_flags(ucc_config::FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[allow(clippy::disallowed_methods)] // O_NOFOLLOW/REPARSE_POINT CLI import reader
     let file = opts
         .open(target)
         .map_err(|_| format!("Cannot open input: {path}"))?;

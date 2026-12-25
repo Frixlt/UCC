@@ -164,6 +164,10 @@ impl Desktop {
     }
 
     pub(super) fn act(&self, ui: &Shell, cmd: &str) {
+        if cmd == "activate" {
+            self.activate_window(ui);
+            return;
+        }
         if cmd == "source-changed" {
             self.wave.stop();
             self.power_stale.set(true);

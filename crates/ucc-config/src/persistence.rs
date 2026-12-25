@@ -22,6 +22,7 @@ pub const MAX_CONFIG_FILE_BYTES: usize = 8 * 1024 * 1024;
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn next_temp_id() -> (u32, u64, u128) {
+    #[allow(clippy::disallowed_methods)] // unique temp filename entropy
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1007,6 +1008,45 @@ pub(crate) mod unix_io {
         Ok((buf, Some(mode_bits_u32(st.st_mode) & 0o777)))
     }
 
+    /// Shared advisory lock filename placed in `settings_path.parent()` to serialize
+    /// concurrent cross-process persistence, backup rotation, restore, and migration writes.
+    pub(crate) const SETTINGS_DIR_LOCK_FILENAME: &str = ".ucc-settings.lock";
+
+    /// RAII exclusive advisory lock (`flock(LOCK_EX)`) anchored to a pinned directory fd.
+    pub(crate) struct SettingsDirLock {
+        _flock: nix::fcntl::Flock<std::fs::File>,
+    }
+
+    /// Acquires a blocking exclusive advisory lock on `.ucc-settings.lock` inside `dir_fd`.
+    /// Uses `O_CREAT | O_NOFOLLOW | O_CLOEXEC` with `0o600` permissions.
+    pub(crate) fn lock_settings_dir(
+        dir_fd: BorrowedFd<'_>,
+        dir: &Path,
+    ) -> Result<SettingsDirLock, ConfigError> {
+        let fd = openat(
+            dir_fd,
+            SETTINGS_DIR_LOCK_FILENAME,
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|err| {
+            map_errno(
+                err,
+                &format!("Failed to open settings lockfile in {}", dir.display()),
+            )
+        })?;
+        let file = std::fs::File::from(fd);
+        let flock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive).map_err(
+            |(_, err)| {
+                map_errno(
+                    err,
+                    &format!("Failed to acquire advisory lock in {}", dir.display()),
+                )
+            },
+        )?;
+        Ok(SettingsDirLock { _flock: flock })
+    }
+
     /// Creates a uniquely-named temporary file in `dir_fd` via `openat`, writes `content`,
     /// applies FD-based permissions (`fchmod`) once, syncs it directly via `fsync`, and returns
     /// an RAII guard for subsequent `renameat` (and optional `linkat`).
@@ -1558,6 +1598,9 @@ fn write_atomic_with_gate_inner(
         // 3. Permission verification: check effective UID/GID writability on the pinned directory fd
         unix_io::check_dir_writable(dir_fd, parent)?;
 
+        // Acquire cross-process advisory lock across stat, stage, backup rotation, rename, and fsync.
+        let _settings_lock = unix_io::lock_settings_dir(dir_fd, parent)?;
+
         let is_root = is_root_euid();
 
         // Inspect existing target via fstatat without following symlinks (TOCTOU safe)
@@ -2044,6 +2087,9 @@ pub(crate) fn write_atomic_restore(
         let dir_handle = unix_io::open_dir_nofollow(parent)?;
         let dir_fd = dir_handle.as_fd();
 
+        // Acquire cross-process advisory lock across restore stat, rename, and fsync.
+        let _settings_lock = unix_io::lock_settings_dir(dir_fd, parent)?;
+
         // Reject symlink targets via fstatat(..., AT_SYMLINK_NOFOLLOW)
         let existing_mode = unix_io::stat_regular_in_dir(dir_fd, file_name, target_path)?;
         let is_root = is_root_euid();
@@ -2421,6 +2467,7 @@ pub fn atomic_write_bytes_nofollow_with_limit(
         let mut file_opt = None;
         let mut last_err = None;
         for attempt in 0u64..16 {
+            #[allow(clippy::disallowed_methods)] // unique temp filename entropy
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
@@ -2599,6 +2646,7 @@ pub fn atomic_symlink_nofollow(target: &Path, link_path: &Path) -> std::io::Resu
         let mut created = false;
         let mut last_err = None;
         for attempt in 0u64..16 {
+            #[allow(clippy::disallowed_methods)] // unique temp symlink filename entropy
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())

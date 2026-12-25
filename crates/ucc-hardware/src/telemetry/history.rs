@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Bounded 10-series metrics history ring buffer and native-endian binary codec (`M7.6`).
+//! Bounded 10-series metrics history ring buffer and little-endian binary codec (`M7.6`).
 //!
 //! Wire format matches `uccd/inc/MetricsHistoryStore.hpp` for full D-Bus compatibility:
 //! per non-empty series: `u8 metric_id`, `u32 count`, `count * (i64 timestamp_ms, f64 value)`.
@@ -10,10 +10,10 @@ use std::sync::RwLock;
 use thiserror::Error;
 
 /// Maximum per-series count accepted by the binary decoder to guard against OOM on corrupt payloads.
-const MAX_DECODE_POINTS_PER_SERIES: usize = 1_000_000;
+const MAX_DECODE_POINTS_PER_SERIES: usize = MAX_POINTS_PER_SERIES;
 
 /// Maximum total points across all series accepted in one binary decode call.
-const MAX_DECODE_TOTAL_POINTS: usize = 1_000_000;
+const MAX_DECODE_TOTAL_POINTS: usize = MetricId::COUNT * MAX_POINTS_PER_SERIES;
 
 /// Maximum bounded sample count retained in memory per series.
 pub const MAX_POINTS_PER_SERIES: usize = 10_000;
@@ -233,14 +233,9 @@ impl MetricsHistoryStore {
             if last.timestamp_ms <= timestamp_ms {
                 buf.push_back(pt);
             } else if last.timestamp_ms.saturating_sub(timestamp_ms) > horizon_ms {
-                // Large backward clock jump (NTP/RTC reset) that would otherwise evict all live samples.
-                while buf
-                    .back()
-                    .is_some_and(|entry| entry.timestamp_ms > timestamp_ms)
-                {
-                    buf.pop_back();
-                }
-                buf.push_back(pt);
+                // Drop stale/corrupted samples older than the active horizon so a single
+                // backward timestamp jump cannot wipe live history.
+                return;
             } else {
                 let pos = buf.partition_point(|p| p.timestamp_ms <= timestamp_ms);
                 buf.insert(pos, pt);

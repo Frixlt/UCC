@@ -21,7 +21,7 @@ pub fn validate_nvidia_ctgp_offset(offset: i32) -> Result<(), ValidationError> {
     }
     Ok(())
 }
-const NVIDIA_DYNAMIC_BOOST_MAX_W: u8 = 25;
+pub(crate) const NVIDIA_DYNAMIC_BOOST_MAX_W: u8 = 25;
 
 /// Display resolution and refresh rate settings for a profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

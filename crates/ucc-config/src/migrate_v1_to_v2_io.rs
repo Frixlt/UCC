@@ -11,12 +11,15 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// RAII lockfile guard preventing concurrent migrations or rollbacks in the same directory.
+/// RAII lockfile guard preventing concurrent migrations, rollbacks, or settings writes
+/// across processes.
 pub(crate) struct MigrationLock {
     #[cfg(unix)]
-    _flock: nix::fcntl::Flock<File>,
+    _settings_lock: Option<crate::persistence::unix_io::SettingsDirLock>,
+    #[cfg(unix)]
+    _flocks: Vec<nix::fcntl::Flock<File>>,
     #[cfg(not(unix))]
-    _file: File,
+    _files: Vec<File>,
 }
 
 #[cfg(not(unix))]
@@ -64,61 +67,103 @@ fn verify_open_file_regular(file: &File, path: &Path) -> Result<(), MigrationErr
 }
 
 impl MigrationLock {
+    #[allow(dead_code)]
     pub(crate) fn acquire(backup_dir: &Path) -> Result<Self, MigrationError> {
-        create_dir_all_no_reparse(backup_dir, 0o700)
+        Self::acquire_for_dirs(backup_dir, backup_dir)
+    }
+
+    /// Acquires locks on `settings_path.parent()` (shared `.ucc-settings.lock` + `.ucc-migration.lock`)
+    /// and on `backup_dir` (`.ucc-migration.lock`) when distinct.
+    pub(crate) fn acquire_for(settings_path: &Path, backup_dir: &Path) -> Result<Self, MigrationError> {
+        let settings_dir = settings_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        Self::acquire_for_dirs(settings_dir, backup_dir)
+    }
+
+    fn acquire_for_dirs(settings_dir: &Path, backup_dir: &Path) -> Result<Self, MigrationError> {
+        create_dir_all_no_reparse(settings_dir, 0o700)
             .map_err(|e| MigrationError::Config(e.to_string()))?;
-        let lock_path = backup_dir.join(".ucc-migration.lock");
+        if backup_dir != settings_dir {
+            create_dir_all_no_reparse(backup_dir, 0o700)
+                .map_err(|e| MigrationError::Config(e.to_string()))?;
+        }
         #[cfg(unix)]
         {
             use nix::fcntl::{openat, Flock, FlockArg, OFlag};
             use nix::sys::stat::Mode;
             use std::os::fd::AsFd;
-            let dir = crate::persistence::unix_io::open_dir_nofollow(backup_dir)
+            let sdir = crate::persistence::unix_io::open_dir_nofollow(settings_dir)
                 .map_err(|e| MigrationError::Config(e.to_string()))?;
-            let fd = openat(
-                dir.as_fd(),
-                ".ucc-migration.lock",
-                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                Mode::from_bits_truncate(0o600),
-            )
-            .map_err(|e| MigrationError::Io {
-                path: lock_path.clone(),
-                source: std::io::Error::from_raw_os_error(e as i32),
-            })?;
-            let file = File::from(fd);
-            let flock = Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| {
-                MigrationError::Io {
+            let settings_lock = crate::persistence::unix_io::lock_settings_dir(sdir.as_fd(), settings_dir)
+                .map_err(|e| MigrationError::Config(e.to_string()))?;
+            let mut flocks = Vec::new();
+            let lock_one = |dir_path: &Path, dir: &nix::dir::Dir| -> Result<Flock<File>, MigrationError> {
+                let lock_path = dir_path.join(".ucc-migration.lock");
+                let fd = openat(
+                    dir.as_fd(),
+                    ".ucc-migration.lock",
+                    OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::from_bits_truncate(0o600),
+                )
+                .map_err(|e| MigrationError::Io {
                     path: lock_path.clone(),
                     source: std::io::Error::from_raw_os_error(e as i32),
-                }
-            })?;
-            Ok(Self { _flock: flock })
+                })?;
+                let file = File::from(fd);
+                Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| {
+                    MigrationError::Io {
+                        path: lock_path,
+                        source: std::io::Error::from_raw_os_error(e as i32),
+                    }
+                })
+            };
+            flocks.push(lock_one(settings_dir, &sdir)?);
+            if backup_dir != settings_dir {
+                let bdir = crate::persistence::unix_io::open_dir_nofollow(backup_dir)
+                    .map_err(|e| MigrationError::Config(e.to_string()))?;
+                flocks.push(lock_one(backup_dir, &bdir)?);
+            }
+            Ok(Self {
+                _settings_lock: Some(settings_lock),
+                _flocks: flocks,
+            })
         }
         #[cfg(not(unix))]
         {
-            check_dir_and_target_no_reparse(backup_dir, &lock_path)?;
-            let mut opts = fs::OpenOptions::new();
-            opts.read(true).write(true).create(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt as _;
-                opts.custom_flags(crate::persistence::FILE_FLAG_OPEN_REPARSE_POINT);
+            let lock_one = |dir_path: &Path| -> Result<File, MigrationError> {
+                let lock_path = dir_path.join(".ucc-migration.lock");
+                check_dir_and_target_no_reparse(dir_path, &lock_path)?;
+                let mut opts = fs::OpenOptions::new();
+                opts.read(true).write(true).create(true);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt as _;
+                    opts.custom_flags(crate::persistence::FILE_FLAG_OPEN_REPARSE_POINT);
+                }
+                let file = opts.open(&lock_path).map_err(|source| MigrationError::Io {
+                    path: lock_path.clone(),
+                    source,
+                })?;
+                verify_open_file_regular(&file, &lock_path)?;
+                file.try_lock().map_err(|e| MigrationError::Io {
+                    path: lock_path,
+                    source: match e {
+                        fs::TryLockError::WouldBlock => std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "migration lock held",
+                        ),
+                        fs::TryLockError::Error(io) => io,
+                    },
+                })?;
+                Ok(file)
+            };
+            let mut files = vec![lock_one(settings_dir)?];
+            if backup_dir != settings_dir {
+                files.push(lock_one(backup_dir)?);
             }
-            let file = opts.open(&lock_path).map_err(|source| MigrationError::Io {
-                path: lock_path.clone(),
-                source,
-            })?;
-            verify_open_file_regular(&file, &lock_path)?;
-            file.try_lock().map_err(|e| MigrationError::Io {
-                path: lock_path.clone(),
-                source: match e {
-                    fs::TryLockError::WouldBlock => {
-                        std::io::Error::new(std::io::ErrorKind::WouldBlock, "migration lock held")
-                    }
-                    fs::TryLockError::Error(io) => io,
-                },
-            })?;
-            Ok(Self { _file: file })
+            Ok(Self { _files: files })
         }
     }
 }
@@ -202,7 +247,10 @@ pub(crate) fn append_log(log_path: &Path, line: &str) -> Result<(), MigrationErr
     }
 }
 
-/// Writes a backup file without overwriting any existing backup (`O_CREAT | O_EXCL | O_NOFOLLOW`).
+/// Atomically writes a backup file without overwriting any existing backup:
+/// stages into a hidden temp file (`O_CREAT | O_EXCL | O_NOFOLLOW`), calls `sync_all`,
+/// publishes via atomic `linkat` (EEXIST-safe, never clobbers existing backups), always
+/// unlinks the temp file on error or after publish, and `fsync`s the parent directory.
 pub(crate) fn write_unique_backup_nofollow(
     backup_dir: &Path,
     prefix: &str,
@@ -215,40 +263,72 @@ pub(crate) fn write_unique_backup_nofollow(
     #[cfg(unix)]
     let dir = crate::persistence::unix_io::open_dir_nofollow(backup_dir)
         .map_err(|e| MigrationError::Config(e.to_string()))?;
-    for attempt in 0u32..64 {
-        let name = if attempt == 0 {
-            format!("{prefix}{stamp}{suffix}")
-        } else {
-            format!("{prefix}{stamp}-{attempt}{suffix}")
+    let (pid, seq, nanos) = crate::persistence::next_temp_id();
+    let tmp_name = format!(".{prefix}tmp.{pid}.{seq}.{nanos}");
+    let tmp_path = backup_dir.join(&tmp_name);
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        use nix::fcntl::{openat, OFlag};
+        use nix::sys::stat::Mode;
+        use nix::unistd::{fsync, linkat, unlinkat, LinkatFlags, UnlinkatFlags};
+        use std::os::fd::AsFd;
+
+        struct TmpUnlinkGuard<'a> {
+            dir_fd: std::os::fd::BorrowedFd<'a>,
+            name: &'a str,
+        }
+        impl Drop for TmpUnlinkGuard<'_> {
+            fn drop(&mut self) {
+                let _ = unlinkat(self.dir_fd, self.name, UnlinkatFlags::NoRemoveDir);
+            }
+        }
+
+        let fd = openat(
+            dir.as_fd(),
+            tmp_name.as_str(),
+            OFlag::O_WRONLY
+                | OFlag::O_CREAT
+                | OFlag::O_EXCL
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|e| MigrationError::Io {
+            path: tmp_path.clone(),
+            source: std::io::Error::from_raw_os_error(e as i32),
+        })?;
+        let _tmp_guard = TmpUnlinkGuard {
+            dir_fd: dir.as_fd(),
+            name: &tmp_name,
         };
-        let candidate = backup_dir.join(&name);
-        #[cfg(unix)]
-        {
-            use nix::errno::Errno;
-            use nix::fcntl::{openat, OFlag};
-            use nix::sys::stat::Mode;
-            use nix::unistd::fsync;
-            use std::os::fd::AsFd;
-            match openat(
+        let mut f = File::from(fd);
+        f.write_all(bytes).map_err(|source| MigrationError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        f.sync_all().map_err(|source| MigrationError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        drop(f);
+
+        for attempt in 0u32..64 {
+            let name = if attempt == 0 {
+                format!("{prefix}{stamp}{suffix}")
+            } else {
+                format!("{prefix}{stamp}-{attempt}{suffix}")
+            };
+            let candidate = backup_dir.join(&name);
+            match linkat(
+                dir.as_fd(),
+                tmp_name.as_str(),
                 dir.as_fd(),
                 name.as_str(),
-                OFlag::O_WRONLY
-                    | OFlag::O_CREAT
-                    | OFlag::O_EXCL
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_CLOEXEC,
-                Mode::from_bits_truncate(0o600),
+                LinkatFlags::empty(),
             ) {
-                Ok(fd) => {
-                    let mut f = File::from(fd);
-                    f.write_all(bytes).map_err(|source| MigrationError::Io {
-                        path: candidate.clone(),
-                        source,
-                    })?;
-                    f.sync_all().map_err(|source| MigrationError::Io {
-                        path: candidate.clone(),
-                        source,
-                    })?;
+                Ok(()) => {
+                    drop(_tmp_guard);
                     fsync(dir.as_fd()).map_err(|e| MigrationError::Io {
                         path: backup_dir.to_path_buf(),
                         source: std::io::Error::from_raw_os_error(e as i32),
@@ -264,28 +344,48 @@ pub(crate) fn write_unique_backup_nofollow(
                 }
             }
         }
-        #[cfg(not(unix))]
-        {
-            check_dir_and_target_no_reparse(backup_dir, &candidate)?;
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt as _;
-                opts.custom_flags(crate::persistence::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(unix))]
+    {
+        struct TmpRemoveGuard<'a>(&'a Path);
+        impl Drop for TmpRemoveGuard<'_> {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0);
             }
-            match opts.open(&candidate) {
-                Ok(mut f) => {
-                    f.write_all(bytes).map_err(|source| MigrationError::Io {
-                        path: candidate.clone(),
-                        source,
-                    })?;
-                    f.sync_all().map_err(|source| MigrationError::Io {
-                        path: candidate.clone(),
-                        source,
-                    })?;
-                    return Ok(candidate);
-                }
+        }
+        check_dir_and_target_no_reparse(backup_dir, &tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            opts.custom_flags(crate::persistence::FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut f = opts.open(&tmp_path).map_err(|source| MigrationError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        let _tmp_guard = TmpRemoveGuard(&tmp_path);
+        f.write_all(bytes).map_err(|source| MigrationError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        f.sync_all().map_err(|source| MigrationError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        drop(f);
+
+        for attempt in 0u32..64 {
+            let name = if attempt == 0 {
+                format!("{prefix}{stamp}{suffix}")
+            } else {
+                format!("{prefix}{stamp}-{attempt}{suffix}")
+            };
+            let candidate = backup_dir.join(&name);
+            check_dir_and_target_no_reparse(backup_dir, &candidate)?;
+            match fs::hard_link(&tmp_path, &candidate) {
+                Ok(()) => return Ok(candidate),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(source) => {
                     return Err(MigrationError::Io {

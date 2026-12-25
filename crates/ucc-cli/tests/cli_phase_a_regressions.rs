@@ -213,6 +213,66 @@ async fn charging_threshold_ordering_fallback_and_rollback_status() {
     assert!(msg_fail.contains("failed to roll back end threshold"));
 }
 
+struct EndOnlyChargingBackend {
+    ops: Mutex<Vec<String>>,
+}
+
+impl UccdBackend for EndOnlyChargingBackend {
+    fn get_charge_start_available_thresholds(&self) -> String {
+        "[]".to_string()
+    }
+
+    fn get_charge_end_available_thresholds(&self) -> String {
+        "[60, 80, 100]".to_string()
+    }
+
+    fn set_charge_start_threshold(&self, value: i32) -> bool {
+        self.ops.lock().unwrap().push(format!("start:{value}"));
+        true
+    }
+
+    fn set_charge_end_threshold(&self, value: i32) -> bool {
+        self.ops.lock().unwrap().push(format!("end:{value}"));
+        true
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn charging_set_thresholds_end_only_emits_partial_json_indicator() {
+    let daemon = PrivateDbusDaemon::spawn().await;
+    let backend = Arc::new(EndOnlyChargingBackend {
+        ops: Mutex::new(Vec::new()),
+    });
+    let svc = unique_service_name("ch_end_only");
+    let _conn = connect_on_bus(&daemon.address, &svc).await;
+    register_uccd_service(&_conn, backend.clone(), Arc::new(AllowAllAuthorizer))
+        .await
+        .unwrap();
+
+    let out = run_cli_on_bus_timeout(
+        &daemon.address,
+        &svc,
+        "10s",
+        &["charging", "set-thresholds", "40", "80", "--json"],
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(backend.ops.lock().unwrap().as_slice(), ["end:80"]);
+
+    let json: Value = serde_json::from_slice(&out.stdout).expect("JSON output");
+    assert_eq!(json["ok"], json!(true));
+    assert_eq!(json["partial"], json!(true));
+    assert_eq!(json["appliedStart"], json!(false));
+    assert_eq!(json["appliedEnd"], json!(true));
+    let warning = json["warning"].as_str().unwrap_or("");
+    assert!(
+        warning.contains("start threshold (40) was not applied"),
+        "unexpected warning: {warning}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Warning:"), "expected stderr warning: {stderr}");
+}
+
 struct KeyboardMaxBrightnessBackend {
     max_brightness: i32,
     written: Mutex<Vec<String>>,

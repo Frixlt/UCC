@@ -202,8 +202,8 @@ pub mod uwcc_ec_reg {
     pub const FAN_MODE_TURBO_BIT: u8 = 1 << 4;
     pub const FAN_MODE_HIGH_BIT: u8 = 1 << 5;
 
-    /// Legacy software override register (non-`0x1A` Uniwill chassis; CPU VRM current limit on `0x1A`).
-    pub const MODE_ENABLE: u16 = 0x0753;
+    /// CPU VRM current limit on `0x1A` (legacy `MODE_ENABLE` only on non-`0x1A` Uniwill chassis).
+    pub const CPU_VRM_CURRENT_LIMIT: u16 = 0x0753;
 
     /// Read-only chassis project identifier (`0x1A` on MECHREVO X6AR55xY).
     pub const PROJECT_ID: u16 = 0x0740;

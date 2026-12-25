@@ -494,3 +494,128 @@ fn legacy_keyboard_brightness_raw_255_normalized_and_out_of_range_rejected() {
         assert!(migrate_v1_json_to_v2(&invalid.to_string()).is_err());
     }
 }
+
+#[test]
+fn dual_system_settings_path_prefers_extensionless_then_json_then_default() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let primary = dir.path().join("settings");
+    let json_alt = dir.path().join("settings.json");
+    assert_eq!(
+        MigrationPaths::resolve_dual_settings_path(&primary, &json_alt),
+        primary
+    );
+    std::fs::write(&json_alt, "{}").expect("write json_alt");
+    assert_eq!(
+        MigrationPaths::resolve_dual_settings_path(&primary, &json_alt),
+        json_alt
+    );
+    std::fs::write(&primary, "{}").expect("write primary");
+    assert_eq!(
+        MigrationPaths::resolve_dual_settings_path(&primary, &json_alt),
+        primary
+    );
+}
+
+#[test]
+fn stringified_custom_fan_profile_is_preserved_and_malformed_fails_closed() {
+    let mut v1 = minimal_v1_settings();
+    let curve_obj = json!({
+        "sameSpeed": false,
+        "tableCPU": [{"temp": 20, "speed": 10}, {"temp": 80, "speed": 85}, {"temp": 90, "speed": 100}],
+        "tableGPU": [{"temp": 20, "speed": 15}, {"temp": 80, "speed": 80}, {"temp": 90, "speed": 100}]
+    });
+    v1["customFanProfiles"] = json!({
+        "my-curve": {
+            "id": "my-curve",
+            "name": "My Curve",
+            "json": curve_obj.to_string()
+        }
+    });
+    let out = migrate_v1_json_to_v2(&v1.to_string()).expect("stringified fan profile migrates");
+    let preset = &out.config.fan_presets[&ucc_core::schema_v2::FanPresetId::new("my-curve")];
+    assert!(!preset.curves.sync_cpu_gpu);
+    assert_eq!(preset.curves.cpu.points()[0].duty_pct, 10);
+    assert_eq!(preset.curves.gpu.points()[0].duty_pct, 15);
+
+    v1["customFanProfiles"]["my-curve"]["json"] = json!("{not valid json");
+    assert!(migrate_v1_json_to_v2(&v1.to_string()).is_err());
+}
+
+#[test]
+fn dropped_v1_fields_emit_warnings_and_charge_battery_maps_to_charging() {
+    let mut v1 = minimal_v1_settings();
+    v1["chargingPriority"] = json!("charge_battery");
+    v1["chargeType"] = json!("stationary");
+    v1["fahrenheit"] = json!(true);
+    v1["profiles"]["__quiet__"]["odmPowerLimits"] = json!([25, 35]);
+    v1["profiles"]["__quiet__"]["selectedKeyboardProfile"] = json!("custom-kb");
+    let out = migrate_v1_json_to_v2(&v1.to_string()).expect("migrates with warnings");
+    assert_eq!(
+        out.config.charging.type_c_power_priority,
+        Some(ucc_core::schema_v2::TypeCPowerPriority::Charging)
+    );
+    assert!(out.report.warnings.iter().any(|w| w.contains("chargeType")));
+    assert!(out.report.warnings.iter().any(|w| w.contains("fahrenheit")));
+    assert!(out
+        .report
+        .warnings
+        .iter()
+        .any(|w| w.contains("odm_power_limits")));
+    assert!(out
+        .report
+        .warnings
+        .iter()
+        .any(|w| w.contains("selectedKeyboardProfile")));
+}
+
+#[test]
+fn rollback_enforces_downgrade_guards_and_durable_revocation_floor() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings.json");
+    let log_path = dir.path().join("migration-1.3.log");
+    let paths = MigrationPaths {
+        settings_path: settings_path.clone(),
+        backup_dir: dir.path().to_path_buf(),
+        log_path,
+    };
+    let mut v1 = minimal_v1_settings();
+    v1["revocationFloor"] = json!(2);
+    std::fs::write(&settings_path, v1.to_string()).expect("write v1");
+    run_auto_migration(&paths, false).expect("migrate v1->v2");
+
+    let torn = crate::migration::MigrationGuardState::default();
+    assert!(matches!(
+        crate::migrate_v1_to_v2::rollback_migration_guarded(&paths, &torn),
+        Err(MigrationError::DowngradeBlocked(_))
+    ));
+
+    let sidecar = dir
+        .path()
+        .join(crate::migration::REVOCATION_FLOOR_FILENAME);
+    std::fs::write(&sidecar, r#"{"revocationFloor": 5}"#).expect("write floor sidecar");
+    assert!(matches!(
+        crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths),
+        Err(MigrationError::DowngradeBlocked(_))
+    ));
+
+    std::fs::write(&sidecar, r#"{"revocationFloor": 2}"#).expect("lower floor sidecar");
+    let (restored, _) =
+        crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths).expect("rollback ok");
+    assert!(restored.exists());
+}
+
+#[test]
+fn scale_kb_brightness_helper_handles_zero_and_custom_max() {
+    assert_eq!(crate::legacy_kb::scale_kb_brightness_raw_to_pct(50, 0), 0);
+    assert_eq!(crate::legacy_kb::scale_kb_brightness_raw_to_pct(50, 50), 100);
+    assert_eq!(crate::legacy_kb::scale_kb_brightness_raw_to_pct(25, 50), 50);
+    assert_eq!(
+        crate::legacy_kb::scale_kb_brightness_raw_to_pct(107, 255),
+        42
+    );
+    assert_eq!(
+        crate::legacy_kb::scale_kb_brightness_raw_to_pct(255, 255),
+        100
+    );
+}
+

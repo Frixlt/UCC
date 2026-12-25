@@ -28,6 +28,7 @@ fn read_small_regular_file_nofollow(path: &Path, max_bytes: u64) -> Option<Strin
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt as _;
+        #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK sysfs read wrapper
         std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(
@@ -95,6 +96,7 @@ fn read_nixos_store_symlink_file(
     {
         return None;
     }
+    #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK canonical sysfs read
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(
@@ -232,6 +234,7 @@ impl LiveUccdBackend {
         let file = {
             use std::os::unix::fs::OpenOptionsExt as _;
             // Do not pass O_NOFOLLOW: pci.ids is commonly a symlink on Debian/Ubuntu/NixOS.
+            #[allow(clippy::disallowed_methods)] // O_NONBLOCK|O_NOCTTY|O_CLOEXEC procfs/sysfs read
             std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY | nix::libc::O_CLOEXEC)
@@ -806,6 +809,7 @@ impl LiveUccdBackend {
         };
         let mut result = None;
         let mut aborted = false;
+        #[allow(clippy::disallowed_methods)] // static MODINFO_BINS lookup
         if let Some(bin) = MODINFO_BINS.into_iter().find(|p| Path::new(p).is_file()) {
             match std::process::Command::new(bin)
                 .args(["-k", kernel, "-F", "srcversion", module_name])
@@ -939,6 +943,7 @@ impl LiveUccdBackend {
                 return None;
             }
             let path = self.sys_root.join(rel);
+            #[allow(clippy::disallowed_methods)] // sysfs node presence check
             let exists = if is_host_root {
                 path.exists()
             } else {

@@ -38,6 +38,8 @@ All 5 models execute deterministically with **0 `thread::sleep()`** and **0 OS s
 ### 2.2 External Formal Verification Harnesses (`UNEXECUTED` Locally — Handoff to Agent 4 CI)
 
 External binaries (`tlc`/`tla2tools.jar`, `cargo-kani`, `loom`, `shuttle`, `stateright`) are absent from this offline VM and prohibited from root `Cargo.lock` (`NO_SIM_DEPS_IN_PROD_LOCK`).
+> **v1.3.0-rc.1 addendum:** `8` inline `#[kani::proof]` harnesses now exist under `#[cfg(kani)]` (`5` in `crates/ucc-core/src/kani_proofs.rs`, `3` in `crates/ucc-daemon-core/src/kani_proofs.rs`), plus `2` static fuzz-corpus tests (`crates/ucc-config/tests/config_and_import_fuzz_corpus.rs`, `crates/ucc-hardware/tests/metrics_and_ble_fuzz_corpus.rs`). In `crates/ucc-daemon-core/src/telemetry.rs`, `Awake` deadline checks use strict `>` while `OpDeadline::Boot::is_expired` uses `>=`.
+
 - **TLA+ Specification (Created & Ready to Run, Status: `UNEXECUTED`):**
   - Spec: `docs/architecture/proofs/ucc_core_arbiter_lifecycle.tla`
   - Config: `docs/architecture/proofs/ucc_core_arbiter_lifecycle.cfg`
