@@ -379,20 +379,11 @@ impl Tray for UccTray {
 
         vec![
             MenuItem::Standard(StandardItem {
-                label: "Open Control Center".into(),
-                activate: Box::new(|this: &mut Self| {
-                    this.action_tx
-                        .send_action(TrayAction::OpenGui(ksni::current_xdg_activation_token()));
-                }),
-                ..Default::default()
-            }),
-            MenuItem::Standard(StandardItem {
                 label: "Service unavailable (reconnecting...)".into(),
                 enabled: false,
                 visible: !daemon_connected,
                 ..Default::default()
             }),
-            MenuItem::Separator,
             MenuItem::RadioGroup(RadioGroup {
                 selected: current_profile,
                 select: Box::new(|this: &mut Self, idx: usize| {

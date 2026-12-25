@@ -736,14 +736,19 @@ async fn tray_select_profile_resyncs_when_removed_mid_flight_and_open_gui_error_
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // 2. Click "Open Control Center" with missing GUI binary -> hits lines 1958-1959 cleanly.
-    let refreshed_items = get_visible_tray_menu_items(&client_conn, &sni_name).await;
-    let open_id = refreshed_items
-        .iter()
-        .find(|(_, lbl)| lbl == "Open Control Center")
-        .map(|(id, _)| *id)
-        .expect("Open Control Center menu item");
-    click_menu_item(&client_conn, &sni_name, open_id).await;
+    // 2. Left-click StatusNotifierItem.Activate with missing GUI binary logs failure cleanly.
+    let sni_proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&client_conn)
+        .destination(sni_name.as_str())
+        .unwrap()
+        .path("/StatusNotifierItem")
+        .unwrap()
+        .interface("org.kde.StatusNotifierItem")
+        .unwrap()
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .unwrap();
+    let _: () = sni_proxy.call("Activate", &(0i32, 0i32)).await.unwrap();
     wait_for_log(&mut log_rx, "Failed to activate or launch ucc-ui").await;
 
     // Tray must remain responsive after OpenGui failure.

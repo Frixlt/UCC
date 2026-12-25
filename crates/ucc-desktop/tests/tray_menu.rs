@@ -81,13 +81,13 @@ fn service_unavailable_item_has_constant_index_and_toggles_visibility_without_la
 
     assert!(!tray.is_daemon_connected());
     let menu_disconnected = ksni::Tray::menu(&tray);
-    match &menu_disconnected[1] {
+    match &menu_disconnected[0] {
         MenuItem::Standard(item) => {
             assert_eq!(item.label, "Service unavailable (reconnecting...)");
             assert!(!item.enabled);
             assert!(item.visible);
         }
-        other => panic!("expected Service unavailable item at index 1, got {other:?}"),
+        other => panic!("expected Service unavailable item at index 0, got {other:?}"),
     }
 
     tray.set_daemon_connected(true);
@@ -97,13 +97,13 @@ fn service_unavailable_item_has_constant_index_and_toggles_visibility_without_la
         menu_connected.len(),
         "menu item count must remain constant across daemon connect/disconnect to prevent DBusMenu layout churn"
     );
-    match &menu_connected[1] {
+    match &menu_connected[0] {
         MenuItem::Standard(item) => {
             assert_eq!(item.label, "Service unavailable (reconnecting...)");
             assert!(!item.enabled);
             assert!(!item.visible);
         }
-        other => panic!("expected Service unavailable item at index 1, got {other:?}"),
+        other => panic!("expected Service unavailable item at index 0, got {other:?}"),
     }
 }
 
@@ -154,7 +154,7 @@ fn preview_mode_uses_preview_sni_id_and_disables_mutating_items() {
     assert_eq!(ksni::Tray::id(&tray), "ucc-rusted-preview");
 
     let menu = ksni::Tray::menu(&tray);
-    let mut open_enabled = false;
+    let mut has_open_control_center = false;
     let mut quit_enabled = false;
     let mut radio_disabled = false;
     let mut fan_disabled = false;
@@ -164,7 +164,7 @@ fn preview_mode_uses_preview_sni_id_and_disables_mutating_items() {
         match item {
             MenuItem::Standard(std_item) => {
                 if std_item.label == "Open Control Center" {
-                    open_enabled = std_item.enabled;
+                    has_open_control_center = true;
                 } else if std_item.label == "Quit" {
                     quit_enabled = std_item.enabled;
                     (std_item.activate)(&mut tray);
@@ -185,8 +185,13 @@ fn preview_mode_uses_preview_sni_id_and_disables_mutating_items() {
     }
 
     assert!(
-        open_enabled,
-        "Open Control Center must remain enabled in preview mode"
+        !has_open_control_center,
+        "Open Control Center must not appear in the tray context menu"
+    );
+    ksni::Tray::activate(&mut tray, 0, 0);
+    assert!(
+        matches!(rx.try_recv(), Ok(TrayAction::OpenGui(_))),
+        "left-click activate must still emit OpenGui in preview mode"
     );
     assert!(quit_enabled, "Quit must remain enabled in preview mode");
     assert!(

@@ -424,15 +424,20 @@ async fn tray_open_gui_outer_timeout_keeps_tray_responsive() {
         Duration::from_secs(5),
     )
     .await;
-    let labels =
+    let _labels =
         wait_for_menu_label(&client_conn, &sni_name, "Office", Duration::from_secs(5)).await;
-    let open_id = labels
-        .iter()
-        .find(|(_, l)| l.contains("Open"))
-        .map(|(id, _)| *id)
-        .expect("Open GUI menu item must exist");
-
-    click_menu_item(&client_conn, &sni_name, open_id).await;
+    let sni_proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(&client_conn)
+        .destination(sni_name.as_str())
+        .unwrap()
+        .path("/StatusNotifierItem")
+        .unwrap()
+        .interface("org.kde.StatusNotifierItem")
+        .unwrap()
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .unwrap();
+    let _: () = sni_proxy.call("Activate", &(0i32, 0i32)).await.unwrap();
 
     let invoke_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while gui_calls.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < invoke_deadline {
