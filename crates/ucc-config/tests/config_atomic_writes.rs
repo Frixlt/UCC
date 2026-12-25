@@ -131,3 +131,43 @@ fn config_manager_roundtrips_126_zone_fixture_in_tempdir() {
     let raw = fs::read_to_string(&target).expect("read saved settings");
     assert_eq!(raw.matches("\"keyboardBacklightStates\"").count(), 1);
 }
+
+#[test]
+fn atomic_write_bytes_nofollow_respects_default_and_explicit_limits() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let oversized = vec![0x5Au8; ucc_config::persistence::MAX_CONFIG_FILE_BYTES + 1];
+
+    let default_target = dir.path().join("default.bin");
+    let err = ucc_config::persistence::atomic_write_bytes_nofollow(
+        &default_target,
+        &oversized,
+        Some(0o644),
+    )
+    .expect_err("default 8 MiB limit must reject >8 MiB config payload");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(!default_target.exists());
+
+    let custom_target = dir.path().join("binary.bin");
+    ucc_config::persistence::atomic_write_bytes_nofollow_with_limit(
+        &custom_target,
+        &oversized,
+        Some(0o755),
+        oversized.len(),
+    )
+    .expect("explicit limit should allow >8 MiB binary payload");
+    assert_eq!(
+        fs::metadata(&custom_target).unwrap().len() as usize,
+        oversized.len()
+    );
+
+    let rejected_target = dir.path().join("too-big.bin");
+    let err = ucc_config::persistence::atomic_write_bytes_nofollow_with_limit(
+        &rejected_target,
+        &oversized,
+        Some(0o755),
+        oversized.len() - 1,
+    )
+    .expect_err("explicit limit must still enforce its own ceiling");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(!rejected_target.exists());
+}

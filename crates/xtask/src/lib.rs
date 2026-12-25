@@ -124,8 +124,16 @@ pub fn walk_files_sorted(dir: &Path, ext: &str, skip_hidden: bool) -> Result<Vec
     out.sort();
     Ok(out)
 }
+/// Maximum payload size accepted by `xtask` atomic binary/artifact writes (256 MiB).
+pub const MAX_RUNTIME_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
+
 pub fn atomic_write_bytes(dest: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
-    ucc_config::persistence::atomic_write_bytes_nofollow(dest, data, mode)
+    ucc_config::persistence::atomic_write_bytes_nofollow_with_limit(
+        dest,
+        data,
+        mode,
+        MAX_RUNTIME_ARTIFACT_BYTES,
+    )
 }
 pub fn atomic_symlink(target: &Path, link_path: &Path) -> io::Result<()> {
     ucc_config::persistence::atomic_symlink_nofollow(target, link_path)

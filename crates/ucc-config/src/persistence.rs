@@ -2349,19 +2349,27 @@ pub fn atomic_write_bytes_nofollow(
     data: &[u8],
     mode: Option<u32>,
 ) -> std::io::Result<()> {
+    atomic_write_bytes_nofollow_with_limit(dest, data, mode, MAX_CONFIG_FILE_BYTES)
+}
+
+/// Like [`atomic_write_bytes_nofollow`], with an explicit maximum payload size in bytes
+/// (e.g., for installing compiled runtime binaries via `xtask`).
+pub fn atomic_write_bytes_nofollow_with_limit(
+    dest: &Path,
+    data: &[u8],
+    mode: Option<u32>,
+    max_bytes: usize,
+) -> std::io::Result<()> {
     if is_read_only_preview() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             ConfigError::ReadOnlyPreview.to_string(),
         ));
     }
-    if data.len() > MAX_CONFIG_FILE_BYTES {
+    if data.len() > max_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!(
-                "Payload ({} bytes) exceeds max {MAX_CONFIG_FILE_BYTES}",
-                data.len()
-            ),
+            format!("Payload ({} bytes) exceeds max {max_bytes}", data.len()),
         ));
     }
     let map_cfg_err = |e: ConfigError| match e {

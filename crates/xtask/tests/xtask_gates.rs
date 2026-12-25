@@ -272,3 +272,12 @@ fn gallery_junit_and_sbom_helpers_validate_inputs() {
     assert!(verify_junit_report(&junit, "ci", false).is_err());
     assert!(verify_cyclonedx_sbom_json(r#"{"bomFormat":"SPDX"}"#).is_err());
 }
+
+#[test]
+fn xtask_atomic_write_bytes_accepts_large_runtime_binary_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = vec![0x7Fu8; ucc_config::persistence::MAX_CONFIG_FILE_BYTES + 4096];
+    let dest = dir.path().join("uccd");
+    xtask::atomic_write_bytes(&dest, &payload, Some(0o755)).unwrap();
+    assert_eq!(fs::metadata(&dest).unwrap().len() as usize, payload.len());
+}
