@@ -428,6 +428,32 @@ pub(crate) fn load_v1_json(
     Ok(Some((bytes, raw, val)))
 }
 
+pub(crate) fn format_utc_stamp(now: std::time::SystemTime) -> String {
+    let dur = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs();
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (
+        doy - (153 * mp + 2) / 5 + 1,
+        if mp < 10 { mp + 3 } else { mp - 9 },
+    );
+    let y = yoe as i64 + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}{m:02}{d:02}T{:02}{:02}{:02}_{:03}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60,
+        dur.subsec_millis()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

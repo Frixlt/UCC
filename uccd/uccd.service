@@ -13,7 +13,6 @@ Before=tccd.service tuxedo-power.service
 [Service]
 Type=dbus
 BusName=com.uniwill.uccd
-ExecStartPre=-/usr/bin/ucc-cli migrate --auto --quiet
 ExecStart=/usr/bin/uccd --start
 # Restore firmware cooling even after a crash or forced termination.
 ExecStopPost=-/usr/lib/ucc/ucc-hardware --fan-auto

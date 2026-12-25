@@ -441,3 +441,56 @@ fn migration_hardening_missing_file_corrupt_v2_depth_and_warnings() {
         .iter()
         .any(|w| w.contains("duplicate profile id")));
 }
+
+#[test]
+fn legacy_keyboard_brightness_raw_255_normalized_and_out_of_range_rejected() {
+    let mut v1 = minimal_v1_settings();
+    for (id, raw) in [
+        ("__high_performance__", 107),
+        ("__office__", 224),
+        ("__quiet__", 255),
+    ] {
+        v1["profiles"][id]["keyboard"] = json!({ "useBrightness": true, "brightness": raw });
+    }
+    let out = migrate_v1_json_to_v2(&v1.to_string()).expect("legacy 0..=255 brightness migrates");
+    for (id, raw, pct) in [
+        ("__high_performance__", 107, 42u8),
+        ("__office__", 224, 88u8),
+        ("__quiet__", 255, 100u8),
+    ] {
+        assert_eq!(
+            out.config.profiles[&ProfileId::new(id)]
+                .keyboard
+                .brightness_pct,
+            Some(pct)
+        );
+        assert!(
+            out.report.warnings.iter().any(|w| w.contains(id)
+                && w.contains(&raw.to_string())
+                && w.contains(&format!("{pct}%"))),
+            "missing normalization warning for {id}: {:?}",
+            out.report.warnings
+        );
+    }
+    let mut in_range = minimal_v1_settings();
+    in_range["profiles"]["__quiet__"]["keyboard"] =
+        json!({ "useBrightness": true, "brightness": 100 });
+    let ok = migrate_v1_json_to_v2(&in_range.to_string()).expect("100 stays valid");
+    assert_eq!(
+        ok.config.profiles[&ProfileId::new("__quiet__")]
+            .keyboard
+            .brightness_pct,
+        Some(100)
+    );
+    assert!(!ok
+        .report
+        .warnings
+        .iter()
+        .any(|w| w.contains("keyboard.brightness")));
+    for bad in [-1_i64, -100, 256, 1000] {
+        let mut invalid = minimal_v1_settings();
+        invalid["profiles"]["__quiet__"]["keyboard"] =
+            json!({ "useBrightness": true, "brightness": bad });
+        assert!(migrate_v1_json_to_v2(&invalid.to_string()).is_err());
+    }
+}

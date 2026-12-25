@@ -2,12 +2,13 @@
 //! One-shot, fail-closed `v1.2 → v2.0` (`Schema v2`) configuration migration engine.
 
 use crate::migrate_v1_to_v2_helpers::{
-    apply_battery_default_fix, check_depth, format_utc_stamp, map_v1_state_key,
-    migrate_fan_presets, migrate_power_devices, normalize_v1_builtin_profile_id,
+    apply_battery_default_fix, check_depth, map_v1_state_key, migrate_fan_presets,
+    migrate_power_devices, normalize_legacy_keyboard_brightness, normalize_v1_builtin_profile_id,
     resolve_fan_binding,
 };
 use crate::migrate_v1_to_v2_io::{
-    append_log, list_backups_nofollow, load_v1_json, write_unique_backup_nofollow, MigrationLock,
+    append_log, format_utc_stamp, list_backups_nofollow, load_v1_json,
+    write_unique_backup_nofollow, MigrationLock,
 };
 use crate::persistence::{
     atomic_write_bytes_nofollow, read_bounded_nofollow_with_limit, MAX_CONFIG_FILE_BYTES,
@@ -130,7 +131,7 @@ pub enum MigrationError {
 
 pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, MigrationError> {
     check_depth(v1_json)?;
-    let val: Value =
+    let mut val: Value =
         serde_json::from_str(v1_json).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
     let obj = val.as_object().ok_or(MigrationError::ExpectedJsonObject)?;
     if let Some(ver_val) = obj.get("schema_version") {
@@ -161,13 +162,14 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
         .and_then(Value::as_str)
         .unwrap_or("1.2")
         .to_string();
-    let v1: UccSettings =
-        serde_json::from_value(val).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
     let mut report = MigrationReport {
         from_version,
         to_version: SCHEMA_VERSION_V2,
         ..Default::default()
     };
+    normalize_legacy_keyboard_brightness(&mut val, &mut report.warnings);
+    let v1: UccSettings =
+        serde_json::from_value(val).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
 
     let fan_presets = migrate_fan_presets(&v1, &mut report)?;
     let mut name_index: BTreeMap<String, Vec<FanPresetId>> = BTreeMap::new();
@@ -240,16 +242,15 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
         let refresh_rate_hz = p
             .display
             .use_ref_rate
-            .then(|| {
-                let r = p.display.refresh_rate;
+            .then_some(p.display.refresh_rate)
+            .and_then(|r| {
                 u16::try_from(r).ok().or_else(|| {
                     report.warnings.push(format!(
                         "profile '{id}' dropped out-of-range display.refresh_rate={r}"
                     ));
                     None
                 })
-            })
-            .flatten();
+            });
         profiles.insert(
             id.clone(),
             ProfileV2 {
@@ -456,11 +457,12 @@ pub fn rollback_migration_with_warnings(
     let latest = backups
         .pop()
         .ok_or_else(|| MigrationError::NoBackupFound(paths.backup_dir.clone()))?;
-    let (bytes, _, val) =
+    let (bytes, _, mut val) =
         load_v1_json(&latest)?.ok_or_else(|| MigrationError::NoBackupFound(latest.clone()))?;
     if !val.is_object() {
         return Err(MigrationError::ExpectedJsonObject);
     }
+    normalize_legacy_keyboard_brightness(&mut val, &mut Vec::new());
     let _: UccSettings =
         serde_json::from_value(val).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
     let stamp = format_utc_stamp(SystemTime::now());

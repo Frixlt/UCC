@@ -116,7 +116,6 @@ in
       serviceConfig = {
         Type = "dbus";
         BusName = "com.uniwill.uccd";
-        ExecStartPre = "-${cfg.package}/bin/ucc-cli migrate --auto --quiet";
         ExecStart =
           "${cfg.package}/bin/uccd --start" + lib.optionalString (cfg.extraArgs != [ ]) " ${extraArgsString}";
         ExecStopPost = "-${cfg.package}/lib/ucc/ucc-hardware --fan-auto";
