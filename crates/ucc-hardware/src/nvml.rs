@@ -18,6 +18,7 @@ use thiserror::Error;
 
 pub const NVML_SUCCESS: c_uint = 0;
 pub const NVML_ERROR_UNINITIALIZED: c_uint = 1;
+pub const NVML_ERROR_INVALID_ARGUMENT: c_uint = 2;
 pub const NVML_ERROR_NOT_SUPPORTED: c_uint = 3;
 pub const NVML_ERROR_GPU_IS_LOST: c_uint = 15;
 pub const NVML_ERROR_RESET_REQUIRED: c_uint = 16;
@@ -27,7 +28,7 @@ pub const NVML_ERROR_UNKNOWN: c_uint = 999;
 pub const NVML_INIT_FLAG_NO_ATTACH: c_uint = 2;
 pub const NVML_TEMPERATURE_GPU: c_uint = 0;
 
-fn is_fatal_nvml_error(code: c_uint) -> bool {
+pub(crate) fn is_fatal_nvml_error(code: c_uint) -> bool {
     matches!(
         code,
         NVML_ERROR_UNINITIALIZED | NVML_ERROR_GPU_IS_LOST | NVML_ERROR_RESET_REQUIRED
@@ -53,6 +54,9 @@ const NVAPI_ENUM_PHYSICAL_GPUS_ID: u32 = 0xE5AC_921F;
 const NVAPI_VOLTAGE_ID: u32 = 0x465F_9BCF;
 const NVAPI_GPU_GET_BUS_ID: u32 = 0x1BE0_B8E5;
 const NVAPI_GPU_GET_BUS_SLOT_ID: u32 = 0x2A0A_350F;
+pub(crate) const NVAPI_GPU_GET_VF_POINTS_STATUS: u32 = 0x2153_7AD4;
+pub(crate) const NVAPI_GPU_GET_CLOCK_BOOST_TABLE: u32 = 0x23F1_B133;
+pub(crate) const NVAPI_GPU_SET_CLOCK_BOOST_TABLE: u32 = 0x0733_E009;
 
 pub const NVIDIA_PCI_VENDOR_ID: &str = "0x10de";
 
@@ -924,16 +928,16 @@ pub struct NvmlTelemetry {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct NvmlClockOffset {
-    version: c_uint,
-    clock_type: c_uint,
-    pstate: c_uint,
-    clock_offset_mhz: i32,
-    min_clock_offset_mhz: i32,
-    max_clock_offset_mhz: i32,
+pub(crate) struct NvmlClockOffset {
+    pub(crate) version: c_uint,
+    pub(crate) clock_type: c_uint,
+    pub(crate) pstate: c_uint,
+    pub(crate) clock_offset_mhz: i32,
+    pub(crate) min_clock_offset_mhz: i32,
+    pub(crate) max_clock_offset_mhz: i32,
 }
 
-const NVML_CLOCK_OFFSET_VER1: c_uint =
+pub(crate) const NVML_CLOCK_OFFSET_VER1: c_uint =
     (std::mem::size_of::<NvmlClockOffset>() as c_uint) | (1u32 << 24);
 
 #[repr(C)]
@@ -966,14 +970,17 @@ struct StaticDeviceMetadata {
     max_core_clock_mhz: Option<Option<u32>>,
 }
 
-struct NvApiState {
+pub(crate) struct NvApiState {
     library_path: Option<PathBuf>,
     attempted: bool,
     _lib: Option<Library>,
     fn_unload: Option<unsafe extern "C" fn() -> i32>,
-    fn_get_voltage: Option<unsafe extern "C" fn(*mut c_void, *mut NvApiVoltage) -> i32>,
+    pub(crate) fn_get_voltage: Option<unsafe extern "C" fn(*mut c_void, *mut NvApiVoltage) -> i32>,
     fn_get_bus_id: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
     fn_get_bus_slot_id: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
+    pub(crate) fn_get_vf_points_status: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    pub(crate) fn_get_clock_boost_table: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    pub(crate) fn_set_clock_boost_table: Option<unsafe extern "C" fn(*mut c_void, *const c_void) -> i32>,
     gpu_handles: Vec<usize>,
     bus_slot_handles: HashMap<(u32, u32), Option<usize>>,
     unverified_bound_bdf: Option<String>,
@@ -1029,6 +1036,9 @@ impl NvApiState {
             fn_get_voltage: None,
             fn_get_bus_id: None,
             fn_get_bus_slot_id: None,
+            fn_get_vf_points_status: None,
+            fn_get_clock_boost_table: None,
+            fn_set_clock_boost_table: None,
             gpu_handles: Vec::new(),
             bus_slot_handles: HashMap::new(),
             unverified_bound_bdf,
@@ -1057,13 +1067,16 @@ impl NvApiState {
         self.fn_get_voltage = None;
         self.fn_get_bus_id = None;
         self.fn_get_bus_slot_id = None;
+        self.fn_get_vf_points_status = None;
+        self.fn_get_clock_boost_table = None;
+        self.fn_set_clock_boost_table = None;
         self.gpu_handles.clear();
         self.bus_slot_handles.clear();
         self._lib = None;
         self.attempted = false;
     }
 
-    fn ensure_initialized(&mut self) {
+    pub(crate) fn ensure_initialized(&mut self) {
         if self._lib.is_some() && !self.gpu_handles.is_empty() {
             return;
         }
@@ -1112,6 +1125,9 @@ impl NvApiState {
             let volt_ptr = query(NVAPI_VOLTAGE_ID);
             let bus_ptr = query(NVAPI_GPU_GET_BUS_ID);
             let slot_ptr = query(NVAPI_GPU_GET_BUS_SLOT_ID);
+            let vf_status_ptr = query(NVAPI_GPU_GET_VF_POINTS_STATUS);
+            let boost_get_ptr = query(NVAPI_GPU_GET_CLOCK_BOOST_TABLE);
+            let boost_set_ptr = query(NVAPI_GPU_SET_CLOCK_BOOST_TABLE);
             if init_ptr.is_null() || enum_ptr.is_null() || volt_ptr.is_null() {
                 self.attempted = true;
                 return;
@@ -1138,6 +1154,24 @@ impl NvApiState {
                         unsafe extern "C" fn(*mut c_void, *mut u32) -> i32,
                     >(slot_ptr)
                 });
+            let fn_get_vf_points_status = (!vf_status_ptr.is_null()).then(|| {
+                std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+                >(vf_status_ptr)
+            });
+            let fn_get_clock_boost_table = (!boost_get_ptr.is_null()).then(|| {
+                std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+                >(boost_get_ptr)
+            });
+            let fn_set_clock_boost_table = (!boost_set_ptr.is_null()).then(|| {
+                std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut c_void, *const c_void) -> i32,
+                >(boost_set_ptr)
+            });
             self.attempted = true;
             if fn_init() != 0 {
                 return;
@@ -1189,11 +1223,14 @@ impl NvApiState {
             self.fn_get_voltage = Some(fn_voltage);
             self.fn_get_bus_id = fn_get_bus_id;
             self.fn_get_bus_slot_id = fn_get_bus_slot_id;
+            self.fn_get_vf_points_status = fn_get_vf_points_status;
+            self.fn_get_clock_boost_table = fn_get_clock_boost_table;
+            self.fn_set_clock_boost_table = fn_set_clock_boost_table;
             self._lib = Some(lib);
         }
     }
 
-    fn find_handle_by_bdf(
+    pub(crate) fn find_handle_by_bdf(
         &mut self,
         target_bdf: &str,
         current_bdfs: &[&str],
@@ -1329,14 +1366,14 @@ pub struct NvmlTelemetrySnapshot {
 /// Dynamically loaded NVML client
 #[allow(clippy::type_complexity)]
 pub struct NvmlWrapper {
-    _lib: Library,
+    pub(crate) _lib: Library,
     init_ok: AtomicBool,
-    session_lock: RwLock<()>,
+    pub(crate) session_lock: RwLock<()>,
     device_count: AtomicU32,
-    power_guard: NvidiaPowerGuard,
-    nvapi_available: AtomicBool,
+    pub(crate) power_guard: NvidiaPowerGuard,
+    pub(crate) nvapi_available: AtomicBool,
     memory_v2_unsupported: AtomicBool,
-    nvapi: Mutex<NvApiState>,
+    pub(crate) nvapi: Mutex<NvApiState>,
     static_metadata: Mutex<HashMap<String, StaticDeviceMetadata>>,
     static_metadata_epoch: AtomicU64,
 
@@ -1351,13 +1388,14 @@ pub struct NvmlWrapper {
     fn_device_get_temperature: unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_uint,
     fn_device_get_power_usage: unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_uint,
     fn_device_get_enforced_power_limit: unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_uint,
-    fn_device_get_power_management_limit_constraints:
+    pub(crate) fn_device_get_power_management_limit_constraints:
         unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut c_uint) -> c_uint,
     fn_device_get_power_management_default_limit:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_uint>,
-    fn_device_get_power_management_limit:
+    pub(crate) fn_device_get_power_management_limit:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_uint>,
-    fn_device_set_power_management_limit: unsafe extern "C" fn(*mut c_void, c_uint) -> c_uint,
+    pub(crate) fn_device_set_power_management_limit:
+        unsafe extern "C" fn(*mut c_void, c_uint) -> c_uint,
     fn_device_get_utilization_rates:
         unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> c_uint,
     fn_device_get_memory_info_v1:
@@ -1366,11 +1404,11 @@ pub struct NvmlWrapper {
         Option<unsafe extern "C" fn(*mut c_void, *mut NvmlMemoryV2) -> c_uint>,
 
     // Optional telemetry / OC function pointers
-    fn_device_get_clock_info:
+    pub(crate) fn_device_get_clock_info:
         Option<unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_uint>,
-    fn_device_get_max_clock_info:
+    pub(crate) fn_device_get_max_clock_info:
         Option<unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_uint>,
-    fn_device_get_performance_state:
+    pub(crate) fn_device_get_performance_state:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_uint>,
     fn_device_get_current_clocks_throttle_reasons:
         Option<unsafe extern "C" fn(*mut c_void, *mut u64) -> c_uint>,
@@ -1378,8 +1416,22 @@ pub struct NvmlWrapper {
         Option<unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut c_uint) -> c_uint>,
     fn_device_get_decoder_utilization:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut c_uint) -> c_uint>,
-    fn_device_get_clock_offsets:
+    pub(crate) fn_device_get_clock_offsets:
         Option<unsafe extern "C" fn(*mut c_void, *mut NvmlClockOffset) -> c_uint>,
+    pub(crate) fn_device_set_clock_offsets:
+        Option<unsafe extern "C" fn(*mut c_void, *const NvmlClockOffset) -> c_uint>,
+    pub(crate) fn_device_get_gpc_clk_vf_offset:
+        Option<unsafe extern "C" fn(*mut c_void, *mut i32) -> c_uint>,
+    pub(crate) fn_device_set_gpc_clk_vf_offset:
+        Option<unsafe extern "C" fn(*mut c_void, i32) -> c_uint>,
+    pub(crate) fn_device_get_mem_clk_vf_offset:
+        Option<unsafe extern "C" fn(*mut c_void, *mut i32) -> c_uint>,
+    pub(crate) fn_device_set_mem_clk_vf_offset:
+        Option<unsafe extern "C" fn(*mut c_void, i32) -> c_uint>,
+    pub(crate) fn_device_set_gpu_locked_clocks:
+        Option<unsafe extern "C" fn(*mut c_void, c_uint, c_uint) -> c_uint>,
+    pub(crate) fn_device_reset_gpu_locked_clocks:
+        Option<unsafe extern "C" fn(*mut c_void) -> c_uint>,
 }
 
 /// Returns ordered candidate DLL paths for locating `nvml.dll` on Windows.
@@ -1792,6 +1844,48 @@ impl NvmlWrapper {
                 )
                 .ok()
                 .map(|s| *s);
+            let fn_device_set_clock_offsets = lib
+                .get::<unsafe extern "C" fn(*mut c_void, *const NvmlClockOffset) -> c_uint>(
+                    b"nvmlDeviceSetClockOffsets",
+                )
+                .ok()
+                .map(|s| *s);
+            let fn_device_get_gpc_clk_vf_offset = lib
+                .get::<unsafe extern "C" fn(*mut c_void, *mut i32) -> c_uint>(
+                    b"nvmlDeviceGetGpcClkVfOffset",
+                )
+                .ok()
+                .map(|s| *s);
+            let fn_device_set_gpc_clk_vf_offset = lib
+                .get::<unsafe extern "C" fn(*mut c_void, i32) -> c_uint>(
+                    b"nvmlDeviceSetGpcClkVfOffset",
+                )
+                .ok()
+                .map(|s| *s);
+            let fn_device_get_mem_clk_vf_offset = lib
+                .get::<unsafe extern "C" fn(*mut c_void, *mut i32) -> c_uint>(
+                    b"nvmlDeviceGetMemClkVfOffset",
+                )
+                .ok()
+                .map(|s| *s);
+            let fn_device_set_mem_clk_vf_offset = lib
+                .get::<unsafe extern "C" fn(*mut c_void, i32) -> c_uint>(
+                    b"nvmlDeviceSetMemClkVfOffset",
+                )
+                .ok()
+                .map(|s| *s);
+            let fn_device_set_gpu_locked_clocks = lib
+                .get::<unsafe extern "C" fn(*mut c_void, c_uint, c_uint) -> c_uint>(
+                    b"nvmlDeviceSetGpuLockedClocks",
+                )
+                .ok()
+                .map(|s| *s);
+            let fn_device_reset_gpu_locked_clocks = lib
+                .get::<unsafe extern "C" fn(*mut c_void) -> c_uint>(
+                    b"nvmlDeviceResetGpuLockedClocks",
+                )
+                .ok()
+                .map(|s| *s);
 
             let init_ok = AtomicBool::new(false);
             let device_count = AtomicU32::new(0);
@@ -1885,6 +1979,13 @@ impl NvmlWrapper {
                 fn_device_get_encoder_utilization,
                 fn_device_get_decoder_utilization,
                 fn_device_get_clock_offsets,
+                fn_device_set_clock_offsets,
+                fn_device_get_gpc_clk_vf_offset,
+                fn_device_set_gpc_clk_vf_offset,
+                fn_device_get_mem_clk_vf_offset,
+                fn_device_set_mem_clk_vf_offset,
+                fn_device_set_gpu_locked_clocks,
+                fn_device_reset_gpu_locked_clocks,
             })
         }
     }
@@ -2021,7 +2122,7 @@ impl NvmlWrapper {
         self.reset_nvml_session_locked(&guard);
     }
 
-    fn handle_fatal_nvml_error(
+    pub(crate) fn handle_fatal_nvml_error(
         &self,
         session_guard: RwLockReadGuard<'_, ()>,
         code: c_uint,
@@ -2181,7 +2282,7 @@ impl NvmlWrapper {
         Ok((session_guard, handle, bdf))
     }
 
-    fn resolve_pinned_handle_by_index(
+    pub(crate) fn resolve_pinned_handle_by_index(
         &self,
         index: u32,
     ) -> Result<(RwLockReadGuard<'_, ()>, *mut c_void), NvmlError> {
@@ -2189,7 +2290,14 @@ impl NvmlWrapper {
             .map(|(session_guard, handle, _)| (session_guard, handle))
     }
 
-    fn resolve_pinned_handle_by_bdf(
+    pub(crate) fn resolve_pinned_handle_and_bdf_by_index_pub(
+        &self,
+        index: u32,
+    ) -> Result<(RwLockReadGuard<'_, ()>, *mut c_void, String), NvmlError> {
+        self.resolve_pinned_handle_and_bdf_by_index(index)
+    }
+
+    pub(crate) fn resolve_pinned_handle_by_bdf(
         &self,
         bdf: &str,
     ) -> Result<(RwLockReadGuard<'_, ()>, *mut c_void), NvmlError> {
@@ -2934,7 +3042,7 @@ impl NvmlWrapper {
         self.apply_power_limit_for_handle(session_guard, handle, power_mw)
     }
 
-    fn apply_power_limit_for_handle<'a>(
+    pub(super) fn apply_power_limit_for_handle<'a>(
         &'a self,
         session_guard: RwLockReadGuard<'a, ()>,
         handle: *mut c_void,

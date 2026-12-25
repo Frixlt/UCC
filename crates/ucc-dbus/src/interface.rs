@@ -4965,6 +4965,56 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
             .await
             .map_err(zbus::fdo::Error::Failed)
     }
+    #[zbus(name = "GetDGpuTuningJSON")]
+    pub async fn get_dgpu_tuning_json(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<String> {
+        if !self
+            .authorizer
+            .check_auth(conn, hdr.sender().map(|s| s.as_str()), AuthAction::Read)
+            .await
+        {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "Polkit authorization denied".into(),
+            ));
+        }
+        self.offload_try(OffloadLane::Read, None, |b| b.get_dgpu_tuning_json())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "SetDGpuTuningJSON")]
+    pub async fn set_dgpu_tuning_json(
+        &self,
+        payload: String,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
+        validate_ec_ext_json_offloaded(
+            &payload,
+            "dGPU tuning JSON payload exceeds max size",
+            crate::ec_ext_dbus::validate_dgpu_tuning_json,
+        )
+        .await?;
+        self.offload_try(OffloadLane::PowerGpu, None, move |b| {
+            b.set_dgpu_tuning_json(&payload)
+        })
+        .await
+        .map_err(zbus::fdo::Error::Failed)
+    }
+    #[zbus(name = "ResetDGpuTuning")]
+    pub async fn reset_dgpu_tuning(
+        &self,
+        #[zbus(connection)] conn: &zbus::Connection,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<bool> {
+        require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
+        self.offload_try(OffloadLane::PowerGpu, None, |b| b.reset_dgpu_tuning())
+            .await
+            .map_err(zbus::fdo::Error::Failed)
+    }
 });
 impl_uccd_methods!(UccdLegacyInterface, "de.uniwill.uccd");
 async fn require_manage_hardware(

@@ -260,6 +260,116 @@ fn handle_inner(
                 return None;
             }
         }
+        "gpu-tune-core" => {
+            let t = vm
+                .data
+                .get("GetDGpuTuningJSON")
+                .unwrap_or(&serde_json::Value::Null);
+            vm.dgpu_tuning.sync_if_needed(t);
+            let min = t["coreOffsetMinMhz"].as_i64().unwrap_or(-500) as i32;
+            let max = t["coreOffsetMaxMhz"].as_i64().unwrap_or(500) as i32;
+            vm.dgpu_tuning.core_offset_mhz = arg.parse::<i32>().ok()?.clamp(min, max);
+            vm.dgpu_tuning.uv_preview = false;
+        }
+        "gpu-tune-mem" => {
+            let t = vm
+                .data
+                .get("GetDGpuTuningJSON")
+                .unwrap_or(&serde_json::Value::Null);
+            vm.dgpu_tuning.sync_if_needed(t);
+            let min = t["memOffsetMinMhz"].as_i64().unwrap_or(-1000) as i32;
+            let max = t["memOffsetMaxMhz"].as_i64().unwrap_or(3000) as i32;
+            vm.dgpu_tuning.mem_offset_mhz = arg.parse::<i32>().ok()?.clamp(min, max);
+        }
+        "gpu-tune-lock-toggle" => {
+            let t = vm
+                .data
+                .get("GetDGpuTuningJSON")
+                .unwrap_or(&serde_json::Value::Null);
+            vm.dgpu_tuning.sync_if_needed(t);
+            vm.dgpu_tuning.locked_enabled = !vm.dgpu_tuning.locked_enabled;
+        }
+        "gpu-tune-lock-min" => {
+            let t = vm
+                .data
+                .get("GetDGpuTuningJSON")
+                .unwrap_or(&serde_json::Value::Null);
+            vm.dgpu_tuning.sync_if_needed(t);
+            let min = t["clockRangeMinMhz"].as_u64().unwrap_or(210) as u32;
+            let max = vm.dgpu_tuning.locked_max_mhz.max(min);
+            vm.dgpu_tuning.locked_min_mhz = arg.parse::<u32>().ok()?.clamp(min, max);
+        }
+        "gpu-tune-lock-max" => {
+            let t = vm
+                .data
+                .get("GetDGpuTuningJSON")
+                .unwrap_or(&serde_json::Value::Null);
+            vm.dgpu_tuning.sync_if_needed(t);
+            let max = t["clockRangeMaxMhz"].as_u64().unwrap_or(3100) as u32;
+            let min = vm.dgpu_tuning.locked_min_mhz.min(max);
+            vm.dgpu_tuning.locked_max_mhz = arg.parse::<u32>().ok()?.clamp(min, max);
+        }
+        "gpu-tune-uv-mv" => {
+            let t = vm
+                .data
+                .get("GetDGpuTuningJSON")
+                .unwrap_or(&serde_json::Value::Null);
+            vm.dgpu_tuning.sync_if_needed(t);
+            vm.dgpu_tuning.uv_target_mv = arg.parse::<u32>().ok()?.clamp(750, 1150);
+            vm.dgpu_tuning.uv_preview = true;
+        }
+        "gpu-tune-uv-boost" => {
+            let t = vm
+                .data
+                .get("GetDGpuTuningJSON")
+                .unwrap_or(&serde_json::Value::Null);
+            vm.dgpu_tuning.sync_if_needed(t);
+            vm.dgpu_tuning.uv_boost_mhz = arg.parse::<i32>().ok()?.clamp(0, 400);
+            vm.dgpu_tuning.uv_preview = true;
+        }
+        "gpu-tune-apply" => {
+            let t = vm
+                .data
+                .get("GetDGpuTuningJSON")
+                .unwrap_or(&serde_json::Value::Null);
+            if t["supported"] != true {
+                return None;
+            }
+            vm.dgpu_tuning.sync_if_needed(t);
+            let mut payload = json!({
+                "coreOffsetMhz": vm.dgpu_tuning.core_offset_mhz,
+                "memOffsetMhz": vm.dgpu_tuning.mem_offset_mhz,
+            });
+            if vm.dgpu_tuning.locked_enabled {
+                payload["lockedMinMhz"] = json!(vm.dgpu_tuning.locked_min_mhz);
+                payload["lockedMaxMhz"] = json!(vm.dgpu_tuning.locked_max_mhz);
+            } else {
+                payload["resetLockedClocks"] = json!(true);
+            }
+            *call = Some(Call::Text("SetDGpuTuningJSON", "json", payload.to_string()));
+        }
+        "gpu-tune-undervolt" => {
+            let t = vm
+                .data
+                .get("GetDGpuTuningJSON")
+                .unwrap_or(&serde_json::Value::Null);
+            if t["supported"] != true || t["vfCurveSupported"] != true {
+                return None;
+            }
+            vm.dgpu_tuning.sync_if_needed(t);
+            let payload = json!({
+                "undervoltFlatten": {
+                    "boostOffsetMhz": vm.dgpu_tuning.uv_boost_mhz,
+                    "maxVoltageMv": vm.dgpu_tuning.uv_target_mv,
+                }
+            });
+            *call = Some(Call::Text("SetDGpuTuningJSON", "json", payload.to_string()));
+        }
+        "gpu-tune-reset" => {
+            vm.dgpu_tuning.loaded = false;
+            vm.dgpu_tuning.uv_preview = false;
+            *call = Some(Call::Read("ResetDGpuTuning"));
+        }
         _ => return Some(Dispatch::Skip),
     }
     Some(Dispatch::Handled)

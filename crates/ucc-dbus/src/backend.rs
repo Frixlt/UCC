@@ -622,4 +622,15 @@ pub trait UccdBackend: Send + Sync + 'static {
     fn set_turbo_mode_0x1a(&self) -> bool {
         false
     }
+
+    // NVIDIA GPU tuning & undervolting endpoints (`com.uniwill.uccd` only).
+    fn get_dgpu_tuning_json(&self) -> String {
+        r#"{"supported":false}"#.to_string()
+    }
+    fn set_dgpu_tuning_json(&self, _payload: &str) -> bool {
+        false
+    }
+    fn reset_dgpu_tuning(&self) -> bool {
+        false
+    }
 }

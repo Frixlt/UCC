@@ -20,6 +20,7 @@ pub mod registry;
 mod routes;
 mod settings;
 mod utility;
+pub mod vf_curve;
 use slint::Model;
 
 use charts::{fmt_hms, spark_paths};

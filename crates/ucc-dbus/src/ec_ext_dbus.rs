@@ -106,7 +106,9 @@ pub(crate) fn ec_ext_method_privilege(method: &str) -> Option<crate::PrivilegeLe
         | "SetStorageDrainJSON"
         | "SetFanSwitchSpeed"
         | "SetTccTargetTempAmd"
-        | "SetTurboMode0x1A" => Some(crate::PrivilegeLevel::ManageHardware),
+        | "SetTurboMode0x1A"
+        | "SetDGpuTuningJSON"
+        | "ResetDGpuTuning" => Some(crate::PrivilegeLevel::ManageHardware),
         "GetEcExtendedStatusJSON"
         | "GetEcDiagnosticsJSON"
         | "GetCpuLoadL2JSON"
@@ -118,9 +120,26 @@ pub(crate) fn ec_ext_method_privilege(method: &str) -> Option<crate::PrivilegeLe
         | "GetLightbarBatteryStateJSON"
         | "GetStorageDrainJSON"
         | "GetFanSwitchSpeedJSON"
-        | "GetTccTargetTempAmd" => Some(crate::PrivilegeLevel::Read),
+        | "GetTccTargetTempAmd"
+        | "GetDGpuTuningJSON" => Some(crate::PrivilegeLevel::Read),
         _ => None,
     }
+}
+
+/// Validates envelope safety (`MAX_JSON_PAYLOAD_BYTES`, nesting depth, valid JSON object) for
+/// `SetDGpuTuningJSON` payloads before forwarding to the daemon backend.
+pub fn validate_dgpu_tuning_json(payload: &str) -> Result<(), &'static str> {
+    if payload.len() > MAX_JSON_PAYLOAD_BYTES {
+        return Err("dGPU tuning JSON payload exceeds max size");
+    }
+    ucc_contracts::check_json_depth(payload, ucc_contracts::MAX_ACTION_JSON_DEPTH)
+        .map_err(|_| "dGPU tuning JSON exceeds maximum nesting depth")?;
+    let val: serde_json::Value =
+        serde_json::from_str(payload).map_err(|_| "invalid dGPU tuning JSON")?;
+    if !val.is_object() {
+        return Err("dGPU tuning JSON payload must be an object");
+    }
+    Ok(())
 }
 
 /// Typed client wrapper for `com.uniwill.uccd` Phase 2 `EcExtendedFeatures` + `cpu_load_l2` methods.
@@ -299,6 +318,8 @@ mod tests {
             "SetFanSwitchSpeed",
             "SetTccTargetTempAmd",
             "SetTurboMode0x1A",
+            "SetDGpuTuningJSON",
+            "ResetDGpuTuning",
         ] {
             assert_eq!(
                 ec_ext_method_privilege(mutator),
@@ -319,6 +340,7 @@ mod tests {
             "GetStorageDrainJSON",
             "GetFanSwitchSpeedJSON",
             "GetTccTargetTempAmd",
+            "GetDGpuTuningJSON",
         ] {
             assert_eq!(
                 ec_ext_method_privilege(getter),
@@ -326,5 +348,14 @@ mod tests {
                 "{getter} must require Read"
             );
         }
+
+        // dGPU tuning JSON envelope checks.
+        assert!(validate_dgpu_tuning_json("{}").is_ok());
+        assert!(validate_dgpu_tuning_json(r#"{"coreOffsetMhz":150,"memOffsetMhz":500}"#).is_ok());
+        assert!(validate_dgpu_tuning_json("[]").is_err());
+        assert!(validate_dgpu_tuning_json("not-json").is_err());
+        assert!(validate_dgpu_tuning_json(&deep).is_err());
+        let oversized = format!(r#"{{"pad":"{}"}}"#, "a".repeat(MAX_JSON_PAYLOAD_BYTES + 1));
+        assert!(validate_dgpu_tuning_json(&oversized).is_err());
     }
 }

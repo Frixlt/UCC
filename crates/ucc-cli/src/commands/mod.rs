@@ -5,6 +5,7 @@ pub mod charging;
 pub mod cooler;
 pub mod cpu;
 pub mod devices;
+pub mod dgpu_tuning;
 pub mod diagnostics;
 pub mod ec;
 pub mod fan;

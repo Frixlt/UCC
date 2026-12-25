@@ -7,6 +7,7 @@ mod cooling;
 mod cpu;
 pub(crate) mod cpu_load_l2;
 mod dbus_impl;
+mod dgpu_tuning;
 mod display_mux;
 mod ec_ext_backend;
 mod keyboard_brightness;

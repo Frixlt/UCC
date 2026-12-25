@@ -531,6 +531,15 @@ pub mod primary {
 
         #[zbus(name = "SetTurboMode0x1A")]
         fn set_turbo_mode_0x1a(&self) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetDGpuTuningJSON")]
+        fn get_dgpu_tuning_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "SetDGpuTuningJSON")]
+        fn set_dgpu_tuning_json(&self, payload: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "ResetDGpuTuning")]
+        fn reset_dgpu_tuning(&self) -> zbus::Result<bool>;
     }
 }
 

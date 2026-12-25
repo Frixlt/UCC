@@ -10,6 +10,7 @@ pub mod efi_mux;
 pub mod fan_controller;
 pub mod ioctl;
 pub mod nvml;
+pub mod nvml_tuning;
 pub mod platform;
 pub mod sysfs;
 pub mod telemetry;
@@ -77,6 +78,12 @@ pub use ioctl::{
 pub use nvml::{
     windows_nvapi_candidate_path, windows_nvml_candidate_paths, GpuRuntimeStatus, NvidiaPowerGuard,
     NvmlError, NvmlMemory, NvmlTelemetry, NvmlTelemetrySnapshot, NvmlUtilization, NvmlWrapper,
+};
+pub use nvml_tuning::{
+    compute_undervolt_flatten_offsets, GpuTuningRequest, GpuTuningState, UndervoltFlattenRequest,
+    VfCurvePoint, VfOffsetUpdate, DEFAULT_CLOCK_RANGE_MAX_MHZ, DEFAULT_CLOCK_RANGE_MIN_MHZ,
+    DEFAULT_CORE_OFFSET_MAX_MHZ, DEFAULT_CORE_OFFSET_MIN_MHZ, DEFAULT_MEM_OFFSET_MAX_MHZ,
+    DEFAULT_MEM_OFFSET_MIN_MHZ,
 };
 pub use platform::{
     BatteryEcInfo, MockPlatformBackend, PlatformBackend, PlatformBackendKind, PlatformCapabilities,

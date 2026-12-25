@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { Choice, Icon, Icons, Labels, MetricStat, ProcessRowData, Style } from "../theme.slint";
-import { ActionButton, Badge, Card, SegmentedControl } from "../widgets.slint";
+import { ActionButton, Badge, Card, RangeSlider, SegmentedControl, ToggleSwitch } from "../widgets.slint";
 
 component Readouts inherits HorizontalLayout {
     in property <[MetricStat]> rows;
@@ -52,6 +52,36 @@ export component DgpuPage inherits VerticalLayout {
     in property <bool> mux-writable;
     in property <[Choice]> mux-choices;
     in property <string> mux-confirm-mode;
+    // dGPU Tuning & V/F Curve
+    in property <bool> tune-supported;
+    in property <bool> tune-vf-supported;
+    in property <bool> tune-read-only;
+    in property <int> tune-core-min: -500;
+    in property <int> tune-core-max: 500;
+    in property <int> tune-core-val: 0;
+    in property <string> tune-core-badge: "+0 MHz";
+    in property <int> tune-mem-min: -1000;
+    in property <int> tune-mem-max: 3000;
+    in property <int> tune-mem-val: 0;
+    in property <string> tune-mem-badge: "+0 MHz";
+    in property <bool> tune-lock-enabled;
+    in property <int> tune-range-min: 210;
+    in property <int> tune-range-max: 3100;
+    in property <int> tune-lock-min: 210;
+    in property <int> tune-lock-max: 2850;
+    in property <int> tune-uv-mv: 900;
+    in property <int> tune-uv-boost: 150;
+    in property <bool> vf-has-curve;
+    in property <string> vf-stock-path;
+    in property <string> vf-tuned-path;
+    in property <bool> vf-has-point;
+    in property <float> vf-point-x;
+    in property <float> vf-point-y;
+    in property <string> vf-point-label;
+    in property <string> vf-x-min;
+    in property <string> vf-x-max;
+    in property <string> vf-y-min;
+    in property <string> vf-y-max;
     callback action(string);
     spacing: 14px;
 
@@ -138,6 +168,237 @@ export component DgpuPage inherits VerticalLayout {
                 text: root.t.gpu-budget-hint;
                 font-size: 12px; color: Style.p.sub;
                 wrap: word-wrap;
+            }
+        }
+    }
+
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.t.gpu-tuning-title;
+                    font-size: 15px;
+                    font-weight: 600;
+                    color: Style.p.ink;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                if !root.tune-supported: Badge { text: root.t.unsupported; tone: 3; }
+                if root.tune-supported && root.tune-read-only: Badge { text: "RO"; tone: 2; }
+                ActionButton { text: root.t.refresh; compact: true; clicked => { root.action("refresh"); } }
+            }
+            if !root.tune-supported: Text {
+                text: root.t.gpu-tuning-unsupported;
+                font-size: 12px;
+                color: Style.p.mut-fg;
+                wrap: word-wrap;
+            }
+            if root.tune-supported: VerticalLayout {
+                spacing: 10px;
+                // Core clock offset
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: root.t.gpu-core-offset;
+                        font-size: 13px; color: Style.p.ink;
+                        horizontal-stretch: 1; vertical-alignment: center;
+                    }
+                    Badge { text: root.tune-core-badge; tone: 0; }
+                    RangeSlider {
+                        low: root.tune-core-min; high: root.tune-core-max; value: root.tune-core-val;
+                        suffix: " MHz"; bar-width: 150px; label: root.t.gpu-core-offset;
+                        disabled: !root.tune-supported || !root.online;
+                        changed(val) => { root.action("gpu-tune-core:" + val); }
+                    }
+                }
+                // VRAM clock offset
+                VerticalLayout {
+                    spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: root.t.gpu-mem-offset;
+                            font-size: 13px; color: Style.p.ink;
+                            horizontal-stretch: 1; vertical-alignment: center;
+                        }
+                        Badge { text: root.tune-mem-badge; tone: 0; }
+                        RangeSlider {
+                            low: root.tune-mem-min; high: root.tune-mem-max; value: root.tune-mem-val;
+                            suffix: " MHz"; bar-width: 150px; label: root.t.gpu-mem-offset;
+                            disabled: !root.tune-supported || !root.online;
+                            changed(val) => { root.action("gpu-tune-mem:" + val); }
+                        }
+                    }
+                    Text {
+                        text: root.t.gpu-mem-rate-hint;
+                        font-size: 11px; color: Style.p.mut-fg;
+                        wrap: word-wrap;
+                    }
+                }
+                // Locked clocks
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: root.t.gpu-locked-clocks;
+                        font-size: 13px; color: Style.p.ink;
+                        horizontal-stretch: 1; vertical-alignment: center;
+                    }
+                    ToggleSwitch {
+                        checked: root.tune-lock-enabled;
+                        label: root.t.gpu-locked-clocks;
+                        on-text: root.t.on; off-text: root.t.off;
+                        disabled: !root.tune-supported || !root.online;
+                        toggled => { root.action("gpu-tune-lock-toggle"); }
+                    }
+                }
+                if root.tune-lock-enabled: HorizontalLayout {
+                    spacing: 14px;
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 2px;
+                        Text { text: root.t.gpu-locked-min; font-size: 11px; color: Style.p.sub; }
+                        RangeSlider {
+                            low: root.tune-range-min; high: root.tune-range-max; value: root.tune-lock-min;
+                            suffix: " MHz"; bar-width: 120px; label: root.t.gpu-locked-min;
+                            changed(val) => { root.action("gpu-tune-lock-min:" + val); }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 2px;
+                        Text { text: root.t.gpu-locked-max; font-size: 11px; color: Style.p.sub; }
+                        RangeSlider {
+                            low: root.tune-range-min; high: root.tune-range-max; value: root.tune-lock-max;
+                            suffix: " MHz"; bar-width: 120px; label: root.t.gpu-locked-max;
+                            changed(val) => { root.action("gpu-tune-lock-max:" + val); }
+                        }
+                    }
+                }
+                // V/F Curve Undervolt section
+                Rectangle { height: 1px; background: Style.p.line; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: root.t.gpu-vf-undervolt;
+                        font-size: 13px; font-weight: 600; color: Style.p.ink;
+                        horizontal-stretch: 1; vertical-alignment: center;
+                    }
+                    if !root.tune-vf-supported: Badge { text: root.t.unsupported; tone: 3; }
+                }
+                if !root.tune-vf-supported: Text {
+                    text: root.t.gpu-vf-unavailable;
+                    font-size: 11px; color: Style.p.mut-fg; wrap: word-wrap;
+                }
+                if root.tune-vf-supported: HorizontalLayout {
+                    spacing: 14px;
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 2px;
+                        Text { text: root.t.gpu-target-voltage; font-size: 11px; color: Style.p.sub; }
+                        RangeSlider {
+                            low: 750; high: 1150; value: root.tune-uv-mv;
+                            suffix: " mV"; bar-width: 120px; label: root.t.gpu-target-voltage;
+                            changed(val) => { root.action("gpu-tune-uv-mv:" + val); }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 2px;
+                        Text { text: root.t.gpu-boost-offset; font-size: 11px; color: Style.p.sub; }
+                        RangeSlider {
+                            low: 0; high: 400; value: root.tune-uv-boost;
+                            suffix: " MHz"; bar-width: 120px; label: root.t.gpu-boost-offset;
+                            changed(val) => { root.action("gpu-tune-uv-boost:" + val); }
+                        }
+                    }
+                }
+                // V/F Curve SVG Graph
+                if root.vf-has-curve: VerticalLayout {
+                    spacing: 4px;
+                    Rectangle {
+                        height: 160px;
+                        border-radius: 8px;
+                        background: Style.p.solid;
+                        border-width: 1px;
+                        border-color: Style.p.line;
+                        clip: true;
+                        Path {
+                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                            viewbox-width: 560; viewbox-height: 160;
+                            commands: root.vf-stock-path;
+                            stroke: Style.p.sub.with-alpha(0.55);
+                            stroke-width: 1.5px;
+                        }
+                        Path {
+                            x: 0px; y: 0px; width: parent.width; height: parent.height;
+                            viewbox-width: 560; viewbox-height: 160;
+                            commands: root.vf-tuned-path;
+                            stroke: Style.p.gpu;
+                            stroke-width: 2px;
+                        }
+                        if root.vf-has-point: Rectangle {
+                            x: parent.width * root.vf-point-x - 5px;
+                            y: parent.height * root.vf-point-y - 5px;
+                            width: 10px; height: 10px; border-radius: 5px;
+                            background: Style.p.accent;
+                            border-width: 2px; border-color: Style.p.solid;
+                        }
+                        Text {
+                            x: 8px; y: 4px;
+                            text: root.vf-y-max;
+                            font-size: 10px; color: Style.p.mut-fg;
+                        }
+                        Text {
+                            x: 8px; y: parent.height - 16px;
+                            text: root.vf-y-min;
+                            font-size: 10px; color: Style.p.mut-fg;
+                        }
+                        Text {
+                            x: parent.width - 70px; y: parent.height - 16px;
+                            width: 62px; horizontal-alignment: right;
+                            text: root.vf-x-max;
+                            font-size: 10px; color: Style.p.mut-fg;
+                        }
+                        Text {
+                            x: 70px; y: parent.height - 16px;
+                            text: root.vf-x-min;
+                            font-size: 10px; color: Style.p.mut-fg;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text { text: "┄ " + root.t.gpu-vf-stock; font-size: 11px; color: Style.p.sub; }
+                        Text { text: "— " + root.t.gpu-vf-tuned; font-size: 11px; color: Style.p.gpu; }
+                        if root.vf-has-point: Text {
+                            text: "● " + root.t.gpu-vf-operating + ": " + root.vf-point-label;
+                            font-size: 11px; color: Style.p.accent; horizontal-stretch: 1; horizontal-alignment: right;
+                        }
+                    }
+                }
+                // Action row
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { horizontal-stretch: 1; }
+                    ActionButton {
+                        text: root.t.gpu-reset-stock;
+                        compact: true;
+                        danger: true;
+                        disabled: !root.online || root.tune-read-only;
+                        clicked => { root.action("gpu-tune-reset"); }
+                    }
+                    ActionButton {
+                        text: root.t.gpu-apply-undervolt;
+                        compact: true;
+                        disabled: !root.online || !root.tune-vf-supported || root.tune-read-only;
+                        clicked => { root.action("gpu-tune-undervolt"); }
+                    }
+                    ActionButton {
+                        text: root.t.apply;
+                        primary: true;
+                        compact: true;
+                        disabled: !root.online || root.tune-read-only;
+                        clicked => { root.action("gpu-tune-apply"); }
+                    }
+                }
             }
         }
     }

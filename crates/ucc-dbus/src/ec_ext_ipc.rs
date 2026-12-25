@@ -150,6 +150,26 @@ pub(crate) fn dispatch_ec_ext(
         "SetTurboMode0x1A" => {
             IpcResponse::success(req.id, Value::Bool(backend.set_turbo_mode_0x1a()))
         }
+
+        // --- NVIDIA GPU Tuning & Undervolting ---
+        "GetDGpuTuningJSON" => {
+            IpcResponse::success(req.id, Value::String(backend.get_dgpu_tuning_json()))
+        }
+        "SetDGpuTuningJSON" => {
+            let Some(payload) = str_param(p, "payload").or_else(|| str_param(p, "json")) else {
+                return Some(IpcResponse::failure(
+                    req.id,
+                    "missing string param 'payload'",
+                ));
+            };
+            if let Err(msg) = crate::ec_ext_dbus::validate_dgpu_tuning_json(payload) {
+                return Some(IpcResponse::failure(req.id, msg));
+            }
+            IpcResponse::success(req.id, Value::Bool(backend.set_dgpu_tuning_json(payload)))
+        }
+        "ResetDGpuTuning" => {
+            IpcResponse::success(req.id, Value::Bool(backend.reset_dgpu_tuning()))
+        }
         _ => return None,
     };
     Some(resp)
@@ -179,6 +199,7 @@ mod tests {
             "GetStorageDrainJSON",
             "GetFanSwitchSpeedJSON",
             "GetTccTargetTempAmd",
+            "GetDGpuTuningJSON",
         ];
         for method in getters {
             let req = IpcRequest {
@@ -210,6 +231,11 @@ mod tests {
             ("SetFanSwitchSpeed", json!({ "enabled": true, "level": 64 })),
             ("SetTccTargetTempAmd", json!({ "tempC": 95 })),
             ("SetTurboMode0x1A", json!({})),
+            (
+                "SetDGpuTuningJSON",
+                json!({ "payload": r#"{"coreOffsetMhz":100,"memOffsetMhz":250}"# }),
+            ),
+            ("ResetDGpuTuning", json!({})),
         ];
         for (method, params) in setters {
             let req = IpcRequest {

@@ -204,7 +204,7 @@ fn configure_window_attrs(
     attrs
 }
 
-pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()> {
+pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool, lab_mode: bool) -> Result<()> {
     let preferences = if mock {
         Preferences::default()
     } else {
@@ -281,6 +281,13 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     vm_init.system_dark = system_dark;
     vm_init.has_igpu = has_igpu;
     vm_init.active_renderer = active_renderer;
+    if lab_mode
+        || std::env::var_os("UCC_LAB")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        vm_init.lab.enabled = true;
+        vm_init.lab.open = true;
+    }
     let pending_scroll_y = pending_snap.as_ref().and_then(|s| s.scroll_y);
     if let Some(snap) = pending_snap {
         vm_init.restore_respawn_snapshot(snap);

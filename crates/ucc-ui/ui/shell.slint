@@ -131,6 +131,18 @@ export component Shell inherits Window {
     in property <[DevicePolicyRow]> device-rows; in property <string> dgpu-name; in property <bool> dgpu-sleeping;
     in property <[MetricStat]> dgpu-readings; in property <[MetricStat]> dgpu-limits;
     in property <string> dgpu-state; in property <string> dgpu-detail; in property <float> dgpu-ratio;
+    in property <bool> dgpu-tune-supported; in property <bool> dgpu-tune-vf-supported; in property <bool> dgpu-tune-read-only;
+    in property <int> dgpu-tune-core-min: -500; in property <int> dgpu-tune-core-max: 500; in property <int> dgpu-tune-core-val: 0;
+    in property <string> dgpu-tune-core-badge: "+0 MHz";
+    in property <int> dgpu-tune-mem-min: -1000; in property <int> dgpu-tune-mem-max: 3000; in property <int> dgpu-tune-mem-val: 0;
+    in property <string> dgpu-tune-mem-badge: "+0 MHz";
+    in property <bool> dgpu-tune-lock-enabled; in property <int> dgpu-tune-range-min: 210; in property <int> dgpu-tune-range-max: 3100;
+    in property <int> dgpu-tune-lock-min: 210; in property <int> dgpu-tune-lock-max: 2850;
+    in property <int> dgpu-tune-uv-mv: 900; in property <int> dgpu-tune-uv-boost: 150;
+    in property <bool> dgpu-vf-has-curve; in property <string> dgpu-vf-stock-path; in property <string> dgpu-vf-tuned-path;
+    in property <bool> dgpu-vf-has-point; in property <float> dgpu-vf-point-x; in property <float> dgpu-vf-point-y;
+    in property <string> dgpu-vf-point-label; in property <string> dgpu-vf-x-min; in property <string> dgpu-vf-x-max;
+    in property <string> dgpu-vf-y-min; in property <string> dgpu-vf-y-max;
     in property <[LeaseRowData]> leases;
 
     // Peripherals properties
@@ -271,11 +283,12 @@ export component Shell inherits Window {
                             }
                             if root.banners.length > 0: ShellBanners { banners: root.banners; action(a) => { root.action(a); } }
                             if !root.search && root.lab.open: LabPage { lab: root.lab; t: root.t; action(a) => { root.action(a); } }
-                            if !root.search && !root.lab.open && (root.hub == 5 || (root.hub == 1 && root.tab == 3)): ActionButton {
+                            if root.lab.launch != "" && !root.search && !root.lab.open && (root.hub == 5 || (root.hub == 1 && root.tab == 3)): ActionButton {
                                 text: root.lab.launch + " · " + root.t.backlight-preview; primary: true; clicked => { root.action("lab"); }
                             }
                             if !root.search && !root.lab.open && root.hub == 0 && root.tab == 0: OverviewSummaryView {
                                 chart-bounds: root.chart-bounds; t: root.t; online: root.online; modular: root.modular;
+                                lab-enabled: root.lab.launch != "";
                                 compact: root.compact; anim-tick: root.anim-tick; anim-active: root.anim-active;
                                 profile-caption: root.profile-caption; profile-name: root.profile-name; profile-detail: root.profile-detail;
                                 threads: root.threads; phase: root.phase; quick-profiles: root.quick-profiles; metrics: root.metrics;
@@ -377,7 +390,24 @@ export component Shell inherits Window {
                                 model-name: root.dgpu-name; sleeping: root.dgpu-sleeping; readings: root.dgpu-readings;
                                 limits: root.dgpu-limits; state: root.dgpu-state; detail: root.dgpu-detail;
                                 power-ratio: root.dgpu-ratio; mux-writable: root.mux-writable;
-                                mux-choices: root.mux-choices; mux-confirm-mode: root.mux-confirm-mode; action(a) => { root.action(a); }
+                                mux-choices: root.mux-choices; mux-confirm-mode: root.mux-confirm-mode;
+                                tune-supported: root.dgpu-tune-supported; tune-vf-supported: root.dgpu-tune-vf-supported;
+                                tune-read-only: root.dgpu-tune-read-only;
+                                tune-core-min: root.dgpu-tune-core-min; tune-core-max: root.dgpu-tune-core-max;
+                                tune-core-val: root.dgpu-tune-core-val; tune-core-badge: root.dgpu-tune-core-badge;
+                                tune-mem-min: root.dgpu-tune-mem-min; tune-mem-max: root.dgpu-tune-mem-max;
+                                tune-mem-val: root.dgpu-tune-mem-val; tune-mem-badge: root.dgpu-tune-mem-badge;
+                                tune-lock-enabled: root.dgpu-tune-lock-enabled;
+                                tune-range-min: root.dgpu-tune-range-min; tune-range-max: root.dgpu-tune-range-max;
+                                tune-lock-min: root.dgpu-tune-lock-min; tune-lock-max: root.dgpu-tune-lock-max;
+                                tune-uv-mv: root.dgpu-tune-uv-mv; tune-uv-boost: root.dgpu-tune-uv-boost;
+                                vf-has-curve: root.dgpu-vf-has-curve; vf-stock-path: root.dgpu-vf-stock-path;
+                                vf-tuned-path: root.dgpu-vf-tuned-path; vf-has-point: root.dgpu-vf-has-point;
+                                vf-point-x: root.dgpu-vf-point-x; vf-point-y: root.dgpu-vf-point-y;
+                                vf-point-label: root.dgpu-vf-point-label;
+                                vf-x-min: root.dgpu-vf-x-min; vf-x-max: root.dgpu-vf-x-max;
+                                vf-y-min: root.dgpu-vf-y-min; vf-y-max: root.dgpu-vf-y-max;
+                                action(a) => { root.action(a); }
                             }
                             if !root.search && !root.lab.open && root.hub == 4: PeripheralsPage {
                                 t: root.t; tab: root.tab; online: root.online; dirty: root.dirty; fx: root.fx; fx-frame: root.fx-frame;

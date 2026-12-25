@@ -41,7 +41,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "render-png")]
         Some(k) if k == "--bench" => render::bench(),
         #[cfg(feature = "render-png")]
-        Some(k) if k == "--mock-window" => desktop::run(crate::render::Mock::default(), true),
+        Some(k) if k == "--mock-window" => desktop::run(crate::render::Mock::default(), true, false),
         #[cfg(feature = "render-png")]
         Some(k) if k == "--mock-battery" => desktop::run(
             crate::render::Mock {
@@ -49,9 +49,11 @@ fn main() -> Result<()> {
                 ..Default::default()
             },
             true,
+            false,
         ),
-        arg if is_live_launch_arg(arg) => desktop::run(ipc::Live::default(), false),
-        _ => Err("ucc-ui [--show | --render DIR | --bench]".into()),
+        Some(k) if k == "--lab" => desktop::run(ipc::Live::default(), false, true),
+        arg if is_live_launch_arg(arg) => desktop::run(ipc::Live::default(), false, false),
+        _ => Err("ucc-ui [--show | --lab | --render DIR | --bench]".into()),
     }
 }
 #[cfg(test)]

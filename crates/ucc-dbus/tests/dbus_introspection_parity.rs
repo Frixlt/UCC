@@ -96,6 +96,9 @@ async fn export_introspection() {
             "GetTccTargetTempAmd",
             "SetTccTargetTempAmd",
             "SetTurboMode0x1A",
+            "GetDGpuTuningJSON",
+            "SetDGpuTuningJSON",
+            "ResetDGpuTuning",
         ]
         .into_iter()
         .map(String::from)
@@ -107,8 +110,8 @@ async fn export_introspection() {
         );
         assert_eq!(
             primary_methods.len(),
-            158,
-            "{path} com.uniwill.uccd must expose 137 legacy + 21 v2 EC methods (158 total)"
+            161,
+            "{path} com.uniwill.uccd must expose 137 legacy + 21 v2 EC + 3 dGPU tuning methods (161 total)"
         );
         for additive in [
             "GetCapabilitiesJSON",
@@ -202,7 +205,7 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
     let xml = proxy.introspect().await.unwrap();
     let primary_block = extract_iface(&xml, "com.uniwill.uccd");
     let primary_methods = extract_names(primary_block, "method");
-    assert_eq!(primary_methods.len(), 158);
+    assert_eq!(primary_methods.len(), 161);
 
     for method in &primary_methods {
         let priv_level = method_privilege(method).unwrap_or_else(|| {

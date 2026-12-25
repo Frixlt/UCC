@@ -4479,6 +4479,19 @@ impl UccdBackend for LiveUccdBackend {
             && !self.is_ec_poisoned()
             && self.ec_set_turbo_mode_0x1a_impl()
     }
+    fn get_dgpu_tuning_json(&self) -> String {
+        self.get_dgpu_tuning_json_impl()
+    }
+    fn set_dgpu_tuning_json(&self, payload: &str) -> bool {
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_ok()
+            && self.set_dgpu_tuning_json_impl(payload)
+    }
+    fn reset_dgpu_tuning(&self) -> bool {
+        self.check_mutation_gate(MutationGatePolicy::PreLockWithJournal)
+            .is_ok()
+            && self.reset_dgpu_tuning_impl()
+    }
 }
 
 impl LiveUccdBackend {

@@ -71,7 +71,59 @@ pub(super) fn update_dgpu(ui: &Shell, v: &Vm) {
     } else {
         -1.
     });
+    update_tuning(ui, v, tile.sleeping);
     update_mux(ui, v);
+}
+
+fn update_tuning(ui: &Shell, v: &Vm, sleeping: bool) {
+    let raw = v.get("GetDGpuTuningJSON");
+    let supported = !sleeping && raw["supported"] == true;
+    let vf_supported = supported && raw["vfCurveSupported"] == true;
+    let read_only = crate::ipc::is_read_only_preview();
+
+    let mut draft = v.dgpu_tuning.clone();
+    if supported {
+        draft.sync_if_needed(raw);
+    }
+
+    let core_min = raw["coreOffsetMinMhz"].as_i64().unwrap_or(-500) as i32;
+    let core_max = raw["coreOffsetMaxMhz"].as_i64().unwrap_or(500) as i32;
+    let mem_min = raw["memOffsetMinMhz"].as_i64().unwrap_or(-1000) as i32;
+    let mem_max = raw["memOffsetMaxMhz"].as_i64().unwrap_or(3000) as i32;
+    let range_min = raw["clockRangeMinMhz"].as_u64().unwrap_or(210) as i32;
+    let range_max = raw["clockRangeMaxMhz"].as_u64().unwrap_or(3100) as i32;
+
+    ui.set_dgpu_tune_supported(supported);
+    ui.set_dgpu_tune_vf_supported(vf_supported);
+    ui.set_dgpu_tune_read_only(read_only);
+    ui.set_dgpu_tune_core_min(core_min);
+    ui.set_dgpu_tune_core_max(core_max);
+    ui.set_dgpu_tune_core_val(draft.core_offset_mhz.clamp(core_min, core_max));
+    ui.set_dgpu_tune_core_badge(format!("{:+} MHz", draft.core_offset_mhz).into());
+    ui.set_dgpu_tune_mem_min(mem_min);
+    ui.set_dgpu_tune_mem_max(mem_max);
+    ui.set_dgpu_tune_mem_val(draft.mem_offset_mhz.clamp(mem_min, mem_max));
+    ui.set_dgpu_tune_mem_badge(format!("{:+} MHz", draft.mem_offset_mhz).into());
+    ui.set_dgpu_tune_lock_enabled(draft.locked_enabled);
+    ui.set_dgpu_tune_range_min(range_min);
+    ui.set_dgpu_tune_range_max(range_max);
+    ui.set_dgpu_tune_lock_min(draft.locked_min_mhz as i32);
+    ui.set_dgpu_tune_lock_max(draft.locked_max_mhz as i32);
+    ui.set_dgpu_tune_uv_mv(draft.uv_target_mv as i32);
+    ui.set_dgpu_tune_uv_boost(draft.uv_boost_mhz);
+
+    let g = super::vf_curve::build_vf_graph(raw, &draft);
+    ui.set_dgpu_vf_has_curve(g.has_curve);
+    ui.set_dgpu_vf_stock_path(g.stock_dashed_path.into());
+    ui.set_dgpu_vf_tuned_path(g.tuned_path.into());
+    ui.set_dgpu_vf_has_point(g.has_point);
+    ui.set_dgpu_vf_point_x(g.point_x);
+    ui.set_dgpu_vf_point_y(g.point_y);
+    ui.set_dgpu_vf_point_label(g.point_label.into());
+    ui.set_dgpu_vf_x_min(g.x_min_label.into());
+    ui.set_dgpu_vf_x_max(g.x_max_label.into());
+    ui.set_dgpu_vf_y_min(g.y_min_label.into());
+    ui.set_dgpu_vf_y_max(g.y_max_label.into());
 }
 
 pub(super) fn mux_label(mode: &str) -> &str {

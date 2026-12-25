@@ -136,6 +136,7 @@ export component ProfileHeroCard inherits Card {
 }
 
 export component OverviewSummaryView inherits VerticalLayout {
+    in property <bool> lab-enabled;
     in property <ChartBounds> chart-bounds;
     in property <Labels> t;
     in property <bool> online;
@@ -295,7 +296,7 @@ export component OverviewSummaryView inherits VerticalLayout {
                             text: qp.title; chosen: qp.active; compact: true; disabled: !root.online; clicked => { root.action(qp.id); }
                         }
                     }
-                    if mod.id > 11: ActionButton {
+                    if root.lab-enabled && mod.id > 11: ActionButton {
                         text: "WIP · " + root.t.backlight-preview; compact: true;
                         clicked => { root.action(mod.id == 12 ? "lab:5" : mod.id == 13 ? "lab:2" : "lab:7"); }
                     }

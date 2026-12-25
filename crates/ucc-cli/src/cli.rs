@@ -279,6 +279,13 @@ pub enum Commands {
     /// Discrete and integrated GPU sensors, utilization, and power limits
     Gpu,
 
+    /// NVIDIA dGPU clock offsets, locked clocks, and V/F curve undervolting
+    #[command(name = "dgpu-tuning", visible_alias = "gpu-tuning")]
+    DgpuTuning {
+        #[command(subcommand)]
+        action: crate::commands::dgpu_tuning::DgpuTuningAction,
+    },
+
     /// View ODM power limits (PL1, PL2, PL4)
     #[command(visible_alias = "odm")]
     PowerLimits,

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use ucc_ui::{LabData, LabRow, Shell};
 #[derive(Default)]
 pub struct Lab {
+    pub enabled: bool,
     pub open: bool,
     pub page: usize,
     values: BTreeMap<&'static str, i32>,
@@ -356,7 +357,11 @@ impl Lab {
         let t = |s: &'static str| tr(s, en);
         let mut data = LabData {
             open: self.open,
-            launch: t("Lab~Стенд").into(),
+            launch: if self.enabled {
+                t("Lab~Стенд").into()
+            } else {
+                "".into()
+            },
             ..Default::default()
         };
         if self.open {

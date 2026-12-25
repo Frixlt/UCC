@@ -133,7 +133,7 @@ export component ShellHeader inherits Rectangle {
             }
         }
 
-        VerticalLayout {
+        if root.lab-launch != "": VerticalLayout {
             alignment: center;
             ActionButton { text: root.lab-launch; chosen: root.lab-open; compact: true; clicked => { root.action("lab"); } }
         }

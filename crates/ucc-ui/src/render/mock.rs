@@ -104,6 +104,37 @@ impl Client for Mock {
                 "GetFanDataGPU2" => json!({"temp": -1}),
                 "GetCpuFrequencyMHz" => json!(3800),
                 "GetDGpuInfoValuesJSON" => json!({"powerDraw":18.4,"temp":46,"coreFrequency":1600,"computeUtilPct":12,"currentPstate":8,"vramUsedMiB":1536,"vramTotalMiB":16384,"coreVoltageMv":735,"vramFrequency":7001,"enforcedPowerLimit":150,"ctgpW":150,"dynamicBoostW":5}),
+                "GetDGpuTuningJSON" => json!({
+                    "supported": true,
+                    "vfCurveSupported": true,
+                    "coreOffsetMhz": 0,
+                    "coreOffsetMinMhz": -500,
+                    "coreOffsetMaxMhz": 500,
+                    "memOffsetMhz": 0,
+                    "memOffsetMinMhz": -1000,
+                    "memOffsetMaxMhz": 3000,
+                    "lockedClocksEnabled": false,
+                    "lockedMinMhz": 210,
+                    "lockedMaxMhz": 2850,
+                    "clockRangeMinMhz": 210,
+                    "clockRangeMaxMhz": 3100,
+                    "coreVoltageMv": 735,
+                    "coreClockMhz": 1600,
+                    "vfCurve": [
+                        {"index": 0, "freqMhz": 420, "voltageMv": 650, "offsetMhz": 0},
+                        {"index": 1, "freqMhz": 750, "voltageMv": 675, "offsetMhz": 0},
+                        {"index": 2, "freqMhz": 1185, "voltageMv": 700, "offsetMhz": 0},
+                        {"index": 3, "freqMhz": 1600, "voltageMv": 735, "offsetMhz": 0},
+                        {"index": 4, "freqMhz": 1920, "voltageMv": 775, "offsetMhz": 0},
+                        {"index": 5, "freqMhz": 2175, "voltageMv": 825, "offsetMhz": 0},
+                        {"index": 6, "freqMhz": 2385, "voltageMv": 875, "offsetMhz": 0},
+                        {"index": 7, "freqMhz": 2550, "voltageMv": 925, "offsetMhz": 0},
+                        {"index": 8, "freqMhz": 2670, "voltageMv": 975, "offsetMhz": 0},
+                        {"index": 9, "freqMhz": 2760, "voltageMv": 1025, "offsetMhz": 0},
+                        {"index": 10, "freqMhz": 2820, "voltageMv": 1075, "offsetMhz": 0},
+                        {"index": 11, "freqMhz": 2850, "voltageMv": 1125, "offsetMhz": 0}
+                    ]
+                }),
                 "GetIGpuInfoValuesJSON" => json!({"powerDraw":4.3,"temp":43,"coreFrequency":880,"maxCoreFrequency":2100}),
                 "GetCapabilitiesJSON" => {
                     json!(ucc_contracts::GetCapabilitiesResponseDto::from_snapshot(Default::default()))

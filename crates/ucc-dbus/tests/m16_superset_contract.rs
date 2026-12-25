@@ -56,6 +56,9 @@ const GOLDEN_V2_EC_METHODS: &[&str] = &[
     "GetTccTargetTempAmd",
     "SetTccTargetTempAmd",
     "SetTurboMode0x1A",
+    "GetDGpuTuningJSON",
+    "SetDGpuTuningJSON",
+    "ResetDGpuTuning",
 ];
 
 #[cfg(unix)]
@@ -132,7 +135,7 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
             }
 
             let expected_len = if iface == "com.uniwill.uccd" {
-                158
+                161
             } else {
                 137
             };

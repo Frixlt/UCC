@@ -87,6 +87,7 @@ pub struct Vm {
     pub respawn_count: u8,
     pub about_doc_open: String,
     pub about_pkg_query: String,
+    pub dgpu_tuning: crate::view::vf_curve::DgpuTuningDraft,
 }
 
 impl Vm {
@@ -176,6 +177,7 @@ impl Vm {
             respawn_count: 0,
             about_doc_open: String::new(),
             about_pkg_query: String::new(),
+            dgpu_tuning: crate::view::vf_curve::DgpuTuningDraft::default(),
         }
     }
 

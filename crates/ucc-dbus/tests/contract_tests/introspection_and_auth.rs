@@ -300,6 +300,9 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
         "GetTccTargetTempAmd",
         "SetTccTargetTempAmd",
         "SetTurboMode0x1A",
+        "GetDGpuTuningJSON",
+        "SetDGpuTuningJSON",
+        "ResetDGpuTuning",
     ]
     .into_iter()
     .map(String::from)
@@ -308,8 +311,8 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
         expected_methods.union(&v2_ec_methods).cloned().collect();
     assert_eq!(
         expected_primary_methods.len(),
-        158,
-        "expected exactly 158 primary D-Bus methods (137 legacy + 21 v2 EC)"
+        161,
+        "expected exactly 161 primary D-Bus methods (137 legacy + 21 v2 EC + 3 dGPU tuning)"
     );
 
     let mut actual_by_iface = std::collections::BTreeMap::new();

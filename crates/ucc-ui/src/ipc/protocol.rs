@@ -89,7 +89,7 @@ impl Call {
     /// are legacy `Call::Read(...)` variants that perform mutations on `uccd`.
     pub fn is_mutating(&self) -> bool {
         match self {
-            Self::Read("RevertFanProfiles" | "ScanPowerDevices" | "TurnOffWaterCoolerLED") => true,
+            Self::Read("RevertFanProfiles" | "ScanPowerDevices" | "TurnOffWaterCoolerLED" | "ResetDGpuTuning") => true,
             Self::Read(_) | Self::History(_) | Self::Fan(_) | Self::Session(_) => false,
             Self::Text(..)
             | Self::Int(..)
@@ -201,7 +201,7 @@ impl Call {
                 | Self::WcLed(..)
                 | Self::FanSwitch(..)
                 | Self::Terminate(..)
-                | Self::Read("ScanPowerDevices" | "RevertFanProfiles")
+                | Self::Read("ScanPowerDevices" | "RevertFanProfiles" | "ResetDGpuTuning")
         ) && v != true
         {
             return Err(self.name().into());
@@ -402,7 +402,10 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
         }
         if matches!(w.route.0, 0 | 9) {
             if gpu_active {
-                calls.push(Read("GetDGpuInfoValuesJSON"))
+                calls.push(Read("GetDGpuInfoValuesJSON"));
+                if w.route.0 == 9 {
+                    calls.push(Read("GetDGpuTuningJSON"));
+                }
             } else if !sleeping(&out.data) {
                 out.failed.push("GetDGpuInfoValuesJSON");
             }
