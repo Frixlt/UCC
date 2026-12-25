@@ -777,3 +777,41 @@ fn uwcc_driver_health_accepts_hidraw_keyboard_and_lightbar_without_sysfs_leds() 
         "expected missing lightbar diagnostic, got: {health_missing}"
     );
 }
+
+#[test]
+fn activate_hardware_executes_ec_activation_handshake() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/type"), "Mains");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC/online"), "1");
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    let platform: Arc<dyn PlatformBackend> = Arc::new(UwccBackend::new(
+        Arc::clone(&transport) as Arc<dyn ucc_hardware::UwccTransport>,
+        None,
+        Some(Arc::clone(&sysfs) as Arc<dyn Sysfs>),
+    ));
+    let backend = build_backend_with_platform(tmp.path(), platform, sysfs);
+    backend.activate_hardware();
+
+    let writes = transport.journal();
+    assert!(
+        writes.iter().any(|w| matches!(
+            w,
+            UwccTransportWrite::EcWrite {
+                addr: 0x0709,
+                val: 0x05
+            }
+        )),
+        "activate_hardware must perform EC handshake write 0x0709=0x05, got: {writes:?}"
+    );
+    assert!(
+        writes.iter().any(|w| matches!(
+            w,
+            UwccTransportWrite::EcWrite {
+                addr: 0x0708,
+                val: 0x01
+            }
+        )),
+        "activate_hardware must perform EC handshake write 0x0708=0x01, got: {writes:?}"
+    );
+}

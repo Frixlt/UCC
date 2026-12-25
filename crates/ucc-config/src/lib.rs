@@ -15,6 +15,7 @@ pub mod defaults;
 pub mod error;
 pub mod import;
 pub mod legacy;
+mod legacy_kb;
 pub mod manager;
 pub mod migrate_v1_to_v2;
 mod migrate_v1_to_v2_helpers;

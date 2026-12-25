@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::curves::{builtin_preset_curves, mini_curve_path, stepped_pump_path};
+use super::curves::{builtin_preset_curves, fan_curve_path, mini_curve_path};
 use super::helpers::{choice, choices, set_model};
 use crate::model::*;
 use serde_json::Value;
@@ -232,29 +232,7 @@ pub(super) fn update_cooling(ui: &Shell, v: &Vm) {
         }
     };
 
-    let curve_path = if c == 3 {
-        stepped_pump_path(&points)
-    } else {
-        let mut p = String::new();
-        let mut prev_y: Option<u8> = None;
-        let mut prev_ay = 138.0f32;
-        for (i, (x, y)) in points.iter().enumerate() {
-            let tx = ((*x as f32) - 20.0) / 80.0;
-            let ax = (tx * 800.0).clamp(0.0, 800.0);
-            let ay = (138.0 - 134.0 * (*y as f32) / 100.0).clamp(2.0, 138.0);
-            if i == 0 {
-                p.push_str(&format!("M{ax:.1} {ay:.1}"));
-            } else {
-                if c < 2 && min_speed > 0 && prev_y == Some(0) && *y > 0 {
-                    p.push_str(&format!("L{ax:.1} {prev_ay:.1}"));
-                }
-                p.push_str(&format!("L{ax:.1} {ay:.1}"));
-            }
-            prev_y = Some(*y);
-            prev_ay = ay;
-        }
-        p
-    };
+    let curve_path = fan_curve_path(&points, c, min_speed);
     let sensor = v.curve_temperature();
 
     let denom = if c == 3 { 3.0 } else { 100.0 };

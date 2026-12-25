@@ -431,26 +431,9 @@ pub(crate) fn migrate_power_devices(
     )])
 }
 
-pub(crate) fn normalize_legacy_keyboard_brightness(val: &mut Value, warnings: &mut Vec<String>) {
-    let Some(profiles) = val.get_mut("profiles").and_then(Value::as_object_mut) else {
-        return;
-    };
-    for (key, prof) in profiles {
-        let Some(kb) = prof.get_mut("keyboard").and_then(Value::as_object_mut) else {
-            continue;
-        };
-        let Some(b) = kb.get_mut("brightness") else {
-            continue;
-        };
-        if let Some(raw) = b.as_i64().filter(|v| (101..=255).contains(v)) {
-            let pct = ((raw * 100 + 127) / 255).min(100);
-            *b = Value::from(pct);
-            warnings.push(format!(
-                "profile '{key}' normalized legacy keyboard.brightness {raw} (0..=255) -> {pct}%"
-            ));
-        }
-    }
-}
+pub(crate) use crate::legacy_kb::{
+    deserialize_settings_with_legacy_kb_brightness, normalize_legacy_keyboard_brightness,
+};
 
 pub(crate) fn check_depth(raw: &str) -> Result<(), MigrationError> {
     ucc_contracts::check_json_depth(raw, ucc_contracts::MAX_ACTION_JSON_DEPTH)

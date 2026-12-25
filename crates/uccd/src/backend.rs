@@ -3546,13 +3546,13 @@ impl LiveUccdBackend {
             return;
         }
         self.ensure_startup_tx_journal_recovered();
-        self.hardware_activated.store(true, Ordering::SeqCst);
-        self.capture_initial_cpu_defaults();
-        self.capture_initial_tdp_defaults();
-        self.activate_ec_handshake_best_effort();
+        self.activate_ec_handshake_best_effort(); // Before `hardware_activated` so `ExecuteFree` admits it while `Free`.
         if should_abort() {
             return;
         }
+        self.hardware_activated.store(true, Ordering::SeqCst);
+        self.capture_initial_cpu_defaults();
+        self.capture_initial_tdp_defaults();
 
         let prime_started = self.clock.now();
         if !self.is_prime_degraded()

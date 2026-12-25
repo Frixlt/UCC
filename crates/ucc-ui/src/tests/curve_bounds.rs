@@ -285,3 +285,94 @@ fn curve_add_on_non_monotonic_segment_does_not_underflow_or_wrap() -> Result<()>
     assert_eq!(speed, 40);
     Ok(())
 }
+
+#[test]
+fn curve_plateaus_extend_to_20_and_100_and_are_clickable() -> Result<()> {
+    let mut v = vm(2, 0);
+    let fans = v.draft.fans.as_mut().ok_or("missing fan draft")?;
+    fans.table_cpu = [(35, 10), (90, 70)]
+        .into_iter()
+        .map(|(t, s)| ucc_core::FanPoint::new(t, s))
+        .collect();
+
+    let path = view::fan_curve_path(&v.points(), 0, 0);
+    assert!(
+        path.starts_with("M0.0 "),
+        "expected left plateau starting at M0.0, got: {path}"
+    );
+    assert!(
+        path.ends_with(&format!("L800.0 {:.1}", 138.0 - 134.0 * 0.7)),
+        "expected right plateau ending at L800.0, got: {path}"
+    );
+
+    let y10 = (138.0 - 134.0 * 0.1) / 140.0;
+    let y70 = (138.0 - 134.0 * 0.7) / 140.0;
+    let knots: slint::ModelRc<ucc_ui::CurveKnot> = std::rc::Rc::new(slint::VecModel::from(vec![
+        ucc_ui::CurveKnot {
+            x: (35.0 - 20.0) / 80.0,
+            y: y10,
+            selected: false,
+        },
+        ucc_ui::CurveKnot {
+            x: (90.0 - 20.0) / 80.0,
+            y: y70,
+            selected: false,
+        },
+    ]))
+    .into();
+    // Left plateau (20 °C) and right plateau (100 °C) should both be line hits.
+    assert!(view::curve_line_hit(
+        knots.clone(),
+        false,
+        false,
+        0.0,
+        y10,
+        800.0,
+        140.0
+    ));
+    assert!(view::curve_line_hit(
+        knots, false, false, 1.0, y70, 800.0, 140.0
+    ));
+
+    // When a knot already exists at 20 °C (x == 0.0), clicking on it is NOT a line hit.
+    let existing_20 = std::rc::Rc::new(slint::VecModel::from(vec![
+        ucc_ui::CurveKnot {
+            x: 0.0,
+            y: y10,
+            selected: false,
+        },
+        ucc_ui::CurveKnot {
+            x: 1.0,
+            y: y70,
+            selected: false,
+        },
+    ]));
+    assert!(!view::curve_line_hit(
+        existing_20.into(),
+        false,
+        false,
+        0.0,
+        y10,
+        800.0,
+        140.0
+    ));
+
+    // Adding points at 20 °C (frac_x = 0.0) and 100 °C (frac_x = 1.0) works.
+    assert!(v.prompt_add_curve_point(0.0, 0.0, 0.0, 800.0, 140.0));
+    assert!(matches!(
+        v.curve_prompt,
+        Some(CurvePointPrompt {
+            op: CurvePointOp::Add { temp: 20, .. },
+            ..
+        })
+    ));
+    assert!(v.prompt_add_curve_point(1.0, 0.0, 0.0, 800.0, 140.0));
+    assert!(matches!(
+        v.curve_prompt,
+        Some(CurvePointPrompt {
+            op: CurvePointOp::Add { temp: 100, .. },
+            ..
+        })
+    ));
+    Ok(())
+}

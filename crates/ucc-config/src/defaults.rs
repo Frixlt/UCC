@@ -61,18 +61,24 @@ pub fn default_max_energy_save_profile() -> UccProfile {
         auto_control_wc: true,
         enable_water_cooler: false,
         table_cpu: vec![
-            FanPoint::new(35, 10),
-            FanPoint::new(50, 20),
-            FanPoint::new(65, 35),
-            FanPoint::new(80, 50),
-            FanPoint::new(90, 70),
+            FanPoint::new(20, 0),
+            FanPoint::new(35, 0),
+            FanPoint::new(50, 0),
+            FanPoint::new(65, 20),
+            FanPoint::new(75, 40),
+            FanPoint::new(80, 80),
+            FanPoint::new(90, 100),
+            FanPoint::new(100, 100),
         ],
         table_gpu: vec![
-            FanPoint::new(35, 10),
-            FanPoint::new(50, 20),
-            FanPoint::new(65, 35),
-            FanPoint::new(80, 50),
-            FanPoint::new(90, 70),
+            FanPoint::new(20, 0),
+            FanPoint::new(35, 0),
+            FanPoint::new(50, 0),
+            FanPoint::new(65, 20),
+            FanPoint::new(75, 40),
+            FanPoint::new(80, 80),
+            FanPoint::new(90, 100),
+            FanPoint::new(100, 100),
         ],
         ..Default::default()
     };
@@ -115,18 +121,24 @@ pub fn default_quiet_profile() -> UccProfile {
         auto_control_wc: true,
         enable_water_cooler: false,
         table_cpu: vec![
-            FanPoint::new(35, 15),
-            FanPoint::new(50, 25),
-            FanPoint::new(65, 40),
-            FanPoint::new(80, 60),
-            FanPoint::new(90, 80),
+            FanPoint::new(20, 0),
+            FanPoint::new(35, 0),
+            FanPoint::new(50, 0),
+            FanPoint::new(65, 25),
+            FanPoint::new(75, 46),
+            FanPoint::new(80, 80),
+            FanPoint::new(90, 100),
+            FanPoint::new(100, 100),
         ],
         table_gpu: vec![
-            FanPoint::new(35, 15),
-            FanPoint::new(50, 25),
-            FanPoint::new(65, 40),
-            FanPoint::new(80, 60),
-            FanPoint::new(90, 80),
+            FanPoint::new(20, 0),
+            FanPoint::new(35, 0),
+            FanPoint::new(50, 0),
+            FanPoint::new(65, 25),
+            FanPoint::new(75, 46),
+            FanPoint::new(80, 80),
+            FanPoint::new(90, 100),
+            FanPoint::new(100, 100),
         ],
         ..Default::default()
     };
@@ -169,18 +181,24 @@ pub fn default_office_profile() -> UccProfile {
         auto_control_wc: true,
         enable_water_cooler: false,
         table_cpu: vec![
-            FanPoint::new(35, 20),
-            FanPoint::new(50, 35),
-            FanPoint::new(65, 55),
+            FanPoint::new(20, 0),
+            FanPoint::new(35, 0),
+            FanPoint::new(50, 25),
+            FanPoint::new(65, 38),
+            FanPoint::new(75, 55),
             FanPoint::new(80, 80),
             FanPoint::new(90, 100),
+            FanPoint::new(100, 100),
         ],
         table_gpu: vec![
-            FanPoint::new(35, 20),
-            FanPoint::new(50, 35),
-            FanPoint::new(65, 55),
+            FanPoint::new(20, 0),
+            FanPoint::new(35, 0),
+            FanPoint::new(50, 25),
+            FanPoint::new(65, 38),
+            FanPoint::new(75, 55),
             FanPoint::new(80, 80),
             FanPoint::new(90, 100),
+            FanPoint::new(100, 100),
         ],
         ..Default::default()
     };
@@ -224,18 +242,24 @@ pub fn default_high_performance_profile() -> UccProfile {
         manual_fan_speed: None,
         enable_water_cooler: false,
         table_cpu: vec![
-            FanPoint::new(30, 30),
-            FanPoint::new(45, 50),
-            FanPoint::new(60, 70),
-            FanPoint::new(75, 90),
-            FanPoint::new(85, 100),
+            FanPoint::new(20, 25),
+            FanPoint::new(35, 25),
+            FanPoint::new(50, 40),
+            FanPoint::new(65, 50),
+            FanPoint::new(75, 65),
+            FanPoint::new(80, 80),
+            FanPoint::new(90, 100),
+            FanPoint::new(100, 100),
         ],
         table_gpu: vec![
-            FanPoint::new(30, 30),
-            FanPoint::new(45, 50),
-            FanPoint::new(60, 70),
-            FanPoint::new(75, 90),
-            FanPoint::new(85, 100),
+            FanPoint::new(20, 25),
+            FanPoint::new(35, 25),
+            FanPoint::new(50, 40),
+            FanPoint::new(65, 50),
+            FanPoint::new(75, 65),
+            FanPoint::new(80, 80),
+            FanPoint::new(90, 100),
+            FanPoint::new(100, 100),
         ],
         ..Default::default()
     };
@@ -346,5 +370,51 @@ mod tests {
         // Unknown device falls back to standard 4 profiles
         let unknown = device_specific_profiles("UnknownVendor_Laptop123");
         assert_eq!(unknown.len(), 4);
+    }
+
+    #[test]
+    fn test_default_profile_fan_curves_cover_boundaries_and_safe_hw_003() {
+        use ucc_core::FanCurve;
+        let profiles = [
+            default_max_energy_save_profile(),
+            default_quiet_profile(),
+            default_office_profile(),
+            default_high_performance_profile(),
+        ];
+        for profile in &profiles {
+            for (name, table) in [
+                ("tableCPU", &profile.fan.table_cpu),
+                ("tableGPU", &profile.fan.table_gpu),
+            ] {
+                assert!(
+                    FanCurve::validate_slice(table).is_ok(),
+                    "{} {name} must be valid",
+                    profile.id
+                );
+                assert_eq!(
+                    table.first().map(|p| p.temp),
+                    Some(20),
+                    "{} {name} must start at 20 °C",
+                    profile.id
+                );
+                assert_eq!(
+                    table.last().map(|p| p.temp),
+                    Some(100),
+                    "{} {name} must end at 100 °C",
+                    profile.id
+                );
+                assert!(
+                    FanCurve::get_speed_for_temp_slice(table, 80) >= 80,
+                    "{} {name} must reach >=80% at 80 °C (SAFE-HW-003)",
+                    profile.id
+                );
+                assert_eq!(
+                    FanCurve::get_speed_for_temp_slice(table, 90),
+                    100,
+                    "{} {name} must reach 100% at 90 °C (SAFE-HW-003)",
+                    profile.id
+                );
+            }
+        }
     }
 }

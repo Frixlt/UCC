@@ -2376,6 +2376,18 @@ pub fn atomic_write_bytes_nofollow_with_limit(
         ConfigError::Io(io_err) => io_err,
         other => std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string()),
     };
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir_mode = if mode.is_some_and(|m| (m & 0o055) != 0) {
+        0o755
+    } else {
+        0o700
+    };
+    if parent != Path::new(".") {
+        create_dir_all_no_reparse(parent, dir_mode).map_err(map_cfg_err)?;
+    }
     #[cfg(unix)]
     {
         use nix::fcntl::{openat, renameat, OFlag};
@@ -2384,13 +2396,6 @@ pub fn atomic_write_bytes_nofollow_with_limit(
         use std::os::fd::AsFd;
         use std::os::unix::fs::PermissionsExt as _;
 
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if parent != Path::new(".") {
-            create_dir_all_no_reparse(parent, 0o700).map_err(map_cfg_err)?;
-        }
         let dest_name = dest.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2469,13 +2474,6 @@ pub fn atomic_write_bytes_nofollow_with_limit(
     {
         use std::io::Write as _;
 
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if parent != Path::new(".") {
-            create_dir_all_no_reparse(parent, 0o700).map_err(map_cfg_err)?;
-        }
         let check_parent_and_dest = |parent: &Path, dest: &Path| -> std::io::Result<()> {
             verify_ancestors_no_reparse(parent).map_err(map_cfg_err)?;
             let meta = fs::symlink_metadata(parent)?;

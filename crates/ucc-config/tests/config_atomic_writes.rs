@@ -171,3 +171,89 @@ fn atomic_write_bytes_nofollow_respects_default_and_explicit_limits() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(!rejected_target.exists());
 }
+
+#[test]
+fn settings_from_json_normalizes_legacy_keyboard_brightness_and_rejects_invalid() {
+    let raw = r#"{
+        "profiles": {
+            "frixit-ac": {
+                "id": "frixit-ac",
+                "name": "AC",
+                "keyboard": { "brightness": 255, "useBrightness": true }
+            },
+            "frixit-bat": {
+                "id": "frixit-bat",
+                "name": "BAT",
+                "keyboard": { "brightness": 107, "useBrightness": true }
+            }
+        }
+    }"#;
+    let parsed = UccSettings::from_json(raw).expect("legacy 0..=255 brightness must load");
+    assert_eq!(parsed.profiles["frixit-ac"].keyboard.brightness, Some(100));
+    assert_eq!(parsed.profiles["frixit-bat"].keyboard.brightness, Some(42));
+
+    let too_high = r#"{
+        "profiles": {
+            "bad": {
+                "id": "bad",
+                "name": "Bad",
+                "keyboard": { "brightness": 300, "useBrightness": true }
+            }
+        }
+    }"#;
+    assert!(UccSettings::from_json(too_high).is_err());
+
+    let negative = r#"{
+        "profiles": {
+            "bad": {
+                "id": "bad",
+                "name": "Bad",
+                "keyboard": { "brightness": -1, "useBrightness": true }
+            }
+        }
+    }"#;
+    assert!(UccSettings::from_json(negative).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_write_bytes_parent_dir_mode_matches_public_vs_private_file_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let pub_dir = dir.path().join("usr").join("bin");
+    let pub_file = pub_dir.join("uccd");
+    ucc_config::persistence::atomic_write_bytes_nofollow_with_limit(
+        &pub_file,
+        b"bin",
+        Some(0o755),
+        1024,
+    )
+    .expect("write public binary");
+    assert_eq!(
+        fs::metadata(&pub_dir).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::metadata(dir.path().join("usr"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+
+    let priv_dir = dir.path().join("private");
+    let priv_file = priv_dir.join("settings");
+    ucc_config::persistence::atomic_write_bytes_nofollow_with_limit(
+        &priv_file,
+        b"{}",
+        Some(0o600),
+        1024,
+    )
+    .expect("write private config");
+    assert_eq!(
+        fs::metadata(&priv_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}

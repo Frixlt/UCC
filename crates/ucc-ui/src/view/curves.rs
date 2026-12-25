@@ -64,7 +64,7 @@ pub(crate) fn curve_line_hit(
     let temp = (20.0 + 80.0 * x.clamp(0.0, 1.0)).round() as i32;
     if knots
         .iter()
-        .any(|k| k.x > 0.0 && (20.0 + 80.0 * k.x).round() as i32 == temp)
+        .any(|k| (20.0 + 80.0 * k.x).round() as i32 == temp)
     {
         return false;
     }
@@ -86,6 +86,12 @@ pub(crate) fn curve_line_hit(
         }
         best = best.min(point_segment_dist(px, py, cur_x, cur_y, width, cur_y));
     } else {
+        if let Some(first) = knots.row_data(0) {
+            let (x0, y0) = (first.x * width, first.y * height);
+            if x0 > 0.0 {
+                best = best.min(point_segment_dist(px, py, 0.0, y0, x0, y0));
+            }
+        }
         for i in 0..count.saturating_sub(1) {
             let Some(k0) = knots.row_data(i) else {
                 continue;
@@ -101,6 +107,12 @@ pub(crate) fn curve_line_hit(
                     .min(point_segment_dist(px, py, x1, y0, x1, y1));
             } else {
                 best = best.min(point_segment_dist(px, py, x0, y0, x1, y1));
+            }
+        }
+        if let Some(last) = knots.row_data(count - 1) {
+            let (x_last, y_last) = (last.x * width, last.y * height);
+            if x_last < width {
+                best = best.min(point_segment_dist(px, py, x_last, y_last, width, y_last));
             }
         }
     }
@@ -146,6 +158,40 @@ pub(super) fn curve_readout(
         }
     };
     format!("{temp} °C · {val}").into()
+}
+
+pub(crate) fn fan_curve_path(points: &[(i32, u8)], channel: usize, min_speed: u8) -> String {
+    if channel == 3 {
+        return stepped_pump_path(points);
+    }
+    let mut p = String::new();
+    let mut prev_y: Option<u8> = None;
+    let mut prev_ax = 0.0f32;
+    let mut prev_ay = 138.0f32;
+    for (i, (x, y)) in points.iter().enumerate() {
+        let tx = ((*x as f32) - 20.0) / 80.0;
+        let ax = (tx * 800.0).clamp(0.0, 800.0);
+        let ay = (138.0 - 134.0 * (*y as f32) / 100.0).clamp(2.0, 138.0);
+        if i == 0 {
+            if ax > 0.0 {
+                p.push_str(&format!("M0.0 {ay:.1}L{ax:.1} {ay:.1}"));
+            } else {
+                p.push_str(&format!("M{ax:.1} {ay:.1}"));
+            }
+        } else {
+            if channel < 2 && min_speed > 0 && prev_y == Some(0) && *y > 0 {
+                p.push_str(&format!("L{ax:.1} {prev_ay:.1}"));
+            }
+            p.push_str(&format!("L{ax:.1} {ay:.1}"));
+        }
+        prev_y = Some(*y);
+        prev_ax = ax;
+        prev_ay = ay;
+    }
+    if !points.is_empty() && prev_ax < 800.0 {
+        p.push_str(&format!("L800.0 {prev_ay:.1}"));
+    }
+    p
 }
 
 pub fn stepped_pump_path(points: &[(i32, u8)]) -> String {

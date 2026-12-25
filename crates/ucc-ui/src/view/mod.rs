@@ -25,6 +25,8 @@ use slint::Model;
 use charts::{fmt_hms, spark_paths};
 pub(crate) use charts::{sample_at, tip_rows};
 pub(crate) use curves::{builtin_preset_curves, curve_line_hit};
+#[cfg(test)]
+pub(crate) use curves::fan_curve_path;
 use curves::{curve_hit, curve_readout, mini_curve_path};
 pub(crate) use helpers::choice_removable;
 use helpers::{
