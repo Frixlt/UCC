@@ -163,6 +163,24 @@ impl Desktop {
     }
 }
 
+fn configure_window_attrs(
+    attrs: i_slint_backend_winit::winit::window::WindowAttributes,
+    glass: bool,
+) -> i_slint_backend_winit::winit::window::WindowAttributes {
+    let attrs = attrs
+        .with_decorations(true)
+        .with_transparent(glass)
+        .with_blur(glass);
+    #[cfg(target_os = "linux")]
+    let attrs = {
+        use i_slint_backend_winit::winit::platform::wayland::WindowAttributesExtWayland;
+        use i_slint_backend_winit::winit::platform::x11::WindowAttributesExtX11;
+        let attrs = WindowAttributesExtWayland::with_name(attrs, "ucc-ui", "ucc-ui");
+        WindowAttributesExtX11::with_name(attrs, "ucc-ui", "ucc-ui")
+    };
+    attrs
+}
+
 pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()> {
     let preferences = if mock {
         Preferences::default()
@@ -195,25 +213,22 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool) -> Result<()
     system::apply_gpu_env(active_label);
     let (backend, active_renderer) = match Backend::builder()
         .with_renderer_name(chosen_renderer)
-        .with_window_attributes_hook(move |a| {
-            a.with_decorations(true)
-                .with_transparent(glass)
-                .with_blur(glass)
-        })
+        .with_window_attributes_hook(move |a| configure_window_attrs(a, glass))
         .build()
     {
         Ok(b) => (b, active_label),
-        Err(_) => (
-            Backend::builder()
-                .with_renderer_name("software")
-                .with_window_attributes_hook(move |a| {
-                    a.with_decorations(true)
-                        .with_transparent(glass)
-                        .with_blur(glass)
-                })
-                .build()?,
-            "CPU",
-        ),
+        Err(err) => {
+            eprintln!(
+                "ucc-ui: renderer '{chosen_renderer}' init failed ({err}); falling back to CPU"
+            );
+            (
+                Backend::builder()
+                    .with_renderer_name("software")
+                    .with_window_attributes_hook(move |a| configure_window_attrs(a, glass))
+                    .build()?,
+                "CPU",
+            )
+        }
     };
     slint::platform::set_platform(Box::new(backend))?;
     let ui = Shell::new()?;

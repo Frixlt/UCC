@@ -64,13 +64,10 @@ pub(super) fn read_regular_bounded(path: &Path, max_bytes: u64) -> std::io::Resu
             "not a regular file",
         ));
     }
-    if meta.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "file exceeds size cap",
-        ));
-    }
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    // Do not reject solely on `meta.len() > max_bytes`: Linux sysfs attributes
+    // (e.g. `/sys/class/drm/card0/device/vendor`) report `st_size == 4096` even
+    // when their actual payload is only a few bytes.
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes).min(64 * 1024) as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
@@ -267,6 +264,31 @@ pub(super) fn apply_gpu_env(active_label: &str) {
                 std::env::remove_var("__NV_PRIME_RENDER_OFFLOAD");
                 std::env::set_var("DRI_PRIME", "1");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_regular_bounded_enforces_actual_content_limit() {
+        let path = std::env::temp_dir().join(format!(
+            "ucc-ui-read-bounded-{}-{}.txt",
+            std::process::id(),
+            unix_millis()
+        ));
+        std::fs::write(&path, b"0x8086\n").unwrap();
+        let ok = read_regular_bounded(&path, 16).unwrap();
+        assert_eq!(ok, b"0x8086\n");
+        assert!(read_regular_bounded(&path, 4).is_err());
+        let _ = std::fs::remove_file(&path);
+
+        #[cfg(target_os = "linux")]
+        {
+            let status = read_regular_bounded(Path::new("/proc/self/status"), 64 * 1024).unwrap();
+            assert!(!status.is_empty());
         }
     }
 }
