@@ -346,7 +346,7 @@ bash scripts/check_gui_ldd.sh crates/ucc-ui/target/release/ucc-ui
 | [`docs/rust/WINDOWS_PORT.md`](docs/rust/WINDOWS_PORT.md) | Архитектура порта Windows L1/L2 (`ADR-06`): Named Pipe IPC, `WindowsWmiEcBackend`, WinRT BLE, Windows HID, CI |
 | [`docs/DBUS_API.md`](docs/DBUS_API.md) | Полный справочник `com.uniwill.uccd` / `de.uniwill.uccd` (161 метод включая `HasTemporaryFanCurves` и `DGpuTuning`, 7 сигналов, действия Polkit) |
 | [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) | Подкоманды `ucc-cli`, флаги, схемы JSON-вывода, коды возврата |
-| [`docs/BUILDING.md`](docs/BUILDING.md) | Зависимости сборки, параметры CMake/Cargo, упаковка (Arch/DEB/RPM/Nix), режим предпросмотра |
+| [`docs/BUILDING.md`](docs/BUILDING.md) | Зависимости сборки, параметры Cargo, упаковка (Arch/DEB/RPM/Nix), режим предпросмотра |
 | [`docs/TESTING.md`](docs/TESTING.md) | Тесты workspace, `sim-mode-a`, kernel `no_std`, `ucc-ui` / `ucc-i18n`, `ldd`-инварианты `ucc-ui`, D-Bus interop |
 | [`docs/MIGRATION_AND_RECOVERY.md`](docs/MIGRATION_AND_RECOVERY.md) | Автономная миграция настроек, резервное копирование, откат, восстановление драйвера ядра |
 | [`docs/COMPARISON.md`](docs/COMPARISON.md) | Функциональное и архитектурное сравнение с `0.3.0`, upstream UCC Revorked (`eb98bfa`) и 6 утилитами |

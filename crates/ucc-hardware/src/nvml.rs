@@ -54,9 +54,6 @@ const NVAPI_ENUM_PHYSICAL_GPUS_ID: u32 = 0xE5AC_921F;
 const NVAPI_VOLTAGE_ID: u32 = 0x465F_9BCF;
 const NVAPI_GPU_GET_BUS_ID: u32 = 0x1BE0_B8E5;
 const NVAPI_GPU_GET_BUS_SLOT_ID: u32 = 0x2A0A_350F;
-pub(crate) const NVAPI_GPU_GET_VF_POINTS_STATUS: u32 = 0x2153_7AD4;
-pub(crate) const NVAPI_GPU_GET_CLOCK_BOOST_TABLE: u32 = 0x23F1_B133;
-pub(crate) const NVAPI_GPU_SET_CLOCK_BOOST_TABLE: u32 = 0x0733_E009;
 
 pub const NVIDIA_PCI_VENDOR_ID: &str = "0x10de";
 
@@ -66,6 +63,8 @@ pub enum NvmlError {
     LibraryLoad(#[from] libloading::Error),
     #[error("NVML returned error code {0}")]
     NvmlCall(c_uint),
+    #[error("Unsupported NVML/dGPU operation: {0}")]
+    Unsupported(&'static str),
     #[error("GPU is suspended in D3cold; queries are guarded to save power")]
     GpuSuspended,
     #[error("No NVIDIA GPU found")]
@@ -978,32 +977,27 @@ pub(crate) struct NvApiState {
     pub(crate) fn_get_voltage: Option<unsafe extern "C" fn(*mut c_void, *mut NvApiVoltage) -> i32>,
     fn_get_bus_id: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
     fn_get_bus_slot_id: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
-    pub(crate) fn_get_vf_points_status:
-        Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
-    pub(crate) fn_get_clock_boost_table:
-        Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
-    pub(crate) fn_set_clock_boost_table:
-        Option<unsafe extern "C" fn(*mut c_void, *const c_void) -> i32>,
     gpu_handles: Vec<usize>,
     bus_slot_handles: HashMap<(u32, u32), Option<usize>>,
     unverified_bound_bdf: Option<String>,
     unverified_fallback_disabled: bool,
-    verified_bus_slot_owner: HashMap<(u32, u32), String>,
-    conflicted_bus_slots: HashSet<(u32, u32)>,
+    verified_bus_slot_owner: HashMap<(u32, u32, u32), String>,
+    conflicted_bus_slots: HashSet<(u32, u32, u32)>,
 }
 
-fn parse_bdf_bus_slot(bdf: &str) -> Option<(u32, u32)> {
+fn parse_bdf_bus_slot(bdf: &str) -> Option<(u32, u32, u32)> {
     let mut parts = bdf.trim().split(':');
-    let _domain = parts.next()?;
+    let domain_str = parts.next()?;
     let bus_str = parts.next()?;
     let dev_fn = parts.next()?;
     if parts.next().is_some() {
         return None;
     }
     let (slot_str, _func) = dev_fn.split_once('.')?;
+    let domain = u32::from_str_radix(domain_str, 16).ok()?;
     let bus = u32::from_str_radix(bus_str, 16).ok()?;
     let slot = u32::from_str_radix(slot_str, 16).ok()?;
-    Some((bus, slot))
+    Some((domain, bus, slot))
 }
 
 impl NvApiState {
@@ -1039,9 +1033,6 @@ impl NvApiState {
             fn_get_voltage: None,
             fn_get_bus_id: None,
             fn_get_bus_slot_id: None,
-            fn_get_vf_points_status: None,
-            fn_get_clock_boost_table: None,
-            fn_set_clock_boost_table: None,
             gpu_handles: Vec::new(),
             bus_slot_handles: HashMap::new(),
             unverified_bound_bdf,
@@ -1070,9 +1061,6 @@ impl NvApiState {
         self.fn_get_voltage = None;
         self.fn_get_bus_id = None;
         self.fn_get_bus_slot_id = None;
-        self.fn_get_vf_points_status = None;
-        self.fn_get_clock_boost_table = None;
-        self.fn_set_clock_boost_table = None;
         self.gpu_handles.clear();
         self.bus_slot_handles.clear();
         self._lib = None;
@@ -1128,9 +1116,6 @@ impl NvApiState {
             let volt_ptr = query(NVAPI_VOLTAGE_ID);
             let bus_ptr = query(NVAPI_GPU_GET_BUS_ID);
             let slot_ptr = query(NVAPI_GPU_GET_BUS_SLOT_ID);
-            let vf_status_ptr = query(NVAPI_GPU_GET_VF_POINTS_STATUS);
-            let boost_get_ptr = query(NVAPI_GPU_GET_CLOCK_BOOST_TABLE);
-            let boost_set_ptr = query(NVAPI_GPU_SET_CLOCK_BOOST_TABLE);
             if init_ptr.is_null() || enum_ptr.is_null() || volt_ptr.is_null() {
                 self.attempted = true;
                 return;
@@ -1157,24 +1142,6 @@ impl NvApiState {
                         unsafe extern "C" fn(*mut c_void, *mut u32) -> i32,
                     >(slot_ptr)
                 });
-            let fn_get_vf_points_status = (!vf_status_ptr.is_null()).then(|| {
-                std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
-                >(vf_status_ptr)
-            });
-            let fn_get_clock_boost_table = (!boost_get_ptr.is_null()).then(|| {
-                std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
-                >(boost_get_ptr)
-            });
-            let fn_set_clock_boost_table = (!boost_set_ptr.is_null()).then(|| {
-                std::mem::transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(*mut c_void, *const c_void) -> i32,
-                >(boost_set_ptr)
-            });
             self.attempted = true;
             if fn_init() != 0 {
                 return;
@@ -1226,9 +1193,6 @@ impl NvApiState {
             self.fn_get_voltage = Some(fn_voltage);
             self.fn_get_bus_id = fn_get_bus_id;
             self.fn_get_bus_slot_id = fn_get_bus_slot_id;
-            self.fn_get_vf_points_status = fn_get_vf_points_status;
-            self.fn_get_clock_boost_table = fn_get_clock_boost_table;
-            self.fn_set_clock_boost_table = fn_set_clock_boost_table;
             self._lib = Some(lib);
         }
     }
@@ -1246,7 +1210,9 @@ impl NvApiState {
         let mut matching_sysfs_count = 0usize;
         for bdf in current_bdfs {
             let key = parse_bdf_bus_slot(bdf)?;
-            if key == want_key {
+            // NvAPI bus/slot queries omit PCI domain, so require uniqueness on (bus, slot)
+            // across all active sysfs BDFs as well as domain-preserving ownership tracking.
+            if key.1 == want_key.1 && key.2 == want_key.2 {
                 matching_sysfs_count += 1;
             }
         }
@@ -1270,7 +1236,7 @@ impl NvApiState {
         }
 
         self.bus_slot_handles
-            .get(&want_key)
+            .get(&(want_key.1, want_key.2))
             .and_then(|opt| *opt)
             .map(|raw| raw as *mut c_void)
     }
@@ -1379,6 +1345,7 @@ pub struct NvmlWrapper {
     pub(crate) nvapi: Mutex<NvApiState>,
     static_metadata: Mutex<HashMap<String, StaticDeviceMetadata>>,
     static_metadata_epoch: AtomicU64,
+    pub(crate) locked_clocks: Mutex<Option<(u32, u32)>>,
 
     // Required function pointers
     fn_init: unsafe extern "C" fn() -> c_uint,
@@ -1955,6 +1922,7 @@ impl NvmlWrapper {
                 nvapi: Mutex::new(NvApiState::new(nvapi_path, &initial_bdfs)),
                 static_metadata: Mutex::new(HashMap::new()),
                 static_metadata_epoch: AtomicU64::new(0),
+                locked_clocks: Mutex::new(None),
                 fn_init,
                 fn_shutdown,
                 fn_device_get_count,
@@ -2103,6 +2071,7 @@ impl NvmlWrapper {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        *self.locked_clocks.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.memory_v2_unsupported.store(false, Ordering::Release);
         self.device_count.store(0, Ordering::SeqCst);
         if self.init_ok.swap(false, Ordering::SeqCst) {

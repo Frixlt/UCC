@@ -98,7 +98,8 @@ pub struct RequirementEntry {
 pub fn release_rank(rel: &str) -> Option<u8> {
     match rel {
         "1.2.0" => Some(1),
-        "2.0.0" => Some(2),
+        "1.3.0" => Some(2),
+        "2.0.0" => Some(3),
         _ => None,
     }
 }
@@ -188,7 +189,7 @@ fn validate_single_requirement(
 ) {
     if release_rank(&req.release).is_none() {
         errors.push(format!(
-            "Requirement `{}` has invalid release `{}` (expected 1.2.0 or 2.0.0).",
+            "Requirement `{}` has invalid release `{}` (expected 1.2.0, 1.3.0, or 2.0.0).",
             req.id, req.release
         ));
     }

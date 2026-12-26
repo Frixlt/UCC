@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::nvml::{
     NvmlError, NvmlWrapper, NVML_CLOCK_GRAPHICS, NVML_CLOCK_MEM, NVML_ERROR_INVALID_ARGUMENT,
-    NVML_ERROR_NOT_SUPPORTED,
 };
 
 /// Default fallback offset bounds when NVML does not report driver min/max limits.
@@ -273,7 +272,9 @@ impl NvmlWrapper {
     /// Reads the GPU V/F curve points for GPU `index` when driver support is available.
     pub fn read_vf_curve(&self, index: u32) -> Result<Vec<VfCurvePoint>, NvmlError> {
         let (_session_guard, _handle) = self.resolve_pinned_handle_by_index(index)?;
-        Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED))
+        Err(NvmlError::Unsupported(
+            "V/F curve read is not supported by the current NVML backend",
+        ))
     }
 
     /// Writes explicit per-point V/F curve offsets for GPU `index`.
@@ -283,7 +284,9 @@ impl NvmlWrapper {
         _updates: &[VfOffsetUpdate],
     ) -> Result<(), NvmlError> {
         let (_session_guard, _handle) = self.resolve_pinned_handle_by_index(index)?;
-        Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED))
+        Err(NvmlError::Unsupported(
+            "V/F curve offset writes are not supported by the current NVML backend",
+        ))
     }
 
     /// Reads the V/F curve, computes a flattened undervolt plateau, writes it, and returns
@@ -308,7 +311,9 @@ impl NvmlWrapper {
     /// Resets all V/F curve offsets back to 0 MHz for GPU `index`.
     pub fn reset_vf_curve(&self, index: u32) -> Result<(), NvmlError> {
         let (_session_guard, _handle) = self.resolve_pinned_handle_by_index(index)?;
-        Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED))
+        Err(NvmlError::Unsupported(
+            "V/F curve reset is not supported by the current NVML backend",
+        ))
     }
 }
 

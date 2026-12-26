@@ -635,8 +635,10 @@ pub fn create_default_settings() -> UccSettings {
         default_high_performance_profile(),
     );
 
-    // Baseline policy (UccDBusService.cpp:4078-4106):
+    // Baseline policy (UccDBusService.cpp:4078-4106, contract-locked by
+    // `config_backup_and_defaults::fresh_install_assignments_match_baseline_policy`):
     // On fresh install, selects highest-TDP detected default profile and assigns it to AC, Battery, and WC.
+    // v1->v2 migration separately corrects `power_bat` to `__quiet__` via `apply_battery_default_fix`.
     let default_assigned = PROFILE_ID_HIGH_PERFORMANCE.to_string();
     let mut state_map = HashMap::new();
     state_map.insert("power_ac".to_string(), default_assigned.clone());

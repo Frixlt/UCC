@@ -71,6 +71,11 @@ pub struct DiagnosticsFreshnessDto {
 }
 
 /// Wire response DTO for `GetDiagnosticsJSON() -> s` (lock-free, 0 dGPU D3cold wakeups).
+///
+/// `thermal_safety`, `transition_status`, and `domain_health` retain `String` /
+/// `BTreeMap<String, String>` representations on the wire for backward compatibility with
+/// existing D-Bus/CLI consumers; use [`Self::parsed_thermal_safety`],
+/// [`Self::parsed_domain_health`], and [`Self::validate_typed_states`] for strongly typed access.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetDiagnosticsResponseDto {
     pub contract_version: ContractVersion,
@@ -93,6 +98,31 @@ pub struct GetDiagnosticsResponseDto {
 }
 
 impl GetDiagnosticsResponseDto {
+    /// Validates that `thermal_safety` and all `domain_health` values map to canonical
+    /// `ucc_core::execution::{ThermalState, HealthState}` variants.
+    pub fn validate_typed_states(&self) -> Result<(), String> {
+        if self.parsed_thermal_safety().is_none() {
+            return Err(format!(
+                "unknown thermal_safety state '{}'",
+                self.thermal_safety
+            ));
+        }
+        for (domain, state) in &self.domain_health {
+            if self
+                .parsed_domain_health()
+                .get(domain)
+                .copied()
+                .flatten()
+                .is_none()
+            {
+                return Err(format!(
+                    "unknown domain_health state '{state}' for domain '{domain}'"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Parses `thermal_safety` into the canonical [`ucc_core::execution::ThermalState`] enum
     /// when it matches a known variant name (case-insensitive, ignoring underscores).
     #[must_use]

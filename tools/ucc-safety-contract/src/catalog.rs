@@ -403,14 +403,10 @@ pub fn default_ec_write_allowlist() -> BTreeMap<u16, EcRegisterSafetyRule> {
         (0x0744, 0xFF, 0x00), // cTGP watts
         (0x0745, 0xFF, 0x00), // Dynamic Boost TPP target
         (0x0746, 0xFF, 0x00), // Dynamic Boost max TGP
-        (0x0748, 0xFF, 0x00), // Lightbar AC control
-        (0x0749, 0xFF, 0x00), // Lightbar AC red
-        (0x074A, 0xFF, 0x00), // Lightbar AC green
-        (0x074B, 0xFF, 0x00), // Lightbar AC blue
         (0x074E, 0x10, 0x00), // Fn lock
         (0x0751, 0xF0, 0x00), // Fan manual mode (preserves BIT(3..0))
         (0x0752, 0xFF, 0x00), // Performance mode
-        (0x0767, 0x11, 0x00), // USB sleep charging + WinLock
+        (0x0767, 0x13, 0x00), // USB sleep charging + Touchpad toggle + WinLock
         (0x0769, 0xFF, 0x00), // Lid logo red
         (0x076A, 0xFF, 0x00), // Lid logo green
         (0x076B, 0xFF, 0x00), // Lid logo blue

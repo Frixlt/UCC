@@ -5,7 +5,11 @@ use crate::error::ValidationError;
 use crate::fan::{FanCurve, FanPoint, PumpPoint, PumpVoltage};
 use serde::{Deserialize, Serialize};
 
-const MAX_DISPLAY_REFRESH_RATE_HZ: i32 = 1000;
+/// Minimum allowed display refresh rate in Hz (shared SSOT across v1 and v2 schemas).
+pub const DISPLAY_REFRESH_RATE_MIN_HZ: u16 = 1;
+/// Maximum allowed display refresh rate in Hz (shared SSOT across v1 and v2 schemas).
+pub const DISPLAY_REFRESH_RATE_MAX_HZ: u16 = 1000;
+const MAX_DISPLAY_REFRESH_RATE_HZ: i32 = DISPLAY_REFRESH_RATE_MAX_HZ as i32;
 const MAX_DISPLAY_RESOLUTION_PX: i32 = 16384;
 /// Minimum allowed NVIDIA cTGP offset in Watts (`CROSS-RC-001` SSOT).
 pub const NVIDIA_CTGP_OFFSET_MIN: i32 = -50;

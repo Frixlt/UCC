@@ -49,13 +49,13 @@ pub fn check_json_depth(raw: &str, max_depth: usize) -> Result<(), ActionError> 
         match b {
             b'"' => in_string = true,
             b'{' | b'[' => {
-                if depth >= max_depth {
+                depth += 1;
+                if depth > max_depth {
                     return Err(ActionError::non_retryable(
                         ActionErrorCode::ValidationError,
                         format!("JSON nesting depth exceeds maximum {max_depth}"),
                     ));
                 }
-                depth += 1;
             }
             b'}' | b']' => {
                 if depth == 0 {

@@ -72,6 +72,8 @@ jobs:
           dbus-run-session -- cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
           cargo llvm-cov report --json --output-path llvm-cov.json
           cargo run -p xtask --locked -- coverage-check --profile v1-3 --llvm-cov-json llvm-cov.json > coverage-gate.json || {
+            # Soft-fail while line/branch coverage baseline and MC/DC counters remain open;
+            # coverage-gate.json is uploaded below so threshold violations stay visible.
             echo "::warning::xtask coverage-check reported threshold violations; inspect coverage-gate.json artifact."
             cat coverage-gate.json || true
           }
@@ -93,6 +95,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           path: coverage-status.json
+
+      - name: Upload coverage gate report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-gate-report
+          if-no-files-found: ignore
+          retention-days: 7
+          path: coverage-gate.json
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

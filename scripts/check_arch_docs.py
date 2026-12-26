@@ -132,7 +132,7 @@ APPROVED_REQUIREMENT_IDS: frozenset[str] = frozenset(
     }
 )
 
-RELEASE_ORDER = {"1.2.0": 1, "2.0.0": 2}
+RELEASE_ORDER = {"1.2.0": 1, "1.3.0": 2, "2.0.0": 3}
 ALLOWED_REQUIREMENT_STATUSES: frozenset[str] = frozenset(
     {"open", "in_progress", "blocked", "verified"}
 )
@@ -2072,6 +2072,8 @@ def _governing_release_line(version: str) -> str | None:
     minor = int(m.group("minor"))
     if major >= 2:
         return "2.0.0"
+    if major == 1 and minor >= 3:
+        return "1.3.0"
     if major == 1 and minor >= 2:
         return "1.2.0"
     return None
@@ -4925,7 +4927,7 @@ def resolve_release_gate_routing(version: str) -> tuple[str, str | None, bool]:
     enforces design invariants, candidate-manifest revision/suite-report binding,
     and strict cryptographic verification of any provided evidence_refs. Final GA
     versions (`>= 1.2.0`) strictly require `release-gate` for their target release
-    line (`1.2.0` or `2.0.0`).
+    line (`1.2.0`, `1.3.0`, or `2.0.0`).
     """
     m = SEMVER_RELEASE_RE.match(version.strip())
     if not m:
@@ -4936,11 +4938,15 @@ def resolve_release_gate_routing(version: str) -> tuple[str, str | None, bool]:
     if is_prerelease:
         if major >= 2:
             return ("rc-gate", "2.0.0", True)
+        if major == 1 and minor >= 3:
+            return ("rc-gate", "1.3.0", True)
         if major == 1 and minor >= 2:
             return ("rc-gate", "1.2.0", True)
         return ("design", None, True)
     if major >= 2:
         return ("release-gate", "2.0.0", False)
+    if major == 1 and minor >= 3:
+        return ("release-gate", "1.3.0", False)
     if major == 1 and minor >= 2:
         return ("release-gate", "1.2.0", False)
     return ("design", None, False)
@@ -4961,7 +4967,7 @@ def main(argv: list[str] | None = None) -> int:
         "--target-release",
         choices=tuple(sorted(RELEASE_ORDER.keys())),
         default=None,
-        help="Target release for `--mode release-gate` (e.g. 1.2.0 or 2.0.0).",
+        help="Target release for `--mode release-gate` (e.g. 1.2.0, 1.3.0, or 2.0.0).",
     )
     parser.add_argument(
         "--release-version",

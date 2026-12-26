@@ -1371,6 +1371,7 @@ impl LiveUccdBackend {
             ]
             .into_iter()
             .find(|p| {
+                // RATIONALE: checks existence of fixed root-owned system prime-select binary path.
                 #[allow(clippy::disallowed_methods)]
                 {
                     p.is_file()

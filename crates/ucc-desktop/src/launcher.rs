@@ -166,10 +166,14 @@ pub async fn drain_gui_wait_tasks(timeout: std::time::Duration) {
     if tasks.is_empty() {
         return;
     }
-    let _ = tokio::time::timeout(timeout, async move {
-        for task in tasks {
+    let mut join_set = tokio::task::JoinSet::new();
+    for task in tasks {
+        join_set.spawn(async move {
             let _ = task.await;
-        }
+        });
+    }
+    let _ = tokio::time::timeout(timeout, async move {
+        while join_set.join_next().await.is_some() {}
     })
     .await;
 }

@@ -203,6 +203,21 @@ impl<'a> UccdEcExtClient<'a> {
         Ok(())
     }
 
+    /// Rebuilds the underlying proxy against `conn` and invokes `resubscribe` with the fresh
+    /// proxy so callers can re-attach signal streams after a reconnect.
+    pub async fn reconnect_and_resubscribe<S, F, Fut>(
+        &mut self,
+        conn: &Connection,
+        resubscribe: F,
+    ) -> zbus::Result<S>
+    where
+        F: FnOnce(zbus::Proxy<'a>) -> Fut,
+        Fut: std::future::Future<Output = zbus::Result<S>>,
+    {
+        self.reconnect(conn).await?;
+        resubscribe(self.proxy.clone()).await
+    }
+
     /// Opens a fresh system D-Bus connection and returns a connected client.
     pub async fn connect_system() -> zbus::Result<(Connection, UccdEcExtClient<'static>)> {
         let conn = Connection::system().await?;

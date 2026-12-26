@@ -206,6 +206,24 @@ pub fn is_valid_settings_content(content: &str) -> bool {
     }
 }
 
+/// Checks whether raw JSON content represents valid loadable settings in either
+/// Schema v2 (`ConfigV2`) or legacy v1 (`UccSettings`) format.
+pub fn is_valid_settings_content_v1_or_v2(content: &str) -> bool {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(content) {
+        if val
+            .as_object()
+            .and_then(|o| o.get("schema_version"))
+            .and_then(serde_json::Value::as_u64)
+            == Some(u64::from(ucc_core::schema_v2::SCHEMA_VERSION_V2))
+        {
+            return serde_json::from_value::<ucc_core::schema_v2::ConfigV2>(val)
+                .map(|cfg| cfg.validate().is_ok())
+                .unwrap_or(false);
+        }
+    }
+    is_valid_settings_content(content)
+}
+
 /// High-level configuration manager for loading and saving settings.
 #[derive(Debug, Clone, Default)]
 pub struct ConfigManager {

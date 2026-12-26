@@ -512,6 +512,9 @@ pub fn create_dir_all_no_reparse(dir: &Path, unix_mode: u32) -> Result<(), Confi
     }
     #[cfg(not(unix))]
     {
+        // NOTE: `#![forbid(unsafe_code)]` prevents direct Win32 `CreateFileW`/`NtCreateFile`
+        // handle-pinned directory traversal here; non-Unix builds rely on path-based
+        // `symlink_metadata` + `create_dir` reparse checks after `verify_ancestors_no_reparse`.
         verify_ancestors_no_reparse(dir)?;
         let mut cur = PathBuf::new();
         for comp in dir.components() {
@@ -1764,7 +1767,7 @@ fn write_atomic_with_gate_inner(
             };
             if let Some(target_bytes) = existing_bytes {
                 let target_is_valid = std::str::from_utf8(&target_bytes)
-                    .map(crate::manager::is_valid_settings_content)
+                    .map(crate::manager::is_valid_settings_content_v1_or_v2)
                     .unwrap_or(false);
 
                 let bak_name = append_os_suffix(file_name, ".bak");
@@ -1857,7 +1860,7 @@ fn write_atomic_with_gate_inner(
                                 .ok()
                                 .flatten()
                                 .and_then(|b| String::from_utf8(b).ok())
-                                .map(|s| crate::manager::is_valid_settings_content(&s))
+                                .map(|s| crate::manager::is_valid_settings_content_v1_or_v2(&s))
                                 .unwrap_or(false)
                         });
                     if !has_valid_backup {
@@ -2027,7 +2030,7 @@ fn write_atomic_with_gate_inner(
                     );
                 } else if is_regular {
                     let target_is_valid = std::str::from_utf8(&target_bytes)
-                        .map(crate::manager::is_valid_settings_content)
+                        .map(crate::manager::is_valid_settings_content_v1_or_v2)
                         .unwrap_or(false);
                     let bak_path = append_suffix(target_path, ".bak");
                     let backup_path = append_suffix(target_path, ".backup");
@@ -2083,7 +2086,7 @@ fn write_atomic_with_gate_inner(
                                 return false;
                             }
                             std::str::from_utf8(&buf)
-                                .map(crate::manager::is_valid_settings_content)
+                                .map(crate::manager::is_valid_settings_content_v1_or_v2)
                                 .unwrap_or(false)
                         });
                         if !has_valid_backup {

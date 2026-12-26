@@ -197,6 +197,9 @@ pub fn effective_tcc_fan_table(
         .last()
         .ok_or_else(|| ConfigError::Validation("Invalid TCC fan table size".to_string()))?;
     let mut result = Vec::with_capacity(101);
+    let mut capped_count = 0usize;
+    let mut max_raw_speed = 0_i64;
+    let mut max_clamped_speed = 0_i64;
     for temp in 0..=100_i64 {
         let speed = if temp <= first.temp {
             first.speed
@@ -225,11 +228,28 @@ pub fn effective_tcc_fan_table(
             }
             (interpolated + 0.5).floor() as i64
         };
-        let clamped = (speed + offset).min(maximum).max(minimum).clamp(0, 100);
+        let adjusted = speed + offset;
+        let clamped = adjusted.min(maximum).max(minimum).clamp(0, 100);
+        if clamped < speed {
+            capped_count += 1;
+        }
+        max_raw_speed = max_raw_speed.max(speed);
+        max_clamped_speed = max_clamped_speed.max(clamped);
         result.push(TccFanPoint {
             temp,
             speed: clamped,
         });
+    }
+    if capped_count > 0 {
+        tracing::warn!(
+            minimum,
+            maximum,
+            offset,
+            capped_points = capped_count,
+            max_raw_speed,
+            max_clamped_speed,
+            "TCC fan table thermal capping reduced requested fan speeds"
+        );
     }
     Ok(result)
 }

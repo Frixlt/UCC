@@ -40,9 +40,13 @@ pub mod ec_reg {
     pub const CTGP_WATTS: u16 = 0x0744;
     pub const DB_TPP_TARGET: u16 = 0x0745;
     pub const DB_MAX_TGP: u16 = 0x0746;
+    /// Legacy/cross-model Uniwill AC lightbar registers (inactive/forbidden on N133MRO62).
     pub const LIGHTBAR_AC_CTRL: u16 = 0x0748;
+    /// Legacy/cross-model Uniwill AC lightbar red (inactive/forbidden on N133MRO62).
     pub const LIGHTBAR_AC_R: u16 = 0x0749;
+    /// Legacy/cross-model Uniwill AC lightbar green (inactive/forbidden on N133MRO62).
     pub const LIGHTBAR_AC_G: u16 = 0x074A;
+    /// Legacy/cross-model Uniwill AC lightbar blue (inactive/forbidden on N133MRO62).
     pub const LIGHTBAR_AC_B: u16 = 0x074B;
     pub const FN_LOCK: u16 = 0x074E;
     pub const FAN_MANUAL_MODE: u16 = 0x0751;
@@ -64,10 +68,15 @@ pub mod ec_reg {
     pub const AP_OEM_6: u16 = 0x07C6;
     pub const LC_STATUS: u16 = 0x07C7;
     pub const CHARGE_PRIO: u16 = 0x07CC;
+    /// Legacy/cross-model Uniwill battery charge start threshold (inactive/forbidden on N133MRO62).
     pub const CHARGE_LIMIT_DOWN: u16 = 0x07D0;
+    /// Legacy/cross-model Uniwill battery lightbar control (inactive/forbidden on N133MRO62).
     pub const LIGHTBAR_BAT_CTRL: u16 = 0x07E2;
+    /// Legacy/cross-model Uniwill battery lightbar red (inactive/forbidden on N133MRO62).
     pub const LIGHTBAR_BAT_R: u16 = 0x07E3;
+    /// Legacy/cross-model Uniwill battery lightbar green (inactive/forbidden on N133MRO62).
     pub const LIGHTBAR_BAT_G: u16 = 0x07E4;
+    /// Legacy/cross-model Uniwill battery lightbar blue (inactive/forbidden on N133MRO62).
     pub const LIGHTBAR_BAT_B: u16 = 0x07E5;
     pub const CUSTOM_MODE_AC_SHADOW: u16 = 0x07E8;
     pub const STORAGE_DRAIN_TIMER_LO: u16 = 0x07F4;

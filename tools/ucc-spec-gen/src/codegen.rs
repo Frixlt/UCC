@@ -348,17 +348,11 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
         for r in write_ranges.iter() {
             let desc = sanitize_line_comment(&r.description);
             if r.start == r.end {
-                let _ = writeln!(
-                    out,
-                    "        0x{:04X} => true, // [{}] {}",
-                    r.start, r.evidence, desc
-                );
+                let _ = writeln!(out, "        // [{}] {}", r.evidence, desc);
+                let _ = writeln!(out, "        0x{:04X} => true,", r.start);
             } else {
-                let _ = writeln!(
-                    out,
-                    "        0x{:04X}..=0x{:04X} => true, // [{}] {}",
-                    r.start, r.end, r.evidence, desc
-                );
+                let _ = writeln!(out, "        // [{}] {}", r.evidence, desc);
+                let _ = writeln!(out, "        0x{:04X}..=0x{:04X} => true,", r.start, r.end);
             }
         }
         let _ = writeln!(out, "        _ => false,");
@@ -450,18 +444,26 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
         let _ = writeln!(out, "    let _ = addr;");
         let _ = writeln!(out, "    true");
     } else {
-        let _ = write!(out, "    matches!(addr, ");
+        let mut arms = String::new();
         for (i, &(start, end)) in manual_merged.iter().enumerate() {
             if i > 0 {
-                let _ = write!(out, " | ");
+                let _ = write!(arms, " | ");
             }
             if start == end {
-                let _ = write!(out, "0x{start:04X}");
+                let _ = write!(arms, "0x{start:04X}");
             } else {
-                let _ = write!(out, "0x{start:04X}..=0x{end:04X}");
+                let _ = write!(arms, "0x{start:04X}..=0x{end:04X}");
             }
         }
-        let _ = writeln!(out, ")");
+        let single_line_len = "matches!(addr, )".len() + arms.len();
+        if single_line_len > 60 {
+            let _ = writeln!(out, "    matches!(");
+            let _ = writeln!(out, "        addr,");
+            let _ = writeln!(out, "        {arms}");
+            let _ = writeln!(out, "    )");
+        } else {
+            let _ = writeln!(out, "    matches!(addr, {arms})");
+        }
     }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);

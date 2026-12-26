@@ -344,7 +344,7 @@ Detailed test suites and hardware checklists are documented in [`docs/TESTING.md
 | [`docs/rust/WINDOWS_PORT.md`](docs/rust/WINDOWS_PORT.md) | Windows L1/L2 port architecture (`ADR-06`): Named Pipe IPC, `WindowsWmiEcBackend`, WinRT BLE, Windows HID, CI checks |
 | [`docs/DBUS_API.md`](docs/DBUS_API.md) | Complete reference for `com.uniwill.uccd` / `de.uniwill.uccd` (161 methods including `HasTemporaryFanCurves` and `DGpuTuning`, 7 signals, Polkit actions) |
 | [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) | `ucc-cli` subcommands, flags, JSON output schemas, exit codes |
-| [`docs/BUILDING.md`](docs/BUILDING.md) | Build dependencies, CMake/Cargo flags, packaging (Arch/DEB/RPM/Nix), preview mode |
+| [`docs/BUILDING.md`](docs/BUILDING.md) | Build dependencies, Cargo flags, packaging (Arch/DEB/RPM/Nix), preview mode |
 | [`docs/TESTING.md`](docs/TESTING.md) | Workspace tests, `sim-mode-a`, kernel `no_std` tests, `ucc-ui` / `ucc-i18n` tests, `ucc-ui` `ldd` invariants, D-Bus interop |
 | [`docs/MIGRATION_AND_RECOVERY.md`](docs/MIGRATION_AND_RECOVERY.md) | Offline config migration, backup/rollback procedures, kernel driver recovery |
 | [`docs/COMPARISON.md`](docs/COMPARISON.md) | Feature and architectural comparison against `0.3.0`, upstream UCC Revorked (`eb98bfa`), and 6 tools |

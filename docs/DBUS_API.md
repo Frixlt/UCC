@@ -29,7 +29,7 @@
 
 ## 2. Модель авторизации Polkit и ограничения нагрузки
 
-Авторизация всех 161 метода (`137` v1.2 + v2 EC методы + `GetDGpuTuningJSON` + `SetDGpuTuningJSON` + `ResetDGpuTuning`) выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`). Классификация `Read` / `Control` / `ManageHardware` унифицирована 1-в-1 между D-Bus (`crates/ucc-dbus/src/interface.rs`) и JSON-RPC IPC (`crates/ucc-dbus/src/ipc.rs`, `method_privilege`): `83` статических `Read`, `27` статических `Control`, `13` статических `ManageHardware` и `14` payload-зависимых методов (fail-closed в `ManageHardware` без валидированного payload).
+Авторизация всех 161 метода (`137` v1.2 + `21` v2 EC метода + `GetDGpuTuningJSON` + `SetDGpuTuningJSON` + `ResetDGpuTuning`) выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`). Классификация `Read` / `Control` / `ManageHardware` унифицирована 1-в-1 между D-Bus (`crates/ucc-dbus/src/interface.rs`, `crates/ucc-dbus/src/ec_ext_dbus.rs`) и JSON-RPC IPC (`crates/ucc-dbus/src/ipc.rs`, `method_privilege`): `96` статических `Read` (`83` v1.2 + `13` v2 EC / dGPU), `27` статических `Control`, `24` статических `ManageHardware` (`13` v1.2 + `11` v2 EC / dGPU) и `14` payload-зависимых методов (fail-closed в `ManageHardware` без валидированного payload).
 
 ### Действия Polkit (`AuthAction`)
 
@@ -284,6 +284,37 @@
 | 135 | `TriggerLightbarNotification` | `(b) -> (b)` | `(dnd_active: bool) -> bool` | `Control` | `Lighting` | Запускает анимацию уведомления на фронтальной панели и/или логотипе крышки с учётом статуса DND. |
 | 136 | `GetLightbarPowerLimitPercent` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Возвращает текущий программный лимит мощности передней полосы Lightbar (`10..=100`, по умолчанию `39`; sentinel `0` при отказе Polkit или ошибке чтения offload-пула). |
 | 137 | `SetLightbarPowerLimitPercent` | `(i) -> (b)` | `(percent: i32) -> bool` | `ManageHardware` | `Misc` | Задаёт программный лимит мощности передней полосы Lightbar (`MIN_LIGHTBAR_POWER_LIMIT_PERCENT..=MAX_LIGHTBAR_POWER_LIMIT_PERCENT`) с немедленным пересчётом HID-яркости. |
+
+### 3.12. Методы v2 EC (`EcExtendedFeatures` / `cpu_load_l2`) и NVIDIA dGPU Tuning (24 метода)
+
+Определены в `crates/ucc-dbus/src/interface.rs` и `crates/ucc-dbus/src/ec_ext_dbus.rs` (только на основном интерфейсе `com.uniwill.uccd`, с проверкой Polkit `ec_ext_method_privilege` и возвратом `zbus::fdo::Result<T>`).
+
+| # | Метод | Сигнатура D-Bus | Rust-аргументы -> возврат | Polkit | Lane | Описание |
+|---|---|---|---|---|---|---|
+| 138 | `GetEcExtendedStatusJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | JSON расширенного статуса EC v2 (`EcExtendedFeatures`). |
+| 139 | `GetEcDiagnosticsJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | JSON расширенной диагностики EC (`uwcc` / батарея / питание). |
+| 140 | `GetCpuLoadL2JSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | JSON загрузки CPU по L2-кластерам. |
+| 141 | `GetHasDiscreteGpuEc` | `() -> (b)` | `() -> zbus::fdo::Result<bool>` | `Read` | `Read` | Признак наличия дискретного GPU по данным EC. |
+| 142 | `GetWinKeyLock` | `() -> (b)` | `() -> zbus::fdo::Result<bool>` | `Read` | `Read` | Текущее состояние блокировки клавиши Win. |
+| 143 | `SetWinKeyLock` | `(b) -> (b)` | `(locked: bool) -> zbus::fdo::Result<bool>` | `ManageHardware` | `Misc` | Включает или отключает блокировку клавиши Win через EC. |
+| 144 | `GetTouchpadLocked` | `() -> (b)` | `() -> zbus::fdo::Result<bool>` | `Read` | `Read` | Текущее состояние блокировки тачпада (EC). |
+| 145 | `SetTouchpadLocked` | `(b) -> (b)` | `(locked: bool) -> zbus::fdo::Result<bool>` | `ManageHardware` | `Misc` | Включает или отключает аппаратную блокировку тачпада через EC. |
+| 146 | `GetTypeCPowerPriority` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | Текущий приоритет питания USB Type-C (`charging` / `performance`). |
+| 147 | `SetTypeCPowerPriority` | `(s) -> (b)` | `(priority: String) -> zbus::fdo::Result<bool>` | `ManageHardware` | `Charging` | Устанавливает приоритет питания Type-C (`charging` или `performance`). |
+| 148 | `GetAcAutoBoot` | `() -> (b)` | `() -> zbus::fdo::Result<bool>` | `Read` | `Read` | Состояние автозапуска при подаче питания AC. |
+| 149 | `SetAcAutoBoot` | `(b) -> (b)` | `(enabled: bool) -> zbus::fdo::Result<bool>` | `ManageHardware` | `Misc` | Включает или отключает автозапуск от AC (только на поддерживаемых DMI-платах). |
+| 150 | `GetLightbarBatteryStateJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | JSON состояния и RGB-цвета Lightbar при работе от батареи. |
+| 151 | `SetLightbarBatteryStateJSON` | `(s) -> (b)` | `(json: String) -> zbus::fdo::Result<bool>` | `ManageHardware` | `Lighting` `[256KB]` | Задаёт состояние и RGB (`0..=200`) Lightbar от батареи (`parse_lightbar_battery_patch`). |
+| 152 | `GetStorageDrainJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | JSON состояния режима разряда батареи для хранения (Storage Drain). |
+| 153 | `SetStorageDrainJSON` | `(s) -> (b)` | `(json: String) -> zbus::fdo::Result<bool>` | `ManageHardware` | `Charging` `[256KB]` | Запускает (`minutes 1..=1440`, `target_percent 0..=100`) или останавливает Storage Drain (`parse_storage_drain_command`). |
+| 154 | `GetFanSwitchSpeedJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | JSON настройки скорости реакции вентиляторов (`Fan Switch Speed`). |
+| 155 | `SetFanSwitchSpeed` | `(by) -> (b)` | `(enabled: bool, level: u8) -> zbus::fdo::Result<bool>` | `ManageHardware` | `PowerGpu` | Задаёт скорость реакции вентиляторов (`level 0..=127`). |
+| 156 | `GetTccTargetTempAmd` | `() -> (i)` | `() -> zbus::fdo::Result<i32>` | `Read` | `Read` | Текущая целевая температура TCC для AMD (в °C). |
+| 157 | `SetTccTargetTempAmd` | `(i) -> (b)` | `(temp_c: i32) -> zbus::fdo::Result<bool>` | `ManageHardware` | `PowerGpu` | Задаёт целевую температуру TCC для AMD (`80..=120` °C). |
+| 158 | `SetTurboMode0x1A` | `() -> (b)` | `() -> zbus::fdo::Result<bool>` | `ManageHardware` | `PowerGpu` | Активирует Turbo-режим шасси `0x1A`. |
+| 159 | `GetDGpuTuningJSON` | `() -> (s)` | `() -> zbus::fdo::Result<String>` | `Read` | `Read` | JSON текущего тюнинга NVIDIA dGPU (офсеты частот, лимиты, кривая V/F). |
+| 160 | `SetDGpuTuningJSON` | `(s) -> (b)` | `(payload: String) -> zbus::fdo::Result<bool>` | `ManageHardware` | `PowerGpu` `[256KB]` | Применяет офсеты частот, locked clocks или V/F undervolt (`validate_dgpu_tuning_json`). |
+| 161 | `ResetDGpuTuning` | `() -> (b)` | `() -> zbus::fdo::Result<bool>` | `ManageHardware` | `PowerGpu` | Сбрасывает офсеты частот, locked clocks и V/F-кривую NVIDIA dGPU к заводским значениям. |
 
 ---
 

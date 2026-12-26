@@ -41,6 +41,7 @@ pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        // RATIONALE: low-level directory fsync opens with explicit O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC.
         #[allow(clippy::disallowed_methods)]
         let dir = std::fs::OpenOptions::new()
             .read(true)
@@ -132,6 +133,7 @@ pub(crate) fn read_regular_file_bounded(
         const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    // RATIONALE: low-level journal open uses O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC (or Windows reparse flag).
     #[allow(clippy::disallowed_methods)]
     let file = opts.open(path)?;
     let meta = file.metadata()?;

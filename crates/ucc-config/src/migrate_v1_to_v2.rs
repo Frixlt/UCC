@@ -617,6 +617,28 @@ pub fn rollback_migration(paths: &MigrationPaths) -> Result<PathBuf, MigrationEr
     Ok(latest)
 }
 
+/// Returns `true` when two directory paths resolve to the same underlying directory
+/// (using `(dev, ino)` on Unix via `std::fs::metadata` to catch symlink aliases,
+/// falling back to `std::fs::canonicalize`).
+pub(crate) fn dirs_refer_to_same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
+}
+
 /// Checks C05 / #54 durable revocation floor sidecars in `settings_path.parent()` and `backup_dir`.
 fn read_max_durable_revocation_floor(
     paths: &MigrationPaths,
@@ -627,7 +649,7 @@ fn read_max_durable_revocation_floor(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     let mut candidates = vec![settings_dir.join(crate::migration::REVOCATION_FLOOR_FILENAME)];
-    if paths.backup_dir != settings_dir {
+    if !dirs_refer_to_same_dir(&paths.backup_dir, settings_dir) {
         candidates.push(
             paths
                 .backup_dir
@@ -646,7 +668,7 @@ fn read_max_durable_revocation_floor(
 }
 
 /// Monotonically persists a durable revocation floor sidecar (`revocation_floor.json`)
-/// in `settings_path.parent()` and `backup_dir` (when distinct).
+/// in `settings_path.parent()` and `backup_dir` (when distinct by canonical path / inode).
 fn persist_revocation_floor_sidecar(
     paths: &MigrationPaths,
     floor: u64,
@@ -667,7 +689,7 @@ fn persist_revocation_floor_sidecar(
         settings_dir.join(crate::migration::REVOCATION_FLOOR_FILENAME),
         true,
     )];
-    if paths.backup_dir != settings_dir {
+    if !dirs_refer_to_same_dir(&paths.backup_dir, settings_dir) {
         targets.push((
             paths
                 .backup_dir
@@ -693,6 +715,10 @@ const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
 
 /// Inspects transaction journal files for unrecovered/torn entries (`C05` / `#54`).
 /// Fails closed (`Err(DowngradeBlocked)`) if a journal file exists but cannot be read safely.
+///
+/// Matches exact PascalCase `ucc_core::execution::WriteState` variants via
+/// `WriteState::is_terminal()` and tracks the latest state per `(tx_id, op_id)` so a later
+/// terminal op cannot mask an earlier torn op in the same transaction.
 fn detect_torn_journal(paths: &MigrationPaths) -> Result<bool, MigrationError> {
     let settings_dir = paths
         .settings_path
@@ -700,7 +726,7 @@ fn detect_torn_journal(paths: &MigrationPaths) -> Result<bool, MigrationError> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
     let mut candidates = vec![settings_dir.join("tx_journal.json")];
-    if paths.backup_dir != settings_dir {
+    if !dirs_refer_to_same_dir(&paths.backup_dir, settings_dir) {
         candidates.push(paths.backup_dir.join("tx_journal.json"));
     }
     #[cfg(unix)]
@@ -710,33 +736,36 @@ fn detect_torn_journal(paths: &MigrationPaths) -> Result<bool, MigrationError> {
         candidates.push(PathBuf::from("/var/lib/ucc/tx_journal.json"));
         candidates.push(PathBuf::from("/run/ucc/tx_journal.json"));
     }
-    let is_terminal = |status: &str| {
-        matches!(
-            status.trim().to_ascii_lowercase().as_str(),
-            "committed" | "rolled_back" | "aborted" | "completed" | "not_started" | "cleared"
-        )
+    let key_part = |v: &Value| -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        }
+    };
+    let entry_is_terminal = |obj: &serde_json::Map<String, Value>| -> bool {
+        let Some(raw_state) = obj.get("state").or_else(|| obj.get("status")) else {
+            return false;
+        };
+        serde_json::from_value::<ucc_core::execution::WriteState>(raw_state.clone())
+            .map(|ws| ws.is_terminal())
+            .unwrap_or(false)
     };
     let record_has_torn = |entries: &[&serde_json::Map<String, Value>]| -> bool {
-        let mut last_state: BTreeMap<String, String> = BTreeMap::new();
+        let mut last_state: BTreeMap<(String, String), bool> = BTreeMap::new();
         let mut anon_idx = 0usize;
         for obj in entries {
-            let status = obj
-                .get("status")
-                .or_else(|| obj.get("state"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let key = obj
+            let tx_key = obj
                 .get("tx_id")
                 .or_else(|| obj.get("id"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+                .map(key_part)
                 .unwrap_or_else(|| {
                     anon_idx += 1;
                     format!("__anon_{anon_idx}")
                 });
-            last_state.insert(key, status.to_owned());
+            let op_key = obj.get("op_id").map(key_part).unwrap_or_default();
+            last_state.insert((tx_key, op_key), entry_is_terminal(obj));
         }
-        last_state.values().any(|s| !is_terminal(s))
+        last_state.values().any(|is_term| !*is_term)
     };
     for journal_path in candidates {
         let bytes = match read_bounded_nofollow_with_limit(&journal_path, MAX_JOURNAL_BYTES) {

@@ -150,17 +150,31 @@ impl ProcessTerminator {
 
     #[cfg(target_os = "linux")]
     fn wait_for_late_target_grace(fd: &OwnedFd, pid: i64, grace: Duration) {
-        #[allow(clippy::disallowed_methods)] // monotonic grace period for late pidfd target
+        let mut pfd = nix::libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: nix::libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = i32::try_from(grace.as_millis()).unwrap_or(i32::MAX);
+        #[allow(clippy::disallowed_methods)] // monotonic grace deadline across EINTR retries
         let deadline = safe_deadline(Instant::now(), grace);
-        #[allow(clippy::disallowed_methods)] // monotonic grace period for late pidfd target
-        while Instant::now() < deadline {
-            if Self::pidfd_exited(fd) {
+        loop {
+            #[allow(clippy::disallowed_methods)] // compute remaining poll timeout after EINTR
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            let poll_ms = i32::try_from(remaining_ms)
+                .unwrap_or(i32::MAX)
+                .min(timeout_ms);
+            // SAFETY: `pfd` is a valid writable `pollfd` element and `nfds` is 1.
+            let r = unsafe { nix::libc::poll(&mut pfd, 1, poll_ms) };
+            if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if r > 0 && (pfd.revents & nix::libc::POLLIN) != 0 {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if Self::pidfd_exited(fd) {
-            return;
+            break;
         }
         if let Err(e) = Self::pidfd_send_signal(fd, nix::libc::SIGKILL) {
             if e.raw_os_error() != Some(nix::libc::ESRCH) {

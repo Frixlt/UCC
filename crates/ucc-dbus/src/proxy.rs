@@ -1046,6 +1046,15 @@ where
     call_with_timeout(DEFAULT_PROXY_RPC_TIMEOUT, fut).await
 }
 
+/// Returns `true` when `err` indicates a `NoReply` timeout where a mutating RPC
+/// may already have been received and started executing on the daemon side.
+pub fn is_no_reply_error(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::FDO(fdo) => matches!(fdo.as_ref(), zbus::fdo::Error::NoReply(_)),
+        _ => err.to_string().contains("NoReply"),
+    }
+}
+
 /// Returns `true` when `err` indicates a dropped connection or vanished daemon owner
 /// where creating a fresh connection/proxy and retrying once may recover.
 pub fn is_disconnect_error(err: &zbus::Error) -> bool {
@@ -1069,6 +1078,18 @@ pub fn is_disconnect_error(err: &zbus::Error) -> bool {
     }
 }
 
+/// Returns `true` when reconnecting and retrying once after `err` is safe.
+/// Non-idempotent calls (`idempotent == false`) must never auto-retry on `NoReply`.
+pub fn should_retry_on_reconnect(err: &zbus::Error, idempotent: bool) -> bool {
+    if !is_disconnect_error(err) {
+        return false;
+    }
+    if is_no_reply_error(err) {
+        return idempotent;
+    }
+    true
+}
+
 /// Builds a fresh [`UccdProxy`] bound to the default `com.uniwill.uccd` service and path.
 pub async fn connect_uccd_proxy(conn: &zbus::Connection) -> zbus::Result<UccdProxy<'static>> {
     UccdProxy::builder(conn).build().await
@@ -1081,12 +1102,60 @@ pub async fn reconnect_uccd_proxy() -> zbus::Result<(zbus::Connection, UccdProxy
     Ok((conn, proxy))
 }
 
-/// Executes an operation against `proxy` with a per-call timeout, reconnecting once to the
-/// system bus if the initial attempt fails with a disconnect / owner-loss error.
+/// Opens a fresh system D-Bus connection, builds a [`UccdProxy`], and invokes `resubscribe`
+/// so callers re-attach signal streams to the newly created proxy after a reconnect.
+pub async fn reconnect_and_resubscribe<S, F, Fut>(
+    resubscribe: F,
+) -> zbus::Result<(zbus::Connection, UccdProxy<'static>, S)>
+where
+    F: FnOnce(UccdProxy<'static>) -> Fut,
+    Fut: Future<Output = zbus::Result<S>>,
+{
+    let (conn, proxy) = reconnect_uccd_proxy().await?;
+    let sub = resubscribe(proxy.clone()).await?;
+    Ok((conn, proxy, sub))
+}
+
+/// Executes an operation against `proxy` with a per-call timeout, reconnecting once if the
+/// initial attempt fails with a retry-safe disconnect error.
+///
+/// Conservative default: treats `op` as non-idempotent (`idempotent = false`), so `NoReply`
+/// errors are never auto-retried after dispatch. Use [`call_read_with_reconnect`] or
+/// [`call_with_reconnect_mode`] with `idempotent = true` for safe idempotent reads.
 pub async fn call_with_reconnect<T, F, Fut>(
     conn: &mut zbus::Connection,
     proxy: &mut UccdProxy<'static>,
     timeout: Duration,
+    op: F,
+) -> zbus::Result<T>
+where
+    F: FnMut(&UccdProxy<'static>) -> Fut,
+    Fut: Future<Output = zbus::Result<T>>,
+{
+    call_with_reconnect_mode(conn, proxy, timeout, false, op).await
+}
+
+/// Executes an idempotent read operation against `proxy` with a per-call timeout, reconnecting
+/// once on any disconnect error including `NoReply`.
+pub async fn call_read_with_reconnect<T, F, Fut>(
+    conn: &mut zbus::Connection,
+    proxy: &mut UccdProxy<'static>,
+    timeout: Duration,
+    op: F,
+) -> zbus::Result<T>
+where
+    F: FnMut(&UccdProxy<'static>) -> Fut,
+    Fut: Future<Output = zbus::Result<T>>,
+{
+    call_with_reconnect_mode(conn, proxy, timeout, true, op).await
+}
+
+/// Executes an operation against `proxy` with explicit idempotency control for `NoReply` retries.
+pub async fn call_with_reconnect_mode<T, F, Fut>(
+    conn: &mut zbus::Connection,
+    proxy: &mut UccdProxy<'static>,
+    timeout: Duration,
+    idempotent: bool,
     mut op: F,
 ) -> zbus::Result<T>
 where
@@ -1095,7 +1164,7 @@ where
 {
     match call_with_timeout(timeout, op(proxy)).await {
         Ok(val) => Ok(val),
-        Err(err) if is_disconnect_error(&err) => {
+        Err(err) if should_retry_on_reconnect(&err, idempotent) => {
             let (new_conn, new_proxy) = reconnect_uccd_proxy().await?;
             *conn = new_conn;
             *proxy = new_proxy;
@@ -1106,8 +1175,32 @@ where
 }
 
 #[cfg(test)]
+async fn retry_with_policy<T, F, Fut, R, RFut>(
+    timeout: Duration,
+    idempotent: bool,
+    mut op: F,
+    mut reconnect: R,
+) -> zbus::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = zbus::Result<T>>,
+    R: FnMut() -> RFut,
+    RFut: Future<Output = zbus::Result<()>>,
+{
+    match call_with_timeout(timeout, op()).await {
+        Ok(val) => Ok(val),
+        Err(err) if should_retry_on_reconnect(&err, idempotent) => {
+            reconnect().await?;
+            call_with_timeout(timeout, op()).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
 mod timeout_tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
     async fn call_with_timeout_returns_error_on_deadline() {
@@ -1130,5 +1223,83 @@ mod timeout_tests {
             "denied".to_string(),
         )));
         assert!(!is_disconnect_error(&denied));
+    }
+
+    #[test]
+    fn should_retry_on_reconnect_blocks_no_reply_for_mutators() {
+        let no_reply = zbus::Error::FDO(Box::new(zbus::fdo::Error::NoReply(
+            "message did not receive a reply".to_string(),
+        )));
+        assert!(is_no_reply_error(&no_reply));
+        assert!(!should_retry_on_reconnect(&no_reply, false));
+        assert!(should_retry_on_reconnect(&no_reply, true));
+
+        let no_owner = zbus::Error::FDO(Box::new(zbus::fdo::Error::NameHasNoOwner(
+            "no owner".to_string(),
+        )));
+        assert!(!is_no_reply_error(&no_owner));
+        assert!(should_retry_on_reconnect(&no_owner, false));
+        assert!(should_retry_on_reconnect(&no_owner, true));
+    }
+
+    #[tokio::test]
+    async fn mutator_does_not_retry_on_no_reply() {
+        let calls = AtomicUsize::new(0);
+        let reconnects = AtomicUsize::new(0);
+        let res: zbus::Result<()> = retry_with_policy(
+            Duration::from_secs(1),
+            false,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err(zbus::Error::FDO(Box::new(zbus::fdo::Error::NoReply(
+                        "timed out waiting for reply".to_string(),
+                    ))))
+                }
+            },
+            || {
+                reconnects.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "mutator must not retry on NoReply"
+        );
+        assert_eq!(reconnects.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn idempotent_read_retries_once_on_no_reply() {
+        let calls = AtomicUsize::new(0);
+        let reconnects = AtomicUsize::new(0);
+        let res = retry_with_policy(
+            Duration::from_secs(1),
+            true,
+            || {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        Err(zbus::Error::FDO(Box::new(zbus::fdo::Error::NoReply(
+                            "timed out waiting for reply".to_string(),
+                        ))))
+                    } else {
+                        Ok(42)
+                    }
+                }
+            },
+            || {
+                reconnects.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .expect("idempotent read should recover after one reconnect");
+        assert_eq!(res, 42);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(reconnects.load(Ordering::SeqCst), 1);
     }
 }

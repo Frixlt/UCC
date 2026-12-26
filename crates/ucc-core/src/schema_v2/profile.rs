@@ -251,11 +251,16 @@ impl DisplayPolicyV2 {
         if self.brightness_pct.is_some_and(|b| b > 100) {
             return Err("display.brightness_pct must be in 0..=100".to_string());
         }
-        if self
-            .refresh_rate_hz
-            .is_some_and(|hz| !(24..=600).contains(&hz))
-        {
-            return Err("display.refresh_rate_hz must be in 24..=600".to_string());
+        if self.refresh_rate_hz.is_some_and(|hz| {
+            !(crate::profile::DISPLAY_REFRESH_RATE_MIN_HZ
+                ..=crate::profile::DISPLAY_REFRESH_RATE_MAX_HZ)
+                .contains(&hz)
+        }) {
+            return Err(format!(
+                "display.refresh_rate_hz must be in {}..={}",
+                crate::profile::DISPLAY_REFRESH_RATE_MIN_HZ,
+                crate::profile::DISPLAY_REFRESH_RATE_MAX_HZ
+            ));
         }
         Ok(())
     }

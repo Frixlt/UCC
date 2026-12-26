@@ -18,7 +18,7 @@ use super::{
 use crate::nvml::{
     is_fatal_nvml_error, NvmlClockOffset, NvmlError, NvmlWrapper, NVML_CLOCK_GRAPHICS,
     NVML_CLOCK_MEM, NVML_CLOCK_OFFSET_VER1, NVML_ERROR_INVALID_ARGUMENT, NVML_ERROR_NOT_SUPPORTED,
-    NVML_PSTATE_UNKNOWN, NVML_SUCCESS,
+    NVML_SUCCESS,
 };
 
 fn default_offset_bounds(clock_type: c_uint) -> (i32, i32) {
@@ -54,21 +54,11 @@ impl NvmlWrapper {
     fn current_pstate_or_p0_raw(
         &self,
         _session_guard: &RwLockReadGuard<'_, ()>,
-        handle: *mut c_void,
+        _handle: *mut c_void,
     ) -> Result<c_uint, NvmlError> {
-        let Some(f) = self.fn_device_get_performance_state else {
-            return Ok(NVML_PSTATE_0);
-        };
-        let mut pstate: c_uint = NVML_PSTATE_UNKNOWN;
-        let ret = unsafe { f(handle, &mut pstate) };
-        if is_fatal_nvml_error(ret) {
-            return Err(NvmlError::NvmlCall(ret));
-        }
-        if ret == NVML_SUCCESS && pstate != NVML_PSTATE_UNKNOWN {
-            Ok(pstate)
-        } else {
-            Ok(NVML_PSTATE_0)
-        }
+        // Clock offsets are always read/written against full-boost P0 (NVML_PSTATE_0)
+        // so idle P8 states do not misdirect tuning writes.
+        Ok(NVML_PSTATE_0)
     }
 
     fn read_clock_offset_info_raw(
@@ -277,6 +267,8 @@ impl NvmlWrapper {
         };
         let ret = unsafe { setter(handle, min_mhz, max_mhz) };
         if ret == NVML_SUCCESS {
+            *self.locked_clocks.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((min_mhz, max_mhz));
             Ok(())
         } else {
             Err(NvmlError::NvmlCall(ret))
@@ -293,6 +285,7 @@ impl NvmlWrapper {
         };
         let ret = unsafe { setter(handle) };
         if ret == NVML_SUCCESS {
+            *self.locked_clocks.lock().unwrap_or_else(|e| e.into_inner()) = None;
             Ok(())
         } else {
             Err(NvmlError::NvmlCall(ret))
@@ -339,6 +332,16 @@ impl NvmlWrapper {
             || power_limit_max_mw.is_some()
             || core_clock_mhz.is_some();
 
+        let locked = *self.locked_clocks.lock().unwrap_or_else(|e| e.into_inner());
+        let (locked_clocks_enabled, locked_min_mhz, locked_max_mhz) = match locked {
+            Some((mn, mx)) => (true, mn, mx),
+            None => (
+                false,
+                DEFAULT_CLOCK_RANGE_MIN_MHZ,
+                max_clock_mhz.max(DEFAULT_CLOCK_RANGE_MIN_MHZ),
+            ),
+        };
+
         Ok(GpuTuningState {
             supported,
             vf_curve_supported: false,
@@ -348,9 +351,9 @@ impl NvmlWrapper {
             mem_offset_mhz,
             mem_offset_min_mhz,
             mem_offset_max_mhz,
-            locked_clocks_enabled: false,
-            locked_min_mhz: DEFAULT_CLOCK_RANGE_MIN_MHZ,
-            locked_max_mhz: max_clock_mhz.max(DEFAULT_CLOCK_RANGE_MIN_MHZ),
+            locked_clocks_enabled,
+            locked_min_mhz,
+            locked_max_mhz,
             clock_range_min_mhz: DEFAULT_CLOCK_RANGE_MIN_MHZ,
             clock_range_max_mhz: max_clock_mhz.max(DEFAULT_CLOCK_RANGE_MIN_MHZ),
             core_voltage_mv: None,
@@ -476,7 +479,9 @@ impl NvmlWrapper {
     ) -> Result<(), NvmlError> {
         // 1. Pre-flight validation BEFORE any NVML mutation.
         if req.undervolt_flatten.is_some() || req.vf_offsets.is_some() {
-            return Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED));
+            return Err(NvmlError::Unsupported(
+                "V/F curve tuning is not supported by the current NVML backend",
+            ));
         }
 
         let has_locked_pair = match (req.locked_min_mhz, req.locked_max_mhz) {
@@ -502,7 +507,7 @@ impl NvmlWrapper {
                 .map(|(_, mn, mx)| (mn, mx))
                 .unwrap_or((DEFAULT_CORE_OFFSET_MIN_MHZ, DEFAULT_CORE_OFFSET_MAX_MHZ));
             validate_clock_offset(offset, min_o, max_o)?;
-            prev_core_to_restore = Some(info.map(|(cur, _, _)| cur).unwrap_or(0));
+            prev_core_to_restore = info.map(|(cur, _, _)| cur);
         }
 
         let mut prev_mem_to_restore = None;
@@ -513,7 +518,7 @@ impl NvmlWrapper {
                 .map(|(_, mn, mx)| (mn, mx))
                 .unwrap_or((DEFAULT_MEM_OFFSET_MIN_MHZ, DEFAULT_MEM_OFFSET_MAX_MHZ));
             validate_clock_offset(offset, min_o, max_o)?;
-            prev_mem_to_restore = Some(info.map(|(cur, _, _)| cur).unwrap_or(0));
+            prev_mem_to_restore = info.map(|(cur, _, _)| cur);
         }
 
         if let (Some(min_mhz), Some(max_mhz)) = (req.locked_min_mhz, req.locked_max_mhz) {
@@ -521,21 +526,18 @@ impl NvmlWrapper {
             validate_locked_clock_range_with_max(min_mhz, max_mhz, max_clock_mhz)?;
         }
 
-        let mut prev_power_to_restore = None;
         if let Some(power_mw) = req.power_limit_mw {
             let (min_mw, max_mw) = self.read_power_limit_constraints_raw(session_guard, handle)?;
             match (min_mw, max_mw) {
                 (Some(mn), Some(mx)) if mn > 0 && mx >= mn && (mn..=mx).contains(&power_mw) => {}
                 _ => return Err(NvmlError::NvmlCall(NVML_ERROR_INVALID_ARGUMENT)),
             }
-            prev_power_to_restore = self.read_power_limit_mw_raw(session_guard, handle)?;
         }
 
         // 2. Apply changes under the continuously held session_guard with rollback.
         let mut applied_core = None;
         let mut applied_mem = None;
         let mut applied_locked = false;
-        let mut applied_power = None;
 
         macro_rules! try_step {
             ($expr:expr) => {
@@ -548,7 +550,7 @@ impl NvmlWrapper {
                         handle,
                         RollbackState {
                             pstate,
-                            power_limit: applied_power,
+                            power_limit: None,
                             undo_locked_clocks: applied_locked,
                             mem_offset: applied_mem,
                             core_offset: applied_core,
@@ -589,10 +591,8 @@ impl NvmlWrapper {
         }
         if let Some(power_mw) = req.power_limit_mw {
             try_step!(self.set_power_limit_raw(session_guard, handle, power_mw));
-            applied_power = prev_power_to_restore;
         }
 
-        let _ = applied_power;
         Ok(())
     }
 

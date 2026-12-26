@@ -14,7 +14,10 @@ use super::{LiveUccdBackend, MutationGatePolicy};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use ucc_daemon_core::{ArbiterPriority, HardwareDomain};
-use ucc_hardware::{GpuTuningRequest, GpuTuningState, NvmlError};
+use ucc_hardware::{
+    GpuTuningRequest, GpuTuningState, NvmlError, DEFAULT_CORE_OFFSET_MAX_MHZ,
+    DEFAULT_CORE_OFFSET_MIN_MHZ, DEFAULT_MEM_OFFSET_MAX_MHZ, DEFAULT_MEM_OFFSET_MIN_MHZ,
+};
 
 const DEFAULT_GPU_INDEX: u32 = 0;
 const MAX_VF_OFFSET_POINTS: usize = 256;
@@ -62,6 +65,20 @@ pub(super) fn parse_and_validate_tuning_request(payload: &str) -> Result<GpuTuni
     if req.power_limit_mw == Some(0) {
         return Err("powerLimitMw must be greater than zero".to_string());
     }
+    if let Some(core_offset) = req.core_offset_mhz {
+        if !(DEFAULT_CORE_OFFSET_MIN_MHZ..=DEFAULT_CORE_OFFSET_MAX_MHZ).contains(&core_offset) {
+            return Err(format!(
+                "coreOffsetMhz ({core_offset}) out of allowed range [{DEFAULT_CORE_OFFSET_MIN_MHZ}, {DEFAULT_CORE_OFFSET_MAX_MHZ}]"
+            ));
+        }
+    }
+    if let Some(mem_offset) = req.mem_offset_mhz {
+        if !(DEFAULT_MEM_OFFSET_MIN_MHZ..=DEFAULT_MEM_OFFSET_MAX_MHZ).contains(&mem_offset) {
+            return Err(format!(
+                "memOffsetMhz ({mem_offset}) out of allowed range [{DEFAULT_MEM_OFFSET_MIN_MHZ}, {DEFAULT_MEM_OFFSET_MAX_MHZ}]"
+            ));
+        }
+    }
     if let Some(ref points) = req.vf_offsets {
         if points.len() > MAX_VF_OFFSET_POINTS {
             return Err(format!(
@@ -78,35 +95,42 @@ pub(super) fn parse_and_validate_tuning_request(payload: &str) -> Result<GpuTuni
     Ok(req)
 }
 
+fn is_dgpu_pci_runtime_active(
+    sysfs: &dyn ucc_hardware::Sysfs,
+    sys_root: &std::path::Path,
+    dgpu_bdf: Option<&str>,
+) -> bool {
+    let Some(bdf) = dgpu_bdf else {
+        return false;
+    };
+    let status_path = sys_root
+        .join("sys/bus/pci/devices")
+        .join(bdf)
+        .join("power/runtime_status");
+    let mut is_active = false;
+    if sysfs
+        .read_with_str(&status_path, &mut |status| {
+            is_active = status.trim() == "active";
+        })
+        .is_ok()
+    {
+        is_active
+    } else {
+        false
+    }
+}
+
 impl LiveUccdBackend {
-    /// Returns `false` only when the dGPU PCI runtime PM status is readable and not `"active"`,
-    /// ensuring lifecycle resets never wake a dGPU suspended in D3cold.
+    /// Returns `true` only when the dGPU PCI BDF is known and its `power/runtime_status`
+    /// is readable and equals `"active"` (fail-closed per ADR-04 so lifecycle resets and
+    /// tuning never wake a dGPU suspended in D3cold).
     pub(super) fn is_dgpu_pci_active(&self) -> bool {
         let dgpu_bdf = self
             .read_rw(&self.latest_telemetry)
             .as_ref()
             .and_then(|s| s.dgpu.as_ref())
             .and_then(|d| d.bdf.clone());
-        let Some(bdf) = dgpu_bdf else {
-            return true;
-        };
-        let status_path = self
-            .sys_root
-            .join("sys/bus/pci/devices")
-            .join(bdf)
-            .join("power/runtime_status");
-        let mut is_active = true;
-        if self
-            .sysfs
-            .read_with_str(&status_path, &mut |status| {
-                is_active = status.trim() == "active";
-            })
-            .is_ok()
-        {
-            is_active
-        } else {
-            true
-        }
+        is_dgpu_pci_runtime_active(self.sysfs.as_ref(), &self.sys_root, dgpu_bdf.as_deref())
     }
 
     /// Returns the currently initialized NVML wrapper only when the dGPU is active and
@@ -173,7 +197,13 @@ impl LiveUccdBackend {
             };
             match nvml.apply_gpu_tuning(DEFAULT_GPU_INDEX, &req) {
                 Ok(()) => {
-                    self.dgpu_tuning_active.store(true, Ordering::Release);
+                    let applied_any = req.core_offset_mhz.is_some()
+                        || req.mem_offset_mhz.is_some()
+                        || req.power_limit_mw.is_some()
+                        || (req.locked_min_mhz.is_some() && req.locked_max_mhz.is_some());
+                    if applied_any {
+                        self.dgpu_tuning_active.store(true, Ordering::Release);
+                    }
                     if req.power_limit_mw.is_some() {
                         self.invalidate_nvml_power_caches();
                     }
@@ -354,5 +384,55 @@ mod tests {
         .is_err());
         assert!(parse_and_validate_tuning_request("[]").is_err());
         assert!(parse_and_validate_tuning_request("invalid").is_err());
+        // Pre-lock offset range bounds (P2-03)
+        assert!(parse_and_validate_tuning_request(&format!(
+            r#"{{"coreOffsetMhz":{}}}"#,
+            DEFAULT_CORE_OFFSET_MAX_MHZ + 1
+        ))
+        .is_err());
+        assert!(parse_and_validate_tuning_request(&format!(
+            r#"{{"coreOffsetMhz":{}}}"#,
+            DEFAULT_CORE_OFFSET_MIN_MHZ - 1
+        ))
+        .is_err());
+        assert!(parse_and_validate_tuning_request(&format!(
+            r#"{{"memOffsetMhz":{}}}"#,
+            DEFAULT_MEM_OFFSET_MAX_MHZ + 1
+        ))
+        .is_err());
+        assert!(parse_and_validate_tuning_request(&format!(
+            r#"{{"memOffsetMhz":{}}}"#,
+            DEFAULT_MEM_OFFSET_MIN_MHZ - 1
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn dgpu_pci_runtime_active_fails_closed() {
+        let sys_root = std::path::Path::new("/mock-sys-root");
+        let sysfs = ucc_hardware::MockSysfs::new();
+        // Missing BDF -> false
+        assert!(!is_dgpu_pci_runtime_active(&sysfs, sys_root, None));
+        // Unreadable / missing runtime_status -> false
+        assert!(!is_dgpu_pci_runtime_active(
+            &sysfs,
+            sys_root,
+            Some("0000:01:00.0")
+        ));
+        let status_path = sys_root.join("sys/bus/pci/devices/0000:01:00.0/power/runtime_status");
+        // suspended -> false
+        sysfs.set_file(status_path.clone(), "suspended\n");
+        assert!(!is_dgpu_pci_runtime_active(
+            &sysfs,
+            sys_root,
+            Some("0000:01:00.0")
+        ));
+        // active -> true
+        sysfs.set_file(status_path, "active\n");
+        assert!(is_dgpu_pci_runtime_active(
+            &sysfs,
+            sys_root,
+            Some("0000:01:00.0")
+        ));
     }
 }

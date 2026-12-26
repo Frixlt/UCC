@@ -65,6 +65,7 @@ fn is_in_expected_dir(path: &Path, expected_dir: &Path) -> bool {
     }
 }
 
+// RATIONALE: Creates private 0o600 respawn snapshot inside verified `XDG_RUNTIME_DIR` with `create_new`, `O_NOFOLLOW`, and `O_CLOEXEC`.
 #[allow(clippy::disallowed_methods)]
 fn write_respawn_snapshot(
     snap: &crate::model::RespawnSnapshot,
@@ -114,6 +115,7 @@ fn write_respawn_snapshot(
     Ok(Some(path))
 }
 
+// RATIONALE: Reads respawn snapshot inside verified `XDG_RUNTIME_DIR` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
 #[allow(clippy::disallowed_methods)]
 fn read_and_validate_respawn_file(path: &Path, expected_dir: &Path) -> Option<Vec<u8>> {
     if !is_in_expected_dir(path, expected_dir) {

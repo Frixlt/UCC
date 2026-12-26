@@ -328,6 +328,9 @@ fn handle_inner(
             vm.dgpu_tuning.uv_preview = true;
         }
         "gpu-tune-apply" => {
+            if crate::ipc::is_read_only_preview() {
+                return None;
+            }
             let t = vm
                 .data
                 .get("GetDGpuTuningJSON")
@@ -349,6 +352,9 @@ fn handle_inner(
             *call = Some(Call::Text("SetDGpuTuningJSON", "json", payload.to_string()));
         }
         "gpu-tune-undervolt" => {
+            if crate::ipc::is_read_only_preview() {
+                return None;
+            }
             let t = vm
                 .data
                 .get("GetDGpuTuningJSON")
@@ -366,6 +372,9 @@ fn handle_inner(
             *call = Some(Call::Text("SetDGpuTuningJSON", "json", payload.to_string()));
         }
         "gpu-tune-reset" => {
+            if crate::ipc::is_read_only_preview() {
+                return None;
+            }
             vm.dgpu_tuning.loaded = false;
             vm.dgpu_tuning.uv_preview = false;
             *call = Some(Call::Read("ResetDGpuTuning"));

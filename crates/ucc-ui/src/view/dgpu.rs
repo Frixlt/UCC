@@ -90,8 +90,11 @@ fn update_tuning(ui: &Shell, v: &Vm, sleeping: bool) {
     let core_max = (raw["coreOffsetMaxMhz"].as_i64().unwrap_or(500) as i32).max(core_min);
     let mem_min = raw["memOffsetMinMhz"].as_i64().unwrap_or(-1000) as i32;
     let mem_max = (raw["memOffsetMaxMhz"].as_i64().unwrap_or(3000) as i32).max(mem_min);
-    let range_min = raw["clockRangeMinMhz"].as_u64().unwrap_or(210) as i32;
-    let range_max = (raw["clockRangeMaxMhz"].as_u64().unwrap_or(3100) as i32).max(range_min);
+    let range_min =
+        i32::try_from(raw["clockRangeMinMhz"].as_u64().unwrap_or(210)).unwrap_or(i32::MAX);
+    let range_max = i32::try_from(raw["clockRangeMaxMhz"].as_u64().unwrap_or(3100))
+        .unwrap_or(i32::MAX)
+        .max(range_min);
 
     ui.set_dgpu_tune_supported(supported);
     ui.set_dgpu_tune_vf_supported(vf_supported);
@@ -107,9 +110,9 @@ fn update_tuning(ui: &Shell, v: &Vm, sleeping: bool) {
     ui.set_dgpu_tune_lock_enabled(draft.locked_enabled);
     ui.set_dgpu_tune_range_min(range_min);
     ui.set_dgpu_tune_range_max(range_max);
-    ui.set_dgpu_tune_lock_min(draft.locked_min_mhz as i32);
-    ui.set_dgpu_tune_lock_max(draft.locked_max_mhz as i32);
-    ui.set_dgpu_tune_uv_mv(draft.uv_target_mv as i32);
+    ui.set_dgpu_tune_lock_min(i32::try_from(draft.locked_min_mhz).unwrap_or(i32::MAX));
+    ui.set_dgpu_tune_lock_max(i32::try_from(draft.locked_max_mhz).unwrap_or(i32::MAX));
+    ui.set_dgpu_tune_uv_mv(i32::try_from(draft.uv_target_mv).unwrap_or(i32::MAX));
     ui.set_dgpu_tune_uv_boost(draft.uv_boost_mhz);
 
     let g = super::vf_curve::build_vf_graph(raw, &draft);

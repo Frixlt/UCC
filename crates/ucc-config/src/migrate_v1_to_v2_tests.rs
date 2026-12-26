@@ -619,3 +619,96 @@ fn scale_kb_brightness_helper_handles_zero_and_custom_max() {
         100
     );
 }
+
+#[test]
+fn detect_torn_journal_handles_pascal_case_clean_and_mixed_multi_op() {
+    let dir = tempdir().expect("tempdir");
+    let settings_path = dir.path().join("settings");
+    let paths = MigrationPaths {
+        settings_path: settings_path.clone(),
+        backup_dir: dir.path().to_path_buf(),
+        log_path: dir.path().join("migration-1.3.log"),
+    };
+    let v1 = minimal_v1_settings();
+    std::fs::write(&settings_path, v1.to_string()).expect("write v1");
+    run_auto_migration(&paths, false).expect("migrate v1->v2");
+
+    let journal_path = dir.path().join("tx_journal.json");
+
+    // 1. Clean PascalCase WriteState journal (terminal states) -> rollback succeeds.
+    let clean = json!([
+        { "tx_id": "tx-1", "op_id": 1, "state": "Dispatched" },
+        { "tx_id": "tx-1", "op_id": 1, "state": "Compensated" },
+        { "tx_id": "tx-1", "op_id": 2, "state": "ConfirmedNotApplied" },
+        { "tx_id": "tx-2", "op_id": 1, "state": "Superseded" }
+    ]);
+    std::fs::write(&journal_path, clean.to_string()).expect("write clean journal");
+    let (restored, _) = crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths)
+        .expect("clean PascalCase WriteState journal must allow rollback");
+    assert!(restored.exists());
+
+    // Re-migrate so we can test a torn mixed multi-op transaction on the same tx_id.
+    run_auto_migration(&paths, false).expect("re-migrate v1->v2");
+
+    // 2. Mixed multi-op torn transaction: op_id=1 is Dispatched (non-terminal),
+    // followed by op_id=2 Compensated (terminal) in the SAME tx_id -> must block rollback!
+    let mixed_torn = json!([
+        { "tx_id": "tx-9", "op_id": 1, "state": "Dispatched" },
+        { "tx_id": "tx-9", "op_id": 2, "state": "Compensated" }
+    ]);
+    std::fs::write(&journal_path, mixed_torn.to_string()).expect("write mixed torn journal");
+    assert!(
+        matches!(
+            crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths),
+            Err(MigrationError::DowngradeBlocked(_))
+        ),
+        "later terminal op_id must not mask earlier torn op_id in same tx_id"
+    );
+
+    // 3. Unknown/lowercase state string fails closed -> blocks rollback.
+    let bad_state = json!([
+        { "tx_id": "tx-10", "op_id": 1, "state": "committed" }
+    ]);
+    std::fs::write(&journal_path, bad_state.to_string()).expect("write invalid state journal");
+    assert!(
+        matches!(
+            crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths),
+            Err(MigrationError::DowngradeBlocked(_))
+        ),
+        "unrecognized non-PascalCase WriteState must fail closed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_backup_dir_with_revocation_floor_does_not_deadlock() {
+    let dir = tempdir().expect("tempdir");
+    let settings_dir = dir.path().join("settings_dir");
+    std::fs::create_dir_all(&settings_dir).expect("mkdir settings_dir");
+    let backup_link = dir.path().join("backup_link");
+    std::os::unix::fs::symlink(&settings_dir, &backup_link).expect("symlink backup_dir");
+
+    // 1. Canonical/inode check detects symlink alias as the same directory.
+    assert!(crate::migrate_v1_to_v2::dirs_refer_to_same_dir(
+        &settings_dir,
+        &backup_link
+    ));
+
+    // 2. Non-normalized alias path (`settings_dir/.`) with revocationFloor must not self-deadlock.
+    let settings_path = settings_dir.join("settings");
+    let mut v1 = minimal_v1_settings();
+    v1["revocationFloor"] = json!(3);
+    std::fs::write(&settings_path, v1.to_string()).expect("write v1");
+
+    let paths = MigrationPaths {
+        settings_path,
+        backup_dir: settings_dir.join("."),
+        log_path: settings_dir.join("migration-1.3.log"),
+    };
+    let outcome =
+        run_auto_migration(&paths, false).expect("non-normalized backup_dir must not deadlock");
+    assert!(matches!(outcome, MigrationOutcome::Migrated { .. }));
+    assert!(settings_dir
+        .join(crate::migration::REVOCATION_FLOOR_FILENAME)
+        .exists());
+}

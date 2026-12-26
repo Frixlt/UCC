@@ -69,6 +69,9 @@ pub(super) fn validate_call(call: &Call) -> Result<(), String> {
         Call::Text("SetStorageDrainJSON", _, payload) => {
             ec::parse_storage_drain_command(payload).map_err(|e| e.to_owned())?;
         }
+        Call::Text("SetDGpuTuningJSON", _, payload) => {
+            ec::validate_dgpu_tuning_json(payload).map_err(|e| e.to_owned())?;
+        }
         Call::Int("SetLightbarPowerLimitPercent", _, pct) => {
             if !(0..=100).contains(pct) {
                 return Err("lightbar power limit must be 0..=100".into());
