@@ -36,7 +36,7 @@ enum LockedClocksRollback {
     Restore(u32, u32),
 }
 
-struct RollbackState {
+pub(super) struct RollbackState {
     pstate: c_uint,
     power_limit: Option<u32>,
     locked_clocks: LockedClocksRollback,
@@ -45,7 +45,7 @@ struct RollbackState {
 }
 
 impl NvmlWrapper {
-    fn finish_nvml_op<'a, T>(
+    pub(super) fn finish_nvml_op<'a, T>(
         &'a self,
         session_guard: RwLockReadGuard<'a, ()>,
         res: Result<T, NvmlError>,
@@ -68,7 +68,7 @@ impl NvmlWrapper {
         Ok(NVML_PSTATE_0)
     }
 
-    fn read_clock_offset_info_raw(
+    pub(super) fn read_clock_offset_info_raw(
         &self,
         _session_guard: &RwLockReadGuard<'_, ()>,
         handle: *mut c_void,
@@ -318,7 +318,7 @@ impl NvmlWrapper {
         }
     }
 
-    fn get_gpu_tuning_inner(
+    pub(super) fn get_gpu_tuning_inner(
         &self,
         session_guard: &RwLockReadGuard<'_, ()>,
         handle: *mut c_void,
@@ -374,21 +374,14 @@ impl NvmlWrapper {
             clock_range_min_mhz: DEFAULT_CLOCK_RANGE_MIN_MHZ,
             clock_range_max_mhz: max_clock_mhz.max(DEFAULT_CLOCK_RANGE_MIN_MHZ),
             core_voltage_mv: None,
+            hotspot_temp_c: None,
+            vram_temp_c: None,
             core_clock_mhz,
             power_limit_mw,
             power_limit_min_mw,
             power_limit_max_mw,
             vf_curve: Vec::new(),
         })
-    }
-
-    pub(super) fn get_gpu_tuning_for_handle<'a>(
-        &'a self,
-        session_guard: RwLockReadGuard<'a, ()>,
-        handle: *mut c_void,
-    ) -> Result<GpuTuningState, NvmlError> {
-        let res = self.get_gpu_tuning_inner(&session_guard, handle);
-        self.finish_nvml_op(session_guard, res)
     }
 
     pub(super) fn set_clock_offset_for_handle<'a>(
@@ -435,7 +428,7 @@ impl NvmlWrapper {
         self.finish_nvml_op(session_guard, res)
     }
 
-    fn rollback_tuning_steps(
+    pub(super) fn rollback_tuning_steps(
         &self,
         session_guard: &RwLockReadGuard<'_, ()>,
         handle: *mut c_void,
@@ -500,19 +493,13 @@ impl NvmlWrapper {
         None
     }
 
-    fn apply_gpu_tuning_inner(
+    pub(super) fn apply_nvml_fields_inner(
         &self,
         session_guard: &RwLockReadGuard<'_, ()>,
         handle: *mut c_void,
         req: &GpuTuningRequest,
-    ) -> Result<(), NvmlError> {
+    ) -> Result<Option<RollbackState>, NvmlError> {
         // 1. Pre-flight validation BEFORE any NVML mutation.
-        if req.undervolt_flatten.is_some() || req.vf_offsets.is_some() {
-            return Err(NvmlError::Unsupported(
-                "V/F curve tuning is not supported by the current NVML backend",
-            ));
-        }
-
         let has_locked_pair = match (req.locked_min_mhz, req.locked_max_mhz) {
             (Some(_), Some(_)) => true,
             (None, None) => false,
@@ -631,24 +618,25 @@ impl NvmlWrapper {
                 None => LockedClocksRollback::Reset,
             };
         }
+        let mut applied_power = None;
         if let Some(power_mw) = req.power_limit_mw {
+            applied_power = self.read_power_limit_mw_raw(session_guard, handle)?;
             try_step!(self.set_power_limit_raw(session_guard, handle, power_mw));
         }
-
-        Ok(())
+        let mutated = applied_core.is_some()
+            || applied_mem.is_some()
+            || !matches!(locked_clocks_rollback, LockedClocksRollback::None)
+            || req.power_limit_mw.is_some();
+        Ok(mutated.then_some(RollbackState {
+            pstate,
+            power_limit: applied_power,
+            locked_clocks: locked_clocks_rollback,
+            mem_offset: applied_mem,
+            core_offset: applied_core,
+        }))
     }
 
-    pub(super) fn apply_gpu_tuning_for_handle<'a>(
-        &'a self,
-        session_guard: RwLockReadGuard<'a, ()>,
-        handle: *mut c_void,
-        req: &GpuTuningRequest,
-    ) -> Result<(), NvmlError> {
-        let res = self.apply_gpu_tuning_inner(&session_guard, handle, req);
-        self.finish_nvml_op(session_guard, res)
-    }
-
-    fn reset_gpu_tuning_inner(
+    pub(super) fn reset_gpu_tuning_inner(
         &self,
         session_guard: &RwLockReadGuard<'_, ()>,
         handle: *mut c_void,
@@ -715,14 +703,5 @@ impl NvmlWrapper {
         } else {
             Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED))
         }
-    }
-
-    pub(super) fn reset_gpu_tuning_for_handle<'a>(
-        &'a self,
-        session_guard: RwLockReadGuard<'a, ()>,
-        handle: *mut c_void,
-    ) -> Result<(), NvmlError> {
-        let res = self.reset_gpu_tuning_inner(&session_guard, handle);
-        self.finish_nvml_op(session_guard, res)
     }
 }

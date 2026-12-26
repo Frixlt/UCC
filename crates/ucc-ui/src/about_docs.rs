@@ -61,7 +61,7 @@ pub fn license_docs() -> Vec<DocEntry> {
         DocEntry {
             id: "third_party",
             title: "THIRD_PARTY.md",
-            summary: "Slint · ICU4X · BlueZ · systemd · Polkit · NVML · TUXEDO",
+            summary: "Slint · ICU4X · BlueZ · systemd · Polkit · NVML · LACT · TUXEDO",
             body: THIRD_PARTY_TXT,
             is_markdown: true,
         },

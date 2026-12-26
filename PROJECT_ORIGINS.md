@@ -46,6 +46,9 @@ deployment bundles are local ignored artifacts.
 - [TUXEDO Control Center](https://github.com/tuxedocomputers/tuxedo-control-center)
   supplies the original TUXEDO IO layer; the separate kernel drivers retain their
   own licensing and notices.
+- [LACT](https://github.com/ilya-zlobintsev/LACT), by Ilya Zlobintsev (**MIT**),
+  provides the Linux NVIDIA NvAPI reference for V/F curve tuning, core voltage,
+  and Blackwell/GDDR7 temperature sensors.
 
 Existing upstream history, copyright headers and license notices are preserved.
 The combined native suite remains GPL-3.0-or-later. See

@@ -4,14 +4,16 @@
 
 pub mod collector;
 pub mod cpu;
+pub mod dto;
 pub mod gpu;
 pub mod history;
 
-pub use collector::{
-    dgpu_to_legacy_json, dgpu_to_legacy_json_string, igpu_to_legacy_json,
-    igpu_to_legacy_json_string, TelemetryCollector, TelemetryConfig, TelemetrySnapshot,
-};
+pub use collector::{TelemetryCollector, TelemetryConfig, TelemetrySnapshot};
 pub use cpu::{CpuTelemetryReader, CpuTelemetrySnapshot, RaplEnergyCounter};
+pub use dto::{
+    dgpu_to_legacy_json, dgpu_to_legacy_json_string, igpu_to_legacy_json,
+    igpu_to_legacy_json_string,
+};
 pub use gpu::{
     find_intel_gpu_rapl_path, find_intel_gpu_rapl_path_for_card, nvidia_device_telemetry_due,
     nvidia_telemetry_due, read_amd_gpu_hwmon, read_amd_igpu_sysfs, read_intel_igpu_sysfs,

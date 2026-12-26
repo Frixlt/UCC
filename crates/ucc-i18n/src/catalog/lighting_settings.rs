@@ -260,6 +260,8 @@ pub(super) const fn text(lang: Language, key: Message) -> Option<&'static str> {
         (Language::Ru, ThanksNanomatters) => "Первоначальный проект Uniwill Control Center",
         (Language::En, ThanksTuxedo) => "Reference IO interface and driver UAPI (GPL)",
         (Language::Ru, ThanksTuxedo) => "Референсный IO-интерфейс и драйвер UAPI (GPL)",
+        (Language::En, ThanksLact) => "Linux NVIDIA NvAPI V/F curve, voltage and sensor reference (MIT)",
+        (Language::Ru, ThanksLact) => "Референс NVIDIA NvAPI для V/F-кривой, напряжения и датчиков на Linux (MIT)",
         _ => return None,
     })
 }

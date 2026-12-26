@@ -85,6 +85,10 @@ pub struct GpuTuningState {
     pub clock_range_min_mhz: u32,
     pub clock_range_max_mhz: u32,
     pub core_voltage_mv: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotspot_temp_c: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_temp_c: Option<u32>,
     pub core_clock_mhz: Option<u32>,
     pub power_limit_mw: Option<u32>,
     pub power_limit_min_mw: Option<u32>,
@@ -110,6 +114,8 @@ impl GpuTuningState {
             clock_range_min_mhz: DEFAULT_CLOCK_RANGE_MIN_MHZ,
             clock_range_max_mhz: DEFAULT_CLOCK_RANGE_MAX_MHZ,
             core_voltage_mv: None,
+            hotspot_temp_c: None,
+            vram_temp_c: None,
             core_clock_mhz: None,
             power_limit_mw: None,
             power_limit_min_mw: None,
@@ -202,20 +208,20 @@ pub(super) fn validate_locked_clock_range(min_mhz: u32, max_mhz: u32) -> Result<
 impl NvmlWrapper {
     /// Reads current tuning state and capabilities for GPU `index` (D3cold-guarded).
     pub fn get_gpu_tuning(&self, index: u32) -> Result<GpuTuningState, NvmlError> {
-        let (session_guard, handle) = self.resolve_pinned_handle_by_index(index)?;
-        self.get_gpu_tuning_for_handle(session_guard, handle)
+        let (session_guard, handle, bdf) = self.resolve_pinned_handle_and_bdf_by_index(index)?;
+        self.get_gpu_tuning_for_handle(session_guard, handle, &bdf)
     }
 
     /// Reads current tuning state and capabilities for PCI `bdf` (D3cold-guarded).
     pub fn get_gpu_tuning_by_bdf(&self, bdf: &str) -> Result<GpuTuningState, NvmlError> {
         let (session_guard, handle) = self.resolve_pinned_handle_by_bdf(bdf)?;
-        self.get_gpu_tuning_for_handle(session_guard, handle)
+        self.get_gpu_tuning_for_handle(session_guard, handle, bdf)
     }
 
     /// Applies one or more tuning changes for GPU `index` (D3cold-guarded).
     pub fn apply_gpu_tuning(&self, index: u32, req: &GpuTuningRequest) -> Result<(), NvmlError> {
-        let (session_guard, handle) = self.resolve_pinned_handle_by_index(index)?;
-        self.apply_gpu_tuning_for_handle(session_guard, handle, req)
+        let (session_guard, handle, bdf) = self.resolve_pinned_handle_and_bdf_by_index(index)?;
+        self.apply_gpu_tuning_with_nvapi(session_guard, handle, &bdf, req)
     }
 
     /// Applies one or more tuning changes for PCI `bdf` (D3cold-guarded).
@@ -225,19 +231,19 @@ impl NvmlWrapper {
         req: &GpuTuningRequest,
     ) -> Result<(), NvmlError> {
         let (session_guard, handle) = self.resolve_pinned_handle_by_bdf(bdf)?;
-        self.apply_gpu_tuning_for_handle(session_guard, handle, req)
+        self.apply_gpu_tuning_with_nvapi(session_guard, handle, bdf, req)
     }
 
-    /// Resets clock offsets, locked clocks, and power limit to stock defaults for GPU `index`.
+    /// Resets clock offsets, locked clocks, power limit, and V/F curve for GPU `index`.
     pub fn reset_gpu_tuning(&self, index: u32) -> Result<(), NvmlError> {
-        let (session_guard, handle) = self.resolve_pinned_handle_by_index(index)?;
-        self.reset_gpu_tuning_for_handle(session_guard, handle)
+        let (session_guard, handle, bdf) = self.resolve_pinned_handle_and_bdf_by_index(index)?;
+        self.reset_gpu_tuning_with_nvapi(session_guard, handle, &bdf)
     }
 
-    /// Resets clock offsets, locked clocks, and power limit to stock defaults for PCI `bdf`.
+    /// Resets clock offsets, locked clocks, power limit, and V/F curve for PCI `bdf`.
     pub fn reset_gpu_tuning_by_bdf(&self, bdf: &str) -> Result<(), NvmlError> {
         let (session_guard, handle) = self.resolve_pinned_handle_by_bdf(bdf)?;
-        self.reset_gpu_tuning_for_handle(session_guard, handle)
+        self.reset_gpu_tuning_with_nvapi(session_guard, handle, bdf)
     }
 
     /// Sets the graphics core clock offset in MHz for GPU `index`.
@@ -269,24 +275,28 @@ impl NvmlWrapper {
         self.reset_locked_clocks_for_handle(session_guard, handle)
     }
 
-    /// Reads the GPU V/F curve points for GPU `index` when driver support is available.
+    /// Reads the GPU V/F curve points for GPU `index` when driver/NvAPI support is available.
     pub fn read_vf_curve(&self, index: u32) -> Result<Vec<VfCurvePoint>, NvmlError> {
-        let (_session_guard, _handle) = self.resolve_pinned_handle_by_index(index)?;
-        Err(NvmlError::Unsupported(
-            "V/F curve read is not supported by the current NVML backend",
-        ))
+        let (_session_guard, _handle, bdf) = self.resolve_pinned_handle_and_bdf_by_index(index)?;
+        drop(_session_guard);
+        self.with_awake_nvapi_for_bdf(&bdf, |nvapi, b, bdfs| nvapi.read_vf_curve_for_bdf(b, bdfs))
+            .flatten()
+            .ok_or(NvmlError::Unsupported(
+                "V/F curve read is not supported by the current NVML/NvAPI backend",
+            ))
     }
 
     /// Writes explicit per-point V/F curve offsets for GPU `index`.
     pub fn write_vf_curve_offsets(
         &self,
         index: u32,
-        _updates: &[VfOffsetUpdate],
+        updates: &[VfOffsetUpdate],
     ) -> Result<(), NvmlError> {
-        let (_session_guard, _handle) = self.resolve_pinned_handle_by_index(index)?;
-        Err(NvmlError::Unsupported(
-            "V/F curve offset writes are not supported by the current NVML backend",
-        ))
+        let req = GpuTuningRequest {
+            vf_offsets: Some(updates.to_vec()),
+            ..Default::default()
+        };
+        self.apply_gpu_tuning(index, &req)
     }
 
     /// Reads the V/F curve, computes a flattened undervolt plateau, writes it, and returns
@@ -310,13 +320,21 @@ impl NvmlWrapper {
 
     /// Resets all V/F curve offsets back to 0 MHz for GPU `index`.
     pub fn reset_vf_curve(&self, index: u32) -> Result<(), NvmlError> {
-        let (_session_guard, _handle) = self.resolve_pinned_handle_by_index(index)?;
-        Err(NvmlError::Unsupported(
-            "V/F curve reset is not supported by the current NVML backend",
-        ))
+        let (_session_guard, _handle, bdf) = self.resolve_pinned_handle_and_bdf_by_index(index)?;
+        drop(_session_guard);
+        if self.reset_vf_curve_by_bdf(&bdf)? {
+            Ok(())
+        } else {
+            Err(NvmlError::Unsupported(
+                "V/F curve reset is not supported by the current NVML/NvAPI backend",
+            ))
+        }
     }
 }
 
+mod nvapi_ops;
+mod nvapi_vf;
+mod nvapi_vf_types;
 mod ops;
 
 #[cfg(test)]

@@ -277,6 +277,7 @@ pub fn labels(lang: Language) -> Labels {
         thanks_notemaster: t(ThanksNoteMaster),
         thanks_nanomatters: t(ThanksNanomatters),
         thanks_tuxedo: t(ThanksTuxedo),
+        thanks_lact: t(ThanksLact),
         extensions_20: "WIP".into(),
     }
 }

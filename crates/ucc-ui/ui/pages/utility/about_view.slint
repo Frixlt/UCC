@@ -207,6 +207,11 @@ export component AboutView inherits Card {
                     Text { text: "TUXEDO Computers · TUXEDO Control Center IO UAPI"; font-size: 12px; font-weight: 600; color: Style.p.sub; vertical-alignment: center; }
                     Text { horizontal-stretch: 1; preferred-width: 0px; text: root.t.thanks-tuxedo; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
                 }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "Ilya Zlobintsev · LACT (MIT)"; font-size: 12px; font-weight: 600; color: Style.p.sub; vertical-alignment: center; }
+                    Text { horizontal-stretch: 1; preferred-width: 0px; text: root.t.thanks-lact; font-size: 11px; color: Style.p.mut-fg; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                }
             }
             Rectangle { height: 1px; background: Style.p.line; }
             for doc in root.credit-docs: Rectangle {

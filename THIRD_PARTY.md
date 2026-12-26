@@ -16,6 +16,7 @@ records the original source snapshots and the scope of the port.
 - **[TUXEDO Control Center](https://github.com/tuxedocomputers/tuxedo-control-center)** — the legacy TUXEDO IO UAPI header in `uccd/3rdparty/tuxedo_io_lib/tuxedo_io_ioctl.h` (consumed by the Rust legacy ioctl client in `crates/ucc-hardware`) originates from this project. Copyright (c) 2019–2022 TUXEDO Computers GmbH, <tux@tuxedocomputers.com>. **GPL-3.0-or-later**. The original notices remain intact.
 - **[tuxedo-drivers](https://gitlab.com/tuxedocomputers/development/packages/tuxedo-drivers)** ([GitHub mirror](https://github.com/tuxedocomputers/tuxedo-drivers)) — optional separately installed legacy kernel drivers providing `/dev/tuxedo_io`. **GPL-2.0-or-later**, with upstream notices retained in driver sources and patches. UCC's GPL v3 license does not relabel this separate driver package.
 - **[Mechrevo-Yaoshi-Linux](https://github.com/noteMASTER11/Mechrevo-Yaoshi-Linux)** — device research and Mechrevo integration work. Driver patches retain the licenses of their target sources.
+- **[LACT](https://github.com/ilya-zlobintsev/LACT)** — Linux NVIDIA NvAPI QueryInterface IDs, `#[repr(C)]` struct layouts, V/F curve control protocol, and Blackwell/GDDR7 temperature register references used in `crates/ucc-hardware/src/nvml_tuning/{nvapi_vf_types,nvapi_vf}.rs`. Copyright (c) Ilya Zlobintsev. **MIT**.
 - **`softbuffer` (`third_party/softbuffer`, `0.4.8`)** — vendored software-framebuffer surface crate used by `ucc-ui` via `[patch.crates-io]` for Slint rendering across Wayland/X11/Windows. Licensed under **MIT OR Apache-2.0**.
 
 ## Runtime components
@@ -33,7 +34,7 @@ These projects are dependencies or system services, rather than code authored by
 | [Polkit](https://gitlab.freedesktop.org/polkit/polkit) | Authorization for daemon operations | LGPL-2.0-or-later; individual files may have additional notices |
 | [Wayland / XCB / `libxkbcommon`](https://xcb.freedesktop.org/) | Native desktop windowing, input handling, and fontconfig/OpenGL presentation for `ucc-ui` | MIT / MIT-X11 |
 | [ksni](https://github.com/iovxw/ksni) | Rust StatusNotifierItem system tray (`ucc-desktop-tray`) | Apache-2.0 |
-| NVIDIA NVML (`libnvidia-ml.so.1`) | Optional runtime dGPU telemetry loaded dynamically via `libloading` only when dGPU is active (`D0`), never bundled | NVIDIA proprietary driver runtime component |
+| NVIDIA NVML / NvAPI (`libnvidia-ml.so.1`, `libnvidia-api.so.1`) | Optional runtime dGPU telemetry, V/F curve tuning, voltage, and sensor reads loaded dynamically via `libloading` only when all NVIDIA GPUs are active (`D0`), never bundled | NVIDIA proprietary driver runtime component |
 
 The Fluent-inspired visual design is implemented in pure Rust/Slint (`ucc-ui`). No Microsoft Fluent UI library or Qt 6 runtime is bundled. This community project is not affiliated with Microsoft, TUXEDO Computers, or the upstream UCC maintainer.
 

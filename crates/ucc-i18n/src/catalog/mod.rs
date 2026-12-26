@@ -415,6 +415,7 @@ define_messages!(
     ThanksNoteMaster,
     ThanksNanomatters,
     ThanksTuxedo,
+    ThanksLact,
     EcControlsTitle,
     EcWinKeyLock,
     EcTouchpadLock,

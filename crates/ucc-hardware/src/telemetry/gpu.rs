@@ -50,6 +50,8 @@ pub struct DGpuSnapshot {
     pub from_cache: bool,
     pub d0_metrics_usage: bool,
     pub temp_c: Option<f64>,
+    pub hotspot_temp_c: Option<u32>,
+    pub vram_temp_c: Option<u32>,
     pub core_freq_mhz: Option<f64>,
     pub max_core_freq_mhz: Option<f64>,
     pub vram_freq_mhz: Option<f64>,
@@ -86,6 +88,8 @@ impl DGpuSnapshot {
             from_cache: false,
             d0_metrics_usage,
             temp_c: None,
+            hotspot_temp_c: None,
+            vram_temp_c: None,
             core_freq_mhz: None,
             max_core_freq_mhz: None,
             vram_freq_mhz: None,
@@ -973,34 +977,18 @@ pub fn nvidia_device_telemetry_due(sysfs: &dyn Sysfs, cycle: u32, dev_path: &Pat
 }
 
 /// Determines whether an NVIDIA NVML poll is permitted on `cycle` without breaking D3cold sleep (`M7.5`).
-///
-/// Mirrors `GpuSysfs::nvidiaTelemetryDue`:
-/// - Suspended or unknown `runtime_status` -> `false`.
-/// - `active` with `power/control == "on"` -> `true` every cycle.
-/// - `active` with `power/control == "auto"` -> `true` only when `cycle % 20 == 0`
-///   (~16s idle window at 800 ms cycle cadence so D3cold autosuspend can trigger).
+/// Suspended/unknown -> `false`; `active` + `on` -> every cycle; `active` + `auto` -> `cycle % 20 == 0`.
 pub fn nvidia_telemetry_due(sysfs: &dyn Sysfs, cycle: u32, pci_root: &Path) -> bool {
     let Ok(mut entries) = sysfs.read_dir(pci_root) else {
         return false;
     };
     entries.sort();
-    for base in entries {
-        let Ok(vendor) = sysfs.read(&base.join("vendor")) else {
-            continue;
-        };
-        if !vendor.trim().eq_ignore_ascii_case(NVIDIA_PCI_VENDOR_ID) {
-            continue;
-        }
-        let Ok(class) = sysfs.read(&base.join("class")) else {
-            continue;
-        };
+    entries.into_iter().any(|base| {
+        let vendor = sysfs.read(&base.join("vendor")).unwrap_or_default();
+        let class = sysfs.read(&base.join("class")).unwrap_or_default();
         let cls = class.trim().to_ascii_lowercase();
-        if !cls.starts_with("0x03") && !cls.starts_with("03") {
-            continue;
-        }
-        if nvidia_device_telemetry_due(sysfs, cycle, &base) {
-            return true;
-        }
-    }
-    false
+        vendor.trim().eq_ignore_ascii_case(NVIDIA_PCI_VENDOR_ID)
+            && (cls.starts_with("0x03") || cls.starts_with("03"))
+            && nvidia_device_telemetry_due(sysfs, cycle, &base)
+    })
 }

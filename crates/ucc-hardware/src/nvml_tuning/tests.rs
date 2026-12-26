@@ -228,3 +228,109 @@ fn clock_offset_validation_rejects_out_of_bounds_values() {
     assert!(validate_clock_offset(i32::MIN, -500, 500).is_err());
     assert!(validate_clock_offset(0, 100, -100).is_err());
 }
+
+#[test]
+fn nvapi_struct_versions_and_helpers_match_expected_layouts() {
+    use super::nvapi_vf_types::*;
+    let info = ClockClientClkVfPointsInfoV1::boxed_default();
+    assert_eq!(info.version >> 16, 1);
+    assert_eq!(
+        info.version & 0xFFFF,
+        std::mem::size_of::<ClockClientClkVfPointsInfoV1>() as u32 & 0xFFFF
+    );
+    let status = ClockClientClkVfPointsStatusV3::boxed_with_mask([0b111, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(status.version >> 16, 3);
+    let ctrl = ClockClientClkVfPointsControlV1::boxed_with_mask([0b111, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(ctrl.version >> 16, 1);
+    let reg = NvGpuRegisterOpDataV1::boxed_read(REG_OFFSET_BLACKWELL_HOTSPOT_AGGREGATED);
+    assert_eq!(reg.op_count, 1);
+    assert_eq!(reg.op[0].offset, REG_OFFSET_BLACKWELL_HOTSPOT_AGGREGATED);
+    assert_eq!(parse_gddr_temp(0x28), Some(40));
+    assert_eq!(parse_gddr_temp(0x50), Some(120));
+    assert_eq!(parse_gddr_temp(0x10), None);
+}
+
+#[test]
+fn vf_curve_build_validate_and_zero() {
+    use super::nvapi_vf_types::*;
+    let mut info = ClockClientClkVfPointsInfoV1::boxed_default();
+    info.vf_points_mask = [0b111, 0, 0, 0, 0, 0, 0, 0];
+    info.vf_points[0] = ClockClientClkVfPointInfoV1 {
+        type_: CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG,
+        b_voltage_based: 1,
+        rsvd: [0; 16],
+    };
+    info.vf_points[1] = ClockClientClkVfPointInfoV1 {
+        type_: CLOCK_CLIENT_CLK_VF_POINT_TYPE_PROG,
+        b_voltage_based: 1,
+        rsvd: [0; 16],
+    };
+    info.vf_points[2] = ClockClientClkVfPointInfoV1 {
+        type_: 1,
+        b_voltage_based: 0,
+        rsvd: [0; 16],
+    };
+
+    let mut status = ClockClientClkVfPointsStatusV3::boxed_with_mask(info.vf_points_mask);
+    status.b_vf_tuple_base_supported = 1;
+    status.vf_points[0].vf_tuple_base = ClockClientClkVfPointTupleV1 {
+        freq_khz: 1_500_000,
+        voltage_uv: 800_000,
+        rsvd: [0; 32],
+    };
+    status.vf_points[1].vf_tuple_base = ClockClientClkVfPointTupleV1 {
+        freq_khz: 2_100_000,
+        voltage_uv: 925_000,
+        rsvd: [0; 32],
+    };
+
+    let mut control = ClockClientClkVfPointsControlV1::boxed_with_mask(info.vf_points_mask);
+    control.vf_points[0].data.prog.freq_offset_khz = 120_000;
+    let curve = build_vf_curve(&info, &status, &control);
+    assert_eq!(curve.len(), 2);
+    assert_eq!(curve[0].freq_mhz, 1500);
+    assert_eq!(curve[0].voltage_mv, 800);
+    assert_eq!(curve[0].offset_mhz, 120);
+
+    let updated = build_curve_control(
+        &[VfOffsetUpdate {
+            index: 1,
+            offset_mhz: -150,
+        }],
+        &info,
+        &status,
+        control,
+        (-500, 500),
+    )
+    .unwrap();
+    assert_eq!(
+        unsafe { updated.vf_points[1].data.prog.freq_offset_khz },
+        -150_000
+    );
+    assert!(build_curve_control(
+        &[VfOffsetUpdate {
+            index: 2,
+            offset_mhz: 0,
+        }],
+        &info,
+        &status,
+        updated.clone(),
+        (-500, 500),
+    )
+    .is_err());
+    assert!(build_curve_control(
+        &[VfOffsetUpdate {
+            index: 0,
+            offset_mhz: 600,
+        }],
+        &info,
+        &status,
+        updated.clone(),
+        (-500, 500),
+    )
+    .is_err());
+
+    let zeroed = zero_curve_control(&info, updated);
+    assert_eq!(unsafe { zeroed.vf_points[0].data.prog.freq_offset_khz }, 0);
+    assert_eq!(unsafe { zeroed.vf_points[1].data.prog.freq_offset_khz }, 0);
+}

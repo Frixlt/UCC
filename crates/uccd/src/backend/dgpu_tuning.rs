@@ -200,7 +200,9 @@ impl LiveUccdBackend {
                     let applied_any = req.core_offset_mhz.is_some()
                         || req.mem_offset_mhz.is_some()
                         || req.power_limit_mw.is_some()
-                        || (req.locked_min_mhz.is_some() && req.locked_max_mhz.is_some());
+                        || (req.locked_min_mhz.is_some() && req.locked_max_mhz.is_some())
+                        || req.undervolt_flatten.is_some()
+                        || req.vf_offsets.is_some();
                     if applied_any {
                         self.dgpu_tuning_active.store(true, Ordering::Release);
                     }

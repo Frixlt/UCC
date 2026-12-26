@@ -199,16 +199,23 @@ fn gpu_tile(v: &Vm, dgpu_samples: &[f64], show_igpu: bool) -> MetricTileData {
 
 pub(super) fn gpu_readings(v: &Vm) -> ModelRc<MetricStat> {
     let gpu = v.get("GetDGpuInfoValuesJSON");
-    stats([
+    let mut items = vec![
         MetricStat {
             label: v.t(GpuNow).into(),
             value: watts(&gpu["powerDraw"]).into(),
         },
         stat("GPU", &gpu["temp"], " °C"),
-        stat(v.t(GpuClock), &gpu["coreFrequency"], " MHz"),
-        stat("VRAM", &gpu["vramFrequency"], " MHz"),
-        stat(v.t(GpuVoltage), &gpu["coreVoltageMv"], " mV"),
-    ])
+    ];
+    if gpu["hotspotTemp"].as_u64().is_some_and(|n| n > 0) {
+        items.push(stat("Hotspot", &gpu["hotspotTemp"], " °C"));
+    }
+    if gpu["vramTemp"].as_u64().is_some_and(|n| n > 0) {
+        items.push(stat("VRAM", &gpu["vramTemp"], " °C"));
+    }
+    items.push(stat(v.t(GpuClock), &gpu["coreFrequency"], " MHz"));
+    items.push(stat("VRAM", &gpu["vramFrequency"], " MHz"));
+    items.push(stat(v.t(GpuVoltage), &gpu["coreVoltageMv"], " mV"));
+    stats(items)
 }
 
 pub(crate) fn power_ratio(gpu: &Value) -> f32 {

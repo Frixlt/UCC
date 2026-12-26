@@ -669,7 +669,9 @@ impl NvidiaPowerGuard {
         self.windows_probe.is_some()
     }
 
-    fn probe_windows_gpus(&self) -> Option<Result<Vec<WindowsGpuPowerEntry>, NvmlError>> {
+    pub(crate) fn probe_windows_gpus(
+        &self,
+    ) -> Option<Result<Vec<WindowsGpuPowerEntry>, NvmlError>> {
         self.windows_probe.as_ref().map(|p| p.probe_nvidia_gpus())
     }
 
@@ -973,6 +975,7 @@ pub(crate) struct NvApiState {
     library_path: Option<PathBuf>,
     attempted: bool,
     _lib: Option<Library>,
+    fn_query_interface: Option<unsafe extern "C" fn(u32) -> *mut c_void>,
     fn_unload: Option<unsafe extern "C" fn() -> i32>,
     pub(crate) fn_get_voltage: Option<unsafe extern "C" fn(*mut c_void, *mut NvApiVoltage) -> i32>,
     fn_get_bus_id: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
@@ -1029,6 +1032,7 @@ impl NvApiState {
             library_path,
             attempted: false,
             _lib: None,
+            fn_query_interface: None,
             fn_unload: None,
             fn_get_voltage: None,
             fn_get_bus_id: None,
@@ -1042,7 +1046,7 @@ impl NvApiState {
         }
     }
 
-    fn is_permanently_unavailable(&self) -> bool {
+    pub(crate) fn is_permanently_unavailable(&self) -> bool {
         self.attempted
             && (self._lib.is_none()
                 || ((self.fn_get_bus_id.is_none() || self.fn_get_bus_slot_id.is_none())
@@ -1057,6 +1061,7 @@ impl NvApiState {
                 }
             }
         }
+        self.fn_query_interface = None;
         self.fn_unload = None;
         self.fn_get_voltage = None;
         self.fn_get_bus_id = None;
@@ -1189,6 +1194,7 @@ impl NvApiState {
                     }
                 }
             }
+            self.fn_query_interface = Some(query);
             self.fn_unload = fn_unload;
             self.fn_get_voltage = Some(fn_voltage);
             self.fn_get_bus_id = fn_get_bus_id;
@@ -1241,7 +1247,18 @@ impl NvApiState {
             .map(|raw| raw as *mut c_void)
     }
 
-    fn read_voltage_mv_for_bdf(&mut self, target_bdf: &str, current_bdfs: &[&str]) -> Option<u32> {
+    pub(crate) fn query_interface_ptr(&self, id: u32) -> Option<*mut c_void> {
+        let query = self.fn_query_interface?;
+        // SAFETY: `self.fn_query_interface` is valid while `self._lib` is loaded.
+        let ptr = unsafe { query(id) };
+        (!ptr.is_null()).then_some(ptr)
+    }
+
+    pub(crate) fn resolve_handle_for_bdf(
+        &mut self,
+        target_bdf: &str,
+        current_bdfs: &[&str],
+    ) -> Option<*mut c_void> {
         if current_bdfs.len() != 1 || !current_bdfs[0].eq_ignore_ascii_case(target_bdf) {
             self.unverified_fallback_disabled = true;
             self.unverified_bound_bdf = None;
@@ -1251,12 +1268,8 @@ impl NvApiState {
                 self.unverified_bound_bdf = None;
             }
         }
-
-        self.ensure_initialized();
-        let fn_voltage = self.fn_get_voltage?;
-
-        let handle = if self.fn_get_bus_id.is_some() && self.fn_get_bus_slot_id.is_some() {
-            self.find_handle_by_bdf(target_bdf, current_bdfs)?
+        if self.fn_get_bus_id.is_some() && self.fn_get_bus_slot_id.is_some() {
+            self.find_handle_by_bdf(target_bdf, current_bdfs)
         } else {
             if self.unverified_fallback_disabled
                 || current_bdfs.len() != 1
@@ -1270,16 +1283,16 @@ impl NvApiState {
             if self.unverified_bound_bdf.is_none() {
                 self.unverified_bound_bdf = Some(target_bdf.to_ascii_lowercase());
             }
-            self.gpu_handles[0] as *mut c_void
-        };
-
-        let mut voltage = NvApiVoltage::default();
-        let ret = unsafe { fn_voltage(handle, &mut voltage) };
-        if ret == 0 && voltage.value_uv > 0 {
-            Some(voltage.value_uv / 1000)
-        } else {
-            None
+            Some(self.gpu_handles[0] as *mut c_void)
         }
+    }
+
+    pub(crate) fn read_voltage_mv_with_handle(&self, handle: *mut c_void) -> Option<u32> {
+        let fn_voltage = self.fn_get_voltage?;
+        let mut voltage = NvApiVoltage::default();
+        // SAFETY: `handle` was resolved for an awake GPU and `voltage` has a valid v1 header.
+        let ret = unsafe { fn_voltage(handle, &mut voltage) };
+        (ret == 0 && voltage.value_uv > 0).then_some(voltage.value_uv / 1000)
     }
 }
 
@@ -1329,6 +1342,8 @@ pub struct NvmlTelemetrySnapshot {
     pub gr_clock_offset_mhz: Option<i32>,
     pub mem_clock_offset_mhz: Option<i32>,
     pub core_voltage_mv: Option<u32>,
+    pub hotspot_temp_c: Option<u32>,
+    pub vram_temp_c: Option<u32>,
     pub collected_at: Instant,
 }
 
@@ -2238,7 +2253,7 @@ impl NvmlWrapper {
         }
     }
 
-    fn resolve_pinned_handle_and_bdf_by_index(
+    pub(crate) fn resolve_pinned_handle_and_bdf_by_index(
         &self,
         index: u32,
     ) -> Result<(RwLockReadGuard<'_, ()>, *mut c_void, String), NvmlError> {
@@ -2755,62 +2770,13 @@ impl NvmlWrapper {
                     (None, None)
                 };
 
+            let arch = self.read_device_arch_raw(&session_guard, handle);
             drop(session_guard);
 
-            let core_voltage_mv = if self.nvapi_available.load(Ordering::Acquire) {
-                if let Some(probe_res) = self.power_guard.probe_windows_gpus() {
-                    // F-15 / ADR-04: NVAPI enumerates all physical GPUs; ONLY call NVAPI when
-                    // the Windows D3cold probe succeeds, includes target_bdf, and confirms ALL
-                    // NVIDIA GPUs are awake in D0.
-                    match probe_res {
-                        Ok(entries)
-                            if !entries.is_empty()
-                                && entries
-                                    .iter()
-                                    .any(|e| e.bdf.eq_ignore_ascii_case(target_bdf))
-                                && entries.iter().all(|e| e.status.is_awake()) =>
-                        {
-                            let current_bdfs: Vec<&str> =
-                                entries.iter().map(|e| e.bdf.as_str()).collect();
-                            let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
-                            let voltage = nvapi.read_voltage_mv_for_bdf(target_bdf, &current_bdfs);
-                            if nvapi.is_permanently_unavailable() {
-                                self.nvapi_available.store(false, Ordering::Release);
-                            }
-                            voltage
-                        }
-                        _ => None,
-                    }
-                } else {
-                    let current_devices =
-                        self.power_guard.find_nvidia_devices().unwrap_or_default();
-                    let all_nvidia_active = !current_devices.is_empty()
-                        && current_devices.iter().any(|p| {
-                            p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|b| b.eq_ignore_ascii_case(target_bdf))
-                        })
-                        && current_devices
-                            .iter()
-                            .all(|p| self.power_guard.get_runtime_status(p).is_awake());
-                    if all_nvidia_active {
-                        let current_bdfs: Vec<&str> = current_devices
-                            .iter()
-                            .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
-                            .collect();
-                        let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
-                        let voltage = nvapi.read_voltage_mv_for_bdf(target_bdf, &current_bdfs);
-                        if nvapi.is_permanently_unavailable() {
-                            self.nvapi_available.store(false, Ordering::Release);
-                        }
-                        voltage
-                    } else {
-                        None
-                    }
-                }
-            } else {
-                None
-            };
+            let extra = self.read_nvapi_sensors_for_bdf(target_bdf, arch);
+            let core_voltage_mv = extra.core_voltage_mv;
+            let hotspot_temp_c = extra.hotspot_temp_c;
+            let vram_temp_c = extra.vram_temp_c;
 
             // Evaluate only live dynamic getters so cached static metadata never masks total NVML failure.
             if temperature_c.is_none()
@@ -2825,6 +2791,8 @@ impl NvmlWrapper {
                 && decoder_util_pct.is_none()
                 && current_pstate.is_none()
                 && core_voltage_mv.is_none()
+                && hotspot_temp_c.is_none()
+                && vram_temp_c.is_none()
             {
                 let bdf_key = target_bdf.to_ascii_lowercase();
                 let mut cache = self
@@ -2857,6 +2825,8 @@ impl NvmlWrapper {
                 gr_clock_offset_mhz,
                 mem_clock_offset_mhz,
                 core_voltage_mv,
+                hotspot_temp_c,
+                vram_temp_c,
                 collected_at: crate::traits::RealClock::monotonic_now(),
             })
         }
