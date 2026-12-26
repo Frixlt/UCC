@@ -422,6 +422,7 @@ impl SleepStateStore {
             was_active: state.was_active,
             manual_mode: state.manual_mode.clone(),
             cooler_enabled: state.cooler_enabled,
+            boot_id: current_boot_id(),
         };
         let bytes =
             serde_json::to_vec(&payload).map_err(|_| "Cannot encode sleep snapshot".to_string())?;
@@ -433,10 +434,13 @@ impl SleepStateStore {
                 ".sleep-state.tmp.{}.{}.{}",
                 std::process::id(),
                 seq,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
+                {
+                    #[allow(clippy::disallowed_methods)] // unique temp filename entropy
+                    std::time::SystemTime::now()
+                }
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
             ));
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
@@ -445,6 +449,7 @@ impl SleepStateStore {
                 use std::os::windows::fs::OpenOptionsExt as _;
                 opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
+            #[allow(clippy::disallowed_methods)] // create_new + FILE_FLAG_OPEN_REPARSE_POINT
             match opts.open(&candidate) {
                 Ok(file) => {
                     let meta = match file.metadata() {

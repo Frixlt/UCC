@@ -1373,6 +1373,17 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 	return ret;
 }
 
+static bool uwcc_deadman_is_quiescing(void)
+{
+	bool quiescing;
+
+	spin_lock(&uwcc_deadman_lock);
+	quiescing = uwcc_deadman.suspending || uwcc_deadman.rebooting ||
+		    uwcc_deadman.shutting_down;
+	spin_unlock(&uwcc_deadman_lock);
+	return quiescing;
+}
+
 int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 {
 	union acpi_object arg;
@@ -1481,17 +1492,6 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;
-}
-
-static bool uwcc_deadman_is_quiescing(void)
-{
-	bool quiescing;
-
-	spin_lock(&uwcc_deadman_lock);
-	quiescing = uwcc_deadman.suspending || uwcc_deadman.rebooting ||
-		    uwcc_deadman.shutting_down;
-	spin_unlock(&uwcc_deadman_lock);
-	return quiescing;
 }
 
 int uwcc_acpi_pwup(u32 enable, u32 level)

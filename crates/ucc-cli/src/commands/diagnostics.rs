@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Combined diagnostics command (`ucc-cli diagnostics`).
 
-use crate::client::{classify_rpc_error, rpc_read_json, CliClient};
+#[cfg(any(not(windows), test))]
+use crate::client::classify_rpc_error;
+use crate::client::{rpc_read_json, CliClient};
 use crate::format::{print_json, write_stderr_line};
 use crate::outln;
 use serde_json::{json, Value};
@@ -13,6 +15,7 @@ struct EcDiagnosticsOutcome {
     error: Option<(i32, String)>,
 }
 
+#[cfg(any(not(windows), test))]
 fn ec_error_outcome(code: i32, msg: String) -> EcDiagnosticsOutcome {
     EcDiagnosticsOutcome {
         raw: msg.clone(),
@@ -24,6 +27,7 @@ fn ec_error_outcome(code: i32, msg: String) -> EcDiagnosticsOutcome {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn classify_ec_diagnostics_rpc(res: zbus::Result<String>, context: &str) -> EcDiagnosticsOutcome {
     match res {
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {

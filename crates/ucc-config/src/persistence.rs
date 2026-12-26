@@ -223,6 +223,8 @@ pub(crate) mod windows_io {
         opts.write(true)
             .create_new(true)
             .custom_flags(FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OPEN_REPARSE_POINT);
+        #[allow(clippy::disallowed_methods)]
+        // create_new + FILE_FLAG_OPEN_REPARSE_POINT + WRITE_THROUGH
         opts.open(path)
     }
 
@@ -257,6 +259,8 @@ pub(crate) mod windows_io {
         }
 
         let open_dir = |access_mode: u32| {
+            #[allow(clippy::disallowed_methods)]
+            // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT dir sync
             fs::OpenOptions::new()
                 .access_mode(access_mode)
                 .share_mode(FILE_SHARE_ALL)
@@ -639,6 +643,8 @@ pub(crate) fn open_nofollow_read(path: &Path) -> Result<fs::File, ConfigError> {
             use std::os::windows::fs::OpenOptionsExt as _;
             opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
+        #[allow(clippy::disallowed_methods)]
+        // lmeta + FILE_FLAG_OPEN_REPARSE_POINT + metadata re-check
         let file = opts
             .open(path)
             .map_err(|e| map_io_err(e, &format!("Permission denied opening {}", path.display())))?;
@@ -2473,7 +2479,10 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
             let is_stale = meta
                 .modified()
                 .ok()
-                .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
+                .and_then(|mtime| {
+                    #[allow(clippy::disallowed_methods)] // stale temp-file wall-clock age check
+                    std::time::SystemTime::now().duration_since(mtime).ok()
+                })
                 .map(|age| age >= FOREIGN_PID_GRACE)
                 .unwrap_or(false);
             if !is_stale {
@@ -2524,7 +2533,7 @@ fn atomic_write_bytes_nofollow_impl(
     data: &[u8],
     mode: Option<u32>,
     max_bytes: usize,
-    acquire_lock: bool,
+    #[cfg_attr(not(unix), allow(unused_variables))] acquire_lock: bool,
 ) -> std::io::Result<()> {
     if is_read_only_preview() {
         return Err(std::io::Error::new(

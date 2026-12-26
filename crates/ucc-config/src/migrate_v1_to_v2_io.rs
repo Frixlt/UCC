@@ -147,6 +147,8 @@ impl MigrationLock {
                     use std::os::windows::fs::OpenOptionsExt as _;
                     opts.custom_flags(crate::persistence::FILE_FLAG_OPEN_REPARSE_POINT);
                 }
+                #[allow(clippy::disallowed_methods)]
+                // reparse-checked + FILE_FLAG_OPEN_REPARSE_POINT lock file
                 let file = opts.open(&lock_path).map_err(|source| MigrationError::Io {
                     path: lock_path.clone(),
                     source,
@@ -239,6 +241,8 @@ pub(crate) fn append_log(log_path: &Path, line: &str) -> Result<(), MigrationErr
             use std::os::windows::fs::OpenOptionsExt as _;
             opts.custom_flags(crate::persistence::FILE_FLAG_OPEN_REPARSE_POINT);
         }
+        #[allow(clippy::disallowed_methods)]
+        // reparse-checked + FILE_FLAG_OPEN_REPARSE_POINT log append
         let mut f = opts.open(log_path).map_err(|source| MigrationError::Io {
             path: log_path.to_path_buf(),
             source,
@@ -365,6 +369,8 @@ pub(crate) fn write_unique_backup_nofollow(
             use std::os::windows::fs::OpenOptionsExt as _;
             opts.custom_flags(crate::persistence::FILE_FLAG_OPEN_REPARSE_POINT);
         }
+        #[allow(clippy::disallowed_methods)]
+        // create_new + reparse-checked + FILE_FLAG_OPEN_REPARSE_POINT backup tmp
         let mut f = opts.open(&tmp_path).map_err(|source| MigrationError::Io {
             path: tmp_path.clone(),
             source,

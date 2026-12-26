@@ -1967,8 +1967,9 @@ mod win32 {
     /// RAII wrapper ensuring Win32 `HANDLE` values are always closed on drop.
     struct Win32Handle(*mut c_void);
 
-    // SAFETY: Win32 pipe and event handles are kernel objects safe to send/share across threads.
+    // SAFETY: Win32 pipe and event handles are kernel objects safe to send across threads.
     unsafe impl Send for Win32Handle {}
+    // SAFETY: Win32 pipe and event handles are kernel objects safe to share across threads.
     unsafe impl Sync for Win32Handle {}
 
     impl Win32Handle {
@@ -2042,7 +2043,7 @@ mod win32 {
 
     fn create_well_known_sid(well_known_sid: u32) -> Option<[u32; 17]> {
         let mut sid_buf = [0u32; 17];
-        let mut sid_len = std::mem::size_of_val(&sid_buf) as u32;
+        let mut sid_len = u32::try_from(std::mem::size_of_val(&sid_buf)).unwrap_or(68);
         // SAFETY: `sid_buf` is 4-byte aligned and 68 bytes (SECURITY_MAX_SID_SIZE).
         let created = unsafe {
             CreateWellKnownSid(
@@ -2319,11 +2320,11 @@ mod win32 {
                 token,
                 TOKEN_SESSION_ID_CLASS,
                 (&mut session_id as *mut u32).cast::<c_void>(),
-                std::mem::size_of::<u32>() as u32,
+                u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4),
                 &mut ret_len,
             )
         };
-        if ok == 0 || ret_len != std::mem::size_of::<u32>() as u32 {
+        if ok == 0 || ret_len != u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4) {
             // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return Err(NamedPipeError::Io(format!(
@@ -2365,7 +2366,7 @@ mod win32 {
                 token,
                 TOKEN_STATISTICS_CLASS,
                 (&mut stats as *mut TokenStatistics).cast::<c_void>(),
-                std::mem::size_of::<TokenStatistics>() as u32,
+                u32::try_from(std::mem::size_of::<TokenStatistics>()).unwrap_or(u32::MAX),
                 &mut ret_len,
             )
         };
@@ -2377,7 +2378,7 @@ mod win32 {
             )));
         }
         let luid = stats.authentication_id;
-        Ok((u64::from(luid.high_part as u32) << 32) | u64::from(luid.low_part))
+        Ok((u64::from(luid.high_part.cast_unsigned()) << 32) | u64::from(luid.low_part))
     }
 
     fn pre_read_inspect_privileged_identity(
@@ -2513,11 +2514,11 @@ mod win32 {
                 token.as_raw(),
                 TOKEN_IMPERSONATION_LEVEL_CLASS,
                 (&mut imp_level as *mut u32).cast::<c_void>(),
-                std::mem::size_of::<u32>() as u32,
+                u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4),
                 &mut ret_len,
             )
         };
-        if ok == 0 || ret_len != std::mem::size_of::<u32>() as u32 {
+        if ok == 0 || ret_len != u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4) {
             // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code with no pointer invariants.
             let err = unsafe { GetLastError() };
             return Err(NamedPipeError::Io(format!(
@@ -2620,7 +2621,7 @@ mod win32 {
                 ReadFile(
                     handle,
                     chunk.as_mut_ptr().cast::<c_void>(),
-                    chunk.len() as u32,
+                    u32::try_from(chunk.len()).unwrap_or(u32::MAX),
                     read_out_ptr,
                     ov_ptr,
                 )
@@ -2678,10 +2679,12 @@ mod win32 {
                                 }
                                 return Err(NamedPipeError::Disconnected);
                             }
-                            rem_dur
-                                .as_millis()
-                                .clamp(1, u128::from(INFINITE_WAIT_MS - 1))
-                                as u32
+                            u32::try_from(
+                                rem_dur
+                                    .as_millis()
+                                    .clamp(1, u128::from(INFINITE_WAIT_MS - 1)),
+                            )
+                            .unwrap_or(INFINITE_WAIT_MS - 1)
                         }
                         None => timeout_ms.min(INFINITE_WAIT_MS - 1),
                     };
@@ -2831,10 +2834,12 @@ mod win32 {
                                 }
                                 return Err(NamedPipeError::Disconnected);
                             }
-                            rem_dur
-                                .as_millis()
-                                .clamp(1, u128::from(INFINITE_WAIT_MS - 1))
-                                as u32
+                            u32::try_from(
+                                rem_dur
+                                    .as_millis()
+                                    .clamp(1, u128::from(INFINITE_WAIT_MS - 1)),
+                            )
+                            .unwrap_or(INFINITE_WAIT_MS - 1)
                         }
                         None => timeout_ms.min(INFINITE_WAIT_MS - 1),
                     };
@@ -2978,9 +2983,12 @@ mod win32 {
         }
 
         fn set_io_timeout(&mut self, timeout: Duration) {
-            let ms = timeout
-                .as_millis()
-                .clamp(1, u128::from(INFINITE_WAIT_MS - 1)) as u32;
+            let ms = u32::try_from(
+                timeout
+                    .as_millis()
+                    .clamp(1, u128::from(INFINITE_WAIT_MS - 1)),
+            )
+            .unwrap_or(INFINITE_WAIT_MS - 1);
             self.io_timeout_ms = ms;
         }
     }
@@ -3028,7 +3036,7 @@ mod win32 {
         fn create_pipe_instance(&self, first: bool) -> Result<Win32Handle, NamedPipeError> {
             let sd_guard = SecurityDescriptorGuard::from_sddl(self.acl_policy.sddl())?;
             let sa = SecurityAttributes {
-                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                n_length: u32::try_from(std::mem::size_of::<SecurityAttributes>()).unwrap_or(0),
                 lp_security_descriptor: sd_guard.as_ptr(),
                 b_inherit_handle: 0,
             };
@@ -3040,7 +3048,7 @@ mod win32 {
             let pipe_mode =
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
             let wide_name = encode_wide(&self.pipe_path);
-            let buf_size = MAX_IPC_FRAME_BYTES as u32;
+            let buf_size = u32::try_from(MAX_IPC_FRAME_BYTES).unwrap_or(u32::MAX);
 
             // SAFETY: `wide_name` is NUL-terminated UTF-16 and `sa` references a valid `SecurityAttributes` with a live security descriptor.
             let raw_handle = unsafe {
@@ -3361,11 +3369,12 @@ mod win32 {
 
         let matches_well_known = |sid_type: u32| -> bool {
             let mut buf = [0u32; 17];
-            let mut cb = std::mem::size_of_val(&buf) as u32;
+            let mut cb = u32::try_from(std::mem::size_of_val(&buf)).unwrap_or(68);
             // SAFETY: `buf` is a 4-byte-aligned 68-byte SID buffer (`SECURITY_MAX_SID_SIZE`).
             let ok = unsafe {
                 CreateWellKnownSid(sid_type, ptr::null(), buf.as_mut_ptr().cast(), &mut cb)
             };
+            // SAFETY: `owner_sid` was validated by `IsValidSid` above and `buf` holds a valid SID initialized by `CreateWellKnownSid`.
             ok != 0 && unsafe { EqualSid(owner_sid, buf.as_ptr().cast()) } != 0
         };
 
@@ -3529,10 +3538,12 @@ mod win32 {
                 self.handle = None;
                 return Err(NamedPipeError::Disconnected);
             }
-            let read_timeout_ms = rem_dur
-                .as_millis()
-                .clamp(1, u128::from(INFINITE_WAIT_MS - 1))
-                as u32;
+            let read_timeout_ms = u32::try_from(
+                rem_dur
+                    .as_millis()
+                    .clamp(1, u128::from(INFINITE_WAIT_MS - 1)),
+            )
+            .unwrap_or(INFINITE_WAIT_MS - 1);
             let raw_resp = match read_message_frame(
                 raw_handle,
                 self.max_response_bytes,

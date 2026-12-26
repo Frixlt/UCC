@@ -65,6 +65,8 @@ pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
         const ERROR_ACCESS_DENIED: i32 = 5;
         const ERROR_NOT_SUPPORTED: i32 = 50;
         let flags = WIN_FILE_FLAG_BACKUP_SEMANTICS | WIN_FILE_FLAG_OPEN_REPARSE_POINT;
+        #[allow(clippy::disallowed_methods)]
+        // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT parent dir sync
         let dir = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -75,6 +77,8 @@ pub fn ensure_parent_dir_durable(path: &Path) -> io::Result<()> {
                     err.raw_os_error(),
                     Some(ERROR_INVALID_FUNCTION | ERROR_ACCESS_DENIED)
                 ) {
+                    #[allow(clippy::disallowed_methods)]
+                    // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT read-only fallback
                     std::fs::OpenOptions::new()
                         .read(true)
                         .custom_flags(flags)

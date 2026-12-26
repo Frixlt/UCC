@@ -28,6 +28,8 @@ unused-allowed-license = "allow"
 allow = [
     # Workspace license
     "GPL-3.0-or-later",
+    # Slint UI crates (compatible with GPL-3.0-or-later workspace under GPL-3.0)
+    "GPL-3.0-only",
     # GPL-3.0-compatible copyleft / weak copyleft licenses
     "LGPL-2.1-or-later",
     "LGPL-3.0-or-later",

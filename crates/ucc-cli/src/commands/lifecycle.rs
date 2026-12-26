@@ -311,6 +311,8 @@ fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Resul
             let mut opts = std::fs::OpenOptions::new();
             opts.read(true)
                 .custom_flags(ucc_config::FILE_FLAG_OPEN_REPARSE_POINT);
+            #[allow(clippy::disallowed_methods)]
+            // ancestor-checked + FILE_FLAG_OPEN_REPARSE_POINT read
             opts.open(&abs_path)?
         }
         #[cfg(not(any(unix, windows)))]

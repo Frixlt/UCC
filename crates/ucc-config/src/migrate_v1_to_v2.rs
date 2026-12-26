@@ -114,6 +114,7 @@ impl MigrationPaths {
         }
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn resolve_dual_settings_path(
         primary: &std::path::Path,
         json_alt: &std::path::Path,

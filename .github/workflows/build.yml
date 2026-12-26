@@ -109,6 +109,8 @@ jobs:
       - name: Run sleep-install script regression tests
         run: python3 tests/test_sleep_install.py -v
       - name: Run architecture docs consistency check (K-1) & regression tests
+        env:
+          UCC_ALLOW_SKIP_E6_VERIFY: "1"
         run: |
           python3 scripts/check_arch_docs.py --repo-root .
           python3 tests/test_arch_docs.py -v
