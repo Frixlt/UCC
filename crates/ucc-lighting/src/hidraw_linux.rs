@@ -339,6 +339,7 @@ pub(crate) fn read_sysfs_attr_bounded(
             .ok()?
     };
     #[cfg(not(unix))]
+    #[allow(clippy::disallowed_methods)] // non-Unix fallback for bounded sysfs/fixture read
     let file = fs::File::open(path).ok()?;
 
     if !file.metadata().ok()?.is_file() {

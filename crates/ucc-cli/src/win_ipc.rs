@@ -202,17 +202,16 @@ impl Win32IpcProxy {
             params,
         };
         let timeout_dur = std::time::Duration::from_millis(u64::from(timeout_ms.max(1)));
-        let deadline = std::time::Instant::now() + timeout_dur;
+        #[allow(clippy::disallowed_methods)] // Windows named-pipe RPC deadline tracking
+        let now = || std::time::Instant::now();
+        let deadline = now() + timeout_dur;
         let client = Arc::clone(&self.client);
         let pipe_path = self.pipe_path.clone();
         let resp = tokio::time::timeout(
             timeout_dur,
             tokio::task::spawn_blocking(move || {
                 let mut guard = client.lock().unwrap_or_else(|e| e.into_inner());
-                if deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .is_zero()
-                {
+                if deadline.saturating_duration_since(now()).is_zero() {
                     return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "RPC call deadline exceeded",
@@ -220,16 +219,17 @@ impl Win32IpcProxy {
                 }
                 if guard.is_none() && allow_reconnect_retry {
                     if let Some(path) = pipe_path.as_deref() {
-                        let rem_connect =
-                            deadline.saturating_duration_since(std::time::Instant::now());
+                        let rem_connect = deadline.saturating_duration_since(now());
                         if rem_connect.is_zero() {
                             return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
                                 io::ErrorKind::TimedOut,
                                 "RPC call deadline exceeded",
                             ))));
                         }
-                        let connect_ms =
-                            rem_connect.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                        let connect_ms = u32::try_from(
+                            rem_connect.as_millis().clamp(1, u128::from(u32::MAX - 1)),
+                        )
+                        .unwrap_or(u32::MAX - 1);
                         match Win32NamedPipeClient::connect_with_timeout(path, connect_ms) {
                             Ok(reconnected) => *guard = Some(reconnected),
                             Err(err) => {
@@ -238,14 +238,16 @@ impl Win32IpcProxy {
                         }
                     }
                 }
-                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                let rem = deadline.saturating_duration_since(now());
                 if rem.is_zero() {
                     return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "RPC call deadline exceeded",
                     ))));
                 }
-                let remaining_ms = rem.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                let remaining_ms =
+                    u32::try_from(rem.as_millis().clamp(1, u128::from(u32::MAX - 1)))
+                        .unwrap_or(u32::MAX - 1);
                 let Some(pipe) = guard.as_mut() else {
                     return Err(map_named_pipe_error(NamedPipeError::Disconnected));
                 };
@@ -278,20 +280,20 @@ impl Win32IpcProxy {
                         let Some(path) = pipe_path.as_deref() else {
                             return Err(map_named_pipe_error(err));
                         };
-                        let rem_connect2 =
-                            deadline.saturating_duration_since(std::time::Instant::now());
+                        let rem_connect2 = deadline.saturating_duration_since(now());
                         if rem_connect2.is_zero() {
                             return Err(zbus::Error::InputOutput(Arc::new(io::Error::new(
                                 io::ErrorKind::TimedOut,
                                 "RPC call deadline exceeded",
                             ))));
                         }
-                        let connect_ms2 =
-                            rem_connect2.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                        let connect_ms2 = u32::try_from(
+                            rem_connect2.as_millis().clamp(1, u128::from(u32::MAX - 1)),
+                        )
+                        .unwrap_or(u32::MAX - 1);
                         match Win32NamedPipeClient::connect_with_timeout(path, connect_ms2) {
                             Ok(mut reconnected) => {
-                                let rem2 =
-                                    deadline.saturating_duration_since(std::time::Instant::now());
+                                let rem2 = deadline.saturating_duration_since(now());
                                 if rem2.is_zero() {
                                     *guard = Some(reconnected);
                                     return Err(zbus::Error::InputOutput(Arc::new(
@@ -301,8 +303,10 @@ impl Win32IpcProxy {
                                         ),
                                     )));
                                 }
-                                let remaining_ms2 =
-                                    rem2.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                                let remaining_ms2 = u32::try_from(
+                                    rem2.as_millis().clamp(1, u128::from(u32::MAX - 1)),
+                                )
+                                .unwrap_or(u32::MAX - 1);
                                 let res = reconnected.call_with_timeout(&req, remaining_ms2);
                                 match res {
                                     Ok(resp) if resp.id == id => {

@@ -45,6 +45,7 @@ fn read_small_regular_file_nofollow(path: &Path, max_bytes: u64) -> Option<Strin
         use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        #[allow(clippy::disallowed_methods)] // FILE_FLAG_OPEN_REPARSE_POINT + attribute re-check
         let f = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -57,6 +58,7 @@ fn read_small_regular_file_nofollow(path: &Path, max_bytes: u64) -> Option<Strin
         f
     };
     #[cfg(all(not(unix), not(windows)))]
+    #[allow(clippy::disallowed_methods)] // non-Unix/non-Windows bounded read fallback
     let file = std::fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > max_bytes {
@@ -246,6 +248,8 @@ impl LiveUccdBackend {
             use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
             const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
             const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            #[allow(clippy::disallowed_methods)]
+            // FILE_FLAG_OPEN_REPARSE_POINT + attribute re-check
             let f = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -258,6 +262,7 @@ impl LiveUccdBackend {
             f
         };
         #[cfg(all(not(unix), not(windows)))]
+        #[allow(clippy::disallowed_methods)] // non-Unix/non-Windows bounded read fallback
         let file = std::fs::File::open(path).ok()?;
         if !file.metadata().ok()?.is_file() {
             return None;

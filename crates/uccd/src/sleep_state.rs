@@ -122,6 +122,8 @@ fn open_non_unix_nofollow_read(path: &Path) -> Result<Option<File>, String> {
         use std::os::windows::fs::OpenOptionsExt as _;
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[allow(clippy::disallowed_methods)]
+    // symlink_metadata + FILE_FLAG_OPEN_REPARSE_POINT + metadata re-check
     let file = match opts.open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
