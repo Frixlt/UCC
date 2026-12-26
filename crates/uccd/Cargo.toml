@@ -33,5 +33,3 @@ nix = { workspace = true, features = ["user", "poll", "event"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-
-[lints]

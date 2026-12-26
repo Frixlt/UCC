@@ -1,6 +1,10 @@
 # Workspace Clippy policy (valid for Clippy 1.89–1.99).
 # See docs/CODING_STANDARD.md for severity levels, ratchet baseline, and safe replacements.
 
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+
 disallowed-methods = [
     # --- Raw filesystem read/write helpers (use O_NOFOLLOW + atomic tmp/fsync/rename or SysfsRoot) ---
     { path = "std::fs::read", reason = "Use O_NOFOLLOW open helper (Unix) or SysfsRoot abstraction instead of raw std::fs::read." },

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Wave-3 deterministic integration tests covering remaining uncovered branches in `ucc-dbus`:
 //! - `backend.rs`: default trait methods (`trigger_lightbar_notification`,

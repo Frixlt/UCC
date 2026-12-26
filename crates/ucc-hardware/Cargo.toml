@@ -31,5 +31,3 @@ tempfile = { workspace = true }
 [[test]]
 name = "fake_bluez_cooler"
 required-features = ["bluez"]
-
-[lints]

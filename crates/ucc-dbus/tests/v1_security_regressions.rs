@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Mandatory v1.0.0 P0/P1 security and contract regression tests for `ucc-dbus`.
 

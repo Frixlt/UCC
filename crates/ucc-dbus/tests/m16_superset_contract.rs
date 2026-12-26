@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Golden superset contract tests (`M16.IPC`, `M16.5`):
 //! - Verifies that all 130 legacy D-Bus methods + 7 signals remain intact on BOTH

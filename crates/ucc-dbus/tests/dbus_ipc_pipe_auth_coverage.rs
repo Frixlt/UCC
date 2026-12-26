@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Deterministic integration coverage tests for `ucc-dbus`:
 //! - `named_pipe.rs`: SDDL validation edges, unidentified/pre-read key quotas, worker pool

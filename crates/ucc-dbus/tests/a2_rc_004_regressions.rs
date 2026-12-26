@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Regression tests for A2-RC-004 (`F-04`, `F-18`, `F-27`, `F-37`, `F-38`):
 //! - `F-04`: Differential parity between `ucc_dbus::ipc` and `ucc_contracts` on JSON depth 17,
@@ -318,7 +319,7 @@ fn f18_ipc_set_water_cooler_led_color_enforces_mode_0_to_3() {
 
     for valid_mode in 0..=3 {
         let req = IpcRequest {
-            id: 1800 + valid_mode as u64,
+            id: 1800 + u64::try_from(valid_mode).unwrap(),
             method: "SetWaterCoolerLEDColor".to_string(),
             params: json!({ "red": 10, "green": 20, "blue": 30, "mode": valid_mode }),
         };
@@ -332,7 +333,7 @@ fn f18_ipc_set_water_cooler_led_color_enforces_mode_0_to_3() {
 
     for invalid_mode in [-1, 4, 5, 6, 7, 8, 9, 10] {
         let req = IpcRequest {
-            id: 1850 + (invalid_mode + 1) as u64,
+            id: 1850 + u64::try_from(invalid_mode + 1).unwrap(),
             method: "SetWaterCoolerLEDColor".to_string(),
             params: json!({ "red": 10, "green": 20, "blue": 30, "mode": invalid_mode }),
         };

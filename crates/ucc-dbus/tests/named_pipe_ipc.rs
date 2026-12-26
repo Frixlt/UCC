@@ -247,9 +247,9 @@ fn pump_voltage_code_1_v12_is_strictly_forbidden_even_for_privileged_callers() {
     assert!(!forbidden_resp.ok);
     assert!(forbidden_resp.error.unwrap().contains("V12"));
 
-    for code in [0, 2, 3, 4] {
+    for code in [0_u64, 2, 3, 4] {
         let req = IpcRequest {
-            id: 101 + code as u64,
+            id: 101 + code,
             method: "SetWaterCoolerPumpVoltage".to_string(),
             params: json!({ "voltage": code }),
         };
@@ -1453,8 +1453,10 @@ fn r1_01_periodic_keepalive_keeps_connection_alive_past_3x_idle_timeout() {
         }
 
         fn advance(&self, delta: Duration) {
-            self.elapsed_ms
-                .fetch_add(delta.as_millis() as u64, Ordering::SeqCst);
+            self.elapsed_ms.fetch_add(
+                u64::try_from(delta.as_millis()).unwrap_or(u64::MAX),
+                Ordering::SeqCst,
+            );
         }
 
         fn elapsed(&self) -> Duration {

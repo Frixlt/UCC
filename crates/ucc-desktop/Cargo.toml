@@ -28,5 +28,3 @@ ksni = { version = "0.3.7", features = ["tokio"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["user"] }
-
-[lints]

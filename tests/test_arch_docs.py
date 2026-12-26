@@ -1415,6 +1415,10 @@ BLOCKED
             ("rc-gate", "1.2.0", True),
         )
         self.assertEqual(
+            check_arch_docs.resolve_release_gate_routing("1.3.0-rc.1"),
+            ("rc-gate", "1.3.0", True),
+        )
+        self.assertEqual(
             check_arch_docs.resolve_release_gate_routing("2.0.0-alpha.1"),
             ("rc-gate", "2.0.0", True),
         )
@@ -1432,8 +1436,16 @@ BLOCKED
             ("release-gate", "1.2.0", False),
         )
         self.assertEqual(
-            check_arch_docs.resolve_release_gate_routing("1.10.0"),
+            check_arch_docs.resolve_release_gate_routing("1.2.9"),
             ("release-gate", "1.2.0", False),
+        )
+        self.assertEqual(
+            check_arch_docs.resolve_release_gate_routing("1.3.0"),
+            ("release-gate", "1.3.0", False),
+        )
+        self.assertEqual(
+            check_arch_docs.resolve_release_gate_routing("1.10.0"),
+            ("release-gate", "1.3.0", False),
         )
         self.assertEqual(
             check_arch_docs.resolve_release_gate_routing("2.0.0"),

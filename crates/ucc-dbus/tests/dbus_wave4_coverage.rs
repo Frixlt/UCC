@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Wave-4 deterministic integration tests covering remaining uncovered branches in `ucc-dbus`:
 //! - `ipc.rs`: `dispatch_json_rpc_with_identity` `ExecuteActionJSON` missing/oversized/malformed
