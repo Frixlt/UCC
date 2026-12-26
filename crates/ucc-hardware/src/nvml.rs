@@ -6,7 +6,7 @@
 //! is never inadvertently woken from D3cold sleep by background telemetry queries.
 
 use libloading::Library;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr, CString};
 use std::fs;
 use std::io::Read;
@@ -1345,7 +1345,7 @@ pub struct NvmlWrapper {
     pub(crate) nvapi: Mutex<NvApiState>,
     static_metadata: Mutex<HashMap<String, StaticDeviceMetadata>>,
     static_metadata_epoch: AtomicU64,
-    pub(crate) locked_clocks: Mutex<Option<(u32, u32)>>,
+    pub(crate) locked_clocks: Mutex<BTreeMap<usize, (u32, u32)>>,
 
     // Required function pointers
     fn_init: unsafe extern "C" fn() -> c_uint,
@@ -1922,7 +1922,7 @@ impl NvmlWrapper {
                 nvapi: Mutex::new(NvApiState::new(nvapi_path, &initial_bdfs)),
                 static_metadata: Mutex::new(HashMap::new()),
                 static_metadata_epoch: AtomicU64::new(0),
-                locked_clocks: Mutex::new(None),
+                locked_clocks: Mutex::new(BTreeMap::new()),
                 fn_init,
                 fn_shutdown,
                 fn_device_get_count,
@@ -2071,7 +2071,10 @@ impl NvmlWrapper {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        *self.locked_clocks.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.locked_clocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.memory_v2_unsupported.store(false, Ordering::Release);
         self.device_count.store(0, Ordering::SeqCst);
         if self.init_ok.swap(false, Ordering::SeqCst) {

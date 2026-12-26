@@ -711,14 +711,33 @@ fn persist_revocation_floor_sidecar(
     Ok(())
 }
 
-const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
+const MAX_JOURNAL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Returns `true` only for `WriteState` variants that leave the transaction journal clean for
+/// downgrade/rollback.
+///
+/// Does **not** use `WriteState::is_terminal()`: `ConfirmedApplied` is non-terminal in the state
+/// graph, while `CompensationUnknown`, `CompensationFailed`, and `CompensationConflict` are
+/// terminal yet represent unresolved or failed compensations that must block rollback.
+fn is_clean_for_rollback(state: ucc_core::execution::WriteState) -> bool {
+    use ucc_core::execution::WriteState;
+    matches!(
+        state,
+        WriteState::ConfirmedApplied
+            | WriteState::ConfirmedNotApplied
+            | WriteState::Compensated
+            | WriteState::Superseded
+            | WriteState::NotStarted
+    )
+}
 
 /// Inspects transaction journal files for unrecovered/torn entries (`C05` / `#54`).
 /// Fails closed (`Err(DowngradeBlocked)`) if a journal file exists but cannot be read safely.
 ///
-/// Matches exact PascalCase `ucc_core::execution::WriteState` variants via
-/// `WriteState::is_terminal()` and tracks the latest state per `(tx_id, op_id)` so a later
-/// terminal op cannot mask an earlier torn op in the same transaction.
+/// Parses real `TxJournal` JSONL (`JournalRecordLine` with nested `entry.{op_id, state}`),
+/// tracks the latest state per `(tx_id, op_id)` so a later clean op cannot mask an earlier torn
+/// op in the same transaction, and fails closed on malformed records or missing
+/// `entry.op_id`/`entry.state`.
 fn detect_torn_journal(paths: &MigrationPaths) -> Result<bool, MigrationError> {
     let settings_dir = paths
         .settings_path
@@ -742,30 +761,28 @@ fn detect_torn_journal(paths: &MigrationPaths) -> Result<bool, MigrationError> {
             other => other.to_string(),
         }
     };
-    let entry_is_terminal = |obj: &serde_json::Map<String, Value>| -> bool {
-        let Some(raw_state) = obj.get("state").or_else(|| obj.get("status")) else {
-            return false;
-        };
-        serde_json::from_value::<ucc_core::execution::WriteState>(raw_state.clone())
-            .map(|ws| ws.is_terminal())
-            .unwrap_or(false)
-    };
     let record_has_torn = |entries: &[&serde_json::Map<String, Value>]| -> bool {
         let mut last_state: BTreeMap<(String, String), bool> = BTreeMap::new();
-        let mut anon_idx = 0usize;
         for obj in entries {
-            let tx_key = obj
-                .get("tx_id")
-                .or_else(|| obj.get("id"))
-                .map(key_part)
-                .unwrap_or_else(|| {
-                    anon_idx += 1;
-                    format!("__anon_{anon_idx}")
-                });
-            let op_key = obj.get("op_id").map(key_part).unwrap_or_default();
-            last_state.insert((tx_key, op_key), entry_is_terminal(obj));
+            let Some(tx_val) = obj.get("tx_id") else {
+                return true;
+            };
+            let Some(entry_obj) = obj.get("entry").and_then(Value::as_object) else {
+                return true;
+            };
+            let Some(op_val) = entry_obj.get("op_id") else {
+                return true;
+            };
+            let Some(raw_state) = entry_obj.get("state") else {
+                return true;
+            };
+            let is_clean =
+                serde_json::from_value::<ucc_core::execution::WriteState>(raw_state.clone())
+                    .map(is_clean_for_rollback)
+                    .unwrap_or(false);
+            last_state.insert((key_part(tx_val), key_part(op_val)), is_clean);
         }
-        last_state.values().any(|is_term| !*is_term)
+        last_state.values().any(|clean| !*clean)
     };
     for journal_path in candidates {
         let bytes = match read_bounded_nofollow_with_limit(&journal_path, MAX_JOURNAL_BYTES) {

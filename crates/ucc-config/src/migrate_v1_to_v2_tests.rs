@@ -620,8 +620,25 @@ fn scale_kb_brightness_helper_handles_zero_and_custom_max() {
     );
 }
 
+fn journal_record_line(tx_id: u64, op_id: u64, state: &str) -> String {
+    json!({
+        "schema_version": 1,
+        "tx_id": tx_id,
+        "checksum_fnv64": 0,
+        "entry": {
+            "op_id": op_id,
+            "resource": "sysfs:cpu/governor",
+            "expected_resource_rev": 0,
+            "baseline_value": { "Bool": false },
+            "target_value": { "Bool": true },
+            "state": state
+        }
+    })
+    .to_string()
+}
+
 #[test]
-fn detect_torn_journal_handles_pascal_case_clean_and_mixed_multi_op() {
+fn detect_torn_journal_parses_real_journal_record_lines() {
     let dir = tempdir().expect("tempdir");
     let settings_path = dir.path().join("settings");
     let paths = MigrationPaths {
@@ -635,41 +652,80 @@ fn detect_torn_journal_handles_pascal_case_clean_and_mixed_multi_op() {
 
     let journal_path = dir.path().join("tx_journal.json");
 
-    // 1. Clean PascalCase WriteState journal (terminal states) -> rollback succeeds.
-    let clean = json!([
-        { "tx_id": "tx-1", "op_id": 1, "state": "Dispatched" },
-        { "tx_id": "tx-1", "op_id": 1, "state": "Compensated" },
-        { "tx_id": "tx-1", "op_id": 2, "state": "ConfirmedNotApplied" },
-        { "tx_id": "tx-2", "op_id": 1, "state": "Superseded" }
-    ]);
-    std::fs::write(&journal_path, clean.to_string()).expect("write clean journal");
-    let (restored, _) = crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths)
-        .expect("clean PascalCase WriteState journal must allow rollback");
-    assert!(restored.exists());
+    // 1. Clean states -> NOT torn (rollback succeeds).
+    for (idx, state) in [
+        "ConfirmedApplied",
+        "ConfirmedNotApplied",
+        "Compensated",
+        "Superseded",
+        "NotStarted",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let line = journal_record_line((idx + 1) as u64, 1, state);
+        std::fs::write(&journal_path, format!("{line}\n")).expect("write clean journal");
+        let (restored, _) = crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths)
+            .unwrap_or_else(|e| panic!("clean state {state} must allow rollback: {e}"));
+        assert!(restored.exists());
+        run_auto_migration(&paths, false).expect("re-migrate v1->v2");
+    }
 
-    // Re-migrate so we can test a torn mixed multi-op transaction on the same tx_id.
-    run_auto_migration(&paths, false).expect("re-migrate v1->v2");
+    // 2. Torn/unresolved states -> TORN (rollback blocked).
+    for (idx, state) in [
+        "Dispatched",
+        "OutcomeUnknown",
+        "CompensationPending",
+        "CompensationUnknown",
+        "CompensationFailed",
+        "CompensationConflict",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let line = journal_record_line((idx + 10) as u64, 1, state);
+        std::fs::write(&journal_path, format!("{line}\n")).expect("write torn journal");
+        assert!(
+            matches!(
+                crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths),
+                Err(MigrationError::DowngradeBlocked(_))
+            ),
+            "unresolved/torn state {state} must block rollback"
+        );
+    }
 
-    // 2. Mixed multi-op torn transaction: op_id=1 is Dispatched (non-terminal),
-    // followed by op_id=2 Compensated (terminal) in the SAME tx_id -> must block rollback!
-    let mixed_torn = json!([
-        { "tx_id": "tx-9", "op_id": 1, "state": "Dispatched" },
-        { "tx_id": "tx-9", "op_id": 2, "state": "Compensated" }
-    ]);
-    std::fs::write(&journal_path, mixed_torn.to_string()).expect("write mixed torn journal");
+    // 3. Multi-op transaction where earlier op_id is torn (Dispatched) and later op_id is clean
+    // (ConfirmedApplied) -> TORN.
+    let mixed_torn = format!(
+        "{}\n{}\n",
+        journal_record_line(20, 1, "Dispatched"),
+        journal_record_line(20, 2, "ConfirmedApplied")
+    );
+    std::fs::write(&journal_path, mixed_torn).expect("write mixed torn journal");
     assert!(
         matches!(
             crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths),
             Err(MigrationError::DowngradeBlocked(_))
         ),
-        "later terminal op_id must not mask earlier torn op_id in same tx_id"
+        "later clean op_id must not mask earlier torn op_id in same tx_id"
     );
 
-    // 3. Unknown/lowercase state string fails closed -> blocks rollback.
-    let bad_state = json!([
-        { "tx_id": "tx-10", "op_id": 1, "state": "committed" }
-    ]);
-    std::fs::write(&journal_path, bad_state.to_string()).expect("write invalid state journal");
+    // 4. Multi-op transaction where earlier op_id is Dispatched and later line for the SAME
+    // (tx_id, op_id) transitions to ConfirmedApplied -> NOT torn.
+    let resolved_same_op = format!(
+        "{}\n{}\n",
+        journal_record_line(21, 1, "Dispatched"),
+        journal_record_line(21, 1, "ConfirmedApplied")
+    );
+    std::fs::write(&journal_path, resolved_same_op).expect("write resolved same-op journal");
+    let (restored, _) = crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths)
+        .expect("same (tx_id, op_id) transitioning to ConfirmedApplied must allow rollback");
+    assert!(restored.exists());
+    run_auto_migration(&paths, false).expect("re-migrate v1->v2");
+
+    // 5. Unrecognized/lowercase state string -> TORN (fail-closed).
+    let bad_state = journal_record_line(30, 1, "committed");
+    std::fs::write(&journal_path, format!("{bad_state}\n")).expect("write invalid state journal");
     assert!(
         matches!(
             crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths),
@@ -677,6 +733,33 @@ fn detect_torn_journal_handles_pascal_case_clean_and_mixed_multi_op() {
         ),
         "unrecognized non-PascalCase WriteState must fail closed"
     );
+
+    // 6. Missing nested entry / entry.op_id / entry.state / malformed JSON -> TORN (fail-closed).
+    for (label, content) in [
+        (
+            "flat_missing_entry",
+            json!({ "tx_id": 40, "op_id": 1, "state": "ConfirmedApplied" }).to_string(),
+        ),
+        (
+            "missing_entry_op_id",
+            json!({ "schema_version": 1, "tx_id": 41, "entry": { "state": "ConfirmedApplied" } })
+                .to_string(),
+        ),
+        (
+            "missing_entry_state",
+            json!({ "schema_version": 1, "tx_id": 42, "entry": { "op_id": 1 } }).to_string(),
+        ),
+        ("malformed_json", "{not valid json".to_string()),
+    ] {
+        std::fs::write(&journal_path, format!("{content}\n")).expect("write malformed journal");
+        assert!(
+            matches!(
+                crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths),
+                Err(MigrationError::DowngradeBlocked(_))
+            ),
+            "{label} must fail closed"
+        );
+    }
 }
 
 #[cfg(unix)]

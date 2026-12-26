@@ -29,10 +29,17 @@ fn default_offset_bounds(clock_type: c_uint) -> (i32, i32) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LockedClocksRollback {
+    None,
+    Reset,
+    Restore(u32, u32),
+}
+
 struct RollbackState {
     pstate: c_uint,
     power_limit: Option<u32>,
-    undo_locked_clocks: bool,
+    locked_clocks: LockedClocksRollback,
     mem_offset: Option<i32>,
     core_offset: Option<i32>,
 }
@@ -267,8 +274,10 @@ impl NvmlWrapper {
         };
         let ret = unsafe { setter(handle, min_mhz, max_mhz) };
         if ret == NVML_SUCCESS {
-            *self.locked_clocks.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((min_mhz, max_mhz));
+            self.locked_clocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(handle as usize, (min_mhz, max_mhz));
             Ok(())
         } else {
             Err(NvmlError::NvmlCall(ret))
@@ -285,7 +294,10 @@ impl NvmlWrapper {
         };
         let ret = unsafe { setter(handle) };
         if ret == NVML_SUCCESS {
-            *self.locked_clocks.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.locked_clocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(handle as usize));
             Ok(())
         } else {
             Err(NvmlError::NvmlCall(ret))
@@ -332,7 +344,12 @@ impl NvmlWrapper {
             || power_limit_max_mw.is_some()
             || core_clock_mhz.is_some();
 
-        let locked = *self.locked_clocks.lock().unwrap_or_else(|e| e.into_inner());
+        let locked = self
+            .locked_clocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(handle as usize))
+            .copied();
         let (locked_clocks_enabled, locked_min_mhz, locked_max_mhz) = match locked {
             Some((mn, mx)) => (true, mn, mx),
             None => (
@@ -433,12 +450,24 @@ impl NvmlWrapper {
                 }
             }
         }
-        if rollback.undo_locked_clocks {
-            if let Err(NvmlError::NvmlCall(code)) =
-                self.reset_locked_clocks_raw(session_guard, handle)
-            {
-                if is_fatal_nvml_error(code) {
-                    return Some(code);
+        match rollback.locked_clocks {
+            LockedClocksRollback::None => {}
+            LockedClocksRollback::Reset => {
+                if let Err(NvmlError::NvmlCall(code)) =
+                    self.reset_locked_clocks_raw(session_guard, handle)
+                {
+                    if is_fatal_nvml_error(code) {
+                        return Some(code);
+                    }
+                }
+            }
+            LockedClocksRollback::Restore(min_mhz, max_mhz) => {
+                if let Err(NvmlError::NvmlCall(code)) =
+                    self.set_locked_clocks_raw(session_guard, handle, min_mhz, max_mhz)
+                {
+                    if is_fatal_nvml_error(code) {
+                        return Some(code);
+                    }
                 }
             }
         }
@@ -534,10 +563,17 @@ impl NvmlWrapper {
             }
         }
 
+        let prev_locked_clocks = self
+            .locked_clocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(handle as usize))
+            .copied();
+
         // 2. Apply changes under the continuously held session_guard with rollback.
         let mut applied_core = None;
         let mut applied_mem = None;
-        let mut applied_locked = false;
+        let mut locked_clocks_rollback = LockedClocksRollback::None;
 
         macro_rules! try_step {
             ($expr:expr) => {
@@ -551,7 +587,7 @@ impl NvmlWrapper {
                         RollbackState {
                             pstate,
                             power_limit: None,
-                            undo_locked_clocks: applied_locked,
+                            locked_clocks: locked_clocks_rollback,
                             mem_offset: applied_mem,
                             core_offset: applied_core,
                         },
@@ -585,9 +621,15 @@ impl NvmlWrapper {
         }
         if req.reset_locked_clocks == Some(true) {
             try_step!(self.reset_locked_clocks_raw(session_guard, handle));
+            if let Some((min_mhz, max_mhz)) = prev_locked_clocks {
+                locked_clocks_rollback = LockedClocksRollback::Restore(min_mhz, max_mhz);
+            }
         } else if let (Some(min_mhz), Some(max_mhz)) = (req.locked_min_mhz, req.locked_max_mhz) {
             try_step!(self.set_locked_clocks_raw(session_guard, handle, min_mhz, max_mhz));
-            applied_locked = true;
+            locked_clocks_rollback = match prev_locked_clocks {
+                Some((prev_min, prev_max)) => LockedClocksRollback::Restore(prev_min, prev_max),
+                None => LockedClocksRollback::Reset,
+            };
         }
         if let Some(power_mw) = req.power_limit_mw {
             try_step!(self.set_power_limit_raw(session_guard, handle, power_mw));

@@ -423,10 +423,10 @@ impl DeadmanState {
         if self.owner_generation >= u64::MAX - 1 {
             return Err(DeadmanError::InvalidArgument);
         }
+        // Kernel-side claims advance owner_generation strictly by +1 (guarded against
+        // exhaustion above), so the jump is always 1 <= UWCC_DEADMAN_MAX_GEN_JUMP
+        // (asserted > 0 at compile time). Cross-step jump bounds are enforced by oracle.rs.
         let issued_gen = self.owner_generation + 1;
-        if issued_gen.saturating_sub(self.owner_generation) > UWCC_DEADMAN_MAX_GEN_JUMP {
-            return Err(DeadmanError::InvalidArgument);
-        }
         self.owner_id = Some(caller_id);
         self.owner_generation = issued_gen;
         self.last_seq = seq;

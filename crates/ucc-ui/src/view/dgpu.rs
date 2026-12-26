@@ -86,10 +86,14 @@ fn update_tuning(ui: &Shell, v: &Vm, sleeping: bool) {
         draft.sync_if_needed(raw);
     }
 
-    let core_min = raw["coreOffsetMinMhz"].as_i64().unwrap_or(-500) as i32;
-    let core_max = (raw["coreOffsetMaxMhz"].as_i64().unwrap_or(500) as i32).max(core_min);
-    let mem_min = raw["memOffsetMinMhz"].as_i64().unwrap_or(-1000) as i32;
-    let mem_max = (raw["memOffsetMaxMhz"].as_i64().unwrap_or(3000) as i32).max(mem_min);
+    let raw_i32 = |key: &str, default: i64| {
+        let val = raw[key].as_i64().unwrap_or(default);
+        i32::try_from(val).unwrap_or(if val < 0 { i32::MIN } else { i32::MAX })
+    };
+    let core_min = raw_i32("coreOffsetMinMhz", -500);
+    let core_max = raw_i32("coreOffsetMaxMhz", 500).max(core_min);
+    let mem_min = raw_i32("memOffsetMinMhz", -1000);
+    let mem_max = raw_i32("memOffsetMaxMhz", 3000).max(mem_min);
     let range_min =
         i32::try_from(raw["clockRangeMinMhz"].as_u64().unwrap_or(210)).unwrap_or(i32::MAX);
     let range_max = i32::try_from(raw["clockRangeMaxMhz"].as_u64().unwrap_or(3100))

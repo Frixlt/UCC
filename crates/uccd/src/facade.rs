@@ -131,7 +131,7 @@ impl ScopedLiveHardwarePort {
         let Some(ctx) = ctx_opt else {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::CapabilityUnavailable,
-                "action requires live hardware controller binding",
+                Self::ERR_MISSING_HW_BINDING,
             ));
         };
         let ScopedDispatchCtx {
@@ -157,9 +157,9 @@ impl ScopedLiveHardwarePort {
                     ActionErrorCode::HardwareUnavailable
                 };
                 let msg = if hit_deadline {
-                    "action deadline expired before hardware dispatch enqueue"
+                    Self::ERR_DEADLINE_BEFORE_ENQUEUE
                 } else {
-                    "hardware dispatch channel full; timed out before enqueue"
+                    Self::ERR_CHANNEL_FULL_BEFORE_ENQUEUE
                 };
                 return Err(ActionError::retryable(code, msg));
             }
@@ -168,7 +168,7 @@ impl ScopedLiveHardwarePort {
                 Err(mpsc::TrySendError::Disconnected(_)) => {
                     return Err(ActionError::retryable(
                         ActionErrorCode::HardwareUnavailable,
-                        "hardware dispatch channel closed before execution",
+                        Self::ERR_CHANNEL_CLOSED_BEFORE_EXEC,
                     ));
                 }
                 Err(mpsc::TrySendError::Full(returned)) => {
@@ -186,28 +186,40 @@ impl ScopedLiveHardwarePort {
             .map_err(|err| match err {
                 mpsc::RecvTimeoutError::Timeout => ActionError::retryable(
                     ActionErrorCode::DeadlineExceeded,
-                    "hardware dispatch worker timed out after enqueue; outcome unknown",
+                    Self::ERR_TIMEOUT_AFTER_ENQUEUE,
                 ),
                 mpsc::RecvTimeoutError::Disconnected => ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
-                    "hardware dispatch worker dropped after enqueue; outcome unknown",
+                    Self::ERR_DROPPED_AFTER_ENQUEUE,
                 ),
             })?
     }
+
+    const ERR_MISSING_HW_BINDING: &'static str = "action requires live hardware controller binding";
+    const ERR_DEADLINE_BEFORE_ENQUEUE: &'static str =
+        "action deadline expired before hardware dispatch enqueue";
+    const ERR_CHANNEL_FULL_BEFORE_ENQUEUE: &'static str =
+        "hardware dispatch channel full; timed out before enqueue";
+    const ERR_CHANNEL_CLOSED_BEFORE_EXEC: &'static str =
+        "hardware dispatch channel closed before execution";
+    const ERR_TIMEOUT_AFTER_ENQUEUE: &'static str =
+        "hardware dispatch worker timed out after enqueue; outcome unknown";
+    const ERR_DROPPED_AFTER_ENQUEUE: &'static str =
+        "hardware dispatch worker dropped after enqueue; outcome unknown";
 }
 
 impl ActionHardwarePort for ScopedLiveHardwarePort {
     fn classify_outcome_unknown(&self, err: &ActionError) -> Option<bool> {
-        let msg = err.message.as_str();
-        if msg.contains("after enqueue") || msg.contains("outcome unknown") {
-            Some(true)
-        } else if msg.contains("before enqueue")
-            || msg.contains("before execution")
-            || msg.contains("requires live hardware controller binding")
-        {
-            Some(false)
-        } else {
-            None
+        match (err.code, err.message.as_str()) {
+            (ActionErrorCode::DeadlineExceeded, Self::ERR_TIMEOUT_AFTER_ENQUEUE)
+            | (ActionErrorCode::HardwareUnavailable, Self::ERR_DROPPED_AFTER_ENQUEUE) => Some(true),
+            (ActionErrorCode::CapabilityUnavailable, Self::ERR_MISSING_HW_BINDING)
+            | (ActionErrorCode::DeadlineExceeded, Self::ERR_DEADLINE_BEFORE_ENQUEUE)
+            | (ActionErrorCode::HardwareUnavailable, Self::ERR_CHANNEL_FULL_BEFORE_ENQUEUE)
+            | (ActionErrorCode::HardwareUnavailable, Self::ERR_CHANNEL_CLOSED_BEFORE_EXEC) => {
+                Some(false)
+            }
+            _ => None,
         }
     }
 

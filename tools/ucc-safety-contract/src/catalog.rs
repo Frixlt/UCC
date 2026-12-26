@@ -423,11 +423,6 @@ pub fn default_ec_write_allowlist() -> BTreeMap<u16, EcRegisterSafetyRule> {
         (0x07C6, 0x07, 0x00), // AP OEM 6 / RamFan latch
         (0x07C7, 0x02, 0x00), // LC status host mask
         (0x07CC, 0x80, 0x00), // USB-C charge priority
-        (0x07D0, 0xFF, 0x00), // Charge limit down
-        (0x07E2, 0xFF, 0x00), // Lightbar battery control
-        (0x07E3, 0xFF, 0x00), // Lightbar battery red
-        (0x07E4, 0xFF, 0x00), // Lightbar battery green
-        (0x07E5, 0xFF, 0x00), // Lightbar battery blue
         (0x07E8, 0x20, 0x00), // Custom mode AC shadow
         (0x1804, 0xFF, 0x00), // Fan 1 (CPU) target duty
         (0x1809, 0xFF, 0x00), // Fan 2 (GPU) target duty
