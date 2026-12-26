@@ -34,6 +34,8 @@ pub fn load_workspace_inventory(manifest: &Path) -> Result<Value, String> {
         .then(|| json!({ "workspace_root": ws, "package_count": pkgs, "target_count": targets, "feature_count": features }))
         .ok_or_else(|| "zero workspace packages".into())
 }
+// Checks clippy.toml presence before invoking cargo clippy.
+#[allow(clippy::disallowed_methods)]
 pub fn run_semantic_clippy_check(
     m: &Path,
     conf: &Path,
@@ -77,6 +79,8 @@ pub fn run_semantic_clippy_check(
 fn lock_gate(n: usize, v: Vec<Value>, err: Option<String>) -> Value {
     gate_json("NO_SIM_DEPS_IN_PROD_LOCK", Some(("packages_scanned", n)), Value::Array(v), err)
 }
+// Optional tools/ workspace directory presence probe.
+#[allow(clippy::disallowed_methods)]
 pub fn check_no_sim_deps_in_prod_lock(repo_root: &Path) -> Value {
     let mut bad: BTreeSet<String> = FORBIDDEN_SIM_CRATES.iter().map(|&s| s.into()).collect();
     if repo_root.join("tools").is_dir() {

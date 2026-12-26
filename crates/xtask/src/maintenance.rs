@@ -61,6 +61,8 @@ impl CommandRunner for SystemCommandRunner {
         })
     }
 }
+// Reads virtual procfs /proc/self/status.
+#[allow(clippy::disallowed_methods)]
 pub fn current_euid_is_root() -> bool {
     let s = fs::read_to_string("/proc/self/status").unwrap_or_default();
     s.lines()
@@ -93,6 +95,8 @@ fn rjson(p: &Path) -> Res<Value> { serde_json::from_str(&crate::read_regular_to_
 fn wjson(p: &Path, v: &Value, m: u32) -> Res<()> {
     crate::atomic_write_bytes(p, format!("{}\n", serde_json::to_string_pretty(v).map_err(err)?).as_bytes(), Some(m)).map_err(err)
 }
+// Uses explicit O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC before hashing.
+#[allow(clippy::disallowed_methods)]
 fn sha256(p: &Path) -> Res<String> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -319,6 +323,8 @@ pub fn verify_junit_report(path: &Path, label: &str, allow_failure: bool) -> Res
     }
     Ok(total)
 }
+// Build-time staging CLI; reads sysfs LED metadata and stages package assets.
+#[allow(clippy::disallowed_methods)]
 pub fn prepare_deployment_cli(
     args: &[String],
     root: &Path,
@@ -508,6 +514,8 @@ impl<'a> DeploymentManager<'a> {
         let package_preexisting = run_ok(self.runner, "pacman", &["-Qq"], &[])?
             .lines()
             .any(|name| name == PACKAGE_NAME);
+        // Timestamped backup directory name for CLI deploy.
+        #[allow(clippy::disallowed_methods)]
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -639,6 +647,8 @@ impl<'a> DesktopTransition<'a> {
         wjson(&self.directory.join("state.json"), &st, 0o600)?;
         Ok(st)
     }
+    // Backs up user desktop files; copies are performed with read_regular_bytes_nofollow.
+    #[allow(clippy::disallowed_methods)]
     pub fn quiesce(&self, source: &Path) -> Res<Value> {
         let bk = self.directory.join("backup");
         fs::create_dir_all(&bk).map_err(err)?;
@@ -761,7 +771,7 @@ pub fn run_parser_check(repo_root: &Path, versions_matched: usize, sbom_json: &s
 
 fn write_arch_pkginfo(stage: &Path, repo_root: &Path) -> Res<()> {
     let cargo_toml_path = repo_root.join("Cargo.toml");
-    let cargo_toml = fs::read_to_string(&cargo_toml_path).map_err(err)?;
+    let cargo_toml = crate::read_regular_to_string_nofollow(&cargo_toml_path).map_err(err)?;
     let doc: toml_edit::DocumentMut = cargo_toml.parse().map_err(err)?;
     let raw_ver = doc
         .get("workspace")
@@ -781,6 +791,8 @@ fn write_arch_pkginfo(stage: &Path, repo_root: &Path) -> Res<()> {
         |(base, pre)| format!("{base}{}", pre.replace(['-', '.'], "")),
     );
     let arch = std::env::consts::ARCH;
+    // Arch .PKGINFO builddate metadata timestamp.
+    #[allow(clippy::disallowed_methods)]
     let builddate = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1032,6 +1044,8 @@ fn install_system_package_assets(repo_root: &Path, stage: &Path) -> Res<()> {
     ];
     for (src_rel, dst_rel) in assets {
         let (src, dst) = (repo_root.join(src_rel), stage.join(dst_rel));
+        // Asset presence check before read_regular_bytes_nofollow.
+        #[allow(clippy::disallowed_methods)]
         if !src.is_file() {
             return Err(format!("missing system package asset: {}", src.display()));
         }

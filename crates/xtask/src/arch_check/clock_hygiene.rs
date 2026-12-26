@@ -13,6 +13,8 @@ use syn::{ExprMethodCall, ExprPath, Item, ItemImpl, UseTree};
 pub fn check_clock_hygiene(repo_root: &Path) -> Value {
     check_clock_hygiene_with(repo_root, None)
 }
+// Checks target directory presence before AST walk.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn check_clock_hygiene_with(repo_root: &Path, cached: Option<&[ParsedRs]>) -> Value {
     let g = |n, v, e| gate_json("CLOCK_HYGIENE", Some(("files_scanned", n)), v, e);
     let (mut n, mut violations) = (0usize, Vec::new());

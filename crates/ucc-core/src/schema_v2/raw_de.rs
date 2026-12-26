@@ -6,6 +6,29 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawLightbarBatteryStateV2 {
+    enabled: bool,
+    red: u8,
+    green: u8,
+    blue: u8,
+}
+
+impl TryFrom<RawLightbarBatteryStateV2> for LightbarBatteryStateV2 {
+    type Error = String;
+    fn try_from(r: RawLightbarBatteryStateV2) -> Result<Self, Self::Error> {
+        let s = Self {
+            enabled: r.enabled,
+            red: r.red,
+            green: r.green,
+            blue: r.blue,
+        };
+        s.validate()?;
+        Ok(s)
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct RawChargingConfigV2 {
     #[serde(default)]
     start_threshold_pct: Option<u8>,

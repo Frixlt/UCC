@@ -74,7 +74,10 @@ impl MigrationLock {
 
     /// Acquires locks on `settings_path.parent()` (shared `.ucc-settings.lock` + `.ucc-migration.lock`)
     /// and on `backup_dir` (`.ucc-migration.lock`) when distinct.
-    pub(crate) fn acquire_for(settings_path: &Path, backup_dir: &Path) -> Result<Self, MigrationError> {
+    pub(crate) fn acquire_for(
+        settings_path: &Path,
+        backup_dir: &Path,
+    ) -> Result<Self, MigrationError> {
         let settings_dir = settings_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -96,29 +99,31 @@ impl MigrationLock {
             use std::os::fd::AsFd;
             let sdir = crate::persistence::unix_io::open_dir_nofollow(settings_dir)
                 .map_err(|e| MigrationError::Config(e.to_string()))?;
-            let settings_lock = crate::persistence::unix_io::lock_settings_dir(sdir.as_fd(), settings_dir)
-                .map_err(|e| MigrationError::Config(e.to_string()))?;
+            let settings_lock =
+                crate::persistence::unix_io::lock_settings_dir(sdir.as_fd(), settings_dir)
+                    .map_err(|e| MigrationError::Config(e.to_string()))?;
             let mut flocks = Vec::new();
-            let lock_one = |dir_path: &Path, dir: &nix::dir::Dir| -> Result<Flock<File>, MigrationError> {
-                let lock_path = dir_path.join(".ucc-migration.lock");
-                let fd = openat(
-                    dir.as_fd(),
-                    ".ucc-migration.lock",
-                    OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                    Mode::from_bits_truncate(0o600),
-                )
-                .map_err(|e| MigrationError::Io {
-                    path: lock_path.clone(),
-                    source: std::io::Error::from_raw_os_error(e as i32),
-                })?;
-                let file = File::from(fd);
-                Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| {
-                    MigrationError::Io {
-                        path: lock_path,
+            let lock_one =
+                |dir_path: &Path, dir: &nix::dir::Dir| -> Result<Flock<File>, MigrationError> {
+                    let lock_path = dir_path.join(".ucc-migration.lock");
+                    let fd = openat(
+                        dir.as_fd(),
+                        ".ucc-migration.lock",
+                        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                        Mode::from_bits_truncate(0o600),
+                    )
+                    .map_err(|e| MigrationError::Io {
+                        path: lock_path.clone(),
                         source: std::io::Error::from_raw_os_error(e as i32),
-                    }
-                })
-            };
+                    })?;
+                    let file = File::from(fd);
+                    Flock::lock(file, FlockArg::LockExclusiveNonblock).map_err(|(_, e)| {
+                        MigrationError::Io {
+                            path: lock_path,
+                            source: std::io::Error::from_raw_os_error(e as i32),
+                        }
+                    })
+                };
             flocks.push(lock_one(settings_dir, &sdir)?);
             if backup_dir != settings_dir {
                 let bdir = crate::persistence::unix_io::open_dir_nofollow(backup_dir)
@@ -132,8 +137,8 @@ impl MigrationLock {
         }
         #[cfg(not(unix))]
         {
-            let lock_one = |dir_path: &Path| -> Result<File, MigrationError> {
-                let lock_path = dir_path.join(".ucc-migration.lock");
+            let lock_one = |dir_path: &Path, name: &str| -> Result<File, MigrationError> {
+                let lock_path = dir_path.join(name);
                 check_dir_and_target_no_reparse(dir_path, &lock_path)?;
                 let mut opts = fs::OpenOptions::new();
                 opts.read(true).write(true).create(true);
@@ -159,9 +164,12 @@ impl MigrationLock {
                 })?;
                 Ok(file)
             };
-            let mut files = vec![lock_one(settings_dir)?];
+            let mut files = vec![
+                lock_one(settings_dir, ".ucc-settings.lock")?,
+                lock_one(settings_dir, ".ucc-migration.lock")?,
+            ];
             if backup_dir != settings_dir {
-                files.push(lock_one(backup_dir)?);
+                files.push(lock_one(backup_dir, ".ucc-migration.lock")?);
             }
             Ok(Self { _files: files })
         }
@@ -287,11 +295,7 @@ pub(crate) fn write_unique_backup_nofollow(
         let fd = openat(
             dir.as_fd(),
             tmp_name.as_str(),
-            OFlag::O_WRONLY
-                | OFlag::O_CREAT
-                | OFlag::O_EXCL
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_CLOEXEC,
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::from_bits_truncate(0o600),
         )
         .map_err(|e| MigrationError::Io {
@@ -313,7 +317,7 @@ pub(crate) fn write_unique_backup_nofollow(
         })?;
         drop(f);
 
-        for attempt in 0u32..64 {
+        for attempt in 0u32..1024 {
             let name = if attempt == 0 {
                 format!("{prefix}{stamp}{suffix}")
             } else {
@@ -376,7 +380,7 @@ pub(crate) fn write_unique_backup_nofollow(
         })?;
         drop(f);
 
-        for attempt in 0u32..64 {
+        for attempt in 0u32..1024 {
             let name = if attempt == 0 {
                 format!("{prefix}{stamp}{suffix}")
             } else {

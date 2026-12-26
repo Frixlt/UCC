@@ -65,13 +65,6 @@ evidence = "E6"
 description = "cTGP and Dynamic Boost control registers (incl. DB_MAX_TGP)"
 
 [[ec_write_range]]
-start = 0x0748
-end = 0x074B
-manual_fan = false
-evidence = "E5"
-description = "Lightbar AC control and RGB registers"
-
-[[ec_write_range]]
 start = 0x074E
 end = 0x074E
 manual_fan = false
@@ -182,20 +175,6 @@ end = 0x07CC
 manual_fan = false
 evidence = "E5"
 description = "USB-C power priority CHARGE_PRIO"
-
-[[ec_write_range]]
-start = 0x07D0
-end = 0x07D0
-manual_fan = false
-evidence = "E5"
-description = "Lower battery charge threshold CHARGE_LIMIT_DOWN"
-
-[[ec_write_range]]
-start = 0x07E2
-end = 0x07E5
-manual_fan = false
-evidence = "E5"
-description = "Battery-mode lightbar control and RGB registers"
 
 [[ec_write_range]]
 start = 0x07E8
@@ -521,6 +500,24 @@ start = 0x0DFF
 end = 0x0DFF
 evidence = "E6"
 reason = "Dangerous N133MRO62 OEM configuration flash-commit trigger"
+
+[[forbidden_register]]
+start = 0x0748
+end = 0x074B
+evidence = "E5"
+reason = "Inactive on N133MRO62 (X6AR55xY): 0 firmware references (legacy lightbar AC/RGB)"
+
+[[forbidden_register]]
+start = 0x07D0
+end = 0x07D0
+evidence = "E5"
+reason = "Inactive on N133MRO62 (X6AR55xY): 0 firmware references (legacy CHARGE_LIMIT_DOWN)"
+
+[[forbidden_register]]
+start = 0x07E2
+end = 0x07E5
+evidence = "E5"
+reason = "Inactive on N133MRO62 (X6AR55xY): 0 firmware references (legacy battery lightbar)"
 
 [[forbidden_register]]
 start = 0x0F60

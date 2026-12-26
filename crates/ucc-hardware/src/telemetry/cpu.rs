@@ -131,11 +131,12 @@ impl RaplEnergyCounter {
                 max_range = s.trim().parse::<u64>().ok();
             }) {
                 Ok(_) => {
-                    self.max_energy_range_probed = true;
                     self.max_energy_range_uj = max_range;
+                    self.max_energy_range_probed = max_range.is_some();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    self.max_energy_range_probed = true;
+                    // Do not permanently latch wrap-around off on transient NotFound.
+                    self.max_energy_range_probed = false;
                     self.max_energy_range_uj = None;
                 }
                 Err(_) => {}
@@ -449,7 +450,7 @@ impl CpuTelemetryReader {
                     .is_ok()
             {
                 if let Some(val) = parsed {
-                    if (1..=150_000).contains(&val) {
+                    if (0..=150_000).contains(&val) {
                         return Some(val as f64 / 1000.0);
                     }
                 }
@@ -470,6 +471,7 @@ impl CpuTelemetryReader {
         };
         entries.sort();
 
+        let mut fallback: Option<(PathBuf, f64)> = None;
         for entry in entries {
             let Ok(name) = sysfs.read(&entry.join("name")) else {
                 continue;
@@ -478,19 +480,65 @@ impl CpuTelemetryReader {
             if !matches!(trimmed, "coretemp" | "k10temp" | "zenpower") {
                 continue;
             }
-            let temp_path = entry.join("temp1_input");
-            if let Ok(milli_c) = sysfs.read(&temp_path) {
-                if let Ok(val) = milli_c.trim().parse::<i64>() {
-                    if (1..=150_000).contains(&val) {
-                        *self
-                            .temp_input_path
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) =
-                            TempSensorCache::Found(Arc::new(temp_path));
-                        return Some(val as f64 / 1000.0);
+            let label = sysfs
+                .read(&entry.join("temp1_label"))
+                .ok()
+                .map(|s| s.trim().to_string());
+            let preferred_match = matches!(label.as_deref(), Some("Tdie" | "Package id 0"));
+            if preferred_match {
+                let temp_path = entry.join("temp1_input");
+                if let Ok(milli_c) = sysfs.read(&temp_path) {
+                    if let Ok(val) = milli_c.trim().parse::<i64>() {
+                        if (0..=150_000).contains(&val) {
+                            *self
+                                .temp_input_path
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) =
+                                TempSensorCache::Found(Arc::new(temp_path));
+                            return Some(val as f64 / 1000.0);
+                        }
                     }
                 }
             }
+            if matches!(trimmed, "k10temp" | "zenpower") && label.as_deref() == Some("Tctl") {
+                // On AMD CPUs prefer `Tdie` on temp2..=temp4 over `Tctl` (which may carry an offset).
+                for idx in 2..=4u8 {
+                    let lbl_path = entry.join(format!("temp{idx}_label"));
+                    if sysfs.read(&lbl_path).is_ok_and(|l| l.trim() == "Tdie") {
+                        let temp_path = entry.join(format!("temp{idx}_input"));
+                        if let Ok(milli_c) = sysfs.read(&temp_path) {
+                            if let Ok(val) = milli_c.trim().parse::<i64>() {
+                                if (0..=150_000).contains(&val) {
+                                    *self
+                                        .temp_input_path
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) =
+                                        TempSensorCache::Found(Arc::new(temp_path));
+                                    return Some(val as f64 / 1000.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Fall back to temp1_input only when label is absent or explicitly `Tctl`.
+            if fallback.is_none() && (label.is_none() || label.as_deref() == Some("Tctl")) {
+                let temp_path = entry.join("temp1_input");
+                if let Ok(milli_c) = sysfs.read(&temp_path) {
+                    if let Ok(val) = milli_c.trim().parse::<i64>() {
+                        if (0..=150_000).contains(&val) {
+                            fallback = Some((temp_path, val as f64 / 1000.0));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((temp_path, temp_c)) = fallback {
+            *self
+                .temp_input_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = TempSensorCache::Found(Arc::new(temp_path));
+            return Some(temp_c);
         }
         *self
             .temp_input_path
@@ -625,5 +673,41 @@ mod tests {
             counter.sample_power_watts_with_boottime(&sysfs, t3, Some(Duration::from_secs(163))),
             None
         );
+    }
+
+    #[test]
+    fn rapl_not_found_max_range_retries_on_next_sample() {
+        let sysfs = MockSysfs::new();
+        let domain = PathBuf::from("/sys/class/powercap/intel-rapl:0");
+        sysfs.set_file(domain.join("energy_uj"), "99000000\n");
+        let mut counter = RaplEnergyCounter::new(&domain);
+        let t0 = Instant::now();
+        assert_eq!(
+            counter.sample_power_watts_with_boottime(&sysfs, t0, Some(Duration::from_secs(10))),
+            None
+        );
+
+        // File appears later; next sample must probe it and wrap properly.
+        sysfs.set_file(domain.join("max_energy_range_uj"), "100000000\n");
+        sysfs.set_file(domain.join("energy_uj"), "5000000\n");
+        let t1 = t0 + Duration::from_secs(1);
+        let watts = counter
+            .sample_power_watts_with_boottime(&sysfs, t1, Some(Duration::from_secs(11)))
+            .expect("wrap must succeed after delayed max_energy_range_uj");
+        assert!((watts - 6.0).abs() < 1e-6, "expected 6.0 W, got {watts}");
+    }
+
+    #[test]
+    fn cpu_temp_accepts_zero_c_and_prefers_tdie_over_tctl() {
+        let sysfs = MockSysfs::new();
+        let hwmon = PathBuf::from("/sys/class/hwmon/hwmon0");
+        sysfs.set_file(hwmon.join("name"), "k10temp\n");
+        sysfs.set_file(hwmon.join("temp1_label"), "Tctl\n");
+        sysfs.set_file(hwmon.join("temp1_input"), "55000\n");
+        sysfs.set_file(hwmon.join("temp2_label"), "Tdie\n");
+        sysfs.set_file(hwmon.join("temp2_input"), "0\n");
+
+        let reader = CpuTelemetryReader::new("/");
+        assert_eq!(reader.read_package_temp_c(&sysfs), Some(0.0));
     }
 }

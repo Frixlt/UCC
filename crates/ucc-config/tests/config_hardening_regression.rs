@@ -763,7 +763,7 @@ fn conf02_merge_tcc_runs_final_validate_settings_on_global_keys() {
 fn conf03_curve_temp_float_bounds_checked_before_rounding() {
     let presets = BTreeMap::new();
 
-    for bad_temp in [-0.4_f64, 120.4_f64] {
+    for bad_temp in [-0.4_f64, 115.4_f64] {
         // Check merge_tcc (import.rs)
         let import_settings = json!({
             "customFanProfiles": {
@@ -793,7 +793,7 @@ fn conf03_curve_temp_float_bounds_checked_before_rounding() {
         );
     }
 
-    // Boundary floats 0.0 and 120.0 remain valid in both paths.
+    // Boundary floats 0.0 and 115.0 (FAN_TEMP_MAX_C) remain valid in both paths.
     let valid_settings = json!({
         "customFanProfiles": {
             "ok-pump": {
@@ -802,7 +802,7 @@ fn conf03_curve_temp_float_bounds_checked_before_rounding() {
                 "json": {
                     "tablePump": [
                         {"temp": 0.0, "speed": 0},
-                        {"temp": 120.0, "speed": 3}
+                        {"temp": 115.0, "speed": 3}
                     ]
                 }
             }

@@ -256,11 +256,39 @@ impl<'de> Deserialize<'de> for SoftwarePumpCurve {
     }
 }
 
+fn validate_pump_points(points: &[PumpPointV2]) -> Result<(), String> {
+    if !(SW_CURVE_MIN_POINTS..=SW_CURVE_MAX_POINTS).contains(&points.len()) {
+        return Err(format!(
+            "SoftwarePumpCurve point count must be in {SW_CURVE_MIN_POINTS}..={SW_CURVE_MAX_POINTS}, got {}",
+            points.len()
+        ));
+    }
+    for (i, pt) in points.iter().enumerate() {
+        pt.validate()?;
+        if i > 0 {
+            let prev = points[i - 1];
+            if pt.temp_c <= prev.temp_c {
+                return Err(format!(
+                    "SoftwarePumpCurve temp_c must be strictly increasing at index {i} ({} <= {})",
+                    pt.temp_c, prev.temp_c
+                ));
+            }
+            if pt.voltage < prev.voltage {
+                return Err(format!(
+                    "SoftwarePumpCurve voltage must be non-decreasing at index {i} ({} V < {} V)",
+                    pt.voltage.as_volts(),
+                    prev.voltage.as_volts()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl SoftwarePumpCurve {
     pub fn try_new(points: Vec<PumpPointV2>) -> Result<Self, String> {
-        let curve = Self(points);
-        curve.validate()?;
-        Ok(curve)
+        validate_pump_points(&points)?;
+        Ok(Self(points))
     }
 
     pub fn points(&self) -> &[PumpPointV2] {
@@ -276,23 +304,7 @@ impl SoftwarePumpCurve {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !(SW_CURVE_MIN_POINTS..=SW_CURVE_MAX_POINTS).contains(&self.0.len()) {
-            return Err(format!(
-                "SoftwarePumpCurve point count must be in {SW_CURVE_MIN_POINTS}..={SW_CURVE_MAX_POINTS}, got {}",
-                self.0.len()
-            ));
-        }
-        for (i, pt) in self.0.iter().enumerate() {
-            pt.validate()?;
-            if i > 0 && pt.temp_c <= self.0[i - 1].temp_c {
-                return Err(format!(
-                    "SoftwarePumpCurve temp_c must be strictly increasing at index {i} ({} <= {})",
-                    pt.temp_c,
-                    self.0[i - 1].temp_c
-                ));
-            }
-        }
-        Ok(())
+        validate_pump_points(&self.0)
     }
 }
 
@@ -325,7 +337,8 @@ pub fn downsample_to_ec_16(points: &[FanPointV2]) -> Result<EcFanCurve16, String
 
     let last_idx = points.len() - 1;
     for i in 1..slots {
-        let src_idx = (i * last_idx + slots / 2) / slots;
+        // Nearest-neighbor rounding across `slots` intervals (round half up without float math).
+        let src_idx = (2 * i * last_idx + slots) / (2 * slots);
         let candidate = points[src_idx];
         let prev = out[i - 1];
         let min_temp = prev.temp_c + 1;
@@ -363,6 +376,9 @@ impl FanCurvesV2 {
     pub fn validate(&self) -> Result<(), String> {
         self.cpu.validate()?;
         self.gpu.validate()?;
+        if self.sync_cpu_gpu && self.cpu != self.gpu {
+            return Err("cpu and gpu curves must be equal when sync_cpu_gpu is true".to_string());
+        }
         if let Some(ref wc_fan) = self.wc_fan {
             wc_fan.validate()?;
         }

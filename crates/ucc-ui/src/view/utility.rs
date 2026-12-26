@@ -370,7 +370,10 @@ fn build_diagnostics_sensor_rows(v: &Vm, dgpu_cold: bool) -> Vec<DiagPair> {
             tone: 0,
         });
     }
-    if let Some(cells) = bat_ec["cellVoltagesMv"].as_array().filter(|a| !a.is_empty()) {
+    if let Some(cells) = bat_ec["cellVoltagesMv"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
         let joined: Vec<String> = cells
             .iter()
             .filter_map(Value::as_u64)

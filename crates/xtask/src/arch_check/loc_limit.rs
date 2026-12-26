@@ -15,10 +15,14 @@ fn load_baseline(repo_root: &Path) -> Result<(usize, BTreeMap<String, usize>), S
         .map_err(|e| format!("{LOC_BASELINE_REL_PATH}: {e}"))?;
     let val: Value =
         serde_json::from_str(&raw).map_err(|e| format!("{LOC_BASELINE_REL_PATH}: {e}"))?;
-    let limit = val["limit"]
-        .as_u64()
-        .map(|n| n as usize)
-        .unwrap_or(LOC_LIMIT);
+    if let Some(raw_limit) = val.get("limit").and_then(Value::as_u64) {
+        if raw_limit as usize > LOC_LIMIT {
+            return Err(format!(
+                "{LOC_BASELINE_REL_PATH}: `limit` ({raw_limit}) exceeds immutable LOC_LIMIT ({LOC_LIMIT})"
+            ));
+        }
+    }
+    let limit = LOC_LIMIT;
     let obj = val["files"]
         .as_object()
         .ok_or_else(|| format!("{LOC_BASELINE_REL_PATH}: missing `files` object"))?;
@@ -32,6 +36,8 @@ fn load_baseline(repo_root: &Path) -> Result<(usize, BTreeMap<String, usize>), S
     Ok((limit, files))
 }
 
+// Repository directory discovery for LOC_LIMIT_500 scanning.
+#[allow(clippy::disallowed_methods)]
 fn collect_crate_src_dirs(repo_root: &Path) -> Result<Vec<std::path::PathBuf>, String> {
     let crates_dir = repo_root.join("crates");
     if !crates_dir.is_dir() {

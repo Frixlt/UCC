@@ -19,6 +19,42 @@ pub struct FactoryPowerPresetDto {
     pub dstate: u8,
 }
 
+impl FactoryPowerPresetDto {
+    pub fn validate(&self) -> Result<(), String> {
+        for (label, w) in [
+            ("factory PL1", self.pl1_w),
+            ("factory PL2", self.pl2_w),
+            ("factory PL4", self.pl4_w),
+        ] {
+            if w > super::profile::CPU_POWER_LIMIT_MAX_W {
+                return Err(format!(
+                    "{label} ({w} W) exceeds max {} W",
+                    super::profile::CPU_POWER_LIMIT_MAX_W
+                ));
+            }
+        }
+        if self.pl1_w > 0 && self.pl2_w > 0 && self.pl1_w > self.pl2_w {
+            return Err(format!(
+                "factory PL1 ({} W) must not exceed PL2 ({} W)",
+                self.pl1_w, self.pl2_w
+            ));
+        }
+        if self.pl2_w > 0 && self.pl4_w > 0 && self.pl2_w > self.pl4_w {
+            return Err(format!(
+                "factory PL2 ({} W) must not exceed PL4 ({} W)",
+                self.pl2_w, self.pl4_w
+            ));
+        }
+        if self.pl1_w > 0 && self.pl4_w > 0 && self.pl1_w > self.pl4_w {
+            return Err(format!(
+                "factory PL1 ({} W) must not exceed PL4 ({} W)",
+                self.pl1_w, self.pl4_w
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Extended read-only EC diagnostic telemetry snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct EcExtendedTelemetryDto {
@@ -36,6 +72,18 @@ pub struct EcExtendedTelemetryDto {
     pub factory_tcc_turbo_raw: Option<u8>,
 }
 
+impl EcExtendedTelemetryDto {
+    pub fn validate(&self) -> Result<(), String> {
+        for preset in [self.factory_gaming, self.factory_office, self.factory_turbo]
+            .into_iter()
+            .flatten()
+        {
+            preset.validate()?;
+        }
+        Ok(())
+    }
+}
+
 /// Current state of EC extended feature flags and toggles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct EcFeaturesStatusDto {
@@ -49,6 +97,36 @@ pub struct EcFeaturesStatusDto {
     pub storage_drain_target_pct: Option<u8>,
     pub turbo_0x1a_enabled: Option<bool>,
     pub amd_tcc_target_c: Option<u8>,
+}
+
+impl EcFeaturesStatusDto {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(speed) = self.fan_switch_speed {
+            speed.validate()?;
+        }
+        if let Some(lb) = self.lightbar_battery {
+            lb.validate()?;
+        }
+        if let Some(target) = self.storage_drain_target_pct {
+            if !(20..=100).contains(&target) {
+                return Err(format!(
+                    "storage_drain_target_pct must be in 20..=100, got {target}"
+                ));
+            }
+        }
+        if let Some(tcc) = self.amd_tcc_target_c {
+            if !(super::profile::AMD_TCC_DIRECT_MIN_C..=super::profile::AMD_TCC_DIRECT_MAX_C)
+                .contains(&tcc)
+            {
+                return Err(format!(
+                    "amd_tcc_target_c must be in {}..={}, got {tcc}",
+                    super::profile::AMD_TCC_DIRECT_MIN_C,
+                    super::profile::AMD_TCC_DIRECT_MAX_C
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Unified state snapshot returned by `GetStateSnapshot()`.
@@ -124,6 +202,8 @@ impl StateSnapshotV2Dto {
         for lease in &self.leases {
             lease.validate()?;
         }
+        self.ec_features.validate()?;
+        self.ec_telemetry.validate()?;
         for cap in &self.capabilities {
             validate_display_text("capability", cap, 128, false)?;
         }
@@ -242,7 +322,19 @@ impl SystemEventV2 {
     }
 }
 
-/// Validates free-form display/label text for byte length and control characters.
+fn is_bidi_or_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Validates free-form display/label text for byte length, edge whitespace, control, BiDi, and zero-width characters.
 pub(crate) fn validate_display_text(
     label: &str,
     value: &str,
@@ -255,8 +347,18 @@ pub(crate) fn validate_display_text(
     if value.len() > max_bytes {
         return Err(format!("{label} exceeds max length of {max_bytes} bytes"));
     }
+    if !value.is_empty() && value.trim() != value {
+        return Err(format!(
+            "{label} must not have leading or trailing whitespace"
+        ));
+    }
     if value.chars().any(char::is_control) {
         return Err(format!("{label} must not contain control characters"));
+    }
+    if value.chars().any(is_bidi_or_zero_width) {
+        return Err(format!(
+            "{label} must not contain BiDi override or zero-width characters"
+        ));
     }
     Ok(())
 }

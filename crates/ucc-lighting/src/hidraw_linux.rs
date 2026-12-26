@@ -563,7 +563,8 @@ impl HidrawDeviceTransport {
         opts.read(true)
             .write(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-        #[allow(clippy::disallowed_methods)] // O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC hidraw char device open
+        #[allow(clippy::disallowed_methods)]
+        // O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC hidraw char device open
         let file = opts.open(&target).map_err(LightingError::Io)?;
         let meta = file.metadata().map_err(LightingError::Io)?;
         if !meta.file_type().is_char_device() {

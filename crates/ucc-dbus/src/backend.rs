@@ -5,7 +5,7 @@ pub use crate::default_backend::DefaultUccdBackend;
 use std::collections::HashMap;
 use zbus::zvariant::OwnedValue;
 
-/// Backend trait covering all 137 legacy/M16 D-Bus methods + Phase 2 EC extended endpoints.
+/// Backend trait covering all 161 D-Bus methods (137 legacy/M16 + 21 v2 EC + 3 dGPU tuning).
 pub trait UccdBackend: Send + Sync + 'static {
     fn get_device_name(&self) -> String {
         "ucc-rusted Laptop".to_string()

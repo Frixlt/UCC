@@ -13,12 +13,13 @@ Restart=on-failure
 RestartSec=3s
 # PrivateTmp=yes is intentionally omitted: isolating /tmp hides /tmp/.X11-unix/X*
 # for spawned ucc-ui on X11/XWayland and fails without unprivileged user namespaces.
-# NoNewPrivileges=yes, LockPersonality=yes, and RestrictNamespaces=yes are
-# intentionally omitted: under `systemd --user`, seccomp-based directives implicitly
-# enable PR_SET_NO_NEW_PRIVS=1, which is inherited by child ucc-ui processes
-# (breaking pkexec / polkit-agent-helper-1) and RestrictNamespaces=yes breaks
-# sandboxed browsers/Flatpaks opened via desktop URL launchers.
-# Directives below do NOT implicitly set PR_SET_NO_NEW_PRIVS=1.
+# RestrictNamespaces=yes is omitted because it breaks sandboxed browsers/Flatpaks
+# opened via desktop URL launchers.
+# Note: under `systemd --user` (without CAP_SYS_ADMIN), seccomp-based directives
+# below (SystemCallArchitectures=native, RestrictRealtime=yes) implicitly enable
+# PR_SET_NO_NEW_PRIVS=1 for this unit and its children. That is safe here because
+# ucc-desktop-tray and ucc-ui authenticate privileged operations via Polkit D-Bus
+# rather than invoking setuid binaries such as pkexec.
 SystemCallArchitectures=native
 RestrictRealtime=yes
 

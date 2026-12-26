@@ -33,9 +33,24 @@ if [ "$CONFIG_MITIGATION_SLS" = y ]; then
 fi
 # Use this rustc's own target schema, soft-float ABI and data layout.
 "$RUSTC" -Zunstable-options --print target-spec-json --target x86_64-unknown-none > "$work/base.json"
-sed 's/"features": "/"features": "'"$features"'/' "$work/base.json" > "$work/uwcc.json"
-if ! grep -Fq "\"features\": \"${features}" "$work/uwcc.json"; then
-	echo "uwcc-rs: unrecognized rustc target format" >&2
+if command -v python3 >/dev/null 2>&1; then
+	UWCC_FEATURES="$features" python3 - "$work/base.json" "$work/uwcc.json" <<'PY'
+import json, os, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    spec = json.load(fh)
+extra = os.environ["UWCC_FEATURES"]
+existing = spec.get("features", "")
+if not isinstance(existing, str):
+    sys.exit("uwcc-rs: target-spec-json 'features' field is not a string")
+spec["features"] = extra + existing
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(spec, fh, indent=2)
+    fh.write("\n")
+PY
+elif command -v jq >/dev/null 2>&1; then
+	jq --arg f "$features" '.features = ($f + (.features // ""))' "$work/base.json" > "$work/uwcc.json"
+else
+	echo "uwcc-rs: python3 or jq is required to patch rustc target-spec-json" >&2
 	exit 1
 fi
 set -- -Zunstable-options --target "$work/uwcc.json" --crate-type rlib "$@"

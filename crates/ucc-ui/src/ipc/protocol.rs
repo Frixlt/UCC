@@ -89,7 +89,12 @@ impl Call {
     /// are legacy `Call::Read(...)` variants that perform mutations on `uccd`.
     pub fn is_mutating(&self) -> bool {
         match self {
-            Self::Read("RevertFanProfiles" | "ScanPowerDevices" | "TurnOffWaterCoolerLED" | "ResetDGpuTuning") => true,
+            Self::Read(
+                "RevertFanProfiles"
+                | "ScanPowerDevices"
+                | "TurnOffWaterCoolerLED"
+                | "ResetDGpuTuning",
+            ) => true,
             Self::Read(_) | Self::History(_) | Self::Fan(_) | Self::Session(_) => false,
             Self::Text(..)
             | Self::Int(..)

@@ -864,6 +864,7 @@ pub struct LiveUccdBackend {
     pub(super) nvml_init_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     pub(super) nvml_ctgp_reapply_pending: Arc<AtomicBool>,
     pub(super) nvml_ctgp_reapply_failures: AtomicU8,
+    pub(super) dgpu_tuning_active: AtomicBool,
     pub(super) last_daemon_win_lock_ms: AtomicU64,
     pub(super) mode_button_custom_max_prev: Mutex<Option<String>>,
     /// Tracks hardware Fan Boost state toggled via `toggle_custom_max` hotkey (`#27`).
@@ -1359,6 +1360,7 @@ impl LiveUccdBackend {
             nvml_init_handle: Mutex::new(None),
             nvml_ctgp_reapply_pending: Arc::new(AtomicBool::new(false)),
             nvml_ctgp_reapply_failures: AtomicU8::new(0),
+            dgpu_tuning_active: AtomicBool::new(false),
             last_daemon_win_lock_ms: AtomicU64::new(0),
             mode_button_custom_max_prev: Mutex::new(None),
             fan_boost_hotkey_active: AtomicBool::new(false),
@@ -3860,6 +3862,9 @@ impl LiveUccdBackend {
     /// Revokes power-state-bound leases (`revoke_on_power_state_change == true`) and restores the
     /// next eligible lease or base profile (`#55`).
     pub fn reconcile_temp_profile_leases_on_power_change(&self) {
+        if self.detect_physical_power_source() == ProfileState::Bat {
+            self.reset_dgpu_tuning_lifecycle("battery", false);
+        }
         let base_id = self.base_profile_id_for_current_power_state();
         if let Some(target_id) = self
             .facade
@@ -4161,7 +4166,16 @@ impl LiveUccdBackend {
             let handle = match std::thread::Builder::new()
                 .name("uccd-fan-lease-rec".to_string())
                 .spawn_scoped(scope, move || {
-                    let _guard = ScopedM16DispatchGuard::enter(req_tx);
+                    let deadline_ns = facade
+                        .clock()
+                        .awake_now()
+                        .as_nanos()
+                        .saturating_add(10_000_000_000);
+                    let _guard = ScopedM16DispatchGuard::enter_with_deadline(
+                        req_tx,
+                        Some(deadline_ns),
+                        facade.clock().clone(),
+                    );
                     facade.reconcile_temp_fan_curves_only()
                 }) {
                 Ok(h) => h,
@@ -4641,6 +4655,7 @@ impl LiveUccdBackend {
             return;
         }
         let base_id = self.base_profile_id_for_current_power_state();
+        self.reset_dgpu_tuning_lifecycle("suspend", true);
         // #55: Revoke power-state-bound leases before post-resume reconciliation.
         let f = &self.facade;
         let _ = f.pending_power_change_temp_profile_target(&base_id);
@@ -5743,6 +5758,9 @@ impl LiveUccdBackend {
     /// Bounded hardware cleanup on shutdown returning `Err` if the P0 hardware
     /// handoff callback panicked instead of panicking directly (`R3-1`).
     pub fn shutdown_checked(&self) -> Result<(), String> {
+        if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
+            self.reset_dgpu_tuning_lifecycle("shutdown", true);
+        }
         {
             let _fence_guard = self.lock_mutex(&self.fence_transition_lock);
             self.shutting_down.store(true, Ordering::SeqCst);

@@ -65,11 +65,16 @@ jobs:
           workspaces: |
             . -> target/llvm-cov-target
 
-      - name: Generate LCOV coverage report
+      - name: Generate LCOV & JSON coverage reports
         run: |
           set -euo pipefail
           cargo fetch --manifest-path tools/Cargo.toml --locked
           dbus-run-session -- cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+          cargo llvm-cov report --json --output-path llvm-cov.json
+          cargo run -p xtask --locked -- coverage-check --profile v1-3 --llvm-cov-json llvm-cov.json > coverage-gate.json || {
+            echo "::warning::xtask coverage-check reported threshold violations; inspect coverage-gate.json artifact."
+            cat coverage-gate.json || true
+          }
           printf '{"check":"coverage","status":"SCENARIO_TESTED","kind":"line_function_lcov","mcdc_status":"BLOCKED","reason":"llvm_mcdc_counters_not_enabled"}\n' > coverage-status.json
 
       - name: Record failed coverage assurance status

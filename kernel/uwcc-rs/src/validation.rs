@@ -4,15 +4,14 @@
 //! Shared between the `uwcc-rs` kernel module and host-side unit tests.
 
 pub(crate) use super::validation_gen::{
-    EC_READ_ADDR_MAX, EC_READ_ADDR_MIN, UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_GEN_JUMP,
-    UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_FAN_DUTY_MAX_RAW, UWCC_GPU_POWER_OP_BASE_TGP,
+    EC_READ_ADDR_MAX, EC_READ_ADDR_MIN, UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_MS,
+    UWCC_DEADMAN_MIN_MS, UWCC_FAN_DUTY_MAX_RAW, UWCC_GPU_POWER_OP_BASE_TGP,
     UWCC_GPU_POWER_OP_DYNAMIC_BOOST, UWCC_HB_CLAIM, UWCC_MUX_MODE_MAX, UWCC_MUX_MODE_MIN,
     UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_PWUP_MAX_LEVEL, UWCC_SMRW_MAX_LEN,
     UWCC_SMRW_TABLE_LIMIT,
 };
 
 const _: () = assert!(EC_READ_ADDR_MIN <= EC_READ_ADDR_MAX);
-const _: () = assert!(UWCC_DEADMAN_MAX_GEN_JUMP >= 1);
 
 /// Validation error returned before any ACPI/EC call is dispatched.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -135,7 +134,13 @@ pub(crate) const fn validate_ec_write(
 
 /// Validates hardware value bounds for EC writes after address/permission checks.
 ///
-/// Rejects raw duty values `> 200` on direct IT5571 `DCR2`/`DCR7` (`0x1804`/`0x1809`, `CTR = 200`).
+/// - `0x0744`: rejects `0xFF` sentinel; allows `0..=0xFE`.
+/// - `0x0746` / `0x07F6`: percentage `0..=100`.
+/// - `0x0783..=0x0785` (PL1/PL2/PL4): rejects `0` and `0xFF`; allows `1..=0xFE` raw watts.
+/// - `0x0786` (TCC/fan default): low 7 bits in `0..=40` or `80..=120`.
+/// - `0x07A6`: rejects reserved charging profile bits `0x30`.
+/// - `0x07B9`: charge threshold low 7 bits `0` (off) or `20..=100`.
+/// - `0x1804`/`0x1809`: raw duty `<= 200` on direct IT5571 `DCR2`/`DCR7` (`CTR = 200`).
 #[inline]
 pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), ValidationError> {
     match addr {
@@ -149,10 +154,6 @@ pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), Va
         0x07B9 if (val & 0x7F) != 0 && ((val & 0x7F) < 20 || (val & 0x7F) > 100) => {
             Err(ValidationError::InvalidArgument)
         }
-        // Note: 0x0748..=0x074B, 0x07D0, and 0x07E2..=0x07E5 have 0 firmware references
-        // on N133MRO62 (X6AR55xY); kept writable in validation_gen.rs strictly for legacy
-        // Tongfang chassis compatibility until chassis-scoped gating lands in n133mro62.toml.
-        0x07D0 if val != 0 && (val < 20 || val > 95) => Err(ValidationError::InvalidArgument),
         0x07F6 if val > 100 => Err(ValidationError::InvalidArgument),
         0x1804 | 0x1809 if val > UWCC_FAN_DUTY_MAX_RAW => Err(ValidationError::InvalidArgument),
         _ => Ok(()),
@@ -231,7 +232,7 @@ pub(crate) const fn validate_mux_set(
 // Dead-man constants are re-exported from `super::validation_gen` above.
 
 /// Error returned by the pure `no_std` dead-man switch state machine.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DeadmanError {
     /// Caller lacks `FMODE_WRITE` or `CAP_SYS_ADMIN` (`-EPERM`).
@@ -248,7 +249,7 @@ pub(crate) enum DeadmanError {
     TryAgain,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl DeadmanError {
     /// Converts a dead-man error into the corresponding negative Linux errno.
     #[inline]
@@ -324,7 +325,7 @@ pub(crate) const fn is_safe_fan_auto_write(addr: u16, val: u8) -> bool {
 /// layout, Opt 1 P2-5), strictly monotonic `owner_generation`, strictly increasing per-owner
 /// heartbeat `seq`, monotonic lease `deadline_ns`, active timeout, lifecycle gates
 /// (`suspending`, `shutting_down`, `restore_pending`), and the `DEADMAN_TRIPPED` latch.
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeadmanState {
     owner_id: Option<core::num::NonZeroU64>,
@@ -340,7 +341,7 @@ pub(crate) struct DeadmanState {
     restore_pending: bool,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl DeadmanState {
     /// Creates an initial unclaimed, disarmed, untripped dead-man state.
     #[inline]
@@ -711,11 +712,10 @@ mod tests {
 
         // Allowed writable registers including newly added safe registers.
         for addr in [
-            0x0706, 0x0708, 0x0709, 0x0726, 0x0727, 0x0741, 0x0743, 0x0744, 0x0745, 0x0746, 0x0748,
-            0x0749, 0x074A, 0x074B, 0x074E, 0x0751, 0x0752, 0x0767, 0x0769, 0x076A, 0x076B, 0x0783,
-            0x0784, 0x0785, 0x0786, 0x0787, 0x078C, 0x07A6, 0x07AB, 0x07B9, 0x07C5, 0x07C6, 0x07C7,
-            0x07CC, 0x07D0, 0x07E2, 0x07E3, 0x07E4, 0x07E5, 0x07E8, 0x07F4, 0x07F5, 0x07F6, 0x0F00,
-            0x0F5C, 0x0F5F, 0x1804, 0x1809,
+            0x0706, 0x0708, 0x0709, 0x0726, 0x0727, 0x0741, 0x0743, 0x0744, 0x0745, 0x0746, 0x074E,
+            0x0751, 0x0752, 0x0767, 0x0769, 0x076A, 0x076B, 0x0783, 0x0784, 0x0785, 0x0786, 0x0787,
+            0x078C, 0x07A6, 0x07AB, 0x07B9, 0x07C5, 0x07C6, 0x07C7, 0x07CC, 0x07E8, 0x07F4, 0x07F5,
+            0x07F6, 0x0F00, 0x0F5C, 0x0F5F, 0x1804, 0x1809,
         ] {
             assert_eq!(
                 validate_ec_write(addr, 0, true, true),
@@ -724,11 +724,13 @@ mod tests {
             );
         }
 
-        // Dangerous removed registers and N133MRO62 forbidden zones (EC flash/reset magic,
-        // Keil overlay, I2C TX/RX buffer, direct PWM without watchdog) must be strictly rejected.
+        // Dangerous removed registers, inactive N133MRO62 registers (0x0748..=0x074B, 0x07D0,
+        // 0x07E2..=0x07E5), and N133MRO62 forbidden zones (EC flash/reset magic, Keil overlay,
+        // I2C TX/RX buffer, direct PWM without watchdog) must be strictly rejected.
         for addr in [
-            0x0753, 0x0759, 0x075A, 0x0762, 0x077E, 0x077F, 0x0780, 0x0781, 0x07A4, 0x07A5, 0x07C3,
-            0x07F8, 0x07FD, 0x07FE, 0x07FF, 0x0800, 0x09E9, 0x0AFF, 0x0DFF, 0x0F60, 0x0F80, 0x0FA0,
+            0x0748, 0x0749, 0x074A, 0x074B, 0x0753, 0x0759, 0x075A, 0x0762, 0x077E, 0x077F, 0x0780,
+            0x0781, 0x07A4, 0x07A5, 0x07C3, 0x07D0, 0x07E2, 0x07E3, 0x07E4, 0x07E5, 0x07F8, 0x07FD,
+            0x07FE, 0x07FF, 0x0800, 0x09E9, 0x0AFF, 0x0DFF, 0x0F60, 0x0F80, 0x0FA0,
         ] {
             assert_eq!(
                 validate_ec_write(addr, 0, true, true),
@@ -917,22 +919,11 @@ mod tests {
             validate_ec_write_value(0x07B9, 120),
             Err(ValidationError::InvalidArgument)
         );
-        // 0x07D0 (CHARGE_LIMIT_DOWN): 0 (off) or 20..=95 valid; 1..19 and 96..=255 invalid
-        for val in [0, 20, 75, 95] {
-            assert_eq!(validate_ec_write_value(0x07D0, val), Ok(()));
-        }
-        for val in [1, 19, 96, 100, 255] {
-            assert_eq!(
-                validate_ec_write_value(0x07D0, val),
-                Err(ValidationError::InvalidArgument)
-            );
-        }
         assert_eq!(validate_ec_write_value(0x0745, 255), Ok(()));
 
         // All other allowlisted registers receive full 0xFF write mask (incl. 0x0786/0x0787 whose BIT(7) is enable).
         for addr in [
-            0x0706, 0x0746, 0x0748, 0x0752, 0x0783, 0x0786, 0x0787, 0x07D0, 0x07E2, 0x07E3, 0x07E4,
-            0x07E5, 0x0F00, 0x0F5F, 0x1804, 0x1809,
+            0x0706, 0x0746, 0x0752, 0x0783, 0x0786, 0x0787, 0x0F00, 0x0F5F, 0x1804, 0x1809,
         ] {
             assert_eq!(
                 ec_write_mask(addr),
@@ -941,8 +932,11 @@ mod tests {
             );
         }
 
-        // Non-allowlisted registers receive 0x00 mask.
-        for addr in [0x043E, 0x0740, 0x0753, 0x0762, 0x07A4, 0x07A5, 0x0770] {
+        // Non-allowlisted registers (incl. inactive N133MRO62 registers) receive 0x00 mask.
+        for addr in [
+            0x043E, 0x0740, 0x0748, 0x0749, 0x074A, 0x074B, 0x0753, 0x0762, 0x07A4, 0x07A5, 0x0770,
+            0x07D0, 0x07E2, 0x07E3, 0x07E4, 0x07E5,
+        ] {
             assert_eq!(ec_write_mask(addr), 0x00);
         }
     }
@@ -1077,10 +1071,14 @@ mod tests {
         ] {
             assert_eq!(validate_ec_write(addr, 0, true, true), Ok(()));
         }
-        for addr in [
-            0x07B9, 0x07CC, 0x07D0, 0x07E2, 0x07E5, 0x0F00, 0x0F5F, 0x1804, 0x1809,
-        ] {
+        for addr in [0x07B9, 0x07CC, 0x0F00, 0x0F5F, 0x1804, 0x1809] {
             assert_eq!(validate_ec_write(addr, 0, true, true), Ok(()));
+        }
+        for addr in [0x0748, 0x074B, 0x07D0, 0x07E2, 0x07E5] {
+            assert_eq!(
+                validate_ec_write(addr, 0, true, true),
+                Err(ValidationError::ReadOnlyOrForbidden)
+            );
         }
 
         for addr in [
@@ -1578,9 +1576,7 @@ mod tests {
         for addr in [0x0751, 0x0787, 0x07C6, 0x0F00, 0x0F5F, 0x1804, 0x1809] {
             assert!(is_manual_fan_ec_addr(addr));
         }
-        for addr in [
-            0x0726, 0x0727, 0x0748, 0x0752, 0x0783, 0x0786, 0x07B9, 0x07C5,
-        ] {
+        for addr in [0x0726, 0x0727, 0x0752, 0x0783, 0x0786, 0x07B9, 0x07C5] {
             assert!(!is_manual_fan_ec_addr(addr));
         }
     }

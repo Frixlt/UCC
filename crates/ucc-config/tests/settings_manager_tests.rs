@@ -365,7 +365,7 @@ fn r2_1_rejects_forbidden_pump_safety_in_profiles_and_custom_fan_profiles() {
         "customFanProfiles": {
             "f1": {
                 "manualPumpVoltage": 2,
-                "tablePump": [{"temp": 50, "speed": 2}]
+                "tablePump": [{"temp": 50, "speed": 2}, {"temp": 80, "speed": 3}]
             }
         }
     }"#;

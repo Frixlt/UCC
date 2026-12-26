@@ -41,7 +41,9 @@ fn main() -> Result<()> {
         #[cfg(feature = "render-png")]
         Some(k) if k == "--bench" => render::bench(),
         #[cfg(feature = "render-png")]
-        Some(k) if k == "--mock-window" => desktop::run(crate::render::Mock::default(), true, false),
+        Some(k) if k == "--mock-window" => {
+            desktop::run(crate::render::Mock::default(), true, false)
+        }
         #[cfg(feature = "render-png")]
         Some(k) if k == "--mock-battery" => desktop::run(
             crate::render::Mock {

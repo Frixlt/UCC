@@ -13,9 +13,11 @@ all-features = true
 [advisories]
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2026-0370", reason = "zvariant is pulled in transitively by zbus 5.x; informational unmaintained advisory pending zbus 6 migration" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names is pulled in transitively by zbus 5.x; informational unmaintained advisory pending zbus 6 migration" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is pulled in transitively by zbus 5.x; informational unmaintained advisory pending zbus 6 migration" },
+    # Transitive zbus 5.x unmaintained advisories. Review deadline: 2027-06-30 (migrate to zbus 6 when stable).
+    # Tracking: workspace Cargo.toml zbus = "5.5" dependency; re-evaluate on each minor bump.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is pulled in transitively by zbus 5.x; informational unmaintained advisory pending zbus 6 migration (review by 2027-06-30)" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names is pulled in transitively by zbus 5.x; informational unmaintained advisory pending zbus 6 migration (review by 2027-06-30)" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is pulled in transitively by zbus 5.x; informational unmaintained advisory pending zbus 6 migration (review by 2027-06-30)" },
 ]
 
 [licenses]

@@ -37,6 +37,7 @@ pub fn is_read_only_preview() -> bool {
 }
 
 /// Centralized wall-clock helper so timestamps come from one replaceable source.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn now_epoch_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -37,7 +37,7 @@ pub mod primary {
         #[zbus(signal)]
         fn water_cooler_status_changed(&self, status: String) -> zbus::Result<()>;
 
-        // Methods (137)
+        // Methods (161: 137 legacy + 21 v2 EC + 3 dGPU tuning)
         #[zbus(name = "GetDeviceName")]
         fn get_device_name(&self) -> zbus::Result<String>;
 
@@ -468,7 +468,7 @@ pub mod primary {
         #[zbus(name = "GetDiagnosticsJSON")]
         fn get_diagnostics_json(&self) -> zbus::Result<String>;
 
-        // Phase 2 EcExtendedFeatures + cpu_load_l2 (21 methods, primary only)
+        // Phase 2 EcExtendedFeatures + cpu_load_l2 (21) + NVIDIA dGPU tuning (3) = 24 primary-only methods
         #[zbus(name = "GetEcExtendedStatusJSON")]
         fn get_ec_extended_status_json(&self) -> zbus::Result<String>;
 
@@ -1014,3 +1014,121 @@ pub mod legacy {
 
 pub use legacy::UccdLegacyProxy;
 pub use primary::UccdProxy;
+
+use std::future::Future;
+use std::time::Duration;
+
+/// Default per-call timeout for read RPCs made via [`UccdProxy`] / [`crate::ec_ext_dbus::UccdEcExtClient`].
+pub const DEFAULT_PROXY_RPC_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Default per-call timeout for mutating RPCs made via [`UccdProxy`] / [`crate::ec_ext_dbus::UccdEcExtClient`].
+pub const DEFAULT_PROXY_WRITE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Wraps an arbitrary D-Bus proxy future in a per-call timeout.
+pub async fn call_with_timeout<T, F>(timeout: Duration, fut: F) -> zbus::Result<T>
+where
+    F: Future<Output = zbus::Result<T>>,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(zbus::Error::Failure(format!(
+            "D-Bus call timed out after {}s",
+            timeout.as_secs()
+        ))),
+    }
+}
+
+/// Wraps a read D-Bus proxy future in [`DEFAULT_PROXY_RPC_TIMEOUT`].
+pub async fn call_with_default_timeout<T, F>(fut: F) -> zbus::Result<T>
+where
+    F: Future<Output = zbus::Result<T>>,
+{
+    call_with_timeout(DEFAULT_PROXY_RPC_TIMEOUT, fut).await
+}
+
+/// Returns `true` when `err` indicates a dropped connection or vanished daemon owner
+/// where creating a fresh connection/proxy and retrying once may recover.
+pub fn is_disconnect_error(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::InputOutput(_) => true,
+        zbus::Error::FDO(fdo) => matches!(
+            fdo.as_ref(),
+            zbus::fdo::Error::ServiceUnknown(_)
+                | zbus::fdo::Error::NameHasNoOwner(_)
+                | zbus::fdo::Error::Disconnected(_)
+                | zbus::fdo::Error::NoReply(_)
+        ),
+        _ => {
+            let msg = err.to_string();
+            msg.contains("disconnected")
+                || msg.contains("Broken pipe")
+                || msg.contains("Connection reset")
+                || msg.contains("NoReply")
+                || msg.contains("NameHasNoOwner")
+        }
+    }
+}
+
+/// Builds a fresh [`UccdProxy`] bound to the default `com.uniwill.uccd` service and path.
+pub async fn connect_uccd_proxy(conn: &zbus::Connection) -> zbus::Result<UccdProxy<'static>> {
+    UccdProxy::builder(conn).build().await
+}
+
+/// Opens a fresh system D-Bus connection and builds a [`UccdProxy`].
+pub async fn reconnect_uccd_proxy() -> zbus::Result<(zbus::Connection, UccdProxy<'static>)> {
+    let conn = zbus::Connection::system().await?;
+    let proxy = connect_uccd_proxy(&conn).await?;
+    Ok((conn, proxy))
+}
+
+/// Executes an operation against `proxy` with a per-call timeout, reconnecting once to the
+/// system bus if the initial attempt fails with a disconnect / owner-loss error.
+pub async fn call_with_reconnect<T, F, Fut>(
+    conn: &mut zbus::Connection,
+    proxy: &mut UccdProxy<'static>,
+    timeout: Duration,
+    mut op: F,
+) -> zbus::Result<T>
+where
+    F: FnMut(&UccdProxy<'static>) -> Fut,
+    Fut: Future<Output = zbus::Result<T>>,
+{
+    match call_with_timeout(timeout, op(proxy)).await {
+        Ok(val) => Ok(val),
+        Err(err) if is_disconnect_error(&err) => {
+            let (new_conn, new_proxy) = reconnect_uccd_proxy().await?;
+            *conn = new_conn;
+            *proxy = new_proxy;
+            call_with_timeout(timeout, op(proxy)).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn call_with_timeout_returns_error_on_deadline() {
+        let err = call_with_timeout(Duration::from_millis(20), async {
+            std::future::pending::<()>().await;
+            Ok::<_, zbus::Error>(())
+        })
+        .await
+        .expect_err("timed out call must fail");
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+    }
+
+    #[test]
+    fn is_disconnect_error_matches_transport_and_owner_loss() {
+        let err = zbus::Error::FDO(Box::new(zbus::fdo::Error::NameHasNoOwner(
+            "no owner".to_string(),
+        )));
+        assert!(is_disconnect_error(&err));
+        let denied = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            "denied".to_string(),
+        )));
+        assert!(!is_disconnect_error(&denied));
+    }
+}

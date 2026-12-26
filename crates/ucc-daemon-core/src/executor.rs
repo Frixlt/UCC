@@ -399,16 +399,21 @@ impl ActionExecutor {
             (needs_temp, needs_fan)
         };
         let (temp_res, fan_res) = self.reconcile_temp_profile_and_fan_io(needs_temp, needs_fan);
+        Self::combine_reconcile_results(temp_res, fan_res)
+    }
+
+    fn combine_reconcile_results<T>(
+        temp_res: Result<T, ActionError>,
+        fan_res: Result<(), ActionError>,
+    ) -> Result<T, ActionError> {
         match (temp_res, fan_res) {
-            (Ok(restored), Ok(())) => Ok(restored),
+            (Ok(v), Ok(())) => Ok(v),
             (Err(temp_err), Ok(())) => Err(temp_err),
             (Ok(_), Err(fan_err)) => Err(fan_err),
-            (Err(temp_err), Err(fan_err)) => {
-                let _ = std::io::Write::write_fmt(
-                    &mut std::io::stderr(),
-                    format_args!(
-                        "ucc-daemon-core: reconcile_expired_leases fan reconcile also failed: {fan_err:?}\n"
-                    ),
+            (Err(mut temp_err), Err(fan_err)) => {
+                temp_err.message = format!(
+                    "{}; fan reconcile also failed: {}",
+                    temp_err.message, fan_err.message
                 );
                 Err(temp_err)
             }
@@ -435,9 +440,7 @@ impl ActionExecutor {
             (revoked.len(), needs_temp, needs_fan)
         };
         let (temp_res, fan_res) = self.reconcile_temp_profile_and_fan_io(needs_temp, needs_fan);
-        temp_res?;
-        fan_res?;
-        Ok(count)
+        Self::combine_reconcile_results(temp_res.map(|_| count), fan_res)
     }
 
     /// Revokes non-`Safety` leases marked `revoke_on_power_state_change` and reconciles
@@ -462,9 +465,7 @@ impl ActionExecutor {
             (revoked.len(), needs_temp, needs_fan)
         };
         let (temp_res, fan_res) = self.reconcile_temp_profile_and_fan_io(needs_temp, needs_fan);
-        temp_res?;
-        fan_res?;
-        Ok(count)
+        Self::combine_reconcile_results(temp_res.map(|_| count), fan_res)
     }
 
     pub(super) fn dispatch_apply_profile(
@@ -518,11 +519,17 @@ impl ActionExecutor {
             (cur_ns, cur_active, needs_reset, revoked)
         };
         let nonempty_id = |v: &serde_json::Value, k: &str| {
-            v.get(k).and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+            v.get(k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
         };
         let requested_profile_id = match &cmd {
             CoreCommand::ApplyProfile { profile_json } => {
-                serde_json::from_str::<serde_json::Value>(profile_json).ok().and_then(|v| nonempty_id(&v, "id"))
+                serde_json::from_str::<serde_json::Value>(profile_json)
+                    .ok()
+                    .and_then(|v| nonempty_id(&v, "id"))
             }
             _ => None,
         };
@@ -883,6 +890,8 @@ impl ActionExecutor {
             }
         }
 
+        // Keep `PartiallyApplied` as-is when sidecar persist fails (`w19_01`/`w20_02` contract):
+        // idempotency & StateStore are already pinned to `OutcomeUnknown` above.
         let outcome =
             if persist_err_rev.is_some() && matches!(outcome, ActionOutcome::Applied { .. }) {
                 ActionOutcome::OutcomeUnknown { correlation_id }

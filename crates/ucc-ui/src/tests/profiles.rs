@@ -234,6 +234,10 @@ fn all_templates_preview_without_activation_and_create_valid_drafts() -> Result<
 #[test]
 fn previews_are_isolated_and_shortcuts_route_to_selection() {
     let mut v = vm(5, 0);
+    // Lab commands must be ignored when Lab mode is disabled.
+    assert!(v.command("lab:0").is_none());
+    assert!(!v.lab.open);
+    v.lab.enabled = true;
     let original = v.data.clone();
     for n in 0..17 {
         assert!(v.command(&format!("lab:{n}")).is_none());

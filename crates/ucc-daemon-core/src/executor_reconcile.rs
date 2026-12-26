@@ -501,7 +501,7 @@ impl ActionExecutor {
         ctx: DispatchContext,
         cmd: CoreCommand,
         deadline_awake_ns: Option<u64>,
-        now_ns: u64,
+        _now_ns: u64,
     ) -> ActionOutcome {
         let Some(port) = self.hardware_port.as_ref() else {
             return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
@@ -535,12 +535,13 @@ impl ActionExecutor {
             }
         }
         let prev_unknown = self.snapshot_unknown_cursor();
+        let exec_now_ns = self.clock.awake_now().as_nanos();
         match port.execute_domain_command(
             &cmd,
             &ctx.auth,
             ctx.session.as_ref(),
             ctx.lease.as_ref(),
-            now_ns,
+            exec_now_ns,
         ) {
             Ok(data) => {
                 let commit_ns = self.clock.awake_now().as_nanos();

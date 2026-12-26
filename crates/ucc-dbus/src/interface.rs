@@ -4865,11 +4865,9 @@ impl_uccd_methods!(UccdInterface, "com.uniwill.uccd", {
         #[zbus(header)] hdr: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<bool> {
         require_manage_hardware(&*self.authorizer, conn, &hdr).await?;
-        validate_ec_ext_json_offloaded(
-            &json,
-            "storage drain JSON payload exceeds max size",
-            |s| crate::ec_ext_dbus::parse_storage_drain_command(s).map(|_| ()),
-        )
+        validate_ec_ext_json_offloaded(&json, "storage drain JSON payload exceeds max size", |s| {
+            crate::ec_ext_dbus::parse_storage_drain_command(s).map(|_| ())
+        })
         .await?;
         self.offload_try(OffloadLane::Charging, None, move |b| {
             b.set_storage_drain_json(&json)

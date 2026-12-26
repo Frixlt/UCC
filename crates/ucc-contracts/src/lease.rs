@@ -153,12 +153,13 @@ impl LeaseHandle {
             s.connection_id.push_str("<redacted>");
             s.principal.clear();
             s.principal.push_str("<redacted>");
+            s.generation = 0;
         }
         self.payload = serde_json::Value::Null;
     }
 
     /// Returns a redacted copy suitable for returning to `viewer` (`M16 §4.3`):
-    /// non-root viewers cannot inspect other principals' `connection_id` or payload details.
+    /// non-root viewers cannot inspect other principals' `connection_id`, session generation, or payload details.
     #[must_use]
     pub fn redacted_for(&self, viewer: &CallerPrincipal) -> Self {
         let is_privileged = viewer.is_privileged_admin() || viewer.quota_key == self.principal;
@@ -172,10 +173,10 @@ impl LeaseHandle {
             scope: self.scope,
             priority: self.priority,
             principal: "<redacted>".to_string(),
-            session: self.session.as_ref().map(|s| SessionIdentity {
+            session: self.session.as_ref().map(|_| SessionIdentity {
                 connection_id: "<redacted>".to_string(),
                 principal: "<redacted>".to_string(),
-                generation: s.generation,
+                generation: 0,
             }),
             acquired_at_awake_ns: self.acquired_at_awake_ns,
             expires_at_awake_ns: self.expires_at_awake_ns,

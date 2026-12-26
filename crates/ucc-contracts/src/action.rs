@@ -674,7 +674,7 @@ impl ActionPayload {
             CoreCommand::ManagePluginReserved { .. } => {
                 return Err(ActionError::non_retryable(
                     ActionErrorCode::UnsupportedInVersion,
-                    "ManagePlugins actions are reserved and rejected in v1.1/v1.2",
+                    "ManagePlugins actions are reserved and rejected in contract v1.x",
                 ));
             }
             _ => {}
@@ -839,8 +839,7 @@ fn validate_temp_profile_lease_and_parse(
                 "AcquireLease(TempProfile) payload.profile_json must be a JSON string",
             ));
         };
-        let parsed =
-            parse_nested_json_str(raw, "AcquireLease(TempProfile) payload.profile_json")?;
+        let parsed = parse_nested_json_str(raw, "AcquireLease(TempProfile) payload.profile_json")?;
         if !parsed.is_object() {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::ValidationError,
@@ -1014,7 +1013,7 @@ pub fn validate_profile_pump_safety(val: &Value) -> Result<(), ActionError> {
 
 /// Recursively validates fan profile JSON (including nested maps & aliases) against V12.
 pub fn validate_fan_profile_pump_safety(val: &Value, depth: usize) -> Result<(), ActionError> {
-    if depth >= MAX_ACTION_JSON_DEPTH {
+    if depth > MAX_ACTION_JSON_DEPTH {
         return Err(ActionError::non_retryable(
             ActionErrorCode::ValidationError,
             format!("fan profile JSON nesting exceeds {MAX_ACTION_JSON_DEPTH}"),
@@ -1092,11 +1091,8 @@ impl ActionRequest {
             return Err(ActionError::non_retryable(
                 ActionErrorCode::UnsupportedSchemaVersion,
                 format!(
-                    "unsupported contract schema version {} (server supports {}.0.x..={}.{}.x)",
-                    self.schema_version,
-                    CONTRACT_VERSION.major,
-                    CONTRACT_VERSION.major,
-                    CONTRACT_VERSION.minor
+                    "unsupported contract schema version {} (server supports {}.0.0..={})",
+                    self.schema_version, CONTRACT_VERSION.major, CONTRACT_VERSION
                 ),
             ));
         }
@@ -1282,52 +1278,7 @@ impl ActionRequest {
     }
 
     fn validate_payload_and_safety_only(&self) -> Result<(), ActionError> {
-        match &self.payload {
-            ActionPayload::Core(
-                CoreCommand::ApplyProfile { profile_json }
-                | CoreCommand::AddCustomProfile { profile_json }
-                | CoreCommand::SaveCustomProfile { profile_json }
-                | CoreCommand::UpdateCustomProfile { profile_json },
-            ) => {
-                let val = parse_nested_json_str(profile_json, "profile_json")?;
-                if !val.is_object() {
-                    return Err(ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        "profile_json must be a JSON object",
-                    ));
-                }
-                validate_profile_pump_safety(&val)
-            }
-            ActionPayload::Core(CoreCommand::ApplyFanProfiles { fan_profiles_json }) => {
-                let val = parse_nested_json_str(fan_profiles_json, "fan_profiles_json")?;
-                if !val.is_object() {
-                    return Err(ActionError::non_retryable(
-                        ActionErrorCode::ValidationError,
-                        "fan_profiles_json must be a JSON object",
-                    ));
-                }
-                validate_fan_profile_pump_safety(&val, 0)
-            }
-            ActionPayload::Core(CoreCommand::AcquireLease {
-                resource: LeaseResource::TempFanCurves,
-                ttl_ms,
-                payload,
-                ..
-            }) => validate_temp_fan_curves_lease_and_parse(*ttl_ms, payload).map(|_| ()),
-            ActionPayload::Core(CoreCommand::AcquireLease {
-                resource: LeaseResource::TempProfile,
-                ttl_ms,
-                payload,
-                ..
-            }) => validate_temp_profile_lease_and_parse(*ttl_ms, payload).map(|_| ()),
-            ActionPayload::Core(CoreCommand::SetPowerDeviceSettings { settings_json }) => {
-                validate_and_classify_power_device_settings_json(settings_json).map(|_| ())
-            }
-            _ => {
-                self.payload.validate_pre_auth()?;
-                self.payload.validate_safety()
-            }
-        }
+        self.validate_pre_auth_and_privilege().map(|_| ())
     }
 
     /// Bounded pre-auth JSON deserializer without running payload validation or safety checks.
@@ -1626,7 +1577,7 @@ fn fan_profile_value_requires_manage_hardware_inner(
     depth: usize,
     root_is_ucc_profile: bool,
 ) -> bool {
-    if depth >= MAX_ACTION_JSON_DEPTH {
+    if depth > MAX_ACTION_JSON_DEPTH {
         return true;
     }
     match val {
@@ -1674,7 +1625,14 @@ fn fan_profile_value_requires_manage_hardware_inner(
             }
             // F-07 / A1-RC-007: 0% speed in CPU/GPU fan tables ALWAYS requires ManageHardware,
             // regardless of whether a water-cooler fan table is present or non-empty.
-            for k in ["tableCPU", "table_cpu", "cpu", "tableGPU", "table_gpu", "gpu"] {
+            for k in [
+                "tableCPU",
+                "table_cpu",
+                "cpu",
+                "tableGPU",
+                "table_gpu",
+                "gpu",
+            ] {
                 if let Some(v) = obj.get(k) {
                     if root_is_ucc_profile && depth == 0 && k == "cpu" && v.is_object() {
                         continue;
@@ -1735,7 +1693,7 @@ fn temp_profile_payload_requires_manage_hardware(payload: &Value) -> bool {
             && obj
                 .get("profile_id")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty() && s.len() <= MAX_IDENTIFIER_LEN)
+                .is_some_and(|s| validate_identifier(s, "profile_id").is_ok())
         {
             return false;
         }
@@ -1836,9 +1794,8 @@ pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bo
                         )
                     })?;
                     let dtype_norm = dtype.trim().to_ascii_lowercase();
-                    if matches!(dtype_norm.as_str(), "sys" | "service" | "pci" | "wifi")
-                        || dtype_norm.contains("wakeup")
-                    {
+                    // Fail-closed: only known benign "usb" entries remain Control.
+                    if dtype_norm != "usb" {
                         requires_manage_hardware = true;
                     }
                 } else {
@@ -1892,26 +1849,43 @@ pub fn validate_and_classify_power_device_settings_json(json: &str) -> Result<bo
                     "lid must be a JSON object",
                 ));
             };
-            if lid
-                .get("wakeOnlyLidAndKeyboard")
-                .is_some_and(|v| !v.is_null())
-            {
-                requires_manage_hardware = true;
-            }
-            for mode_key in ["ac", "type_c", "bat"] {
-                if let Some(v) = lid.get(mode_key) {
+            for (lid_key, v) in lid {
+                if lid_key == "turnOffKeyboardBacklightOnLidClose" {
+                    if !v.is_null() && !v.is_boolean() {
+                        requires_manage_hardware = true;
+                    }
+                } else if lid_key == "wakeOnlyLidAndKeyboard" {
+                    if !v.is_null() {
+                        requires_manage_hardware = true;
+                    }
+                } else if matches!(
+                    lid_key.as_str(),
+                    "ac" | "type_c"
+                        | "bat"
+                        | "wc"
+                        | "power_ac"
+                        | "power_type_c"
+                        | "power_bat"
+                        | "power_wc"
+                ) {
                     if !v.is_null() {
                         let Some(s) = v.as_str() else {
                             return Err(ActionError::non_retryable(
                                 ActionErrorCode::ValidationError,
-                                format!("lid.{mode_key} must be a string"),
+                                format!("lid.{lid_key} must be a string"),
                             ));
                         };
                         let mode_norm = s.trim().to_ascii_lowercase();
-                        if matches!(mode_norm.as_str(), "poweroff" | "hibernate" | "suspend") {
+                        if !matches!(
+                            mode_norm.as_str(),
+                            "" | "ignore" | "lock" | "default" | "do_nothing" | "nothing"
+                        ) {
                             requires_manage_hardware = true;
                         }
                     }
+                } else {
+                    // Unknown lid key fails closed to ManageHardware.
+                    requires_manage_hardware = true;
                 }
             }
         }

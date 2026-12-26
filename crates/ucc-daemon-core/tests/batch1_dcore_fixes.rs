@@ -93,12 +93,22 @@ fn restore_snapshot_does_not_resurrect_revoked_session_bound_lease() {
 
     // Case 1: SessionBound revoked concurrently before rollback.
     let (h1, prev) = mgr
-        .acquire_with_deadline(mk_req(sess_v1.clone(), false), 1_000, boot_ts(1, 1_000), false)
+        .acquire_with_deadline(
+            mk_req(sess_v1.clone(), false),
+            1_000,
+            boot_ts(1, 1_000),
+            false,
+        )
         .expect("acquire v1");
     assert!(prev.is_none());
 
     let (_h1_b, prev_snap) = mgr
-        .acquire_with_deadline(mk_req(sess_v1.clone(), false), 2_000, boot_ts(1, 2_000), false)
+        .acquire_with_deadline(
+            mk_req(sess_v1.clone(), false),
+            2_000,
+            boot_ts(1, 2_000),
+            false,
+        )
         .expect("overwrite v1");
     let prev_snap = prev_snap.expect("overwritten snapshot for v1");
     assert_eq!(prev_snap.handle().lease_id, h1.lease_id);
@@ -115,7 +125,12 @@ fn restore_snapshot_does_not_resurrect_revoked_session_bound_lease() {
 
     // Case 2: revoke_on_power_state_change lease revoked by power event before rollback.
     let (h2, prev2) = mgr
-        .acquire_with_deadline(mk_req(sess_v2.clone(), true), 4_000, boot_ts(1, 4_000), false)
+        .acquire_with_deadline(
+            mk_req(sess_v2.clone(), true),
+            4_000,
+            boot_ts(1, 4_000),
+            false,
+        )
         .expect("acquire v2");
     assert!(prev2.is_none());
     let (_h2_b, prev_snap2) = mgr
@@ -212,8 +227,12 @@ fn make_executor(
 ) -> ActionExecutor {
     let mut boot_id = [0u8; 16];
     boot_id[0] = 1;
-    let clock: Arc<dyn DeterministicClock> =
-        Arc::new(MockDeterministicClock::new(boot_id, now_ns, now_ns, now_ns as i64));
+    let clock: Arc<dyn DeterministicClock> = Arc::new(MockDeterministicClock::new(
+        boot_id,
+        now_ns,
+        now_ns,
+        now_ns as i64,
+    ));
     ActionExecutor::with_hardware_port(
         store,
         Arc::new(LeaseManager::default()),

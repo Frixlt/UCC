@@ -1,40 +1,83 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Low-level NVML tuning operations for `nvml_tuning`.
+//!
+//! All helpers borrow `&RwLockReadGuard<'_, ()>` so the session read lock and
+//! verified D0 handle remain continuously pinned across multi-step calls, and
+//! any fatal NVML error (`UNINITIALIZED`, `GPU_IS_LOST`, `RESET_REQUIRED`)
+//! aborts the operation immediately before resetting the session once.
 
 use std::ffi::{c_uint, c_void};
 use std::sync::RwLockReadGuard;
 
 use super::{
-    validate_locked_clock_range, GpuTuningRequest, GpuTuningState, DEFAULT_CLOCK_RANGE_MAX_MHZ,
-    DEFAULT_CLOCK_RANGE_MIN_MHZ, DEFAULT_CORE_OFFSET_MAX_MHZ, DEFAULT_CORE_OFFSET_MIN_MHZ,
-    DEFAULT_MEM_OFFSET_MAX_MHZ, DEFAULT_MEM_OFFSET_MIN_MHZ, NVML_PSTATE_0,
+    validate_clock_offset, validate_locked_clock_range_with_max, GpuTuningRequest, GpuTuningState,
+    DEFAULT_CLOCK_RANGE_MAX_MHZ, DEFAULT_CLOCK_RANGE_MIN_MHZ, DEFAULT_CORE_OFFSET_MAX_MHZ,
+    DEFAULT_CORE_OFFSET_MIN_MHZ, DEFAULT_MEM_OFFSET_MAX_MHZ, DEFAULT_MEM_OFFSET_MIN_MHZ,
+    NVML_PSTATE_0,
 };
 use crate::nvml::{
     is_fatal_nvml_error, NvmlClockOffset, NvmlError, NvmlWrapper, NVML_CLOCK_GRAPHICS,
-    NVML_CLOCK_MEM, NVML_CLOCK_OFFSET_VER1, NVML_ERROR_INVALID_ARGUMENT,
-    NVML_ERROR_NOT_SUPPORTED, NVML_PSTATE_UNKNOWN, NVML_SUCCESS,
+    NVML_CLOCK_MEM, NVML_CLOCK_OFFSET_VER1, NVML_ERROR_INVALID_ARGUMENT, NVML_ERROR_NOT_SUPPORTED,
+    NVML_PSTATE_UNKNOWN, NVML_SUCCESS,
 };
 
+fn default_offset_bounds(clock_type: c_uint) -> (i32, i32) {
+    if clock_type == NVML_CLOCK_GRAPHICS {
+        (DEFAULT_CORE_OFFSET_MIN_MHZ, DEFAULT_CORE_OFFSET_MAX_MHZ)
+    } else {
+        (DEFAULT_MEM_OFFSET_MIN_MHZ, DEFAULT_MEM_OFFSET_MAX_MHZ)
+    }
+}
+
+struct RollbackState {
+    pstate: c_uint,
+    power_limit: Option<u32>,
+    undo_locked_clocks: bool,
+    mem_offset: Option<i32>,
+    core_offset: Option<i32>,
+}
+
 impl NvmlWrapper {
-    fn current_pstate_or_p0(&self, handle: *mut c_void) -> c_uint {
-        let Some(f) = self.fn_device_get_performance_state else {
-            return NVML_PSTATE_0;
-        };
-        let mut pstate: c_uint = NVML_PSTATE_UNKNOWN;
-        let ret = unsafe { f(handle, &mut pstate) };
-        if ret == NVML_SUCCESS && pstate != NVML_PSTATE_UNKNOWN {
-            pstate
-        } else {
-            NVML_PSTATE_0
+    fn finish_nvml_op<'a, T>(
+        &'a self,
+        session_guard: RwLockReadGuard<'a, ()>,
+        res: Result<T, NvmlError>,
+    ) -> Result<T, NvmlError> {
+        match res {
+            Err(NvmlError::NvmlCall(code)) if is_fatal_nvml_error(code) => {
+                Err(self.handle_fatal_nvml_error(session_guard, code))
+            }
+            other => other,
         }
     }
 
-    fn read_clock_offset_info(
+    fn current_pstate_or_p0_raw(
         &self,
+        _session_guard: &RwLockReadGuard<'_, ()>,
+        handle: *mut c_void,
+    ) -> Result<c_uint, NvmlError> {
+        let Some(f) = self.fn_device_get_performance_state else {
+            return Ok(NVML_PSTATE_0);
+        };
+        let mut pstate: c_uint = NVML_PSTATE_UNKNOWN;
+        let ret = unsafe { f(handle, &mut pstate) };
+        if is_fatal_nvml_error(ret) {
+            return Err(NvmlError::NvmlCall(ret));
+        }
+        if ret == NVML_SUCCESS && pstate != NVML_PSTATE_UNKNOWN {
+            Ok(pstate)
+        } else {
+            Ok(NVML_PSTATE_0)
+        }
+    }
+
+    fn read_clock_offset_info_raw(
+        &self,
+        _session_guard: &RwLockReadGuard<'_, ()>,
         handle: *mut c_void,
         clock_type: c_uint,
         pstate: c_uint,
-    ) -> Option<(i32, i32, i32)> {
+    ) -> Result<Option<(i32, i32, i32)>, NvmlError> {
         if let Some(f) = self.fn_device_get_clock_offsets {
             let mut info = NvmlClockOffset {
                 version: NVML_CLOCK_OFFSET_VER1,
@@ -42,96 +85,254 @@ impl NvmlWrapper {
                 pstate,
                 ..Default::default()
             };
-            if unsafe { f(handle, &mut info) } == NVML_SUCCESS {
-                return Some((
+            let ret = unsafe { f(handle, &mut info) };
+            if ret == NVML_SUCCESS {
+                return Ok(Some((
                     info.clock_offset_mhz,
                     info.min_clock_offset_mhz,
                     info.max_clock_offset_mhz,
-                ));
+                )));
+            }
+            if is_fatal_nvml_error(ret) {
+                return Err(NvmlError::NvmlCall(ret));
             }
         }
 
-        // Legacy NVML offset getter fallback (graphics/memory).
-        let sym: &[u8] = match clock_type {
-            NVML_CLOCK_GRAPHICS => b"nvmlDeviceGetGpcClkVfOffset",
-            NVML_CLOCK_MEM => b"nvmlDeviceGetMemClkVfOffset",
-            _ => return None,
+        // Legacy NVML offset getter fallback using cached function pointers.
+        let getter = match clock_type {
+            NVML_CLOCK_GRAPHICS => self.fn_device_get_gpc_clk_vf_offset,
+            NVML_CLOCK_MEM => self.fn_device_get_mem_clk_vf_offset,
+            _ => return Ok(None),
         };
-        let getter = unsafe {
-            self._lib
-                .get::<unsafe extern "C" fn(*mut c_void, *mut i32) -> c_uint>(sym)
-                .ok()?
+        let Some(getter) = getter else {
+            return Ok(None);
         };
         let mut offset: i32 = 0;
-        if unsafe { getter(handle, &mut offset) } == NVML_SUCCESS {
-            let (min_o, max_o) = if clock_type == NVML_CLOCK_GRAPHICS {
-                (DEFAULT_CORE_OFFSET_MIN_MHZ, DEFAULT_CORE_OFFSET_MAX_MHZ)
-            } else {
-                (DEFAULT_MEM_OFFSET_MIN_MHZ, DEFAULT_MEM_OFFSET_MAX_MHZ)
-            };
-            Some((offset, min_o, max_o))
+        let ret = unsafe { getter(handle, &mut offset) };
+        if ret == NVML_SUCCESS {
+            let (min_o, max_o) = default_offset_bounds(clock_type);
+            Ok(Some((offset, min_o, max_o)))
+        } else if is_fatal_nvml_error(ret) {
+            Err(NvmlError::NvmlCall(ret))
         } else {
-            None
+            Ok(None)
         }
     }
 
-    pub(super) fn get_gpu_tuning_for_handle<'a>(
-        &'a self,
-        session_guard: RwLockReadGuard<'a, ()>,
+    fn read_core_clock_mhz_raw(
+        &self,
+        _session_guard: &RwLockReadGuard<'_, ()>,
+        handle: *mut c_void,
+    ) -> Result<Option<u32>, NvmlError> {
+        let Some(f) = self.fn_device_get_clock_info else {
+            return Ok(None);
+        };
+        let mut mhz: c_uint = 0;
+        let ret = unsafe { f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) };
+        if ret == NVML_SUCCESS {
+            Ok(Some(mhz))
+        } else if is_fatal_nvml_error(ret) {
+            Err(NvmlError::NvmlCall(ret))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn read_max_clock_mhz_raw(
+        &self,
+        _session_guard: &RwLockReadGuard<'_, ()>,
+        handle: *mut c_void,
+    ) -> Result<u32, NvmlError> {
+        let Some(f) = self.fn_device_get_max_clock_info else {
+            return Ok(DEFAULT_CLOCK_RANGE_MAX_MHZ);
+        };
+        let mut mhz: c_uint = 0;
+        let ret = unsafe { f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) };
+        if ret == NVML_SUCCESS && mhz >= DEFAULT_CLOCK_RANGE_MIN_MHZ {
+            Ok(mhz)
+        } else if is_fatal_nvml_error(ret) {
+            Err(NvmlError::NvmlCall(ret))
+        } else {
+            Ok(DEFAULT_CLOCK_RANGE_MAX_MHZ)
+        }
+    }
+
+    fn read_power_limit_constraints_raw(
+        &self,
+        _session_guard: &RwLockReadGuard<'_, ()>,
+        handle: *mut c_void,
+    ) -> Result<(Option<u32>, Option<u32>), NvmlError> {
+        let mut min_mw: c_uint = 0;
+        let mut max_mw: c_uint = 0;
+        let ret = unsafe {
+            (self.fn_device_get_power_management_limit_constraints)(
+                handle,
+                &mut min_mw,
+                &mut max_mw,
+            )
+        };
+        if ret == NVML_SUCCESS {
+            Ok((Some(min_mw), Some(max_mw)))
+        } else if is_fatal_nvml_error(ret) {
+            Err(NvmlError::NvmlCall(ret))
+        } else {
+            Ok((None, None))
+        }
+    }
+
+    fn read_power_limit_mw_raw(
+        &self,
+        _session_guard: &RwLockReadGuard<'_, ()>,
+        handle: *mut c_void,
+    ) -> Result<Option<u32>, NvmlError> {
+        let Some(f) = self.fn_device_get_power_management_limit else {
+            return Ok(None);
+        };
+        let mut mw: c_uint = 0;
+        let ret = unsafe { f(handle, &mut mw) };
+        if ret == NVML_SUCCESS {
+            Ok(Some(mw))
+        } else if is_fatal_nvml_error(ret) {
+            Err(NvmlError::NvmlCall(ret))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn read_default_power_limit_mw_raw(
+        &self,
+        _session_guard: &RwLockReadGuard<'_, ()>,
+        handle: *mut c_void,
+    ) -> Result<Option<u32>, NvmlError> {
+        let Some(f) = self.fn_device_get_power_management_default_limit else {
+            return Ok(None);
+        };
+        let mut mw: c_uint = 0;
+        let ret = unsafe { f(handle, &mut mw) };
+        if ret == NVML_SUCCESS {
+            Ok(Some(mw))
+        } else if is_fatal_nvml_error(ret) {
+            Err(NvmlError::NvmlCall(ret))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn set_clock_offset_raw(
+        &self,
+        _session_guard: &RwLockReadGuard<'_, ()>,
+        handle: *mut c_void,
+        pstate: c_uint,
+        clock_type: c_uint,
+        offset_mhz: i32,
+    ) -> Result<(), NvmlError> {
+        let mut last_ret = NVML_ERROR_NOT_SUPPORTED;
+
+        if let Some(setter) = self.fn_device_set_clock_offsets {
+            let mut info = NvmlClockOffset {
+                version: NVML_CLOCK_OFFSET_VER1,
+                clock_type,
+                pstate,
+                clock_offset_mhz: offset_mhz,
+                ..Default::default()
+            };
+            let ret = unsafe { setter(handle, &mut info) };
+            if ret == NVML_SUCCESS {
+                return Ok(());
+            }
+            if is_fatal_nvml_error(ret) {
+                return Err(NvmlError::NvmlCall(ret));
+            }
+            last_ret = ret;
+        }
+
+        let setter = match clock_type {
+            NVML_CLOCK_GRAPHICS => self.fn_device_set_gpc_clk_vf_offset,
+            NVML_CLOCK_MEM => self.fn_device_set_mem_clk_vf_offset,
+            _ => return Err(NvmlError::NvmlCall(NVML_ERROR_INVALID_ARGUMENT)),
+        };
+        if let Some(setter) = setter {
+            let ret = unsafe { setter(handle, offset_mhz) };
+            if ret == NVML_SUCCESS {
+                return Ok(());
+            }
+            if is_fatal_nvml_error(ret) {
+                return Err(NvmlError::NvmlCall(ret));
+            }
+            last_ret = ret;
+        }
+
+        Err(NvmlError::NvmlCall(last_ret))
+    }
+
+    fn set_locked_clocks_raw(
+        &self,
+        _session_guard: &RwLockReadGuard<'_, ()>,
+        handle: *mut c_void,
+        min_mhz: u32,
+        max_mhz: u32,
+    ) -> Result<(), NvmlError> {
+        let Some(setter) = self.fn_device_set_gpu_locked_clocks else {
+            return Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED));
+        };
+        let ret = unsafe { setter(handle, min_mhz, max_mhz) };
+        if ret == NVML_SUCCESS {
+            Ok(())
+        } else {
+            Err(NvmlError::NvmlCall(ret))
+        }
+    }
+
+    fn reset_locked_clocks_raw(
+        &self,
+        _session_guard: &RwLockReadGuard<'_, ()>,
+        handle: *mut c_void,
+    ) -> Result<(), NvmlError> {
+        let Some(setter) = self.fn_device_reset_gpu_locked_clocks else {
+            return Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED));
+        };
+        let ret = unsafe { setter(handle) };
+        if ret == NVML_SUCCESS {
+            Ok(())
+        } else {
+            Err(NvmlError::NvmlCall(ret))
+        }
+    }
+
+    fn set_power_limit_raw(
+        &self,
+        _session_guard: &RwLockReadGuard<'_, ()>,
+        handle: *mut c_void,
+        power_mw: u32,
+    ) -> Result<(), NvmlError> {
+        let ret = unsafe { (self.fn_device_set_power_management_limit)(handle, power_mw) };
+        if ret == NVML_SUCCESS {
+            Ok(())
+        } else {
+            Err(NvmlError::NvmlCall(ret))
+        }
+    }
+
+    fn get_gpu_tuning_inner(
+        &self,
+        session_guard: &RwLockReadGuard<'_, ()>,
         handle: *mut c_void,
     ) -> Result<GpuTuningState, NvmlError> {
-        let pstate = self.current_pstate_or_p0(handle);
-        let core_info = self.read_clock_offset_info(handle, NVML_CLOCK_GRAPHICS, pstate);
-        let mem_info = self.read_clock_offset_info(handle, NVML_CLOCK_MEM, pstate);
+        let pstate = self.current_pstate_or_p0_raw(session_guard, handle)?;
+        let core_info =
+            self.read_clock_offset_info_raw(session_guard, handle, NVML_CLOCK_GRAPHICS, pstate)?;
+        let mem_info =
+            self.read_clock_offset_info_raw(session_guard, handle, NVML_CLOCK_MEM, pstate)?;
+        let core_clock_mhz = self.read_core_clock_mhz_raw(session_guard, handle)?;
+        let max_clock_mhz = self.read_max_clock_mhz_raw(session_guard, handle)?;
+        let (power_limit_min_mw, power_limit_max_mw) =
+            self.read_power_limit_constraints_raw(session_guard, handle)?;
+        let power_limit_mw = self.read_power_limit_mw_raw(session_guard, handle)?;
 
-        let core_clock_mhz = self.fn_device_get_clock_info.and_then(|f| {
-            let mut mhz: c_uint = 0;
-            (unsafe { f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) } == NVML_SUCCESS).then_some(mhz)
-        });
-        let max_clock_mhz = self
-            .fn_device_get_max_clock_info
-            .and_then(|f| {
-                let mut mhz: c_uint = 0;
-                (unsafe { f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) } == NVML_SUCCESS).then_some(mhz)
-            })
-            .unwrap_or(DEFAULT_CLOCK_RANGE_MAX_MHZ);
-
-        let (power_limit_min_mw, power_limit_max_mw) = {
-            let mut min_mw: c_uint = 0;
-            let mut max_mw: c_uint = 0;
-            let ret = unsafe {
-                (self.fn_device_get_power_management_limit_constraints)(
-                    handle,
-                    &mut min_mw,
-                    &mut max_mw,
-                )
-            };
-            if ret == NVML_SUCCESS {
-                (Some(min_mw), Some(max_mw))
-            } else if is_fatal_nvml_error(ret) {
-                return Err(self.handle_fatal_nvml_error(session_guard, ret));
-            } else {
-                (None, None)
-            }
-        };
-
-        let power_limit_mw = self.fn_device_get_power_management_limit.and_then(|f| {
-            let mut mw: c_uint = 0;
-            (unsafe { f(handle, &mut mw) } == NVML_SUCCESS).then_some(mw)
-        });
-
-        drop(session_guard);
-
-        let (core_offset_mhz, core_offset_min_mhz, core_offset_max_mhz) = core_info.unwrap_or((
-            0,
-            DEFAULT_CORE_OFFSET_MIN_MHZ,
-            DEFAULT_CORE_OFFSET_MAX_MHZ,
-        ));
-        let (mem_offset_mhz, mem_offset_min_mhz, mem_offset_max_mhz) = mem_info.unwrap_or((
-            0,
-            DEFAULT_MEM_OFFSET_MIN_MHZ,
-            DEFAULT_MEM_OFFSET_MAX_MHZ,
-        ));
+        let (core_offset_mhz, core_offset_min_mhz, core_offset_max_mhz) =
+            core_info.unwrap_or((0, DEFAULT_CORE_OFFSET_MIN_MHZ, DEFAULT_CORE_OFFSET_MAX_MHZ));
+        let (mem_offset_mhz, mem_offset_min_mhz, mem_offset_max_mhz) =
+            mem_info.unwrap_or((0, DEFAULT_MEM_OFFSET_MIN_MHZ, DEFAULT_MEM_OFFSET_MAX_MHZ));
 
         let supported = core_info.is_some()
             || mem_info.is_some()
@@ -161,6 +362,15 @@ impl NvmlWrapper {
         })
     }
 
+    pub(super) fn get_gpu_tuning_for_handle<'a>(
+        &'a self,
+        session_guard: RwLockReadGuard<'a, ()>,
+        handle: *mut c_void,
+    ) -> Result<GpuTuningState, NvmlError> {
+        let res = self.get_gpu_tuning_inner(&session_guard, handle);
+        self.finish_nvml_op(session_guard, res)
+    }
+
     pub(super) fn set_clock_offset_for_handle<'a>(
         &'a self,
         session_guard: RwLockReadGuard<'a, ()>,
@@ -168,52 +378,17 @@ impl NvmlWrapper {
         clock_type: c_uint,
         offset_mhz: i32,
     ) -> Result<(), NvmlError> {
-        let pstate = self.current_pstate_or_p0(handle);
-        let mut last_ret = NVML_ERROR_NOT_SUPPORTED;
-
-        if let Ok(setter) = unsafe {
-            self._lib
-                .get::<unsafe extern "C" fn(*mut c_void, *mut NvmlClockOffset) -> c_uint>(
-                    b"nvmlDeviceSetClockOffsets",
-                )
-        } {
-            let mut info = NvmlClockOffset {
-                version: NVML_CLOCK_OFFSET_VER1,
-                clock_type,
-                pstate,
-                clock_offset_mhz: offset_mhz,
-                ..Default::default()
-            };
-            let ret = unsafe { setter(handle, &mut info) };
-            if ret == NVML_SUCCESS {
-                return Ok(());
-            }
-            if is_fatal_nvml_error(ret) {
-                return Err(self.handle_fatal_nvml_error(session_guard, ret));
-            }
-            last_ret = ret;
-        }
-
-        let sym: &[u8] = match clock_type {
-            NVML_CLOCK_GRAPHICS => b"nvmlDeviceSetGpcClkVfOffset",
-            NVML_CLOCK_MEM => b"nvmlDeviceSetMemClkVfOffset",
-            _ => return Err(NvmlError::NvmlCall(NVML_ERROR_INVALID_ARGUMENT)),
-        };
-        if let Ok(setter) = unsafe {
-            self._lib
-                .get::<unsafe extern "C" fn(*mut c_void, i32) -> c_uint>(sym)
-        } {
-            let ret = unsafe { setter(handle, offset_mhz) };
-            if ret == NVML_SUCCESS {
-                return Ok(());
-            }
-            if is_fatal_nvml_error(ret) {
-                return Err(self.handle_fatal_nvml_error(session_guard, ret));
-            }
-            last_ret = ret;
-        }
-
-        Err(NvmlError::NvmlCall(last_ret))
+        let res = (|| {
+            let pstate = self.current_pstate_or_p0_raw(&session_guard, handle)?;
+            let info =
+                self.read_clock_offset_info_raw(&session_guard, handle, clock_type, pstate)?;
+            let (min_o, max_o) = info
+                .map(|(_, mn, mx)| (mn, mx))
+                .unwrap_or_else(|| default_offset_bounds(clock_type));
+            validate_clock_offset(offset_mhz, min_o, max_o)?;
+            self.set_clock_offset_raw(&session_guard, handle, pstate, clock_type, offset_mhz)
+        })();
+        self.finish_nvml_op(session_guard, res)
     }
 
     pub(super) fn set_locked_clocks_for_handle<'a>(
@@ -223,21 +398,12 @@ impl NvmlWrapper {
         min_mhz: u32,
         max_mhz: u32,
     ) -> Result<(), NvmlError> {
-        let setter = unsafe {
-            self._lib
-                .get::<unsafe extern "C" fn(*mut c_void, c_uint, c_uint) -> c_uint>(
-                    b"nvmlDeviceSetGpuLockedClocks",
-                )
-                .map_err(|_| NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED))?
-        };
-        let ret = unsafe { setter(handle, min_mhz, max_mhz) };
-        if ret == NVML_SUCCESS {
-            Ok(())
-        } else if is_fatal_nvml_error(ret) {
-            Err(self.handle_fatal_nvml_error(session_guard, ret))
-        } else {
-            Err(NvmlError::NvmlCall(ret))
-        }
+        let res = (|| {
+            let max_clock_mhz = self.read_max_clock_mhz_raw(&session_guard, handle)?;
+            validate_locked_clock_range_with_max(min_mhz, max_mhz, max_clock_mhz)?;
+            self.set_locked_clocks_raw(&session_guard, handle, min_mhz, max_mhz)
+        })();
+        self.finish_nvml_op(session_guard, res)
     }
 
     pub(super) fn reset_locked_clocks_for_handle<'a>(
@@ -245,21 +411,189 @@ impl NvmlWrapper {
         session_guard: RwLockReadGuard<'a, ()>,
         handle: *mut c_void,
     ) -> Result<(), NvmlError> {
-        let setter = unsafe {
-            self._lib
-                .get::<unsafe extern "C" fn(*mut c_void) -> c_uint>(
-                    b"nvmlDeviceResetGpuLockedClocks",
-                )
-                .map_err(|_| NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED))?
-        };
-        let ret = unsafe { setter(handle) };
-        if ret == NVML_SUCCESS {
-            Ok(())
-        } else if is_fatal_nvml_error(ret) {
-            Err(self.handle_fatal_nvml_error(session_guard, ret))
-        } else {
-            Err(NvmlError::NvmlCall(ret))
+        let res = self.reset_locked_clocks_raw(&session_guard, handle);
+        self.finish_nvml_op(session_guard, res)
+    }
+
+    fn rollback_tuning_steps(
+        &self,
+        session_guard: &RwLockReadGuard<'_, ()>,
+        handle: *mut c_void,
+        rollback: RollbackState,
+    ) -> Option<c_uint> {
+        if let Some(mw) = rollback.power_limit {
+            if let Err(NvmlError::NvmlCall(code)) =
+                self.set_power_limit_raw(session_guard, handle, mw)
+            {
+                if is_fatal_nvml_error(code) {
+                    return Some(code);
+                }
+            }
         }
+        if rollback.undo_locked_clocks {
+            if let Err(NvmlError::NvmlCall(code)) =
+                self.reset_locked_clocks_raw(session_guard, handle)
+            {
+                if is_fatal_nvml_error(code) {
+                    return Some(code);
+                }
+            }
+        }
+        if let Some(offset) = rollback.mem_offset {
+            if let Err(NvmlError::NvmlCall(code)) = self.set_clock_offset_raw(
+                session_guard,
+                handle,
+                rollback.pstate,
+                NVML_CLOCK_MEM,
+                offset,
+            ) {
+                if is_fatal_nvml_error(code) {
+                    return Some(code);
+                }
+            }
+        }
+        if let Some(offset) = rollback.core_offset {
+            if let Err(NvmlError::NvmlCall(code)) = self.set_clock_offset_raw(
+                session_guard,
+                handle,
+                rollback.pstate,
+                NVML_CLOCK_GRAPHICS,
+                offset,
+            ) {
+                if is_fatal_nvml_error(code) {
+                    return Some(code);
+                }
+            }
+        }
+        None
+    }
+
+    fn apply_gpu_tuning_inner(
+        &self,
+        session_guard: &RwLockReadGuard<'_, ()>,
+        handle: *mut c_void,
+        req: &GpuTuningRequest,
+    ) -> Result<(), NvmlError> {
+        // 1. Pre-flight validation BEFORE any NVML mutation.
+        if req.undervolt_flatten.is_some() || req.vf_offsets.is_some() {
+            return Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED));
+        }
+
+        let has_locked_pair = match (req.locked_min_mhz, req.locked_max_mhz) {
+            (Some(_), Some(_)) => true,
+            (None, None) => false,
+            _ => return Err(NvmlError::NvmlCall(NVML_ERROR_INVALID_ARGUMENT)),
+        };
+        if req.reset_locked_clocks == Some(true) && has_locked_pair {
+            return Err(NvmlError::NvmlCall(NVML_ERROR_INVALID_ARGUMENT));
+        }
+
+        let pstate = self.current_pstate_or_p0_raw(session_guard, handle)?;
+
+        let mut prev_core_to_restore = None;
+        if let Some(offset) = req.core_offset_mhz {
+            let info = self.read_clock_offset_info_raw(
+                session_guard,
+                handle,
+                NVML_CLOCK_GRAPHICS,
+                pstate,
+            )?;
+            let (min_o, max_o) = info
+                .map(|(_, mn, mx)| (mn, mx))
+                .unwrap_or((DEFAULT_CORE_OFFSET_MIN_MHZ, DEFAULT_CORE_OFFSET_MAX_MHZ));
+            validate_clock_offset(offset, min_o, max_o)?;
+            prev_core_to_restore = Some(info.map(|(cur, _, _)| cur).unwrap_or(0));
+        }
+
+        let mut prev_mem_to_restore = None;
+        if let Some(offset) = req.mem_offset_mhz {
+            let info =
+                self.read_clock_offset_info_raw(session_guard, handle, NVML_CLOCK_MEM, pstate)?;
+            let (min_o, max_o) = info
+                .map(|(_, mn, mx)| (mn, mx))
+                .unwrap_or((DEFAULT_MEM_OFFSET_MIN_MHZ, DEFAULT_MEM_OFFSET_MAX_MHZ));
+            validate_clock_offset(offset, min_o, max_o)?;
+            prev_mem_to_restore = Some(info.map(|(cur, _, _)| cur).unwrap_or(0));
+        }
+
+        if let (Some(min_mhz), Some(max_mhz)) = (req.locked_min_mhz, req.locked_max_mhz) {
+            let max_clock_mhz = self.read_max_clock_mhz_raw(session_guard, handle)?;
+            validate_locked_clock_range_with_max(min_mhz, max_mhz, max_clock_mhz)?;
+        }
+
+        let mut prev_power_to_restore = None;
+        if let Some(power_mw) = req.power_limit_mw {
+            let (min_mw, max_mw) = self.read_power_limit_constraints_raw(session_guard, handle)?;
+            match (min_mw, max_mw) {
+                (Some(mn), Some(mx)) if mn > 0 && mx >= mn && (mn..=mx).contains(&power_mw) => {}
+                _ => return Err(NvmlError::NvmlCall(NVML_ERROR_INVALID_ARGUMENT)),
+            }
+            prev_power_to_restore = self.read_power_limit_mw_raw(session_guard, handle)?;
+        }
+
+        // 2. Apply changes under the continuously held session_guard with rollback.
+        let mut applied_core = None;
+        let mut applied_mem = None;
+        let mut applied_locked = false;
+        let mut applied_power = None;
+
+        macro_rules! try_step {
+            ($expr:expr) => {
+                if let Err(err) = $expr {
+                    if matches!(err, NvmlError::NvmlCall(code) if is_fatal_nvml_error(code)) {
+                        return Err(err);
+                    }
+                    if let Some(fatal_code) = self.rollback_tuning_steps(
+                        session_guard,
+                        handle,
+                        RollbackState {
+                            pstate,
+                            power_limit: applied_power,
+                            undo_locked_clocks: applied_locked,
+                            mem_offset: applied_mem,
+                            core_offset: applied_core,
+                        },
+                    ) {
+                        return Err(NvmlError::NvmlCall(fatal_code));
+                    }
+                    return Err(err);
+                }
+            };
+        }
+
+        if let Some(offset) = req.core_offset_mhz {
+            try_step!(self.set_clock_offset_raw(
+                session_guard,
+                handle,
+                pstate,
+                NVML_CLOCK_GRAPHICS,
+                offset,
+            ));
+            applied_core = prev_core_to_restore;
+        }
+        if let Some(offset) = req.mem_offset_mhz {
+            try_step!(self.set_clock_offset_raw(
+                session_guard,
+                handle,
+                pstate,
+                NVML_CLOCK_MEM,
+                offset,
+            ));
+            applied_mem = prev_mem_to_restore;
+        }
+        if req.reset_locked_clocks == Some(true) {
+            try_step!(self.reset_locked_clocks_raw(session_guard, handle));
+        } else if let (Some(min_mhz), Some(max_mhz)) = (req.locked_min_mhz, req.locked_max_mhz) {
+            try_step!(self.set_locked_clocks_raw(session_guard, handle, min_mhz, max_mhz));
+            applied_locked = true;
+        }
+        if let Some(power_mw) = req.power_limit_mw {
+            try_step!(self.set_power_limit_raw(session_guard, handle, power_mw));
+            applied_power = prev_power_to_restore;
+        }
+
+        let _ = applied_power;
+        Ok(())
     }
 
     pub(super) fn apply_gpu_tuning_for_handle<'a>(
@@ -268,85 +602,70 @@ impl NvmlWrapper {
         handle: *mut c_void,
         req: &GpuTuningRequest,
     ) -> Result<(), NvmlError> {
-        if let (Some(min_mhz), Some(max_mhz)) = (req.locked_min_mhz, req.locked_max_mhz) {
-            validate_locked_clock_range(min_mhz, max_mhz)?;
-        } else if req.locked_min_mhz.is_some() != req.locked_max_mhz.is_some() {
-            return Err(NvmlError::NvmlCall(NVML_ERROR_INVALID_ARGUMENT));
-        }
-
-        if let Some(offset) = req.core_offset_mhz {
-            self.set_clock_offset_for_handle(
-                session_guard,
-                handle,
-                NVML_CLOCK_GRAPHICS,
-                offset,
-            )?;
-            // Re-acquire is avoided by returning early on multi-step calls; callers invoke
-            // individual fields or sequential guarded calls. For full atomicity across
-            // multiple fields, re-run via handle lookups below.
-            let mut rest = req.clone();
-            rest.core_offset_mhz = None;
-            return self.apply_remaining_tuning_unlocked(handle, &rest);
-        }
-
-        drop(session_guard);
-        self.apply_remaining_tuning_unlocked(handle, req)
+        let res = self.apply_gpu_tuning_inner(&session_guard, handle, req);
+        self.finish_nvml_op(session_guard, res)
     }
 
-    fn apply_remaining_tuning_unlocked(
+    fn reset_gpu_tuning_inner(
         &self,
-        handle: *mut c_void,
-        req: &GpuTuningRequest,
-    ) -> Result<(), NvmlError> {
-        if let Some(offset) = req.mem_offset_mhz {
-            let guard = self.session_lock.read().map_err(|_| NvmlError::NoGpuFound)?;
-            self.set_clock_offset_for_handle(guard, handle, NVML_CLOCK_MEM, offset)?;
-        }
-        if req.reset_locked_clocks == Some(true) {
-            let guard = self.session_lock.read().map_err(|_| NvmlError::NoGpuFound)?;
-            self.reset_locked_clocks_for_handle(guard, handle)?;
-        } else if let (Some(min_mhz), Some(max_mhz)) = (req.locked_min_mhz, req.locked_max_mhz) {
-            let guard = self.session_lock.read().map_err(|_| NvmlError::NoGpuFound)?;
-            self.set_locked_clocks_for_handle(guard, handle, min_mhz, max_mhz)?;
-        }
-        if let Some(power_mw) = req.power_limit_mw {
-            let guard = self.session_lock.read().map_err(|_| NvmlError::NoGpuFound)?;
-            self.apply_power_limit_for_handle(guard, handle, power_mw)?;
-        }
-        if req.undervolt_flatten.is_some() || req.vf_offsets.is_some() {
-            return Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED));
-        }
-        Ok(())
-    }
-
-    pub(super) fn reset_gpu_tuning_for_handle<'a>(
-        &'a self,
-        session_guard: RwLockReadGuard<'a, ()>,
+        session_guard: &RwLockReadGuard<'_, ()>,
         handle: *mut c_void,
     ) -> Result<(), NvmlError> {
-        drop(session_guard);
+        let pstate = self.current_pstate_or_p0_raw(session_guard, handle)?;
         let mut any_ok = false;
-        let mut last_err: Option<NvmlError> = None;
+        let mut first_err: Option<NvmlError> = None;
 
         for clock_type in [NVML_CLOCK_GRAPHICS, NVML_CLOCK_MEM] {
-            let guard = self.session_lock.read().map_err(|_| NvmlError::NoGpuFound)?;
-            match self.set_clock_offset_for_handle(guard, handle, clock_type, 0) {
+            match self.set_clock_offset_raw(session_guard, handle, pstate, clock_type, 0) {
                 Ok(()) => any_ok = true,
+                Err(NvmlError::NvmlCall(code)) if is_fatal_nvml_error(code) => {
+                    return Err(NvmlError::NvmlCall(code));
+                }
                 Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED)) => {}
-                Err(err) => last_err = Some(err),
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
 
-        {
-            let guard = self.session_lock.read().map_err(|_| NvmlError::NoGpuFound)?;
-            match self.reset_locked_clocks_for_handle(guard, handle) {
-                Ok(()) => any_ok = true,
-                Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED)) => {}
-                Err(err) => last_err = Some(err),
+        match self.reset_locked_clocks_raw(session_guard, handle) {
+            Ok(()) => any_ok = true,
+            Err(NvmlError::NvmlCall(code)) if is_fatal_nvml_error(code) => {
+                return Err(NvmlError::NvmlCall(code));
+            }
+            Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED)) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
 
-        if let Some(err) = last_err {
+        if let Some(default_mw) = self.read_default_power_limit_mw_raw(session_guard, handle)? {
+            let (min_mw, max_mw) = self.read_power_limit_constraints_raw(session_guard, handle)?;
+            let valid_default = matches!(
+                (min_mw, max_mw),
+                (Some(mn), Some(mx)) if mn > 0 && mx >= mn && (mn..=mx).contains(&default_mw)
+            );
+            if valid_default {
+                match self.set_power_limit_raw(session_guard, handle, default_mw) {
+                    Ok(()) => any_ok = true,
+                    Err(NvmlError::NvmlCall(code)) if is_fatal_nvml_error(code) => {
+                        return Err(NvmlError::NvmlCall(code));
+                    }
+                    Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED)) => {}
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
             return Err(err);
         }
         if any_ok {
@@ -355,5 +674,13 @@ impl NvmlWrapper {
             Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED))
         }
     }
-}
 
+    pub(super) fn reset_gpu_tuning_for_handle<'a>(
+        &'a self,
+        session_guard: RwLockReadGuard<'a, ()>,
+        handle: *mut c_void,
+    ) -> Result<(), NvmlError> {
+        let res = self.reset_gpu_tuning_inner(&session_guard, handle);
+        self.finish_nvml_op(session_guard, res)
+    }
+}

@@ -134,6 +134,8 @@ fn value_to_py_str(v: &Value) -> String {
     }
 }
 
+// Locates the ucc-e6-verify binary before spawning it as a subprocess.
+#[allow(clippy::disallowed_methods)]
 pub fn resolve_pqc_verifier(repo_root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return p.is_file().then(|| p.to_path_buf());

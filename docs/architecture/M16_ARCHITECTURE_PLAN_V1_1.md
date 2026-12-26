@@ -39,7 +39,7 @@
 - **`OffloadLane` (`crates/ucc-dbus/src/interface.rs`):** 8 семафорных линий (`Read=16`, 6 мутационных линий по `4`, `Misc=8`). В M16 `Read` RPC явно разделяются на два класса: (а) **inline lock-free** (`StateStore`/`CapabilityRegistry` через `ArcSwap`, обходят `OffloadWorkerPool`: `GetCpuPowerValuesJSON`, `GetDGpuInfoValuesJSON`, `GetFanDataCPU/GPU1/GPU2`, `GetSystemInfoJSON`, `GetDriverHealthJSON`, `GetPowerPolicyJSON`, `GetActiveProfileJSON`, `GetSettingsJSON`, `GetCapabilitiesJSON`, `GetActiveLeasesJSON`, `GetDiagnosticsJSON`, capability-флаги) и (б) **blocking `OffloadLane::Read`** (сохраняется для `GetPrimeState`, `GetDisplayModesJSON`, `GetKeyboardBacklightStatesJSON`, `GetCharge*`, `GetFnLock*`, `ODMPowerLimitsJSON`, `GetMonitorDataSince` и прочих `Read`-методов с sysfs/HID/subprocess I/O до их перевода на `StateStore`). Мутационные линии работают как транспортный ingress-ограничитель перед `ActionExecutor` и `HardwareArbiter`.
 - **`DbusSignalEvent` (`crates/uccd/src/backend.rs`, 7 сигналов):** эволюционирует в типизированную `EventBus` с 1:1 маппингом всех 7 сигналов на оба D-Bus интерфейса (`com.uniwill.uccd` и legacy-алиас `de.uniwill.uccd`).
 - **`UwccHotkeyEvent` и `UinputEmitter` (`crates/ucc-hardware/src/uwcc/wmi_events.rs`, включая `KEY_F14 = 184`):** используются напрямую как встроенный источник событий (без дублирования).
-- **`UccdBackend` (`crates/ucc-dbus/src/backend.rs`, 130 D-Bus/IPC методов + 3 внутренних `*_with_sender`/`on_client_disconnected`) + JSON-RPC/Named Pipe (`ipc.rs`, `named_pipe.rs`):** сохраняют 100% обратную совместимость для `ucc-gui` (`C++20 Qt6::Widgets` + `libucc-dbus`), `ucc-cli`, `ucc-desktop-tray`, `ucc-session-agent` и `ucc-gnome` (согласовано с Агентом 3).
+- **`UccdBackend` (`crates/ucc-dbus/src/backend.rs`, 161 D-Bus/IPC метод в `v1.3.0` + 3 внутренних `*_with_sender`/`on_client_disconnected`) + JSON-RPC/Named Pipe (`ipc.rs`, `named_pipe.rs`):** сохраняют 100% обратную совместимость для `ucc-ui` (Rust/Slint), `ucc-cli`, `ucc-desktop-tray`, `ucc-session-agent` и `ucc-gnome` (Qt6 `ucc-gui` / `libucc-dbus` удалены в `v1.3.0-rc.1`).
 - **`deny.toml`, `xtask`, CI (`build.yml`, `windows-check.yml`, `nix.yml`, `release.yml`), `arc-swap` (`1.9.3` уже в `Cargo.lock`), zero-dep property-тесты `ucc-core`:** переиспользуются и расширяются без раздувания зависимостей (согласовано с Агентом 4).
 
 ---
@@ -69,7 +69,7 @@
 ```mermaid
 flowchart TB
     subgraph Transport["Transport & OS Auth (ucc-dbus)"]
-        DBus["zbus D-Bus Interface<br/>(130 v1.0 + 4 M16 + TriggerLightbarNotification + LightbarPowerLimit = 137 methods + 7 signals, Polkit, OffloadLanes)"]
+        DBus["zbus D-Bus Interface<br/>(161 methods + 7 signals in v1.3.0, Polkit, OffloadLanes)"]
         Pipe["Windows Named Pipe<br/>(SDDL 0x0012019b, JSON-RPC)"]
     end
 
@@ -440,7 +440,7 @@ flowchart LR
     end
 
     subgraph UserScope["User Session Scope (unprivileged user)"]
-        GUI["ucc-gui (Qt6::Widgets)<br/>Declarative UI Renderer (v1.3+)"]
+        GUI["ucc-ui (Rust / Slint 1.19.1)<br/>Declarative UI Renderer (v1.3+)"]
         Tray["ucc-desktop-tray"]
         Agent["ucc-session-agent<br/>(Win Session 0 input/process bridge)"]
         subgraph ExtHostZone["Optional: ucc-extension-host (v1.2+, 0 when unused)"]
@@ -498,7 +498,7 @@ flowchart LR
 | **Zone 1 — Privileged Core** | `uccd`, `ucc-sleep`, `ucc-hardware` (`ucc-daemon-core`, `ucc-config`, `ucc-dbus`, `ucc-hardware`), а в M17+ узкие помощники System Scope `Device Broker` и `ucc-plugin-launcher` | `root` / `SYSTEM`; `ucc-core`/`ucc-contracts`/`ucc-config`/`ucc-daemon-core` — `#![forbid(unsafe_code)]`; `uccd`/`ucc-dbus` — `#![cfg_attr(not(windows), forbid(unsafe_code))]`; `ucc-hardware` — `unsafe` изолирован строго в `ioctl`/FFI/NVML (`ADR-04`) | Валидация схем до `ActionExecutor`, fail-closed auth (`Option<IpcAccessLevel>`), `openat`/`O_NOFOLLOW` конфиги (8 MiB max) |
 | **Zone 2a — Extension Host** *(User Session Scope, v1.2+)* | Опциональный `ucc-extension-host` (`Plugin Supervisor`, `Device/Action Registry`, `Binding`, `Automation`, `UI Schema Provider`) | Непривилегированный процесс пользовательской сессии (0 процессов без расширений) | Ограниченный Action/Event IPC к `uccd` (`TrustZone::Zone2Extension`), запрет активации `ManageHardware`-профилей без opt-in |
 | **Zone 2b — Extension Sandbox** *(Extension Scope, v1.2+)* | `ucc-plugin-runner` (`WASM`/Native/Declarative) + `External Service` | `StartTransientUnit`/`DynamicUser` + `KillMode=control-group` (Linux) или AppContainer / Low-IL Restricted Token + `JobObject` (`KILL_ON_JOB_CLOSE`, Windows) | `Brokered Access` по умолчанию (`Direct Handle Access` opt-in + kill-group + анти-FD-smuggling), запрет System/Session D-Bus и `\\.\pipe\ucc-rusted`, `SCM_CREDENTIALS`/`GetNamedPipeClientProcessId` + 256-bit CapToken |
-| **Zone 3 — User Session** | `ucc-gui`, `ucc-cli`, `ucc-desktop-tray`, `ucc-session-agent` | Обычный пользователь сессии | Polkit (`Read` / `Control` / `ManageHardware`) или Win32 SDDL (`0x0012019b`, `ImpersonateNamedPipeClient` fail-closed) |
+| **Zone 3 — User Session** | `ucc-ui`, `ucc-cli`, `ucc-desktop-tray`, `ucc-session-agent` | Обычный пользователь сессии | Polkit (`Read` / `Control` / `ManageHardware`) или Win32 SDDL (`0x0012019b`, `ImpersonateNamedPipeClient` fail-closed) |
 
 **Модель угроз (Threat Model — ключевые векторы и митигации):**
 - **TOCTOU (файлы/бинарники/ревизии):** конфиги открываются через `openat` + `O_NOFOLLOW` (`ucc-config`); плагины M17 запускаются через `ucc-plugin-launcher` (`O_NOFOLLOW` + Ed25519/SHA-256 + `fexecve`); мутации профилей проверяют `expected_revision` (CAS) **после** авторизации.

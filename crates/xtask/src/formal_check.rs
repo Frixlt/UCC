@@ -67,20 +67,29 @@ fn scan_kani_proofs(repo_root: &Path, violations: &mut Vec<String>) -> (Vec<Stri
         }
     };
     for path in files {
+        let rel = path
+            .strip_prefix(repo_root)
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if rel == "crates/xtask/src/formal_check.rs" {
+            continue;
+        }
         let Ok(text) = crate::read_regular_to_string_nofollow(&path) else {
             continue;
         };
         let count = text.matches(concat!("#[kani::", "proof]")).count();
         if count > 0 {
             total_proofs += count;
-            if let Ok(rel) = path.strip_prefix(repo_root) {
-                proof_files.push(rel.to_string_lossy().replace('\\', "/"));
+            if !rel.is_empty() {
+                proof_files.push(rel);
             }
         }
     }
     (proof_files, total_proofs)
 }
 
+// Repository directory existence check before walk_files_sorted.
+#[allow(clippy::disallowed_methods)]
 fn scan_tla_specs(repo_root: &Path) -> Vec<String> {
     let mut specs = Vec::new();
     for dir_rel in ["specs", "verification", "docs"] {
@@ -100,6 +109,8 @@ fn scan_tla_specs(repo_root: &Path) -> Vec<String> {
     specs
 }
 
+// Repository directory existence check before walk_files_sorted.
+#[allow(clippy::disallowed_methods)]
 fn scan_fuzz_corpora(repo_root: &Path) -> Vec<String> {
     let mut found = Vec::new();
     for dir_rel in ["crates", "fuzz", "verification"] {

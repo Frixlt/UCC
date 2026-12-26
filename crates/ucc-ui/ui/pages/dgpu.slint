@@ -210,7 +210,7 @@ export component DgpuPage inherits VerticalLayout {
                     RangeSlider {
                         low: root.tune-core-min; high: root.tune-core-max; value: root.tune-core-val;
                         suffix: " MHz"; bar-width: 150px; label: root.t.gpu-core-offset;
-                        disabled: !root.tune-supported || !root.online;
+                        disabled: !root.tune-supported || !root.online || root.tune-read-only;
                         changed(val) => { root.action("gpu-tune-core:" + val); }
                     }
                 }
@@ -228,7 +228,7 @@ export component DgpuPage inherits VerticalLayout {
                         RangeSlider {
                             low: root.tune-mem-min; high: root.tune-mem-max; value: root.tune-mem-val;
                             suffix: " MHz"; bar-width: 150px; label: root.t.gpu-mem-offset;
-                            disabled: !root.tune-supported || !root.online;
+                            disabled: !root.tune-supported || !root.online || root.tune-read-only;
                             changed(val) => { root.action("gpu-tune-mem:" + val); }
                         }
                     }
@@ -250,7 +250,7 @@ export component DgpuPage inherits VerticalLayout {
                         checked: root.tune-lock-enabled;
                         label: root.t.gpu-locked-clocks;
                         on-text: root.t.on; off-text: root.t.off;
-                        disabled: !root.tune-supported || !root.online;
+                        disabled: !root.tune-supported || !root.online || root.tune-read-only;
                         toggled => { root.action("gpu-tune-lock-toggle"); }
                     }
                 }
@@ -262,6 +262,7 @@ export component DgpuPage inherits VerticalLayout {
                         RangeSlider {
                             low: root.tune-range-min; high: root.tune-range-max; value: root.tune-lock-min;
                             suffix: " MHz"; bar-width: 120px; label: root.t.gpu-locked-min;
+                            disabled: !root.tune-supported || !root.online || root.tune-read-only;
                             changed(val) => { root.action("gpu-tune-lock-min:" + val); }
                         }
                     }
@@ -271,6 +272,7 @@ export component DgpuPage inherits VerticalLayout {
                         RangeSlider {
                             low: root.tune-range-min; high: root.tune-range-max; value: root.tune-lock-max;
                             suffix: " MHz"; bar-width: 120px; label: root.t.gpu-locked-max;
+                            disabled: !root.tune-supported || !root.online || root.tune-read-only;
                             changed(val) => { root.action("gpu-tune-lock-max:" + val); }
                         }
                     }
@@ -298,6 +300,7 @@ export component DgpuPage inherits VerticalLayout {
                         RangeSlider {
                             low: 750; high: 1150; value: root.tune-uv-mv;
                             suffix: " mV"; bar-width: 120px; label: root.t.gpu-target-voltage;
+                            disabled: !root.tune-supported || !root.online || root.tune-read-only;
                             changed(val) => { root.action("gpu-tune-uv-mv:" + val); }
                         }
                     }
@@ -307,6 +310,7 @@ export component DgpuPage inherits VerticalLayout {
                         RangeSlider {
                             low: 0; high: 400; value: root.tune-uv-boost;
                             suffix: " MHz"; bar-width: 120px; label: root.t.gpu-boost-offset;
+                            disabled: !root.tune-supported || !root.online || root.tune-read-only;
                             changed(val) => { root.action("gpu-tune-uv-boost:" + val); }
                         }
                     }

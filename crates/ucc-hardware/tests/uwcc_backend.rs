@@ -2106,10 +2106,16 @@ fn chassis_0x1a_custom_mode_tdp_profiles_mode_enable_and_drop_cleanup() {
         // 3. set_mode_enable toggles 0x0741 BIT(0) on 0x1A and NEVER touches 0x0753.
         backend.set_mode_enable(false).unwrap();
         assert_eq!(transport.get_reg(uwcc_ec_reg::AP_OEM), Some(0x80));
-        assert_eq!(transport.get_reg(uwcc_ec_reg::CPU_VRM_CURRENT_LIMIT), Some(0x55));
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::CPU_VRM_CURRENT_LIMIT),
+            Some(0x55)
+        );
         backend.set_mode_enable(true).unwrap();
         assert_eq!(transport.get_reg(uwcc_ec_reg::AP_OEM), Some(0x81));
-        assert_eq!(transport.get_reg(uwcc_ec_reg::CPU_VRM_CURRENT_LIMIT), Some(0x55));
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::CPU_VRM_CURRENT_LIMIT),
+            Some(0x55)
+        );
 
         // Re-arm RamFan latch and Fan Boost to verify full Drop cleanup order.
         transport.set_reg(

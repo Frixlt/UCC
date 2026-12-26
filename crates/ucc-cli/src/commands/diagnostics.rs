@@ -24,10 +24,7 @@ fn ec_error_outcome(code: i32, msg: String) -> EcDiagnosticsOutcome {
     }
 }
 
-fn classify_ec_diagnostics_rpc(
-    res: zbus::Result<String>,
-    context: &str,
-) -> EcDiagnosticsOutcome {
+fn classify_ec_diagnostics_rpc(res: zbus::Result<String>, context: &str) -> EcDiagnosticsOutcome {
     match res {
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {
             Ok(value) => EcDiagnosticsOutcome {

@@ -44,16 +44,16 @@ impl ActionExecutor {
             let expected_rev = env.request.expected_revision;
             let mut in_flight = self.dispatch_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut holding_pending_cas = false;
-            let release_pending_cas =
-                |g: &mut crate::executor::DispatchInFlight, held: &mut bool| {
-                    if *held {
-                        *held = false;
-                        g.pending_cas = g.pending_cas.saturating_sub(1);
-                        if g.pending_cas == 0 && g.active_cas_rev.is_none() {
-                            self.dispatch_cv.notify_all();
-                        }
+            let release_pending_cas = |g: &mut crate::executor::DispatchInFlight,
+                                       held: &mut bool| {
+                if *held {
+                    *held = false;
+                    g.pending_cas = g.pending_cas.saturating_sub(1);
+                    if g.pending_cas == 0 && g.active_cas_rev.is_none() {
+                        self.dispatch_cv.notify_all();
                     }
-                };
+                }
+            };
             loop {
                 if let Err(err) = self.check_deadline(deadline_awake_ns, "start") {
                     release_pending_cas(&mut in_flight, &mut holding_pending_cas);
@@ -98,9 +98,11 @@ impl ActionExecutor {
                                 "action deadline expired while waiting for in-flight mutations before CAS",
                             ));
                         }
-                        // Note: Condvar::wait_timeout sleeps on OS real CLOCK_MONOTONIC while
-                        // wait_deadline_ns is derived from self.clock.awake_now().
-                        let remaining = std::time::Duration::from_nanos(wait_deadline_ns - now_ns);
+                        // Bound each OS CLOCK_MONOTONIC sleep slice and re-check against
+                        // self.clock.awake_now() so suspend/mock-clock skew never causes
+                        // premature DeadlineExceeded.
+                        let remaining = std::time::Duration::from_nanos(wait_deadline_ns - now_ns)
+                            .min(std::time::Duration::from_millis(10));
                         in_flight.waiters = in_flight.waiters.saturating_add(1);
                         if !holding_pending_cas {
                             in_flight.pending_cas = in_flight.pending_cas.saturating_add(1);
@@ -112,7 +114,10 @@ impl ActionExecutor {
                             .unwrap_or_else(|e| e.into_inner());
                         next_guard.waiters = next_guard.waiters.saturating_sub(1);
                         in_flight = next_guard;
-                        if in_flight.active_non_cas > 0 && wait_res.timed_out() {
+                        if in_flight.active_non_cas > 0
+                            && wait_res.timed_out()
+                            && self.clock.awake_now().as_nanos() >= wait_deadline_ns
+                        {
                             release_pending_cas(&mut in_flight, &mut holding_pending_cas);
                             return ActionOutcome::Rejected(ActionError::retryable(
                                 ActionErrorCode::DeadlineExceeded,
@@ -135,9 +140,11 @@ impl ActionExecutor {
                                 "action deadline expired while waiting for in-flight CAS operation",
                             ));
                         }
-                        // Note: Condvar::wait_timeout sleeps on OS real CLOCK_MONOTONIC while
-                        // wait_deadline_ns is derived from self.clock.awake_now().
-                        let remaining = std::time::Duration::from_nanos(wait_deadline_ns - now_ns);
+                        // Bound each OS CLOCK_MONOTONIC sleep slice and re-check against
+                        // self.clock.awake_now() so suspend/mock-clock skew never causes
+                        // premature DeadlineExceeded.
+                        let remaining = std::time::Duration::from_nanos(wait_deadline_ns - now_ns)
+                            .min(std::time::Duration::from_millis(10));
                         in_flight.waiters = in_flight.waiters.saturating_add(1);
                         let (mut next_guard, wait_res) = self
                             .dispatch_cv
@@ -147,6 +154,7 @@ impl ActionExecutor {
                         in_flight = next_guard;
                         if wait_res.timed_out()
                             && (in_flight.active_cas_rev.is_some() || in_flight.pending_cas > 0)
+                            && self.clock.awake_now().as_nanos() >= wait_deadline_ns
                         {
                             return ActionOutcome::Rejected(ActionError::retryable(
                                 ActionErrorCode::DeadlineExceeded,

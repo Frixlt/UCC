@@ -109,8 +109,6 @@ jobs:
       - name: Run sleep-install script regression tests
         run: python3 tests/test_sleep_install.py -v
       - name: Run architecture docs consistency check (K-1) & regression tests
-        env:
-          UCC_ALLOW_SKIP_E6_VERIFY: "1"
         run: |
           python3 scripts/check_arch_docs.py --repo-root .
           python3 tests/test_arch_docs.py -v
@@ -306,18 +304,20 @@ jobs:
           cargo fetch --manifest-path tools/Cargo.toml --locked
           target/debug/xtask phase2-check
           target/debug/xtask phase3-check
-          target/debug/xtask semantic-check --inventory-only
+          target/debug/xtask semantic-check
           target/debug/xtask parser-check
           target/debug/xtask formal-check
           target/debug/xtask coverage-check
           target/debug/xtask test-hygiene
           target/debug/xtask layer-freeze
           target/debug/xtask arch-docs
+          target/debug/xtask wiring-check
       - name: Phase 2/3 simulation workspace (fmt, sim-mode-a clippy & tests)
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
-          cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings -A clippy::disallowed_methods
+          cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --lib --bins --locked -- -D warnings -D clippy::disallowed_methods
+          cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --tests --locked -- -D warnings -A clippy::disallowed_methods
           cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast
           cargo build --manifest-path tools/Cargo.toml --profile sim-mode-a --bin ucc-e6-verify --locked
           UCC_E6_VERIFY_BIN="tools/target/sim-mode-a/ucc-e6-verify" python3 -m unittest tests/test_arch_docs.py -v
@@ -515,7 +515,8 @@ jobs:
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: |
           cargo clippy --manifest-path crates/ucc-i18n/Cargo.toml --all-targets --locked -- -D warnings
-          cargo clippy --manifest-path crates/ucc-ui/Cargo.toml --all-targets --locked -- -D warnings -A clippy::disallowed_methods
+          cargo clippy --manifest-path crates/ucc-ui/Cargo.toml --lib --bins --locked -- -D warnings -D clippy::disallowed_methods
+          cargo clippy --manifest-path crates/ucc-ui/Cargo.toml --tests --locked -- -D warnings -A clippy::disallowed_methods
 
       - name: Test ucc-i18n & ucc-ui
         if: needs.changes.result != 'success' || needs.changes.outputs.pkgbuild_sha_only != 'true'

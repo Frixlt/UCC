@@ -123,7 +123,21 @@ impl PowerSourceAlertState {
 
     /// Returns `true` if the transition should schedule the debounce timer.
     pub fn on_policy_value(&mut self, val: &Value) -> bool {
-        let Some(src) = val.get("real_power_source").and_then(|v| v.as_str()) else {
+        let src = val
+            .get("effective_source")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                val.get("real_power_source")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                val.get("current_mode")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(src) = src else {
             return false;
         };
         let normalized = match src {

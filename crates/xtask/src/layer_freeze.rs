@@ -91,17 +91,24 @@ pub fn run_layer_freeze_check(repo_root: &Path) -> LayerFreezeReport {
 
         for krate in *crates {
             let manifest = repo_root.join("crates").join(krate).join("Cargo.toml");
-            if let Ok(doc) = crate::load_toml(&manifest) {
-                for dep in collect_prod_deps(&doc) {
-                    if let Some(&dep_layer) = crate_to_layer.get(dep.as_str()) {
-                        if dep_layer > layer_num {
-                            let msg = format!(
-                                "G-LAYER-FREEZE: `{krate}` (Layer {layer_num}) depends upward on `{dep}` (Layer {dep_layer})."
-                            );
-                            upward.push(msg.clone());
-                            violations.push(msg);
+            match crate::load_toml(&manifest) {
+                Ok(doc) => {
+                    for dep in collect_prod_deps(&doc) {
+                        if let Some(&dep_layer) = crate_to_layer.get(dep.as_str()) {
+                            if dep_layer > layer_num {
+                                let msg = format!(
+                                    "G-LAYER-FREEZE: `{krate}` (Layer {layer_num}) depends upward on `{dep}` (Layer {dep_layer})."
+                                );
+                                upward.push(msg.clone());
+                                violations.push(msg);
+                            }
                         }
                     }
+                }
+                Err(e) => {
+                    violations.push(format!(
+                        "G-LAYER-FREEZE: failed to parse manifest for `{krate}`: {e}"
+                    ));
                 }
             }
             for (target_crate, rel_file) in FORBID_UNSAFE_FILES {

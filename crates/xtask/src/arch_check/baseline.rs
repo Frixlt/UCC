@@ -9,6 +9,8 @@ const METRICS: [&str; 8] = [
     "dbus_read_p50_us", "dbus_read_p99_us", "dbus_write_p50_us", "dbus_write_p99_us",
 ];
 #[rustfmt::skip]
+// Repository presence checks for baseline manifest verification.
+#[allow(clippy::disallowed_methods)]
 pub fn run_baseline_check(repo_root: &Path) -> Value {
     let mut errors = Vec::new();
     #[rustfmt::skip]

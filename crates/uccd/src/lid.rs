@@ -172,6 +172,8 @@ impl LidController {
     }
 
     /// Evaluates per-source action honoring the 3s AC-unplug debounce window.
+    /// Callers must call [`Self::update_power_source`] first when power source changes, or use
+    /// [`Self::evaluate_action_for_source`].
     pub fn action_for_source(
         &self,
         policy: &LidSourcePolicy,
@@ -198,6 +200,20 @@ impl LidController {
         } else {
             configured
         }
+    }
+
+    /// Updates AC-online tracking and evaluates the per-source lid action atomically so callers
+    /// cannot accidentally bypass the AC-unplug debounce window.
+    pub fn evaluate_action_for_source(
+        &mut self,
+        policy: &LidSourcePolicy,
+        mode: &str,
+        now: Instant,
+        ac_online: bool,
+        lid_closed: bool,
+    ) -> LidSourceAction {
+        self.update_power_source(now, ac_online);
+        self.action_for_source(policy, mode, now, ac_online, lid_closed)
     }
 
     /// Evaluates an updated `(ac_online, lid_closed)` state and returns whether suspend should occur.

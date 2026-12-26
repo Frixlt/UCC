@@ -588,10 +588,10 @@ fn validate_safety_and_request_single_pass_helpers() {
         );
     }
 
-    // Fan profile pump safety depth & scalar
-    assert!(validate_fan_profile_pump_safety(&json!({}), MAX_ACTION_JSON_DEPTH - 1).is_ok());
+    // Fan profile pump safety depth & scalar (aligned with check_json_depth: 16 ok, 17 rejected)
+    assert!(validate_fan_profile_pump_safety(&json!({}), MAX_ACTION_JSON_DEPTH).is_ok());
     assert_eq!(
-        validate_fan_profile_pump_safety(&json!({}), MAX_ACTION_JSON_DEPTH)
+        validate_fan_profile_pump_safety(&json!({}), MAX_ACTION_JSON_DEPTH + 1)
             .unwrap_err()
             .code,
         ActionErrorCode::ValidationError
@@ -740,9 +740,13 @@ fn privilege_classifiers_fail_closed_on_edge_types() {
         &json!({"tableCPU": "bad"}),
         0
     ));
-    assert!(fan_profile_value_requires_manage_hardware(
+    assert!(!fan_profile_value_requires_manage_hardware(
         &json!({}),
         MAX_ACTION_JSON_DEPTH
+    ));
+    assert!(fan_profile_value_requires_manage_hardware(
+        &json!({}),
+        MAX_ACTION_JSON_DEPTH + 1
     ));
     assert!(fan_profile_value_requires_manage_hardware(&json!(true), 0));
     assert!(fan_profile_requires_manage_hardware("{malformed"));

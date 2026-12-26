@@ -87,11 +87,11 @@ fn update_tuning(ui: &Shell, v: &Vm, sleeping: bool) {
     }
 
     let core_min = raw["coreOffsetMinMhz"].as_i64().unwrap_or(-500) as i32;
-    let core_max = raw["coreOffsetMaxMhz"].as_i64().unwrap_or(500) as i32;
+    let core_max = (raw["coreOffsetMaxMhz"].as_i64().unwrap_or(500) as i32).max(core_min);
     let mem_min = raw["memOffsetMinMhz"].as_i64().unwrap_or(-1000) as i32;
-    let mem_max = raw["memOffsetMaxMhz"].as_i64().unwrap_or(3000) as i32;
+    let mem_max = (raw["memOffsetMaxMhz"].as_i64().unwrap_or(3000) as i32).max(mem_min);
     let range_min = raw["clockRangeMinMhz"].as_u64().unwrap_or(210) as i32;
-    let range_max = raw["clockRangeMaxMhz"].as_u64().unwrap_or(3100) as i32;
+    let range_max = (raw["clockRangeMaxMhz"].as_u64().unwrap_or(3100) as i32).max(range_min);
 
     ui.set_dgpu_tune_supported(supported);
     ui.set_dgpu_tune_vf_supported(vf_supported);

@@ -634,6 +634,8 @@ impl LeaseManager {
     }
 
     /// Revokes all non-`Safety` leases marked `revoke_on_power_state_change == true` (`M16 §4.4`).
+    /// Prefer [`Self::revoke_power_state_bound_at`] or [`Self::revoke_power_state_bound_dual`] so
+    /// expired leases are pruned before returning revoked handles.
     pub fn revoke_power_state_bound(&self) -> Vec<LeaseHandle> {
         self.revoke_power_state_bound_impl(None)
     }

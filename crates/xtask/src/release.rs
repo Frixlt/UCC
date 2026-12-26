@@ -17,6 +17,8 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+// Streams user-supplied release tarball for SHA-256 verification without buffering in RAM.
+#[allow(clippy::disallowed_methods)]
 pub fn run_release_cli(root: &Path, args: &[String]) -> Result<String, String> {
     let (kv, bs, p) = crate::parse_kv(args, "--tarball --sha256", "--dry-run")?;
     if kv.len() > 1 {

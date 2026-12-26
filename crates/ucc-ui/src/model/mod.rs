@@ -158,6 +158,8 @@ pub fn lookup_group<'a>(groups: &'a [(String, Vec<u32>)], key: &str) -> Option<&
     groups.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
+// Local monotonic-ish unique ID timestamp fallback when no UUID crate is used.
+#[allow(clippy::disallowed_methods)]
 fn current_unix_nanos() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -3582,9 +3582,7 @@ impl UccdBackend for LiveUccdBackend {
                 HardwareDomain::HidLighting,
                 ArbiterPriority::P2Interactive,
                 || {
-                    let Some(_op_guard) = self.enter_hardware_op() else {
-                        return None;
-                    };
+                    let _op_guard = self.enter_hardware_op()?;
                     let prev_pct = self
                         .read_rw(&self.settings)
                         .experimental

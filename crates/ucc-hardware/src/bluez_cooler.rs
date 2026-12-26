@@ -47,23 +47,38 @@ pub enum LctDeviceModel {
     Lct22002,
 }
 
-fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
+fn starts_with_token_ignore_case(s: &str, prefix: &str) -> bool {
+    if s.len() < prefix.len() {
+        return false;
     }
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
+    let Some(head) = s.get(..prefix.len()) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    match s.as_bytes().get(prefix.len()) {
+        None => true,
+        Some(b' ' | b'-' | b'_') => true,
+        Some(_) => false,
+    }
 }
 
 /// Maps a Bluetooth device advertised name to a supported [`LctDeviceModel`].
+///
+/// Only accepts exact or boundary-delimited known LCT/CoolingSystem/Aquaris prefixes
+/// to avoid misclassifying unrelated nearby BLE peripherals via substring matching.
 pub fn detect_lct_model(name: &str) -> Option<LctDeviceModel> {
-    if contains_ascii_ignore_case(name, b"lct22002") {
+    let trimmed = name.trim();
+    if starts_with_token_ignore_case(trimmed, "lct22002")
+        || starts_with_token_ignore_case(trimmed, "coolingsystem lct22002")
+        || starts_with_token_ignore_case(trimmed, "coolingsystem-lct22002")
+        || starts_with_token_ignore_case(trimmed, "coolingsystem_lct22002")
+    {
         Some(LctDeviceModel::Lct22002)
-    } else if contains_ascii_ignore_case(name, b"lct21001")
-        || contains_ascii_ignore_case(name, b"coolingsystem")
-        || contains_ascii_ignore_case(name, b"aquaris")
+    } else if starts_with_token_ignore_case(trimmed, "lct21001")
+        || starts_with_token_ignore_case(trimmed, "coolingsystem")
+        || starts_with_token_ignore_case(trimmed, "aquaris")
     {
         Some(LctDeviceModel::Lct21001)
     } else {
@@ -3610,5 +3625,34 @@ mod tests {
                 .len(),
             64
         );
+    }
+
+    #[test]
+    fn detect_lct_model_rejects_arbitrary_substrings() {
+        assert_eq!(detect_lct_model("LCT22002"), Some(LctDeviceModel::Lct22002));
+        assert_eq!(
+            detect_lct_model("CoolingSystem LCT22002"),
+            Some(LctDeviceModel::Lct22002)
+        );
+        assert_eq!(
+            detect_lct_model("CoolingSystem-LCT22002"),
+            Some(LctDeviceModel::Lct22002)
+        );
+        assert_eq!(
+            detect_lct_model("LCT21001-AB"),
+            Some(LctDeviceModel::Lct21001)
+        );
+        assert_eq!(
+            detect_lct_model("Aquaris-Pro"),
+            Some(LctDeviceModel::Lct21001)
+        );
+        assert_eq!(
+            detect_lct_model("CoolingSystem"),
+            Some(LctDeviceModel::Lct21001)
+        );
+        assert_eq!(detect_lct_model("my-aquaris-watch"), None);
+        assert_eq!(detect_lct_model("EvilCoolingSystemSpeaker"), None);
+        assert_eq!(detect_lct_model("xLCT22002"), None);
+        assert_eq!(detect_lct_model("foo-lct21001-bar"), None);
     }
 }

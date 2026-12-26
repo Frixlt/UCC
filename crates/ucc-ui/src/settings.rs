@@ -263,6 +263,8 @@ impl Preferences {
         }
     }
 
+    // Reading user-owned appearance.json from XDG config dir once during load.
+    #[allow(clippy::disallowed_methods)]
     pub fn load() -> Self {
         let path = Self::file();
         let appearance_exists = path.as_ref().is_some_and(|p| p.exists());

@@ -782,10 +782,17 @@ impl TelemetryCollector {
                                         && curr_uj <= u64::from(u32::MAX)
                                     {
                                         // Guard against non-wrap driver resets (e.g. energy1_input -> 0
-                                        // after long dt): only accept plausible 32-bit rollovers.
+                                        // after long dt): bound wrapped delta to both 500 J absolute
+                                        // and a plausible iGPU power envelope for the elapsed dt.
                                         const MAX_IGPU_WRAP_DELTA_UJ: u64 = 500_000_000;
+                                        const MAX_IGPU_WRAP_POWER_W: f64 = 150.0;
                                         let wrapped = u64::from(u32::MAX) - prev_uj + 1 + curr_uj;
-                                        (wrapped <= MAX_IGPU_WRAP_DELTA_UJ).then_some(wrapped)
+                                        let max_for_dt_uj =
+                                            (MAX_IGPU_WRAP_POWER_W * dt * 1_000_000.0) as u64;
+                                        let max_allowed_uj =
+                                            MAX_IGPU_WRAP_DELTA_UJ.min(max_for_dt_uj);
+                                        (wrapped > 0 && wrapped <= max_allowed_uj)
+                                            .then_some(wrapped)
                                     } else {
                                         None
                                     };
@@ -1265,11 +1272,43 @@ impl TelemetryCollector {
             return (None, false);
         }
 
+        // Secondary runtime PM guard immediately before hwmon read to narrow the D3cold TOCTOU window
+        // under `power/control == "auto"`.
+        let mut pre_read_awake = false;
+        let _ = self
+            .sysfs
+            .read_with_str(&amd.runtime_status_path, &mut |status| {
+                pre_read_awake = matches!(status.trim(), "active" | "unsupported");
+            });
+        if !pre_read_awake {
+            self.amd_cache = None;
+            return (
+                Some(DGpuSnapshot::empty(GpuVendor::Amd, bdf, true, false, now)),
+                false,
+            );
+        }
+
         let (temp_c, power_w, core_freq_mhz) = amd
             .hwmon
             .as_ref()
             .map(|hw| hw.read(self.sysfs.as_ref()))
             .unwrap_or((None, None, None));
+
+        // Post-read guard: drop metrics if the GPU transitioned out of active during the hwmon read.
+        let mut post_read_awake = false;
+        let _ = self
+            .sysfs
+            .read_with_str(&amd.runtime_status_path, &mut |status| {
+                post_read_awake = matches!(status.trim(), "active" | "unsupported");
+            });
+        if !post_read_awake {
+            self.amd_cache = None;
+            return (
+                Some(DGpuSnapshot::empty(GpuVendor::Amd, bdf, true, false, now)),
+                false,
+            );
+        }
+
         let mut sample = DGpuSnapshot::empty(GpuVendor::Amd, bdf, false, true, now);
         sample.temp_c = temp_c;
         sample.power_w = power_w;

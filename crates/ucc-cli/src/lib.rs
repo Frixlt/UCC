@@ -297,6 +297,11 @@ where
             }
             return Ok((cli, command));
         }
+        Commands::DgpuTuning { action } => {
+            if let Err(msg) = commands::dgpu_tuning::validate_dgpu_tuning_action(action) {
+                return Err(format::err_json(&msg, cli.json, 1));
+            }
+        }
         _ => {}
     }
 
@@ -457,12 +462,18 @@ async fn run_dbus_command(command: Commands, json: bool) -> i32 {
         }
         Commands::Cpu { action } => commands::cpu::run_cpu(&client, action, json).await,
         Commands::Gpu => commands::gpu::run_gpu(&client, json).await,
-        Commands::DgpuTuning { action } => commands::dgpu_tuning::run_dgpu_tuning(&client, action, json).await,
+        Commands::DgpuTuning { action } => {
+            commands::dgpu_tuning::run_dgpu_tuning(&client, action, json).await
+        }
         Commands::PowerLimits => commands::power_limits::run_power_limits(&client, json).await,
-        Commands::Brightness { action } => commands::hardware::run_brightness(&client, action, json).await,
+        Commands::Brightness { action } => {
+            commands::hardware::run_brightness(&client, action, json).await
+        }
         Commands::Webcam { action } => commands::hardware::run_webcam(&client, action, json).await,
         Commands::Fnlock { action } => commands::hardware::run_fnlock(&client, action, json).await,
-        Commands::Lightbar { action } => commands::lightbar::run_lightbar(&client, action, json).await,
+        Commands::Lightbar { action } => {
+            commands::lightbar::run_lightbar(&client, action, json).await
+        }
         Commands::Ec { action } => commands::ec::run_ec(&client, action, json).await,
         Commands::Mux { action } => commands::mux::run_mux(&client, action, json).await,
         Commands::Diagnostics => commands::diagnostics::run_diagnostics(&client, json).await,

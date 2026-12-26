@@ -68,9 +68,44 @@ fn path_is_sleep(p: &SynPath) -> bool {
 struct SleepVisitor {
     in_test: bool,
     lines: Vec<usize>,
+    sleep_aliases: Vec<String>,
 }
 
 impl SleepVisitor {
+    fn collect_use_tree(&mut self, prefix: &[&str], tree: &syn::UseTree) {
+        match tree {
+            syn::UseTree::Path(p) => {
+                let id = p.ident.to_string();
+                let mut next = prefix.to_vec();
+                next.push(unraw_ident(&id));
+                self.collect_use_tree(&next, &p.tree);
+            }
+            syn::UseTree::Group(g) => {
+                for item in &g.items {
+                    self.collect_use_tree(prefix, item);
+                }
+            }
+            syn::UseTree::Name(n) => {
+                let id = n.ident.to_string();
+                if unraw_ident(&id) == "sleep"
+                    && (prefix.ends_with(&["thread"]) || prefix.ends_with(&["tokio", "time"]))
+                {
+                    self.sleep_aliases.push("sleep".to_owned());
+                }
+            }
+            syn::UseTree::Rename(r) => {
+                let src = r.ident.to_string();
+                let rename = r.rename.to_string();
+                if unraw_ident(&src) == "sleep"
+                    && (prefix.ends_with(&["thread"]) || prefix.ends_with(&["tokio", "time"]))
+                {
+                    self.sleep_aliases.push(unraw_ident(&rename).to_owned());
+                }
+            }
+            syn::UseTree::Glob(_) => {}
+        }
+    }
+
     fn walk_tokens(&mut self, ts: TokenStream) {
         if !self.in_test {
             return;
@@ -109,20 +144,31 @@ impl SleepVisitor {
 impl<'ast> Visit<'ast> for SleepVisitor {
     fn visit_item_mod(&mut self, m: &'ast ItemMod) {
         let prev = self.in_test;
+        let prev_aliases = self.sleep_aliases.clone();
         if is_test_attr(&m.attrs) {
             self.in_test = true;
         }
         visit::visit_item_mod(self, m);
         self.in_test = prev;
+        self.sleep_aliases = prev_aliases;
     }
 
     fn visit_item_fn(&mut self, f: &'ast ItemFn) {
         let prev = self.in_test;
+        let prev_aliases = self.sleep_aliases.clone();
         if is_test_attr(&f.attrs) {
             self.in_test = true;
         }
         visit::visit_item_fn(self, f);
         self.in_test = prev;
+        self.sleep_aliases = prev_aliases;
+    }
+
+    fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
+        if self.in_test {
+            self.collect_use_tree(&[], &u.tree);
+        }
+        visit::visit_item_use(self, u);
     }
 
     fn visit_item(&mut self, i: &'ast Item) {
@@ -148,8 +194,15 @@ impl<'ast> Visit<'ast> for SleepVisitor {
     }
 
     fn visit_expr_path(&mut self, ep: &'ast ExprPath) {
-        if self.in_test && path_is_sleep(&ep.path) {
-            self.lines.push(ep.path.span().start().line);
+        if self.in_test {
+            let is_alias = ep.path.segments.len() == 1
+                && self
+                    .sleep_aliases
+                    .iter()
+                    .any(|a| a == unraw_ident(&ep.path.segments[0].ident.to_string()));
+            if path_is_sleep(&ep.path) || is_alias {
+                self.lines.push(ep.path.span().start().line);
+            }
         }
         visit::visit_expr_path(self, ep);
     }
@@ -160,6 +213,8 @@ impl<'ast> Visit<'ast> for SleepVisitor {
     }
 }
 
+// Repository directory discovery for test-hygiene scanning.
+#[allow(clippy::disallowed_methods)]
 fn collect_scan_dirs(repo_root: &Path) -> Result<Vec<(PathBuf, bool)>, String> {
     let crates_dir = repo_root.join("crates");
     if !crates_dir.is_dir() {
@@ -199,6 +254,7 @@ pub fn scan_test_sleep_counts(
             let mut v = SleepVisitor {
                 in_test: is_tests_dir,
                 lines: Vec::new(),
+                sleep_aliases: Vec::new(),
             };
             v.visit_file(&parsed);
             if !v.lines.is_empty() {

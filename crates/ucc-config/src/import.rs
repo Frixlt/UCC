@@ -159,7 +159,7 @@ pub fn validate_fan_points_slice(points: &[TccFanPoint]) -> Result<(), ConfigErr
     let mut prev_speed = 0_i64;
     for point in points {
         if point.temp <= previous
-            || point.temp > 120
+            || point.temp > i64::from(ucc_core::schema_v2::FAN_TEMP_MAX_C)
             || !(0..=100).contains(&point.speed)
             || point.speed < prev_speed
         {
@@ -2048,14 +2048,13 @@ pub fn convert_mechrevo_tcc(
     }
 
     let result_val = Value::Object(result_map);
-    let parsed = crate::legacy_kb::deserialize_settings_value_with_legacy_kb_brightness(
-        result_val.clone(),
-    )
-    .map_err(|err| {
-        ConfigError::Validation(format!(
-            "Converted settings failed schema validation: {err}"
-        ))
-    })?;
+    let parsed =
+        crate::legacy_kb::deserialize_settings_value_with_legacy_kb_brightness(result_val.clone())
+            .map_err(|err| {
+                ConfigError::Validation(format!(
+                    "Converted settings failed schema validation: {err}"
+                ))
+            })?;
     crate::ConfigManager::validate_settings(&parsed)?;
     Ok((result_val, aquaris))
 }

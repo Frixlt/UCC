@@ -122,6 +122,9 @@ impl GpuTuningState {
 
 /// Computes per-point V/F curve offsets that boost frequencies up to `max_voltage_mv`
 /// and flatten all higher-voltage points to the frequency achieved at `max_voltage_mv`.
+///
+/// Returns an empty vector if `curve` is empty or if `max_voltage_mv` is below every
+/// point on the curve. Preserves the input order of `curve`.
 pub fn compute_undervolt_flatten_offsets(
     curve: &[VfCurvePoint],
     req: UndervoltFlattenRequest,
@@ -133,28 +136,27 @@ pub fn compute_undervolt_flatten_offsets(
         .boost_offset_mhz
         .clamp(MIN_VF_OFFSET_MHZ, MAX_VF_OFFSET_MHZ);
 
-    // Pick the highest-voltage point that does not exceed `max_voltage_mv` (falling back
-    // to the lowest-voltage point if `max_voltage_mv` is below the entire curve).
-    let mut sorted: Vec<&VfCurvePoint> = curve.iter().collect();
-    sorted.sort_by_key(|p| (p.voltage_mv, p.index));
-
-    let anchor = sorted
+    // Pick the highest-voltage point that does not exceed `max_voltage_mv`; if none
+    // exists, refuse to flatten the entire curve down to idle clocks.
+    let Some(anchor) = curve
         .iter()
-        .rev()
-        .find(|p| p.voltage_mv <= req.max_voltage_mv)
-        .copied()
-        .unwrap_or(sorted[0]);
-    let target_freq_mhz = anchor.freq_mhz.saturating_add_signed(boost) as i64;
+        .filter(|p| p.voltage_mv <= req.max_voltage_mv)
+        .max_by_key(|p| (p.voltage_mv, p.index))
+    else {
+        return Vec::new();
+    };
+    let target_freq_mhz = (anchor.freq_mhz as i64 + boost as i64).max(1);
 
-    sorted
-        .into_iter()
+    curve
+        .iter()
         .map(|p| {
             let offset_mhz = if p.voltage_mv <= req.max_voltage_mv {
                 boost
             } else {
                 let stock_freq = p.freq_mhz as i64;
                 (target_freq_mhz - stock_freq)
-                    .clamp(MIN_VF_OFFSET_MHZ as i64, MAX_VF_OFFSET_MHZ as i64) as i32
+                    .clamp(MIN_VF_OFFSET_MHZ as i64, MAX_VF_OFFSET_MHZ as i64)
+                    as i32
             };
             VfOffsetUpdate {
                 index: p.index,
@@ -164,11 +166,38 @@ pub fn compute_undervolt_flatten_offsets(
         .collect()
 }
 
-fn validate_locked_clock_range(min_mhz: u32, max_mhz: u32) -> Result<(), NvmlError> {
-    if min_mhz == 0 || max_mhz == 0 || min_mhz > max_mhz {
+pub(super) fn validate_clock_offset(
+    offset_mhz: i32,
+    min_mhz: i32,
+    max_mhz: i32,
+) -> Result<(), NvmlError> {
+    if min_mhz > max_mhz || offset_mhz < min_mhz || offset_mhz > max_mhz {
         return Err(NvmlError::NvmlCall(NVML_ERROR_INVALID_ARGUMENT));
     }
     Ok(())
+}
+
+pub(super) fn validate_locked_clock_range_with_max(
+    min_mhz: u32,
+    max_mhz: u32,
+    max_allowed_mhz: u32,
+) -> Result<(), NvmlError> {
+    let upper = max_allowed_mhz.max(DEFAULT_CLOCK_RANGE_MIN_MHZ);
+    if min_mhz == 0
+        || max_mhz == 0
+        || max_mhz == u32::MAX
+        || min_mhz < DEFAULT_CLOCK_RANGE_MIN_MHZ
+        || min_mhz > max_mhz
+        || max_mhz > upper
+    {
+        return Err(NvmlError::NvmlCall(NVML_ERROR_INVALID_ARGUMENT));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn validate_locked_clock_range(min_mhz: u32, max_mhz: u32) -> Result<(), NvmlError> {
+    validate_locked_clock_range_with_max(min_mhz, max_mhz, DEFAULT_CLOCK_RANGE_MAX_MHZ)
 }
 
 impl NvmlWrapper {
@@ -200,13 +229,13 @@ impl NvmlWrapper {
         self.apply_gpu_tuning_for_handle(session_guard, handle, req)
     }
 
-    /// Resets clock offsets, locked clocks, and V/F curve to stock defaults for GPU `index`.
+    /// Resets clock offsets, locked clocks, and power limit to stock defaults for GPU `index`.
     pub fn reset_gpu_tuning(&self, index: u32) -> Result<(), NvmlError> {
         let (session_guard, handle) = self.resolve_pinned_handle_by_index(index)?;
         self.reset_gpu_tuning_for_handle(session_guard, handle)
     }
 
-    /// Resets clock offsets, locked clocks, and V/F curve to stock defaults for PCI `bdf`.
+    /// Resets clock offsets, locked clocks, and power limit to stock defaults for PCI `bdf`.
     pub fn reset_gpu_tuning_by_bdf(&self, bdf: &str) -> Result<(), NvmlError> {
         let (session_guard, handle) = self.resolve_pinned_handle_by_bdf(bdf)?;
         self.reset_gpu_tuning_for_handle(session_guard, handle)
@@ -231,7 +260,6 @@ impl NvmlWrapper {
         min_mhz: u32,
         max_mhz: u32,
     ) -> Result<(), NvmlError> {
-        validate_locked_clock_range(min_mhz, max_mhz)?;
         let (session_guard, handle) = self.resolve_pinned_handle_by_index(index)?;
         self.set_locked_clocks_for_handle(session_guard, handle, min_mhz, max_mhz)
     }
@@ -282,7 +310,6 @@ impl NvmlWrapper {
         let (_session_guard, _handle) = self.resolve_pinned_handle_by_index(index)?;
         Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED))
     }
-
 }
 
 mod ops;

@@ -167,9 +167,7 @@ pub(crate) fn dispatch_ec_ext(
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_dgpu_tuning_json(payload)))
         }
-        "ResetDGpuTuning" => {
-            IpcResponse::success(req.id, Value::Bool(backend.reset_dgpu_tuning()))
-        }
+        "ResetDGpuTuning" => IpcResponse::success(req.id, Value::Bool(backend.reset_dgpu_tuning())),
         _ => return None,
     };
     Some(resp)
@@ -288,5 +286,47 @@ mod tests {
         let resp = dispatch_json_rpc_authorized(&backend, &req, true);
         assert!(resp.ok, "expected ok: {:?}", resp.error);
         assert_eq!(seen.lock().unwrap().as_deref(), Some("performance"));
+    }
+
+    #[test]
+    fn set_dgpu_tuning_json_accepts_json_alias_and_rejects_bad_payloads() {
+        let backend = DefaultUccdBackend::new();
+        let alias_req = IpcRequest {
+            id: 301,
+            method: "SetDGpuTuningJSON".to_string(),
+            params: json!({ "json": r#"{"coreOffsetMhz":50}"# }),
+        };
+        let alias_resp = dispatch_json_rpc_authorized(&backend, &alias_req, true);
+        assert!(
+            alias_resp.ok,
+            "json alias must succeed: {:?}",
+            alias_resp.error
+        );
+
+        let non_obj = IpcRequest {
+            id: 302,
+            method: "SetDGpuTuningJSON".to_string(),
+            params: json!({ "payload": "[]" }),
+        };
+        assert!(!dispatch_json_rpc_authorized(&backend, &non_obj, true).ok);
+
+        let deep = format!("{}0{}", "[".repeat(32), "]".repeat(32));
+        let deep_req = IpcRequest {
+            id: 303,
+            method: "SetDGpuTuningJSON".to_string(),
+            params: json!({ "payload": deep }),
+        };
+        assert!(!dispatch_json_rpc_authorized(&backend, &deep_req, true).ok);
+
+        let oversized = format!(
+            r#"{{"pad":"{}"}}"#,
+            "a".repeat(crate::MAX_JSON_PAYLOAD_BYTES + 1)
+        );
+        let big_req = IpcRequest {
+            id: 304,
+            method: "SetDGpuTuningJSON".to_string(),
+            params: json!({ "payload": oversized }),
+        };
+        assert!(!dispatch_json_rpc_authorized(&backend, &big_req, true).ok);
     }
 }

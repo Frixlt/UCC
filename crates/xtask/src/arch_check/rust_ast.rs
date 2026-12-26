@@ -127,6 +127,8 @@ impl<'ast> Visit<'ast> for ModV<'_> {
             Some(r) => vec![norm_lex(&if self.2.is_empty() { parent.join(r) } else { base.join(r) })],
             None => vec![norm_lex(&base.join(format!("{name}.rs"))), norm_lex(&base.join(&name).join("mod.rs"))],
         };
+        // Module file candidate discovery during AST walk.
+        #[allow(clippy::disallowed_methods)]
         dst.extend(cands.into_iter().filter(|c| c.is_file()));
     }
 }
@@ -207,6 +209,8 @@ pub(crate) fn check_octal_and_parsed(repo_root: &Path) -> (Value, Vec<ParsedRs>)
     let mut rs_files = Vec::new();
     for (dir, req) in [("crates", true), ("kernel", false), ("tools", false)] {
         let p = repo_root.join(dir);
+        // Optional directory presence check (kernel/, tools/) before scanning.
+        #[allow(clippy::disallowed_methods)]
         if !p.exists() && !req {
             continue;
         }

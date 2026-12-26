@@ -31,10 +31,13 @@ impl ContractVersion {
     /// Returns `true` if a mutating request at `self` is supported by `server`.
     ///
     /// Per M16 §2.4: `major != server.major` is rejected; for mutations
-    /// `minor > server.minor` fails closed (`UnsupportedSchemaVersion`).
+    /// `minor > server.minor` (or `minor == server.minor && patch > server.patch`)
+    /// fails closed (`UnsupportedSchemaVersion`).
     #[must_use]
     pub const fn is_compatible_for_mutation(self, server: Self) -> bool {
-        self.major == server.major && self.minor <= server.minor
+        self.major == server.major
+            && (self.minor < server.minor
+                || (self.minor == server.minor && self.patch <= server.patch))
     }
 
     /// Returns `true` if a read-only request at `self` is compatible with `server`.

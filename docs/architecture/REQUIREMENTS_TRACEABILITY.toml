@@ -98,7 +98,7 @@ gate = "G-PROCESS"
 
 [[requirement]]
 id = "M16.IPC"
-requirement = "Сохранить совместимость всех 158 #[zbus(name)] D-Bus методов (165 pub async fn реализаций, 177 pub fn всего) и 7 сигналов на двух Linux-именах (расширено с 137 методов в phase4/v1.3.0)."
+requirement = "Сохранить совместимость всех 161 #[zbus(name)] D-Bus методов (168 pub async fn реализаций, 212 fn всего) и 7 сигналов на двух Linux-именах (расширено с 137 методов в phase4/v1.3.0)."
 adr = ["ADR-12"]
 component = "ucc-contracts"
 release = "1.2.0"
@@ -1242,13 +1242,13 @@ gate = "G-FORMAL"
 
 [[requirement]]
 id = "V13.DBUS.V2EC"
-requirement = "[v1.3.0] Расширение D-Bus интерфейса до 158 #[zbus(name)] методов (165 pub async fn реализаций, 177 pub fn всего) и 7 сигналов с сохранением обратной совместимости v1.2 (137 методов)."
+requirement = "[v1.3.0] Расширение D-Bus интерфейса до 161 #[zbus(name)] методов (168 pub async fn реализаций, 212 fn всего) и 7 сигналов с сохранением обратной совместимости v1.2 (137 методов)."
 adr = ["ADR-12"]
 component = "ucc-dbus, ucc-contracts"
 release = "2.0.0"
 dependencies = ["M16.IPC"]
 invariants = ["C06"]
-acceptance_tests = ["V13.DBUS.V2EC-AC01 · specs/perf-baseline-v1.0.json и xtask arch-check согласованы на 158 методах / 7 сигналах."]
+acceptance_tests = ["V13.DBUS.V2EC-AC01 · specs/perf-baseline-v1.0.json и xtask arch-check согласованы на 161 методе / 7 сигналах."]
 verification_method = "contract regression + isolated native integration"
 evidence = ["specs/perf-baseline-v1.0.json","docs/architecture/FINAL_ROADMAP.md"]
 evidence_status = "required"

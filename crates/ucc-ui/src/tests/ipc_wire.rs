@@ -17,7 +17,10 @@ fn bounded_ipc_and_native_endian_history() -> Result<()> {
         }
     }
     // Responses above 256 KiB (up to 16 MiB) must succeed.
-    let medium_resp = format!("\"{}\"", "y".repeat(ucc_dbus::MAX_JSON_PAYLOAD_BYTES + 4096));
+    let medium_resp = format!(
+        "\"{}\"",
+        "y".repeat(ucc_dbus::MAX_JSON_PAYLOAD_BYTES + 4096)
+    );
     assert!(Call::Read("GetProfilesJSON")
         .checked_with_mode(&mut FixedReply(medium_resp), false)
         .is_ok());
@@ -56,8 +59,10 @@ fn read_only_preview_blocks_mutating_calls_and_allows_reads() {
         Call::Int("SetChargeEndThreshold", "threshold", 80),
         Call::Switch("SetWaterCoolerEnabled", "enabled", true),
         Call::Read("RevertFanProfiles"),
+        Call::Read("ResetDGpuTuning"),
         Call::Read("ScanPowerDevices"),
         Call::Read("TurnOffWaterCoolerLED"),
+        Call::Text("SetDGpuTuningJSON", "json", "{}".into()),
         Call::Terminate(1234, 5678),
     ] {
         assert!(call.is_mutating(), "expected mutating: {:?}", call);

@@ -270,6 +270,8 @@ pub(super) fn sweep_stale_respawn_snapshots() {
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
+    // Comparing respawn snapshot mtime against current wall clock to expire stale files.
+    #[allow(clippy::disallowed_methods)]
     let now = SystemTime::now();
     #[cfg(unix)]
     let euid = current_euid();

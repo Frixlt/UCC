@@ -282,8 +282,7 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool, lab_mode: bo
     vm_init.has_igpu = has_igpu;
     vm_init.active_renderer = active_renderer;
     if lab_mode
-        || std::env::var_os("UCC_LAB")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || std::env::var_os("UCC_LAB").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     {
         vm_init.lab.enabled = true;
         vm_init.lab.open = true;

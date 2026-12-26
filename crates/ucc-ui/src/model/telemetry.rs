@@ -102,6 +102,9 @@ impl Vm {
                 self.history.pop_front();
             }
         }
+        if changed {
+            self.history_revision = self.history_revision.wrapping_add(1);
+        }
         changed
     }
 

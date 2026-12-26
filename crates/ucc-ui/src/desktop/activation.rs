@@ -38,7 +38,6 @@ pub(super) fn read_startup_activation_token() -> Option<String> {
 ///
 /// Safety note: invoked on the main UI thread during startup (and before any
 /// respawned child inherits the environment).
-#[allow(clippy::disallowed_methods)]
 pub(super) fn clear_startup_activation_token() {
     std::env::remove_var("XDG_ACTIVATION_TOKEN");
     std::env::remove_var("DESKTOP_STARTUP_ID");

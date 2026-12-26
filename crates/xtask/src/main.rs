@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#![allow(clippy::disallowed_methods)] // build-time/CI CLI; audited file reads use read_regular_bytes_nofollow
 //! Workspace automation CLI dispatcher (`cargo xtask`).
 #![forbid(unsafe_code)]
 use clap_complete::Shell;
@@ -52,6 +51,8 @@ fn write_man(p: &Path) -> io::Result<()> {
     ucc_cli::cli::generate_manpage(&mut buf)?;
     wb(p, &buf)
 }
+// Build-time staging probe; binary contents are read via read_regular_bytes_nofollow.
+#[allow(clippy::disallowed_methods)]
 fn install_runtime(dest: &Path, bins: &Path, root: &Path) -> Result<(), BoxErr> {
     for spec in BINS.split_whitespace() {
         let (sub, name) = spec
@@ -72,6 +73,8 @@ fn install_runtime(dest: &Path, bins: &Path, root: &Path) -> Result<(), BoxErr> 
         ver.as_bytes(),
     )?)
 }
+// Uses explicit O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC when hashing staged binaries.
+#[allow(clippy::disallowed_methods)]
 fn stage_dist(dest: &Path, root: &Path) -> Result<(), BoxErr> {
     let files = "uccd.8:share/man/man8 uccd.service:lib/systemd/system uccd-sleep.service:lib/systemd/system com.uniwill.uccd.conf:share/dbus-1/system.d com.uniwill.uccd.service:share/dbus-1/system-services com.uniwill.uccd.policy:share/polkit-1/actions";
     for pair in files.split_whitespace() {
@@ -218,6 +221,8 @@ fn run_maintenance_cli(sub: &str, rest: &[String], root: &Path) -> Result<(), Bo
     }
     Ok(())
 }
+// CLI dispatcher checks whether release/uccd exists to pick default staging dir.
+#[allow(clippy::disallowed_methods)]
 fn main() -> Result<(), BoxErr> {
     let args: Vec<String> = env::args().skip(1).collect();
     let task = args.first().map_or("help", String::as_str);

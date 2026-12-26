@@ -2948,6 +2948,8 @@ impl Drop for SleepWorker {
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
+        } else if self.handle.is_some() {
+            warn!("SleepWorker did not exit within 25 ms during drop; detaching worker handle");
         }
     }
 }

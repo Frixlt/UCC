@@ -1352,7 +1352,8 @@ async fn fetch_snapshot(
         cache.wc_supported = wc_supported;
         #[allow(clippy::disallowed_methods)] // local negative-cache TTL stamp
         {
-            cache.wc_supported_negative_at = (wc_supported == Some(false)).then(std::time::Instant::now);
+            cache.wc_supported_negative_at =
+                (wc_supported == Some(false)).then(std::time::Instant::now);
         }
     }
 
@@ -2666,6 +2667,7 @@ async fn main() {
         }
     }
     write_tasks.abort_all().await;
+    ucc_desktop::drain_gui_wait_tasks(Duration::from_secs(2)).await;
     ucc_desktop::drain_finished_children();
     if tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
         .await

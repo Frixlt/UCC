@@ -199,6 +199,8 @@ pub struct Scene {
     #[serde(skip)]
     pub flash: Option<Instant>,
 }
+// UI animation timing source; no injectable clock needed for local frame interpolation.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn monotonic_now() -> Instant {
     Instant::now()
 }

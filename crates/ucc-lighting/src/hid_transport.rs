@@ -2174,19 +2174,12 @@ impl LightingTransport for UniwillHidTransport {
                         if rows_written == 0 {
                             return true;
                         }
-                        if cached_colors.len() < ITE_KEYBOARD_COLS {
-                            eprintln!(
-                                "ucc-lighting: PerKey126 rollback incomplete: {rows_written} row(s) written with only {} cached color(s) (< {ITE_KEYBOARD_COLS})",
-                                cached_colors.len()
-                            );
-                            return false;
-                        }
-                        let rollback_count =
-                            rows_written.min(cached_colors.len() / ITE_KEYBOARD_COLS);
+                        let full_cached_rows = cached_colors.len() / ITE_KEYBOARD_COLS;
+                        let rollback_count = rows_written.min(full_cached_rows);
                         let mut full_rollback = rollback_count == rows_written;
                         if !full_rollback {
                             eprintln!(
-                                "ucc-lighting: PerKey126 rollback incomplete: restoring {rollback_count} of {rows_written} written row(s) from {} cached color(s)",
+                                "ucc-lighting: PerKey126 rollback incomplete: restoring {rollback_count} of {rows_written} written row(s) from {} cached color(s); clearing remaining written row(s)",
                                 cached_colors.len()
                             );
                         }
@@ -2203,24 +2196,23 @@ impl LightingTransport for UniwillHidTransport {
                             prev_rows[row][1 + ITE_KEYBOARD_COLS + col] = c.g;
                             prev_rows[row][1 + 2 * ITE_KEYBOARD_COLS + col] = c.r;
                         }
-                        let mut rb_fail = |rb_err| {
-                            eprintln!("ucc-lighting: PerKey126 rollback failed: {rb_err}");
-                            full_rollback = false;
-                        };
-                        for (prev_idx, prev_buf) in prev_rows[..rollback_count].iter().enumerate() {
+                        // Restore cached rows first, then zero any remaining written rows (e.g. cold-start).
+                        for (prev_idx, prev_buf) in prev_rows[..rows_written].iter().enumerate() {
                             let sel = [0x16, 0x00, prev_idx as u8, 0, 0, 0, 0, 0];
                             if let Err(e) = self
                                 .hid
                                 .send_feature_report(&dev.path, &sel)
                                 .and_then(|()| self.hid.send_output_report(&dev.path, prev_buf))
                             {
-                                rb_fail(e);
+                                eprintln!("ucc-lighting: PerKey126 rollback failed: {e}");
+                                full_rollback = false;
                             }
                         }
-                        if level > 0 {
+                        if full_rollback && level > 0 {
                             let cmd = [0x08, 0x02, 0x33, 0x00, level, 0, 0, 0];
                             if let Err(e) = self.hid.send_feature_report(&dev.path, &cmd) {
-                                rb_fail(e);
+                                eprintln!("ucc-lighting: PerKey126 rollback failed: {e}");
+                                full_rollback = false;
                             }
                         }
                         full_rollback
@@ -3339,7 +3331,9 @@ mod tests {
                     && data[2] == 0x33
                     && self.fail_next_commit.swap(false, Ordering::SeqCst)
                 {
-                    return Err(LightingError::InvalidConfig("simulated commit failure".into()));
+                    return Err(LightingError::InvalidConfig(
+                        "simulated commit failure".into(),
+                    ));
                 }
                 self.inner.send_feature_report(path, data)
             }
@@ -3364,7 +3358,9 @@ mod tests {
         let blue = RgbColor::new(0, 0, 200);
         let red = RgbColor::new(200, 0, 0);
         let initial = vec![blue; ITE_KEYBOARD_ROWS * ITE_KEYBOARD_COLS];
-        transport.write_keyboard_zones(&initial).expect("initial write succeeds");
+        transport
+            .write_keyboard_zones(&initial)
+            .expect("initial write succeeds");
         let before = hid.inner.recorded_reports().len();
 
         hid.fail_next_commit.store(true, Ordering::SeqCst);
@@ -3407,7 +3403,9 @@ mod tests {
                     && data[2] == 2
                     && self.fail_row2.swap(false, Ordering::SeqCst)
                 {
-                    return Err(LightingError::InvalidConfig("simulated row 2 failure".into()));
+                    return Err(LightingError::InvalidConfig(
+                        "simulated row 2 failure".into(),
+                    ));
                 }
                 self.inner.send_feature_report(path, data)
             }
@@ -3446,9 +3444,10 @@ mod tests {
         assert!(transport.read_keyboard_colors().unwrap().is_empty());
         let reports = hid.inner.recorded_reports();
         assert!(
-            !reports[before..]
-                .iter()
-                .any(|(_, pkt)| pkt.len() >= 3 && pkt[0] == 0x08 && pkt[1] == 0x02 && pkt[2] == 0x33),
+            !reports[before..].iter().any(|(_, pkt)| pkt.len() >= 3
+                && pkt[0] == 0x08
+                && pkt[1] == 0x02
+                && pkt[2] == 0x33),
             "must not commit partial rollback when cached_colors.len() < 21"
         );
     }

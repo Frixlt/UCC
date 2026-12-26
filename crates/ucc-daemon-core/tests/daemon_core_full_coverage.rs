@@ -423,7 +423,9 @@ fn lifecycle_reconciliation_gates_and_ec_poisoned_resume() {
     coord.begin_resume().expect("begin_resume");
     assert!(matches!(
         arbiter.claim_ownership(),
-        Err(ArbiterError::DomainPoisoned { domain: "sysfs_cpu" })
+        Err(ArbiterError::DomainPoisoned {
+            domain: "sysfs_cpu"
+        })
     ));
 
     // Fresh arbiter: poison EC and verify mark_running_from_resume returns EcPoisoned.

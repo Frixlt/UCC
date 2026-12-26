@@ -104,6 +104,7 @@ impl Live {
                             | "GetNVIDIAPowerCTRLAvailable"
                             | "ScanPowerDevices"
                             | "RevertFanProfiles"
+                            | "ResetDGpuTuning"
                             | "TurnOffWaterCoolerLED"
                     ) || ec_ext::is_bool_read(name) =>
                 {

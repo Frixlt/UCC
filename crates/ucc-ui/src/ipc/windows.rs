@@ -17,6 +17,9 @@ impl Client for Live {
     }
 
     fn call(&mut self, q: &Call) -> Reply {
+        if crate::ipc::is_read_only_preview() && q.is_mutating() {
+            return Err("Read-only preview mode: mutating action blocked".into());
+        }
         use ucc_dbus::*;
         if matches!(q, Call::Session(_) | Call::Terminate(..)) {
             return Err("Linux".into());

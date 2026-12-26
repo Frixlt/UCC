@@ -67,7 +67,10 @@ impl CallerPrincipal {
             || self
                 .quota_key
                 .split_once(":sid:")
-                .is_some_and(|(role, sid)| matches!(role, "SY" | "BA") && sid.starts_with("S-1-"))
+                .is_some_and(|(role, rest)| {
+                    let sid = rest.split(':').next().unwrap_or("");
+                    matches!(role, "SY" | "BA") && is_valid_windows_sid(sid)
+                })
     }
 
     /// Creates a POSIX UID principal.
@@ -100,4 +103,26 @@ impl AuthContext {
             trust_zone: TrustZone::Zone1Core,
         }
     }
+}
+
+/// Validates canonical Windows SID syntax (`S-1-<authority>-<subauth>...` with numeric segments).
+fn is_valid_windows_sid(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("S-1-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let Some(auth) = parts.next() else {
+        return false;
+    };
+    if auth.is_empty() || !auth.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut subauth_count = 0usize;
+    for part in parts {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        subauth_count += 1;
+    }
+    subauth_count >= 1
 }

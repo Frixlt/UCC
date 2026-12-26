@@ -457,8 +457,8 @@ impl HardwareArbiter {
     }
 
     /// Claims hardware ownership (e.g., startup or resume) and increments `arbiter_epoch`.
-    /// Refuses to claim if `HardwareDomain::Ec` is `Poisoned`, if shutting down, or if any
-    /// domain in `HardwareDomain::ALL` has an in-flight task or live queued work (`F-02`, `C01`).
+    /// Refuses to claim if any domain in `HardwareDomain::ALL` is `Poisoned`, if shutting down,
+    /// or if any domain in `HardwareDomain::ALL` has an in-flight task or live queued work (`F-02`, `C01`).
     pub fn claim_ownership(&self) -> Result<u64, ArbiterError> {
         self.claim_ownership_with_state().map(|(_, epoch)| epoch)
     }

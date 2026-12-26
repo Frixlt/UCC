@@ -767,6 +767,12 @@ impl ConfigManager {
                         "Invalid customFanProfiles.{fan_id}.{pump_key}: expected array"
                     ))
                 })?;
+                if arr.len() > 512 {
+                    return Err(ConfigError::Validation(format!(
+                        "customFanProfiles.{fan_id}.{pump_key} length {} out of range 2..=512",
+                        arr.len()
+                    )));
+                }
                 let mut prev_temp: Option<i64> = None;
                 let mut prev_speed: Option<i64> = None;
                 for point in arr {
@@ -780,9 +786,10 @@ impl ConfigManager {
                             "Invalid customFanProfiles.{fan_id}.{pump_key} temp"
                         ))
                     })?;
-                    if !(0..=120).contains(&temp) {
+                    let max_temp = i64::from(ucc_core::schema_v2::FAN_TEMP_MAX_C);
+                    if !(0..=max_temp).contains(&temp) {
                         return Err(ConfigError::Validation(format!(
-                            "customFanProfiles.{fan_id}.{pump_key} temp {temp} out of range 0..=120"
+                            "customFanProfiles.{fan_id}.{pump_key} temp {temp} out of range 0..={max_temp}"
                         )));
                     }
                     if let Some(ptemp) = prev_temp {
@@ -815,6 +822,11 @@ impl ConfigManager {
                     }
                     prev_speed = Some(speed);
                 }
+                if arr.len() == 1 {
+                    return Err(ConfigError::Validation(format!(
+                        "customFanProfiles.{fan_id}.{pump_key} length 1 out of range 2..=512"
+                    )));
+                }
             }
         }
         for fan_key in [
@@ -831,6 +843,12 @@ impl ConfigManager {
                         "Invalid customFanProfiles.{fan_id}.{fan_key}: expected array"
                     ))
                 })?;
+                if arr.len() > 512 {
+                    return Err(ConfigError::Validation(format!(
+                        "customFanProfiles.{fan_id}.{fan_key} length {} out of range 2..=512",
+                        arr.len()
+                    )));
+                }
                 let mut prev_temp: Option<i64> = None;
                 let mut prev_speed: Option<i64> = None;
                 for point in arr {
@@ -844,9 +862,10 @@ impl ConfigManager {
                             "Invalid customFanProfiles.{fan_id}.{fan_key} temp"
                         ))
                     })?;
-                    if !(0..=120).contains(&temp) {
+                    let max_temp = i64::from(ucc_core::schema_v2::FAN_TEMP_MAX_C);
+                    if !(0..=max_temp).contains(&temp) {
                         return Err(ConfigError::Validation(format!(
-                            "customFanProfiles.{fan_id}.{fan_key} temp {temp} out of range 0..=120"
+                            "customFanProfiles.{fan_id}.{fan_key} temp {temp} out of range 0..={max_temp}"
                         )));
                     }
                     if let Some(ptemp) = prev_temp {
@@ -878,6 +897,11 @@ impl ConfigManager {
                         }
                     }
                     prev_speed = Some(speed);
+                }
+                if arr.len() == 1 {
+                    return Err(ConfigError::Validation(format!(
+                        "customFanProfiles.{fan_id}.{fan_key} length 1 out of range 2..=512"
+                    )));
                 }
             }
         }

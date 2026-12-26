@@ -11,7 +11,8 @@ use crate::migrate_v1_to_v2_io::{
     write_unique_backup_nofollow, MigrationLock,
 };
 use crate::persistence::{
-    atomic_write_bytes_nofollow, read_bounded_nofollow_with_limit, MAX_CONFIG_FILE_BYTES,
+    atomic_write_bytes_nofollow, atomic_write_bytes_nofollow_unlocked,
+    read_bounded_nofollow_with_limit, MAX_CONFIG_FILE_BYTES,
 };
 use crate::settings::UccSettings;
 use serde::{Deserialize, Serialize};
@@ -117,16 +118,17 @@ impl MigrationPaths {
         primary: &std::path::Path,
         json_alt: &std::path::Path,
     ) -> PathBuf {
-        #[allow(clippy::disallowed_methods)] // dual-path existence probe before nofollow read
-        if primary.exists() {
-            primary.to_path_buf()
-        } else {
-            #[allow(clippy::disallowed_methods)] // dual-path existence probe before nofollow read
-            if json_alt.exists() {
-                json_alt.to_path_buf()
-            } else {
-                primary.to_path_buf()
+        // Use symlink_metadata (never follows symlinks) so a dangling symlink at
+        // `primary` (e.g. /etc/ucc/settings) does not silently fall through to `json_alt`.
+        match std::fs::symlink_metadata(primary) {
+            Ok(_) => primary.to_path_buf(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(json_alt) {
+                    Ok(_) => json_alt.to_path_buf(),
+                    Err(_) => primary.to_path_buf(),
+                }
             }
+            Err(_) => primary.to_path_buf(),
         }
     }
 }
@@ -209,6 +211,10 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
         .and_then(Value::as_str)
         .unwrap_or("1.2")
         .to_string();
+    let has_nonempty_experimental = obj
+        .get("experimental")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
     let mut report = MigrationReport {
         from_version,
         to_version: SCHEMA_VERSION_V2,
@@ -435,8 +441,19 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
     if v1.keyboard_backlight_control_supported.is_some() {
         warn_dropped(&mut report, "keyboardBacklightControlSupported");
     }
+    if v1.experimental != ucc_core::ExperimentalSettings::default() || has_nonempty_experimental {
+        warn_dropped(&mut report, "experimental");
+    }
+    if let Some(floor) = crate::migration::extract_settings_revocation_floor(&v1) {
+        report.warnings.push(format!(
+            "v1 revocationFloor={floor} preserved for durable sidecar persistence"
+        ));
+    }
     for extra_key in v1.extra.keys() {
-        if extra_key != "schemaVersion" {
+        if extra_key != "schemaVersion"
+            && extra_key != crate::migration::REVOCATION_FLOOR_KEY
+            && extra_key != crate::migration::CONFIG_V1_2_META_KEY
+        {
             report.warnings.push(format!(
                 "v1 extra field '{extra_key}' not mapped in ConfigV2"
             ));
@@ -558,13 +575,21 @@ pub fn run_auto_migration(
         BACKUP_SUFFIX,
         &bytes,
     )?;
+    // Persist v1 revocationFloor (if present) monotonically to revocation_floor.json sidecar(s)
+    // BEFORE committing the v2 settings file so downgrade guards always observe the floor.
+    if let Ok(v1_parsed) = serde_json::from_str::<UccSettings>(&raw) {
+        if let Some(v1_floor) = crate::migration::extract_settings_revocation_floor(&v1_parsed) {
+            persist_revocation_floor_sidecar(paths, v1_floor)?;
+        }
+    }
     let v2_bytes = serde_json::to_vec_pretty(&output.config)
         .map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
     let io_err = |source| MigrationError::Io {
         path: paths.settings_path.clone(),
         source,
     };
-    atomic_write_bytes_nofollow(&paths.settings_path, &v2_bytes, Some(0o600)).map_err(io_err)?;
+    atomic_write_bytes_nofollow_unlocked(&paths.settings_path, &v2_bytes, Some(0o600))
+        .map_err(io_err)?;
     let rep = serde_json::to_string(&output.report).unwrap_or_default();
     let line = format!(
         "[{stamp}] migrated {} -> backup={} report={rep}",
@@ -593,7 +618,9 @@ pub fn rollback_migration(paths: &MigrationPaths) -> Result<PathBuf, MigrationEr
 }
 
 /// Checks C05 / #54 durable revocation floor sidecars in `settings_path.parent()` and `backup_dir`.
-fn read_max_durable_revocation_floor(paths: &MigrationPaths) -> Result<Option<u64>, MigrationError> {
+fn read_max_durable_revocation_floor(
+    paths: &MigrationPaths,
+) -> Result<Option<u64>, MigrationError> {
     let settings_dir = paths
         .settings_path
         .parent()
@@ -601,7 +628,11 @@ fn read_max_durable_revocation_floor(paths: &MigrationPaths) -> Result<Option<u6
         .unwrap_or_else(|| std::path::Path::new("."));
     let mut candidates = vec![settings_dir.join(crate::migration::REVOCATION_FLOOR_FILENAME)];
     if paths.backup_dir != settings_dir {
-        candidates.push(paths.backup_dir.join(crate::migration::REVOCATION_FLOOR_FILENAME));
+        candidates.push(
+            paths
+                .backup_dir
+                .join(crate::migration::REVOCATION_FLOOR_FILENAME),
+        );
     }
     let mut max_floor: Option<u64> = None;
     for sidecar in candidates {
@@ -614,11 +645,173 @@ fn read_max_durable_revocation_floor(paths: &MigrationPaths) -> Result<Option<u6
     Ok(max_floor)
 }
 
+/// Monotonically persists a durable revocation floor sidecar (`revocation_floor.json`)
+/// in `settings_path.parent()` and `backup_dir` (when distinct).
+fn persist_revocation_floor_sidecar(
+    paths: &MigrationPaths,
+    floor: u64,
+) -> Result<(), MigrationError> {
+    let settings_dir = paths
+        .settings_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let existing = read_max_durable_revocation_floor(paths)?.unwrap_or(0);
+    let effective_floor = existing.max(floor);
+    let payload = serde_json::json!({
+        crate::migration::REVOCATION_FLOOR_KEY: effective_floor,
+    });
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
+    let mut targets = vec![(
+        settings_dir.join(crate::migration::REVOCATION_FLOOR_FILENAME),
+        true,
+    )];
+    if paths.backup_dir != settings_dir {
+        targets.push((
+            paths
+                .backup_dir
+                .join(crate::migration::REVOCATION_FLOOR_FILENAME),
+            false,
+        ));
+    }
+    for (target, already_locked) in targets {
+        let res = if already_locked {
+            atomic_write_bytes_nofollow_unlocked(&target, &bytes, Some(0o600))
+        } else {
+            atomic_write_bytes_nofollow(&target, &bytes, Some(0o600))
+        };
+        res.map_err(|source| MigrationError::Io {
+            path: target,
+            source,
+        })?;
+    }
+    Ok(())
+}
+
+const MAX_JOURNAL_BYTES: usize = 1024 * 1024;
+
+/// Inspects transaction journal files for unrecovered/torn entries (`C05` / `#54`).
+/// Fails closed (`Err(DowngradeBlocked)`) if a journal file exists but cannot be read safely.
+fn detect_torn_journal(paths: &MigrationPaths) -> Result<bool, MigrationError> {
+    let settings_dir = paths
+        .settings_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut candidates = vec![settings_dir.join("tx_journal.json")];
+    if paths.backup_dir != settings_dir {
+        candidates.push(paths.backup_dir.join("tx_journal.json"));
+    }
+    #[cfg(unix)]
+    if paths.settings_path == std::path::Path::new("/etc/ucc/settings")
+        || paths.settings_path == std::path::Path::new("/etc/ucc/settings.json")
+    {
+        candidates.push(PathBuf::from("/var/lib/ucc/tx_journal.json"));
+        candidates.push(PathBuf::from("/run/ucc/tx_journal.json"));
+    }
+    let is_terminal = |status: &str| {
+        matches!(
+            status.trim().to_ascii_lowercase().as_str(),
+            "committed" | "rolled_back" | "aborted" | "completed" | "not_started" | "cleared"
+        )
+    };
+    let record_has_torn = |entries: &[&serde_json::Map<String, Value>]| -> bool {
+        let mut last_state: BTreeMap<String, String> = BTreeMap::new();
+        let mut anon_idx = 0usize;
+        for obj in entries {
+            let status = obj
+                .get("status")
+                .or_else(|| obj.get("state"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let key = obj
+                .get("tx_id")
+                .or_else(|| obj.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    anon_idx += 1;
+                    format!("__anon_{anon_idx}")
+                });
+            last_state.insert(key, status.to_owned());
+        }
+        last_state.values().any(|s| !is_terminal(s))
+    };
+    for journal_path in candidates {
+        let bytes = match read_bounded_nofollow_with_limit(&journal_path, MAX_JOURNAL_BYTES) {
+            Ok((b, _)) => b,
+            Err(crate::ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(MigrationError::DowngradeBlocked(format!(
+                    "cannot verify transaction journal '{}': {e}",
+                    journal_path.display()
+                )));
+            }
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(true);
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            let is_torn = match &val {
+                Value::Array(arr) => {
+                    let mut objs = Vec::with_capacity(arr.len());
+                    let mut bad = false;
+                    for item in arr {
+                        match item.as_object() {
+                            Some(o) => objs.push(o),
+                            None => {
+                                bad = true;
+                                break;
+                            }
+                        }
+                    }
+                    bad || record_has_torn(&objs)
+                }
+                Value::Object(obj) => record_has_torn(&[obj]),
+                _ => true,
+            };
+            if is_torn {
+                return Ok(true);
+            }
+            continue;
+        }
+        let mut parsed_lines = Vec::new();
+        for line in trimmed.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                return Ok(true);
+            };
+            if !entry.is_object() {
+                return Ok(true);
+            }
+            parsed_lines.push(entry);
+        }
+        let objs: Vec<_> = parsed_lines.iter().filter_map(Value::as_object).collect();
+        if record_has_torn(&objs) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub fn rollback_migration_with_warnings(
     paths: &MigrationPaths,
 ) -> Result<(PathBuf, Vec<String>), MigrationError> {
     let durable_floor = read_max_durable_revocation_floor(paths)?.unwrap_or(0);
-    let guard = crate::migration::MigrationGuardState::clean(durable_floor);
+    let has_torn_journal = detect_torn_journal(paths)?;
+    let guard = crate::migration::MigrationGuardState {
+        has_torn_journal,
+        durable_revocation_floor: durable_floor,
+        target_revocation_floor: durable_floor,
+    };
     rollback_migration_guarded(paths, &guard)
 }
 
@@ -628,6 +821,11 @@ pub fn rollback_migration_guarded(
     paths: &MigrationPaths,
     guard: &crate::migration::MigrationGuardState,
 ) -> Result<(PathBuf, Vec<String>), MigrationError> {
+    if crate::persistence::is_read_only_preview() {
+        return Err(MigrationError::Config(
+            crate::ConfigError::ReadOnlyPreview.to_string(),
+        ));
+    }
     guard
         .validate_downgrade()
         .map_err(|e| MigrationError::DowngradeBlocked(e.to_string()))?;
@@ -683,12 +881,12 @@ pub fn rollback_migration_guarded(
         Err(crate::ConfigError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(MigrationError::Config(e.to_string())),
     }
-    atomic_write_bytes_nofollow(&paths.settings_path, &bytes, Some(0o600)).map_err(|source| {
-        MigrationError::Io {
+    atomic_write_bytes_nofollow_unlocked(&paths.settings_path, &bytes, Some(0o600)).map_err(
+        |source| MigrationError::Io {
             path: paths.settings_path.clone(),
             source,
-        }
-    })?;
+        },
+    )?;
     let line = format!(
         "[{stamp}] rollback restored={} -> {}",
         latest.display(),

@@ -126,7 +126,9 @@ fn series_path(samples: &[ChartSample], duration: i64, scale: f64, dashed: bool)
         let time = sample.offset_ms;
         let x = 800. * f64::from(time) / duration.max(1) as f64;
         let y = 138. - 134. * (f64::from(sample.value) / scale.max(1.)).clamp(0., 1.);
-        if let Some((_, x0, y0)) = prev.filter(|(t, ..)| time.saturating_sub(*t) <= MAX_SAMPLE_GAP_MS) {
+        if let Some((_, x0, y0)) =
+            prev.filter(|(t, ..)| time.saturating_sub(*t) <= MAX_SAMPLE_GAP_MS)
+        {
             if dashed {
                 // Split in plot space so sparsely sampled metrics don't lose entire segments.
                 let len = (x - x0).hypot(y - y0);
@@ -171,8 +173,8 @@ fn sleep_bands(data: &[&Value], start: i64, duration: i64, cold_now: bool) -> Ve
             }
             Some(_) => {
                 if let Some(s) = band_start.take() {
-                    let x = ((s - start) as f32 / denom).clamp(0.0, 1.0);
-                    let end = ((t - start) as f32 / denom).clamp(0.0, 1.0);
+                    let x = (s.saturating_sub(start) as f32 / denom).clamp(0.0, 1.0);
+                    let end = (t.saturating_sub(start) as f32 / denom).clamp(0.0, 1.0);
                     if end > x {
                         bands.push(SleepBand { x, w: end - x });
                     }
@@ -182,8 +184,8 @@ fn sleep_bands(data: &[&Value], start: i64, duration: i64, cold_now: bool) -> Ve
         }
     }
     if let Some(s) = band_start {
-        let x = ((s - start) as f32 / denom).clamp(0.0, 1.0);
-        let end = ((last_t - start) as f32 / denom).clamp(0.0, 1.0);
+        let x = (s.saturating_sub(start) as f32 / denom).clamp(0.0, 1.0);
+        let end = (last_t.saturating_sub(start) as f32 / denom).clamp(0.0, 1.0);
         if end > x {
             bands.push(SleepBand { x, w: end - x });
         }
@@ -198,7 +200,11 @@ pub(super) fn spark_paths(vals: &[f64], max_val: f64) -> (String, String) {
     }
     let base_max = if max_val.is_finite() { max_val } else { 10.0 };
     let max_v = finite.iter().copied().fold(base_max.max(10.0), f64::max);
-    let min_v = finite.iter().copied().fold(max_v, f64::min).min(max_v - 10.0);
+    let min_v = finite
+        .iter()
+        .copied()
+        .fold(max_v, f64::min)
+        .min(max_v - 10.0);
     let span = (max_v - min_v).max(10.0);
     let n = finite.len() - 1;
     let mut line = String::new();
@@ -253,10 +259,7 @@ struct ChartCacheKey {
     scale_max_bits: u64,
     unified: bool,
     cold: bool,
-    history_len: usize,
-    history_front_t: Option<i64>,
-    history_back_t: Option<i64>,
-    history_back_hash: u64,
+    history_revision: u64,
 }
 
 const CHART_CACHE_MAX_ENTRIES: usize = 16;
@@ -264,15 +267,6 @@ const CHART_CACHE_MAX_ENTRIES: usize = 16;
 thread_local! {
     static CHART_CACHE: std::cell::RefCell<std::collections::HashMap<ChartCacheKey, ChartCardData>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-fn hash_back_row(row: Option<&Value>) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    if let Some(v) = row {
-        v.to_string().hash(&mut hasher);
-    }
-    hasher.finish()
 }
 
 pub(super) fn build_chart_card(
@@ -293,10 +287,7 @@ pub(super) fn build_chart_card(
         scale_max_bits: scale_max.to_bits(),
         unified,
         cold,
-        history_len: v.history.len(),
-        history_front_t: v.history.front().and_then(|r| r["t"].as_i64()),
-        history_back_t: back.and_then(|r| r["t"].as_i64()),
-        history_back_hash: hash_back_row(back),
+        history_revision: v.history_revision,
     };
     if let Some(cached) = CHART_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return cached;

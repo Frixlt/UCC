@@ -143,6 +143,37 @@ fn is_dbus_service_absent(err: &zbus::Error) -> bool {
     }
 }
 
+static GUI_WAIT_TASKS: std::sync::OnceLock<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
+    std::sync::OnceLock::new();
+
+fn gui_wait_tasks() -> &'static std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> {
+    GUI_WAIT_TASKS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn track_gui_wait_task(handle: tokio::task::JoinHandle<()>) {
+    let mut tasks = gui_wait_tasks().lock().unwrap_or_else(|e| e.into_inner());
+    tasks.retain(|t| !t.is_finished());
+    tasks.push(handle);
+}
+
+/// Joins in-flight Tokio child-wait tasks for spawned GUI processes up to `timeout`.
+pub async fn drain_gui_wait_tasks(timeout: std::time::Duration) {
+    let tasks = {
+        let mut guard = gui_wait_tasks().lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|t| !t.is_finished());
+        std::mem::take(&mut *guard)
+    };
+    if tasks.is_empty() {
+        return;
+    }
+    let _ = tokio::time::timeout(timeout, async move {
+        for task in tasks {
+            let _ = task.await;
+        }
+    })
+    .await;
+}
+
 fn spawn_gui_binary_tokio(
     handle: &tokio::runtime::Handle,
     bin: &Path,
@@ -174,7 +205,7 @@ fn spawn_gui_binary_tokio(
     #[cfg(not(unix))]
     let _ = activation_token;
     let mut child = cmd.spawn()?;
-    handle.spawn(async move {
+    let wait_task = handle.spawn(async move {
         match child.wait().await {
             Ok(status) if !status.success() => {
                 tracing::warn!(?status, "Spawned ucc-ui exited with non-zero status");
@@ -183,6 +214,7 @@ fn spawn_gui_binary_tokio(
             Err(err) => tracing::debug!("Failed to reap spawned GUI process: {err}"),
         }
     });
+    track_gui_wait_task(wait_task);
     Ok(())
 }
 

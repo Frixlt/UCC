@@ -221,6 +221,26 @@ ucc-cli gpu --json
 }
 ```
 
+### 2.8a. `dgpu-tuning`
+
+Управление тюнингом и андервольтингом NVIDIA dGPU (`crates/ucc-cli/src/commands/dgpu_tuning.rs`).
+
+| Подкоманда | Аргументы / флаги | D-Bus метод | Описание |
+|---|---|---|---|
+| `status` | — | `GetDGpuTuningJSON` | Текущее состояние тюнинга dGPU и кривой V/F. |
+| `set` | `--core-offset <MHz> --mem-offset <MHz> [--lock-min <MHz> --lock-max <MHz>]` | `SetDGpuTuningJSON` | Применение смещений частот ядра/VRAM и опциональной фиксации диапазона частот (`--lock-min` и `--lock-max` задаются только парой, `min <= max`). |
+| `undervolt` | `--boost <MHz> --max-mv <mV> [--mem-offset <MHz>]` | `SetDGpuTuningJSON` | Андервольтинг сглаживанием кривой V/F в 1 клик (`undervoltFlatten`). |
+| `reset` | — | `ResetDGpuTuning` | Сброс всех смещений частот, ограничений и кривой V/F к заводским значениям. |
+
+```bash
+ucc-cli dgpu-tuning status --json
+ucc-cli dgpu-tuning set --core-offset -100 --mem-offset 500
+ucc-cli dgpu-tuning undervolt --boost 150 --max-mv 925 --mem-offset 300
+ucc-cli dgpu-tuning reset
+```
+
+На Windows подкоманды `dgpu-tuning` возвращают ошибку с кодом `1` (`not supported on Windows`).
+
 ### 2.9. `power`
 
 Чтение политики питания и переключение ручного режима питания.

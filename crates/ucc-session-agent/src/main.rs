@@ -31,6 +31,12 @@ use ucc_session_agent::{
 };
 use zbus::Connection;
 
+#[inline]
+#[allow(clippy::disallowed_methods)] // centralized monotonic clock wrapper for event-loop timestamps
+fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
 #[derive(Debug, Clone)]
 struct ExponentialBackoff {
     initial: Duration,
@@ -1545,10 +1551,7 @@ async fn main() {
                                     closed_stream = c_stream;
                                     notif_owner_stream = o_stream;
                                     notif_owner = Some(owner_name);
-                                    #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
-                                    {
-                                        notif_connected_at = Some(Instant::now());
-                                    }
+                                    notif_connected_at = Some(monotonic_now());
                                     connected = true;
                                 }
                                 Some(Err(err)) => {
@@ -1720,10 +1723,7 @@ async fn main() {
                                     sleep_stream = s_stream;
                                     login_owner_stream = o_stream;
                                     login_owner = Some(owner_name);
-                                    #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
-                                    {
-                                        login_connected_at = Some(Instant::now());
-                                    }
+                                    login_connected_at = Some(monotonic_now());
                                     if login1_active {
                                         deactivate_upower!();
                                     }
@@ -1833,10 +1833,7 @@ async fn main() {
                                     upower_lid_stream = l_stream;
                                     upower_owner_stream = o_stream;
                                     upower_owner = Some(owner_name);
-                                    #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
-                                    {
-                                        upower_connected_at = Some(Instant::now());
-                                    }
+                                    upower_connected_at = Some(monotonic_now());
                                     connected = true;
                                 }
                                 Some(Err(err)) => {
@@ -2102,10 +2099,7 @@ async fn main() {
                             owner_stream = own_stream;
                             uccd_owner = owner_name;
                             uccd_conn = Some((conn, proxy));
-                            #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
-                            {
-                                uccd_connected_at = Some(Instant::now());
-                            }
+                            uccd_connected_at = Some(monotonic_now());
                             policy_dirty = !hr.policy_ok;
                             profile_dirty = !hr.profile_ok;
                             dev_settings_dirty = !hr.dev_settings_ok;
@@ -2207,8 +2201,7 @@ async fn main() {
     let mut monitor_backoff =
         ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(60));
     let (mut monitor_state, mut monitor_started_at, mut restart_at) = match spawn_monitor() {
-        #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
-        Ok(state) => (Some(state), Some(Instant::now()), None),
+        Ok(state) => (Some(state), Some(monotonic_now()), None),
         Err(err) => {
             let delay = monitor_backoff.next_delay();
             warn!(error = %err, "Failed to spawn dbus-monitor; retrying in {:?}", delay);
@@ -2531,10 +2524,7 @@ async fn main() {
                                     owner_stream = own_stream;
                                     uccd_owner = owner_name;
                                     uccd_conn = Some((conn, proxy));
-                                    #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
-                                    {
-                                        uccd_connected_at = Some(Instant::now());
-                                    }
+                                    uccd_connected_at = Some(monotonic_now());
                                     policy_dirty = !hr.policy_ok;
                                     profile_dirty = !hr.profile_ok;
                                     dev_settings_dirty = !hr.dev_settings_ok;
@@ -3350,10 +3340,7 @@ async fn main() {
                 match spawn_monitor() {
                     Ok(state) => {
                         monitor_state = Some(state);
-                        #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
-                        {
-                            monitor_started_at = Some(Instant::now());
-                        }
+                        monitor_started_at = Some(monotonic_now());
                     }
                     Err(err) => {
                         monitor_state = None;
@@ -3396,8 +3383,7 @@ async fn main() {
                         {
                             monitor_backoff.reset();
                         }
-                        #[allow(clippy::disallowed_methods)] // event-loop backoff/monotonic timestamp
-                        if parser.feed_bytes(&buf[..n], Instant::now()) > 0 {
+                        if parser.feed_bytes(&buf[..n], monotonic_now()) > 0 {
                             let Some((_, ref proxy)) = uccd_conn else {
                                 continue;
                             };

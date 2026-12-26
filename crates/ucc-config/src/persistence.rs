@@ -397,81 +397,178 @@ pub fn verify_ancestors_no_reparse(dir: &Path) -> Result<(), ConfigError> {
 
 pub fn create_dir_all_no_reparse(dir: &Path, unix_mode: u32) -> Result<(), ConfigError> {
     use std::path::Component;
-    verify_ancestors_no_reparse(dir)?;
-    let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        match comp {
-            Component::Prefix(_) | Component::RootDir => cur.push(comp),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to traverse parent-directory component in {}",
-                    dir.display()
-                )));
-            }
-            Component::Normal(_) => {
-                cur.push(comp);
-                let check_dir = |meta: &fs::Metadata| -> Result<(), ConfigError> {
-                    if is_reparse_point_or_symlink(meta) || !meta.is_dir() {
-                        return Err(ConfigError::PermissionDenied(format!(
-                            "Refusing to traverse symlink/reparse-point or non-directory {}",
-                            cur.display()
-                        )));
-                    }
-                    #[cfg(unix)]
-                    if cur == dir
-                        && unix_mode == 0o700
-                        && (std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077)
-                            != 0
-                    {
-                        let d = unix_io::open_dir_nofollow(&cur)?;
-                        nix::sys::stat::fchmod(&d, nix::sys::stat::Mode::from_bits_truncate(0o700))
-                            .map_err(|e| {
-                                unix_io::map_errno(e, &format!("Failed to chmod {}", cur.display()))
-                            })?;
-                    }
-                    Ok(())
-                };
-                let map_perm = |lbl: &str, e: std::io::Error| {
-                    if e.kind() == std::io::ErrorKind::PermissionDenied {
-                        ConfigError::PermissionDenied(format!("{lbl} {}: {e}", cur.display()))
-                    } else {
-                        ConfigError::Io(e)
-                    }
-                };
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => check_dir(&meta)?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        let res = {
-                            #[cfg(unix)]
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        use nix::fcntl::{openat, OFlag};
+        use nix::sys::stat::{fchmod, fstat, mkdirat, Mode};
+        use std::os::fd::AsFd;
+
+        if dir.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let start_path = if dir.is_absolute() { "/" } else { "." };
+        let mut cur_fd =
+            nix::dir::Dir::open(start_path, dir_flags, Mode::empty()).map_err(|e| {
+                unix_io::map_errno(
+                    e,
+                    &format!("Failed to open root/base directory for {}", dir.display()),
+                )
+            })?;
+        let mut cur_path = if dir.is_absolute() {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(".")
+        };
+        let target_norm: PathBuf = dir
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .collect();
+        let last_normal = target_norm.components().next_back();
+        for comp in dir.components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Refusing to traverse parent-directory component in {}",
+                        dir.display()
+                    )));
+                }
+                Component::Normal(name) => {
+                    cur_path.push(name);
+                    let is_final = cur_path == target_norm
+                        || (last_normal == Some(comp)
+                            && !dir.is_absolute()
+                            && cur_path.strip_prefix(".").ok() == Some(target_norm.as_path()));
+                    let next_fd = match openat(cur_fd.as_fd(), name, dir_flags, Mode::empty()) {
+                        Ok(fd) => fd,
+                        Err(Errno::ENOENT) => {
+                            match mkdirat(cur_fd.as_fd(), name, Mode::from_bits_truncate(unix_mode))
                             {
-                                use std::os::unix::fs::DirBuilderExt;
-                                fs::DirBuilder::new().mode(unix_mode).create(&cur)
+                                Ok(()) | Err(Errno::EEXIST) => {}
+                                Err(e) => {
+                                    return Err(unix_io::map_errno(
+                                        e,
+                                        &format!(
+                                            "Cannot create configuration directory {}",
+                                            cur_path.display()
+                                        ),
+                                    ));
+                                }
                             }
-                            #[cfg(not(unix))]
-                            {
-                                let _ = unix_mode;
-                                fs::create_dir(&cur)
-                            }
-                        };
-                        match res {
-                            Ok(()) => {}
-                            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
-                                let meta = fs::symlink_metadata(&cur)
-                                    .map_err(|me| map_perm("Permission denied inspecting", me))?;
-                                check_dir(&meta)?;
-                            }
-                            Err(ce) => {
-                                return Err(map_perm("Cannot create configuration directory", ce))
-                            }
+                            openat(cur_fd.as_fd(), name, dir_flags, Mode::empty()).map_err(|e| {
+                                unix_io::map_errno(
+                                    e,
+                                    &format!(
+                                        "Refusing to traverse symlink or non-directory {}",
+                                        cur_path.display()
+                                    ),
+                                )
+                            })?
+                        }
+                        Err(Errno::ELOOP) | Err(Errno::ENOTDIR) => {
+                            return Err(ConfigError::PermissionDenied(format!(
+                                "Refusing to traverse symlink/reparse-point or non-directory {}",
+                                cur_path.display()
+                            )));
+                        }
+                        Err(e) => {
+                            return Err(unix_io::map_errno(
+                                e,
+                                &format!(
+                                    "Permission denied inspecting ancestor {}",
+                                    cur_path.display()
+                                ),
+                            ));
+                        }
+                    };
+                    let next_dir = nix::dir::Dir::from_fd(next_fd).map_err(|e| {
+                        unix_io::map_errno(
+                            e,
+                            &format!("Failed to wrap directory fd for {}", cur_path.display()),
+                        )
+                    })?;
+                    if is_final && unix_mode == 0o700 {
+                        let st = fstat(next_dir.as_fd()).map_err(|e| {
+                            unix_io::map_errno(e, &format!("Failed to stat {}", cur_path.display()))
+                        })?;
+                        if (unix_io::mode_bits_u32(st.st_mode) & 0o077) != 0 {
+                            fchmod(next_dir.as_fd(), Mode::from_bits_truncate(0o700)).map_err(
+                                |e| {
+                                    unix_io::map_errno(
+                                        e,
+                                        &format!("Failed to chmod {}", cur_path.display()),
+                                    )
+                                },
+                            )?;
                         }
                     }
-                    Err(e) => return Err(map_perm("Permission denied inspecting ancestor", e)),
+                    cur_fd = next_dir;
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        verify_ancestors_no_reparse(dir)?;
+        let mut cur = PathBuf::new();
+        for comp in dir.components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => cur.push(comp),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Refusing to traverse parent-directory component in {}",
+                        dir.display()
+                    )));
+                }
+                Component::Normal(_) => {
+                    cur.push(comp);
+                    let check_dir = |meta: &fs::Metadata| -> Result<(), ConfigError> {
+                        if is_reparse_point_or_symlink(meta) || !meta.is_dir() {
+                            return Err(ConfigError::PermissionDenied(format!(
+                                "Refusing to traverse symlink/reparse-point or non-directory {}",
+                                cur.display()
+                            )));
+                        }
+                        Ok(())
+                    };
+                    let map_perm = |lbl: &str, e: std::io::Error| {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied {
+                            ConfigError::PermissionDenied(format!("{lbl} {}: {e}", cur.display()))
+                        } else {
+                            ConfigError::Io(e)
+                        }
+                    };
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) => check_dir(&meta)?,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            let _ = unix_mode;
+                            match fs::create_dir(&cur) {
+                                Ok(()) => {}
+                                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                                    let meta = fs::symlink_metadata(&cur).map_err(|me| {
+                                        map_perm("Permission denied inspecting", me)
+                                    })?;
+                                    check_dir(&meta)?;
+                                }
+                                Err(ce) => {
+                                    return Err(map_perm(
+                                        "Cannot create configuration directory",
+                                        ce,
+                                    ))
+                                }
+                            }
+                        }
+                        Err(e) => return Err(map_perm("Permission denied inspecting ancestor", e)),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Opens a regular file for reading without following symlinks or Windows reparse points.
@@ -2406,6 +2503,26 @@ pub fn atomic_write_bytes_nofollow_with_limit(
     mode: Option<u32>,
     max_bytes: usize,
 ) -> std::io::Result<()> {
+    atomic_write_bytes_nofollow_impl(dest, data, mode, max_bytes, true)
+}
+
+/// Like [`atomic_write_bytes_nofollow`], for callers that already hold `.ucc-settings.lock`
+/// on `dest.parent()` (e.g. `migrate_v1_to_v2` holding `MigrationLock`) to avoid self-deadlock.
+pub(crate) fn atomic_write_bytes_nofollow_unlocked(
+    dest: &Path,
+    data: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    atomic_write_bytes_nofollow_impl(dest, data, mode, MAX_CONFIG_FILE_BYTES, false)
+}
+
+fn atomic_write_bytes_nofollow_impl(
+    dest: &Path,
+    data: &[u8],
+    mode: Option<u32>,
+    max_bytes: usize,
+    acquire_lock: bool,
+) -> std::io::Result<()> {
     if is_read_only_preview() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -2450,6 +2567,10 @@ pub fn atomic_write_bytes_nofollow_with_limit(
         })?;
         let dir_handle = unix_io::open_dir_nofollow(parent).map_err(map_cfg_err)?;
         let dir_fd = dir_handle.as_fd();
+        let _settings_lock = acquire_lock
+            .then(|| unix_io::lock_settings_dir(dir_fd, parent))
+            .transpose()
+            .map_err(map_cfg_err)?;
         let existing_mode =
             unix_io::stat_regular_in_dir(dir_fd, dest_name, dest).map_err(map_cfg_err)?;
         if !is_root_euid() && existing_mode.is_some_and(|m| (m & 0o222) == 0) {

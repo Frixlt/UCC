@@ -185,10 +185,14 @@ impl HardwareArbiter {
             let guard = cnt_lock
                 .lock()
                 .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
+            let shutdown_budget = Duration::from_millis(200);
+            let shutdown_clock = ucc_core::clock::MonotonicDeterministicClock::new();
+            let shutdown_deadline_ns =
+                ucc_core::clock::DeterministicClock::awake_now(&shutdown_clock)
+                    .0
+                    .saturating_add(200_000_000);
             let (guard, wait_res) = cnt_cv
-                .wait_timeout_while(guard, Duration::from_millis(200), |cnt| {
-                    *cnt < target_exited
-                })
+                .wait_timeout_while(guard, shutdown_budget, |cnt| *cnt < target_exited)
                 .unwrap_or_else(|e| recover_poison(e, "arbiter_shutdown"));
             let all_workers_exited = *guard >= target_exited;
             drop(guard);
@@ -197,10 +201,10 @@ impl HardwareArbiter {
                 .iter()
                 .all(|exec| exec.caller_in_flight.load(Ordering::Acquire) == 0);
             if !wait_res.timed_out() {
-                for _ in 0..200u32 {
-                    if callers_drained {
-                        break;
-                    }
+                while !callers_drained
+                    && ucc_core::clock::DeterministicClock::awake_now(&shutdown_clock).0
+                        < shutdown_deadline_ns
+                {
                     thread::sleep(Duration::from_millis(1));
                     callers_drained = self
                         .executors
@@ -222,7 +226,9 @@ impl HardwareArbiter {
         let mut unretired_domains = DomainMask::NONE;
         for (idx, exec) in self.executors.iter().enumerate() {
             let dom_mask = HardwareDomain::ALL[idx].mask();
-            if exec.exited.load(Ordering::Acquire) {
+            let worker_exited = exec.exited.load(Ordering::Acquire);
+            let caller_drained = exec.caller_in_flight.load(Ordering::Acquire) == 0;
+            if worker_exited {
                 let handle = exec
                     .handle
                     .lock()
@@ -233,6 +239,8 @@ impl HardwareArbiter {
                         let _ = handle.join();
                     }
                 }
+            }
+            if worker_exited && caller_drained {
                 retired_domains = retired_domains.union(dom_mask);
             } else {
                 unretired_domains = unretired_domains.union(dom_mask);

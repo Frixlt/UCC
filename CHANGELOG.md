@@ -4,7 +4,7 @@
 
 ## 1.3.0-rc.1 — 2026-12-25
 
-Кандидат-релиз **ucc-rusted `1.3.0-rc.1`**: полный переход на чистый стек **Rust / Slint** (`ucc-ui` вместо удалённого C++20/Qt6 `ucc-gui`), добавление крейта локализации **`ucc-i18n`** (ICU4X `2.4`), расширение D-Bus API до **158 методов и 7 сигналов**, синхронизация всех **10** версионируемых манифестов и исправления поведения `ucc-cli` и `run-preview.sh`. Подробные заметки о релизе:
+Кандидат-релиз **ucc-rusted `1.3.0-rc.1`**: полный переход на чистый стек **Rust / Slint** (`ucc-ui` вместо удалённого C++20/Qt6 `ucc-gui`), добавление крейта локализации **`ucc-i18n`** (ICU4X `2.4`), расширение D-Bus API до **161 метода и 7 сигналов**, добавление **`ucc-cli dgpu-tuning`** и режима **`ucc-ui --lab`** / `UCC_LAB=1`, синхронизация всех **10** версионируемых манифестов и исправления поведения `ucc-cli` и `run-preview.sh`. Подробные заметки о релизе:
 [English](docs/releases/1.3.0-rc.1.md) | [Русский](docs/releases/1.3.0-rc.1.ru.md).
 
 - **Чистый Rust / Slint GUI (`crates/ucc-ui`, `crates/ucc-i18n`, `third_party/softbuffer`):**
@@ -12,9 +12,10 @@
   - Добавлен автономный интерфейс **`ucc-ui`** (`1.3.0-rc.1`, `rust-version = "1.95"`, `#![forbid(unsafe_code)]`) на базе **Slint `=1.19.1`**, `i-slint-backend-winit` (`gpu-femtovg` + `renderer-software`) и вендоризованного `softbuffer 0.4.8` (`third_party/softbuffer`).
   - Добавлен крейт интернационализации **`ucc-i18n`** (`1.3.0-rc.1`, `rust-version = "1.89"`, `#![forbid(unsafe_code)]`) на базе **ICU4X `2.4`** (`icu_locale_core`, `icu_plurals`).
   - Скрипт `scripts/check_gui_ldd.sh` обновлён под проверку `ucc-ui` (запрет `libQt6*`, `KF6`, `Qt6Qml`, `Qt6Quick`, `Qt6Bluetooth` и разделяемого `libucc-dbus.so`).
-- **D-Bus API (`crates/ucc-dbus`):** интерфейс `com.uniwill.uccd` / `de.uniwill.uccd` расширен до **158 `#[zbus(name)]` методов** и **7 сигналов** (при сохранении потолка IPC `256 KiB` и запрета `PumpVoltage::V12`).
-- **CLI и предпросмотр (`crates/ucc-cli`, `run-preview.sh`):**
-  - Документированы все **29 подкоманд `ucc-cli`** (включая `ec`, `mux`, `diagnostics`, `migrate`, `lightbar`, `hotkeys`, `run`, `export`, `import`, `reset`).
+- **D-Bus API (`crates/ucc-dbus`):** интерфейс `com.uniwill.uccd` / `de.uniwill.uccd` расширен до **161 `#[zbus(name)]` метода** и **7 сигналов** (при сохранении потолка IPC `256 KiB` и запрета `PumpVoltage::V12`), включая **`GetDGpuTuningJSON`**, **`SetDGpuTuningJSON`** и **`ResetDGpuTuning`**.
+- **CLI и предпросмотр (`crates/ucc-cli`, `crates/ucc-ui`, `run-preview.sh`):**
+  - Добавлена и задокументирована подкоманда **`ucc-cli dgpu-tuning {status|set|undervolt|reset}`** (всего **30 подкоманд `ucc-cli`**, включая `ec`, `mux`, `diagnostics`, `migrate`, `lightbar`, `hotkeys`, `run`, `export`, `import`, `reset`).
+  - Добавлен CLI-режим «Стенд» **`ucc-ui --lab`** (также активируется через `UCC_LAB=1` / `true`).
   - `charging set-thresholds` на железе только с верхним порогом (`end-only`) предупреждает в `stderr`, пропускает `start`, применяет `end` и возвращает JSON `{"ok":true,"partial":true,"appliedStart":false,"appliedEnd":true,"warning":"..."}` с кодом `0`.
   - `diagnostics` на Linux возвращает `{"diagnostics":...,"ec_diagnostics":...}` (при ошибке EC сохраняет `diagnostics`, выставляет верхнеуровневый `ok: false` / `error` и возвращает код `2` для транспортных ошибок / `1` для остальных). На Windows зафиксирована асимметрия заглушек (`ec`, `lightbar power-limit`, `lightbar battery` завершаются с кодом `1`; `diagnostics` — с кодом `0`).
   - `run-preview.sh` выставляет `UCC_READ_ONLY_PREVIEW=1` и предупреждает, если не переданы флаги `--mock-window` / `--mock-battery` (доступные только с `--features render-png`).

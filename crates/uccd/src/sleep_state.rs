@@ -346,11 +346,13 @@ impl SleepStateStore {
                 ".sleep-state.tmp.{}.{}.{}",
                 std::process::id(),
                 seq,
-                { #[allow(clippy::disallowed_methods)] // unique temp filename entropy
-                std::time::SystemTime::now() }
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
+                {
+                    #[allow(clippy::disallowed_methods)] // unique temp filename entropy
+                    std::time::SystemTime::now()
+                }
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
             );
             match openat(
                 &dir_file,

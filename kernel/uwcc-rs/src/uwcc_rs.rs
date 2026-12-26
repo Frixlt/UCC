@@ -7,7 +7,7 @@
 //! - Driver state, strict EC/SMRW/PWUP/GPU-power/MUX validation (`validation.rs`),
 //!   64-entry monotonic WMI event ring buffer (`ring_buffer.rs`), and
 //!   ioctl/WMI dispatch entry points live in Rust.
-//! - Minimal C FFI (`acpi_shim.c`) wraps Linux 7.3 ACPI (`INOU0000`),
+//! - Minimal C FFI (`acpi_shim.c`) wraps Linux ACPI (`INOU0000`),
 //!   `struct wmi_driver`, `hwmon_device_register_with_info`, IRQ-safe
 //!   `spinlock_t`, and `/dev/uwcc` `miscdevice` (`file_operations`).
 

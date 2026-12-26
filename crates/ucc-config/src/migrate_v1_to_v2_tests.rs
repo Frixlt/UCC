@@ -589,9 +589,7 @@ fn rollback_enforces_downgrade_guards_and_durable_revocation_floor() {
         Err(MigrationError::DowngradeBlocked(_))
     ));
 
-    let sidecar = dir
-        .path()
-        .join(crate::migration::REVOCATION_FLOOR_FILENAME);
+    let sidecar = dir.path().join(crate::migration::REVOCATION_FLOOR_FILENAME);
     std::fs::write(&sidecar, r#"{"revocationFloor": 5}"#).expect("write floor sidecar");
     assert!(matches!(
         crate::migrate_v1_to_v2::rollback_migration_with_warnings(&paths),
@@ -607,7 +605,10 @@ fn rollback_enforces_downgrade_guards_and_durable_revocation_floor() {
 #[test]
 fn scale_kb_brightness_helper_handles_zero_and_custom_max() {
     assert_eq!(crate::legacy_kb::scale_kb_brightness_raw_to_pct(50, 0), 0);
-    assert_eq!(crate::legacy_kb::scale_kb_brightness_raw_to_pct(50, 50), 100);
+    assert_eq!(
+        crate::legacy_kb::scale_kb_brightness_raw_to_pct(50, 50),
+        100
+    );
     assert_eq!(crate::legacy_kb::scale_kb_brightness_raw_to_pct(25, 50), 50);
     assert_eq!(
         crate::legacy_kb::scale_kb_brightness_raw_to_pct(107, 255),
@@ -618,4 +619,3 @@ fn scale_kb_brightness_helper_handles_zero_and_custom_max() {
         100
     );
 }
-

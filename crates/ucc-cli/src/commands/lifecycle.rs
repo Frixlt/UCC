@@ -1111,8 +1111,11 @@ where
     #[cfg(unix)]
     async fn forward_signal(child: &mut tokio::process::Child, sig_name: &str) -> ForwardOutcome {
         if let Some(pid) = child.id() {
-            const KILL_CANDIDATES: &[&str] =
-                &["/bin/kill", "/usr/bin/kill", "/run/current-system/sw/bin/kill"];
+            const KILL_CANDIDATES: &[&str] = &[
+                "/bin/kill",
+                "/usr/bin/kill",
+                "/run/current-system/sw/bin/kill",
+            ];
             let pid_str = pid.to_string();
             for &kill_bin in KILL_CANDIDATES {
                 match tokio::process::Command::new(kill_bin)

@@ -19,6 +19,8 @@ pub(super) struct DrmCardInfo {
     pub boot_vga: bool,
 }
 
+// Wall-clock millisecond timestamp helper for local desktop state and temp filenames.
+#[allow(clippy::disallowed_methods)]
 pub(super) fn unix_millis() -> i64 {
     let ms: u128 = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -281,6 +283,8 @@ mod tests {
             std::process::id(),
             unix_millis()
         ));
+        // Unit test writes a small fixture to a unique temp file.
+        #[allow(clippy::disallowed_methods)]
         std::fs::write(&path, b"0x8086\n").unwrap();
         let ok = read_regular_bounded(&path, 16).unwrap();
         assert_eq!(ok, b"0x8086\n");

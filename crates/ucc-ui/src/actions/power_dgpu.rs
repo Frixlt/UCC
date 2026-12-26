@@ -267,7 +267,7 @@ fn handle_inner(
                 .unwrap_or(&serde_json::Value::Null);
             vm.dgpu_tuning.sync_if_needed(t);
             let min = t["coreOffsetMinMhz"].as_i64().unwrap_or(-500) as i32;
-            let max = t["coreOffsetMaxMhz"].as_i64().unwrap_or(500) as i32;
+            let max = (t["coreOffsetMaxMhz"].as_i64().unwrap_or(500) as i32).max(min);
             vm.dgpu_tuning.core_offset_mhz = arg.parse::<i32>().ok()?.clamp(min, max);
             vm.dgpu_tuning.uv_preview = false;
         }
@@ -278,7 +278,7 @@ fn handle_inner(
                 .unwrap_or(&serde_json::Value::Null);
             vm.dgpu_tuning.sync_if_needed(t);
             let min = t["memOffsetMinMhz"].as_i64().unwrap_or(-1000) as i32;
-            let max = t["memOffsetMaxMhz"].as_i64().unwrap_or(3000) as i32;
+            let max = (t["memOffsetMaxMhz"].as_i64().unwrap_or(3000) as i32).max(min);
             vm.dgpu_tuning.mem_offset_mhz = arg.parse::<i32>().ok()?.clamp(min, max);
         }
         "gpu-tune-lock-toggle" => {

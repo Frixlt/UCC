@@ -402,6 +402,10 @@ pub enum DeviceMatchKey {
     UnitName(String),
 }
 
+fn is_lower_hex(b: u8) -> bool {
+    b.is_ascii_digit() || matches!(b, b'a'..=b'f')
+}
+
 fn is_valid_pci_bdf(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 12
@@ -410,7 +414,7 @@ fn is_valid_pci_bdf(s: &str) -> bool {
         && b[10] == b'.'
         && b.iter()
             .enumerate()
-            .all(|(i, c)| matches!(i, 4 | 7 | 10) || c.is_ascii_hexdigit())
+            .all(|(i, c)| matches!(i, 4 | 7 | 10) || is_lower_hex(*c))
 }
 
 impl DeviceMatchKey {
@@ -423,7 +427,7 @@ impl DeviceMatchKey {
                     .ok_or_else(|| format!("invalid PCI BDF format '{s}'"))
             }
             Self::UsbVidPid { vid, pid } => {
-                let is_hex4 = |v: &str| v.len() == 4 && v.bytes().all(|c| c.is_ascii_hexdigit());
+                let is_hex4 = |v: &str| v.len() == 4 && v.bytes().all(is_lower_hex);
                 if !is_hex4(vid) {
                     return Err(format!("invalid USB VID '{vid}'"));
                 }
@@ -434,6 +438,9 @@ impl DeviceMatchKey {
             }
             Self::InterfaceName(s) => {
                 validate_display_text("device InterfaceName", s, 15, false)?;
+                if s == "." || s == ".." || s.starts_with('-') {
+                    return Err(format!("invalid network interface name '{s}'"));
+                }
                 let ok = s
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
@@ -442,6 +449,9 @@ impl DeviceMatchKey {
             }
             Self::UnitName(s) => {
                 validate_display_text("device UnitName", s, 256, false)?;
+                if s == "." || s == ".." || s.starts_with('-') {
+                    return Err(format!("invalid systemd unit name '{s}'"));
+                }
                 let ok = s
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"-_.@:".contains(&c));
@@ -470,7 +480,27 @@ impl DeviceRuleV2 {
         if let Some(ref desc) = self.description {
             validate_display_text("device rule description", desc, 512, true)?;
         }
-        self.match_key.validate()
+        self.match_key.validate()?;
+        let kind_matches = matches!(
+            (self.kind, &self.match_key),
+            (DeviceRuleKind::PciRuntimePm, DeviceMatchKey::PciBdf(_))
+                | (
+                    DeviceRuleKind::UsbAutosuspend,
+                    DeviceMatchKey::UsbVidPid { .. }
+                )
+                | (
+                    DeviceRuleKind::WifiPowersave,
+                    DeviceMatchKey::InterfaceName(_)
+                )
+                | (DeviceRuleKind::ServiceState, DeviceMatchKey::UnitName(_))
+        );
+        if !kind_matches {
+            return Err(format!(
+                "device rule '{}' kind {:?} does not match key {:?}",
+                self.id, self.kind, self.match_key
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -565,9 +595,7 @@ pub enum LeaseTarget {
 impl LeaseTarget {
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::Profile(id) => {
-                validate_display_text("lease profile id", id.as_str(), 128, false)
-            }
+            Self::Profile(id) => validate_display_text("lease profile id", id.as_str(), 128, false),
             Self::DevicePolicy(id) => {
                 validate_display_text("lease device policy id", id.as_str(), 128, false)
             }

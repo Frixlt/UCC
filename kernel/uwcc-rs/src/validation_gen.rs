@@ -41,7 +41,6 @@ pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {
         0x0726..=0x0727 => true, // [E6] Custom power mode control (0x0726) and CUME enable (0x0727)
         0x0741 => true, // [E6] AP_OEM manual control latch
         0x0743..=0x0746 => true, // [E6] cTGP and Dynamic Boost control registers (incl. DB_MAX_TGP)
-        0x0748..=0x074B => true, // [E5] Lightbar AC control and RGB registers
         0x074E => true, // [E5] Fn Lock register (RMW BIT(4))
         0x0751 => true, // [E6] Manual fan boost (BIT(6), dead-man gated per F-14) and performance control (BIT(7,5,4) UFME/HIGH/TBME)
         0x0752 => true, // [E5] Performance profile control (excludes dangerous 0x0753 VRM limit)
@@ -58,8 +57,6 @@ pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {
         0x07C6 => true, // [E6] AP_OEM_6 RamFan 1.5 curve latch and whisper level
         0x07C7 => true, // [E5] Liquid-cooler status LC_CONNECTED (preserves RO BIT(4..2) OC level)
         0x07CC => true, // [E5] USB-C power priority CHARGE_PRIO
-        0x07D0 => true, // [E5] Lower battery charge threshold CHARGE_LIMIT_DOWN
-        0x07E2..=0x07E5 => true, // [E5] Battery-mode lightbar control and RGB registers
         0x07E8 => true, // [E5] AC-replug shadow of CUME (RMW BIT(5))
         0x07F4..=0x07F6 => true, // [E5] Battery storage drain countdown timer (0x07F4..=0x07F5) and target percent (0x07F6)
         0x0F00..=0x0F5F => true, // [E6] RamFan 1.5 96-byte 16-point CPU/GPU curve tables and factory handshake

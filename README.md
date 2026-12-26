@@ -30,14 +30,14 @@
 
 ## Project Scope & Process Architecture
 
-All privileged hardware operations execute inside a single root daemon (`uccd`) serialized through an internal command path (`UccdFacade`, `ProfileTxEngine`, `HardwareArbiter` P0–P4, and M15.9 event-driven workers). Desktop clients run unprivileged in the user session and communicate exclusively over the system D-Bus (`com.uniwill.uccd` at `/com/uniwill/uccd`, with a transparent legacy alias `de.uniwill.uccd` at `/de/uniwill/uccd` exposing **158 `#[zbus(name)]` methods**—including read-only `HasTemporaryFanCurves`, M16 methods, `TriggerLightbarNotification`, and Lightbar power limiter controls—and **7 signals**, with a **`256 KiB` IPC limit** and `PumpVoltage::V12` rejected).
+All privileged hardware operations execute inside a single root daemon (`uccd`) serialized through an internal command path (`UccdFacade`, `ProfileTxEngine`, `HardwareArbiter` P0–P4, and M15.9 event-driven workers). Desktop clients run unprivileged in the user session and communicate exclusively over the system D-Bus (`com.uniwill.uccd` at `/com/uniwill/uccd`, with a transparent legacy alias `de.uniwill.uccd` at `/de/uniwill/uccd` exposing **161 `#[zbus(name)]` methods**—including read-only `HasTemporaryFanCurves`, M16 methods, `TriggerLightbarNotification`, Lightbar power limiter controls, and `GetDGpuTuningJSON` / `SetDGpuTuningJSON` / `ResetDGpuTuning`—and **7 signals**, with a **`256 KiB` IPC limit** and `PumpVoltage::V12` rejected).
 
 ### Runtime Binaries (8 Pure-Rust Binaries)
 
 | Binary | Installed Path | Language / Stack | Privilege | Responsibility |
 | --- | --- | --- | --- | --- |
 | `uccd` | `/usr/bin/uccd` | Rust (`crates/uccd`) | `root` (systemd) | System daemon: hardware IO, fan curves, power/device policies, lighting, Bluetooth LCT cooler, telemetry, D-Bus server |
-| `ucc-cli` | `/usr/bin/ucc-cli` | Rust (`crates/ucc-cli`) | User | Scriptable CLI (`clap` 4.5, 29 subcommands): status, monitor, profiles, state map, fans, keyboard, water cooler, charging, diagnostics, EC, MUX, migrate, and more |
+| `ucc-cli` | `/usr/bin/ucc-cli` | Rust (`crates/ucc-cli`) | User | Scriptable CLI (`clap` 4.5, 30 subcommands): status, monitor, profiles, state map, fans, keyboard, water cooler, charging, `dgpu-tuning`, diagnostics, EC, MUX, migrate, and more |
 | `ucc-desktop-tray` | `/usr/bin/ucc-desktop-tray` | Rust (`crates/ucc-desktop`) | User | Standalone StatusNotifierItem (SNI) tray: power modes, signal-driven sync & live `HasTemporaryFanCurves` fan-auto state, battery watts, user NVIDIA process list (`pidfd` termination), Wayland activation-token forwarding |
 | `ucc-session-agent` | `/usr/bin/ucc-session-agent` | Rust (`crates/ucc-session-agent`) | User | Session D-Bus observer: Lightbar notification triggers, KDE (`kscreen`) / Hyprland (`hyprctl`) refresh-rate offers, driver-health login alert |
 | `ucc-hardware` | `/usr/lib/ucc/ucc-hardware` | Rust (`crates/uccd`) | `root` (helper) | Direct hardware helper invoked by `uccd.service` `ExecStopPost` (`--fan-auto`) to restore firmware fan control on exit or crash |
@@ -57,9 +57,9 @@ The legacy C++20/Qt6 `ucc-gui`, `ucc-desktop/`, `libucc-dbus/`, and `CMakeLists.
 | `ucc-config` | Library | `/etc/ucc/settings` (with `/etc/ucc/settings.json` fallback) and `~/.config/ucc/settings.json` persistence, dirfd-pinned `O_NOFOLLOW` atomic saves with `.bak` recovery, offline importer (`#![forbid(unsafe_code)]`) |
 | `ucc-hardware` | Library | DMI/platform detection, `/dev/uwcc` (`uwcc-rs`, `is_deadman_lease_claimed`) & `tuxedo-drivers` ioctl, `OemMagicVariable` EFI MUX (`offset 0x62`), `O_NOFOLLOW` sysfs/procfs CPU/PCI/USB/ASPM/charging control, NVML (`libloading`, D3cold-safe), BlueZ GATT cooler (`PumpVoltage::V12` rejected), Windows WMI/WinRT seams |
 | `ucc-lighting` | Library | Per-key RGB keyboard state, Mechrevo physical LED mapping, front Lightbar state machine and 6 notification animations, `048D:7001` power limiter (10–100%, default 39%), `TriggerLightbarNotification`, direct USB `hidraw` & Windows HID transports (`048D:600B`, `600C`, `CE00`, `7001`, `7000`) |
-| `ucc-dbus` | Library | `zbus` 5.5 D-Bus interface (`com.uniwill.uccd` + `de.uniwill.uccd`, **158 methods / 7 signals**, `256 KiB` IPC limit), typed client proxies, unified Polkit authorizer |
+| `ucc-dbus` | Library | `zbus` 5.5 D-Bus interface (`com.uniwill.uccd` + `de.uniwill.uccd`, **161 methods / 7 signals**, `256 KiB` IPC limit), typed client proxies, unified Polkit authorizer |
 | `uccd` | Binaries | `uccd`, `ucc-hardware`, `ucc-sleep`, `ucc-import-check` |
-| `ucc-cli` | Lib + Bin | `ucc-cli` (29 subcommands), shell completion and man-page generation |
+| `ucc-cli` | Lib + Bin | `ucc-cli` (30 subcommands), shell completion and man-page generation |
 | `ucc-desktop` | Lib + Bin | Desktop utilities + `ucc-desktop-tray` |
 | `ucc-session-agent` | Lib + Bin | Session integration + `ucc-session-agent` |
 | `xtask` | Tooling | Workspace build/staging/release automation (`install-runtime`, `check-versions`, `parser-check`, `arch-check`, `baseline-check`, `phase2-check`, `phase3-check`, `wiring-check`, `semantic-check`, `release`, `dist`, `dist-cli`, `build-fixtures`, `prepare-deployment`, `deploy`, `desktop-transition`, `quiesce`, `activate`, `restore`, `import-offline`, `maintenance`, `arch-docs`, `formal-check`, `coverage-check`, `layer-freeze`, `test-hygiene`) |
@@ -228,9 +228,9 @@ systemctl status uccd.service
 
 ### CLI (`ucc-cli`)
 
-`ucc-cli` provides **29 top-level subcommands** (global `--json` / `-j`, `--version` / `-v` / `-V`):
+`ucc-cli` provides **30 top-level subcommands** (global `--json` / `-j`, `--version` / `-v` / `-V`):
 
-- **Monitoring & info**: `status`, `monitor` (`mon`), `cpu`, `gpu`, `power-limits` (`odm`), `diagnostics`
+- **Monitoring & info**: `status`, `monitor` (`mon`), `cpu`, `gpu`, `dgpu-tuning`, `power-limits` (`odm`), `diagnostics`
 - **Profiles & power**: `profile` (`prof`), `statemap` (`state-map`), `power`, `devices`, `charging` (`charge`), `run`
 - **Cooling & lighting**: `fan`, `cooler` (`watercooler`, `wc`), `keyboard` (`kb`), `lightbar`
 - **Hardware & platform**: `brightness` (`br`), `webcam`, `fnlock` (`fn-lock`), `ec`, `mux`, `hotkeys` (`hotkey`)
@@ -250,6 +250,7 @@ ucc-cli mux get                 # Display MUX state
 
 ```bash
 ucc-ui                          # Launch on-demand pure-Rust Slint configuration window
+ucc-ui --lab                    # Launch with CLI-only Lab mode enabled (or UCC_LAB=1)
 ucc-desktop-tray                # Start standalone SNI tray (autostarted via XDG)
 ucc-session-agent               # Start session agent (autostarted via XDG)
 ```
@@ -278,7 +279,7 @@ cargo run --manifest-path crates/ucc-ui/Cargo.toml --locked --features render-pn
 [![GUI: Pure Rust / Slint 1.19.1](https://img.shields.io/badge/GUI-Rust%20%2F%20Slint%201.19.1-41CD52.svg)](crates/ucc-ui/Cargo.toml)
 [![Platform: Linux x86_64 | Windows L1/L2](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Windows%20L1%2FL2-lightgrey.svg)](docs/rust/WINDOWS_PORT.md)
 
-- **Automated CI Metrics**: The `Tests`, `D-Bus API`, and `SPDX` badges in the header are generated automatically by `.github/workflows/build.yml` (`scripts/badge_stats.py`) from the canonical `rust-primary` workspace test run, the primary `RelWithDebInfo` CTest JUnit XML report, `crates/ucc-dbus/src/interface.rs`, and the repository SPDX audit, and published to the orphan `badges` branch only after all checks on `main` succeed.
+- **Automated CI Metrics**: The `Tests`, `D-Bus API`, and `SPDX` badges in the header are generated automatically by `.github/workflows/build.yml` (`scripts/badge_stats.py`) from the canonical `rust-primary` workspace test run, `crates/ucc-dbus/src/interface.rs`, and the repository SPDX audit, and published to the orphan `badges` branch only after all checks on `main` succeed.
 - **Supply Chain & Coverage**: All GitHub Actions are 40-character SHA-pinned; OpenSSF Scorecard (`.github/workflows/scorecard.yml`) uploads SARIF results to GitHub Security, Codecov (`.github/workflows/coverage.yml`) tracks Rust workspace line coverage via `cargo-llvm-cov`, `cargo-audit` and `cargo-deny` ([`deny.toml`](deny.toml)) enforce advisory and license compliance across Linux and Windows targets, and `make dist` emits a CycloneDX SBOM.
 
 ---
@@ -325,7 +326,7 @@ Detailed test suites and hardware checklists are documented in [`docs/TESTING.md
 - **`D3cold` wake protection**: NVIDIA (NVML/NvAPI) and AMD dGPU polling is gated by a fail-closed `power/runtime_status == "active"` check with `CLOCK_BOOTTIME`-based cache invalidation on resume.
 - **Fan curve semantics & live tray sync**: With `sameSpeed` enabled, both internal fans follow `max(cpu_fan_duty, gpu_fan_duty)`. A third fan is not exposed as a separate editable curve by the current backend. `ucc-desktop-tray` synchronizes its live `fan_auto` toggle directly from `uccd` via read-only `HasTemporaryFanCurves` on connect, reconnect, and snapshot refresh (with graceful `UnknownMethod` fallback for older daemons). Manual water-cooler Fan/Pump values apply immediately and persist when saved into a system profile; `Auto` restores temperature curves; `PumpVoltage::V12` is rejected at every layer. Dead-man lease state is exposed via `is_deadman_lease_claimed`.
 - **Independent fan speeds.** Clear `Same fan speed for all fans` and apply the profile to use separate CPU and GPU curves. On chassis `0x1A` with RamFan 1.5 (`0–100%`), a 100% CPU target can coexist with a 30% GPU target without triggering global Boost (Boost isolation). Manually enabling Fan Boost drives both fans to maximum. See [automatic Boost and thermal protection](docs/HARDWARE_MATRIX.md#ramfan-control).
-- **Display MUX & Qt curve editor.** `OemMagicVariable` EFI MUX control operates at `offset 0x62`. In `ucc-ui`, `Target` shows the selected curve at the current temperature; smoothing and thermal protection can change the actual duty. Both `Profiles` and `Cooler Settings` recognize legacy references by unique name. If `Profiles` shows `Fan profile unavailable`, saving unrelated edits preserves the original reference and embedded tables.
+- **Display MUX & curve editor.** `OemMagicVariable` EFI MUX control operates at `offset 0x62`. In `ucc-ui`, `Target` shows the selected curve at the current temperature; smoothing and thermal protection can change the actual duty. Both `Profiles` and `Cooler Settings` recognize legacy references by unique name. If `Profiles` shows `Fan profile unavailable`, saving unrelated edits preserves the original reference and embedded tables.
 - **Power policy precedence**: Manual power mode (`AC` / `Type-C` / `Battery`) overrides automatic physical power-source detection. Connection-scoped D-Bus application requests can raise the effective mode and are automatically cleared when the requesting D-Bus client disconnects. When device/CPU policy management is enabled, its CPU settings take precedence over the active profile.
 - **Lightbar privacy, notifications & power limiter**: `048D:7001` Lightbar enforces a configurable power limiter (`10–100%`, default `39%`) and triggers animations via `TriggerLightbarNotification`. `Flash (stays off)` keeps the Lightbar dark between notifications across Save, power transitions, and daemon startup. `Silent` suppresses regular animations while `Test` bypasses `Silent` using the saved settings of the effective power mode. Notification text/content is never forwarded to `uccd`.
 
@@ -341,10 +342,10 @@ Detailed test suites and hardware checklists are documented in [`docs/TESTING.md
 | [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) | Supported Uniwill/Clevo/Mechrevo/TUXEDO chassis, capability probes, LED calibration |
 | [`docs/UWCC_DRIVER.md`](docs/UWCC_DRIVER.md) | In-tree `uwcc-rs` freestanding Rust kernel driver (`/dev/uwcc`, `GPL-2.0-only`, `SMRW`, `PWUP`, `RamFan 1.5`, `hwmon`, DKMS) |
 | [`docs/rust/WINDOWS_PORT.md`](docs/rust/WINDOWS_PORT.md) | Windows L1/L2 port architecture (`ADR-06`): Named Pipe IPC, `WindowsWmiEcBackend`, WinRT BLE, Windows HID, CI checks |
-| [`docs/DBUS_API.md`](docs/DBUS_API.md) | Complete reference for `com.uniwill.uccd` / `de.uniwill.uccd` (158 methods including `HasTemporaryFanCurves`, 7 signals, Polkit actions) |
+| [`docs/DBUS_API.md`](docs/DBUS_API.md) | Complete reference for `com.uniwill.uccd` / `de.uniwill.uccd` (161 methods including `HasTemporaryFanCurves` and `DGpuTuning`, 7 signals, Polkit actions) |
 | [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) | `ucc-cli` subcommands, flags, JSON output schemas, exit codes |
 | [`docs/BUILDING.md`](docs/BUILDING.md) | Build dependencies, CMake/Cargo flags, packaging (Arch/DEB/RPM/Nix), preview mode |
-| [`docs/TESTING.md`](docs/TESTING.md) | Workspace tests (2,281 workspace / 414 sim-mode-a / 24 kernel Rust / 12 tarball smoke / 28 CTest), `ucc-gui` `ldd` invariants, D-Bus interop, GUI audit fixtures |
+| [`docs/TESTING.md`](docs/TESTING.md) | Workspace tests, `sim-mode-a`, kernel `no_std` tests, `ucc-ui` / `ucc-i18n` tests, `ucc-ui` `ldd` invariants, D-Bus interop |
 | [`docs/MIGRATION_AND_RECOVERY.md`](docs/MIGRATION_AND_RECOVERY.md) | Offline config migration, backup/rollback procedures, kernel driver recovery |
 | [`docs/COMPARISON.md`](docs/COMPARISON.md) | Feature and architectural comparison against `0.3.0`, upstream UCC Revorked (`eb98bfa`), and 6 tools |
 | [`docs/releases/1.3.0-rc.1.md`](docs/releases/1.3.0-rc.1.md) | `v1.3.0-rc.1` Pure-Rust/Slint Pre-Release Notes ([RU](docs/releases/1.3.0-rc.1.ru.md)) |

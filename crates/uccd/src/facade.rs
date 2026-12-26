@@ -185,18 +185,32 @@ impl ScopedLiveHardwarePort {
             .recv_timeout(std::time::Duration::from_millis(reply_timeout_ms))
             .map_err(|err| match err {
                 mpsc::RecvTimeoutError::Timeout => ActionError::retryable(
-                    ActionErrorCode::HardwareUnavailable,
-                    "hardware dispatch worker timed out before replying",
+                    ActionErrorCode::DeadlineExceeded,
+                    "hardware dispatch worker timed out after enqueue; outcome unknown",
                 ),
                 mpsc::RecvTimeoutError::Disconnected => ActionError::retryable(
                     ActionErrorCode::HardwareUnavailable,
-                    "hardware dispatch worker dropped before replying",
+                    "hardware dispatch worker dropped after enqueue; outcome unknown",
                 ),
             })?
     }
 }
 
 impl ActionHardwarePort for ScopedLiveHardwarePort {
+    fn classify_outcome_unknown(&self, err: &ActionError) -> Option<bool> {
+        let msg = err.message.as_str();
+        if msg.contains("after enqueue") || msg.contains("outcome unknown") {
+            Some(true)
+        } else if msg.contains("before enqueue")
+            || msg.contains("before execution")
+            || msg.contains("requires live hardware controller binding")
+        {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     fn set_display_brightness(&self, percent: u8) -> Result<(), ActionError> {
         self.send_req(M16HardwareDispatchReq::SetDisplayBrightness(percent))
             .map(|_| ())

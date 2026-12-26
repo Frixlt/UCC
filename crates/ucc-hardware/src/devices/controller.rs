@@ -360,7 +360,10 @@ impl PowerDeviceController {
                 }
             }
 
-            // 2. NVIDIA GPU power guard and persistence
+            // 2. NVIDIA GPU power guard and persistence (shares MAX_SUBPROCESS_CALLS budget)
+            const MAX_SUBPROCESS_CALLS: usize = 16;
+            let mut subprocess_calls: usize = 0;
+
             let keep_awake = config
                 .get("keepNvidiaAwake")
                 .and_then(|k| k.as_bool())
@@ -376,6 +379,11 @@ impl PowerDeviceController {
                 let mut all_applied = true;
                 for (bdf, should_wake, is_awake) in &nvidia_pm_targets {
                     if *is_awake {
+                        if subprocess_calls >= MAX_SUBPROCESS_CALLS {
+                            all_applied = false;
+                            break;
+                        }
+                        subprocess_calls += 1;
                         any_invoked = true;
                         any_enabled |= *should_wake;
                         let pm_val = if *should_wake { "1" } else { "0" };
@@ -391,8 +399,6 @@ impl PowerDeviceController {
             // 3. Apply individual device policies (bounded count & subprocess budget)
             let mut live_index = super::device_identity::LiveDeviceIndex::new(self, &config);
             let mut device_results = Vec::new();
-            const MAX_SUBPROCESS_CALLS: usize = 16;
-            let mut subprocess_calls: usize = 0;
 
             if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
                 for dev in devices.iter().take(super::whitelist::MAX_POWER_DEVICES) {

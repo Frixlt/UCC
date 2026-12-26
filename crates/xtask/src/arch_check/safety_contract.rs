@@ -16,6 +16,8 @@ const ALLOWED_DEPS: &[&str] = &["serde", "serde_json", "thiserror"];
 const DEP_SECTIONS: &[&str] = &["dependencies", "dev-dependencies", "dev_dependencies", "build-dependencies", "build_dependencies"];
 const REDIRECT_KEYS: &[&str] = &["path", "git", "package", "registry", "registry-index"];
 const FORBIDDEN_MACROS: &[&str] = &["include", "include_str", "include_bytes"];
+// Selects nested source root when present before walk.
+#[allow(clippy::disallowed_methods)]
 pub fn collect_contract_rs_files(src_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let nested = src_dir.join(SAFETY_CONTRACT_SRC_REL_PATH);
     let dir = if nested.is_dir() { &nested } else { src_dir };
@@ -177,10 +179,11 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Value {
         return gate_json(R, None, json!([]), Some("Read manifest failed".into()));
     };
     let mut violations = check_safety_contract_manifest_content(&manifest);
-    if repo_root
-        .join("tools/ucc-safety-contract/build.rs")
-        .exists()
-    {
+    let build_rs = repo_root.join("tools/ucc-safety-contract/build.rs");
+    if !matches!(
+        std::fs::symlink_metadata(&build_rs),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
         violations.push("tools/ucc-safety-contract/build.rs is forbidden".into());
     }
     match crate::load_toml(&repo_root.join("tools/Cargo.toml")) {

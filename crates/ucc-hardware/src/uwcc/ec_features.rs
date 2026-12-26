@@ -344,15 +344,16 @@ impl UwccBackend {
                 let mut entries: [(u16, u8, u8); 4] = [(0, 0, 0); 4];
                 let mut len = 0usize;
 
-                let rollback_on_err = |err: PlatformError, mutated: &[(u16, u8, u8)]| -> PlatformError {
-                    if Self::is_deadman_lease_lost(&err) {
-                        self.invalidate_deadman_lease_if_gen(deadman_gen);
-                    }
-                    if !mutated.is_empty() && !self.rollback_ec_rmw_entries(ec_guard, mutated) {
-                        tracing::warn!("set_turbo_mode_0x1a: EC rollback incomplete");
-                    }
-                    err
-                };
+                let rollback_on_err =
+                    |err: PlatformError, mutated: &[(u16, u8, u8)]| -> PlatformError {
+                        if Self::is_deadman_lease_lost(&err) {
+                            self.invalidate_deadman_lease_if_gen(deadman_gen);
+                        }
+                        if !mutated.is_empty() && !self.rollback_ec_rmw_entries(ec_guard, mutated) {
+                            tracing::warn!("set_turbo_mode_0x1a: EC rollback incomplete");
+                        }
+                        err
+                    };
 
                 self.rmw_ec_bits_locked(
                     ec_guard,
@@ -383,22 +384,19 @@ impl UwccBackend {
                 len += 1;
 
                 if let Some(ps) = prev_shadow {
-                    if self
-                        .rmw_ec_bits_locked(
-                            ec_guard,
-                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
-                            0,
-                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
-                        )
-                        .is_ok()
-                    {
-                        entries[len] = (
-                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
-                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
-                            ps & uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
-                        );
-                        len += 1;
-                    }
+                    self.rmw_ec_bits_locked(
+                        ec_guard,
+                        uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                        0,
+                        uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                    )
+                    .map_err(|err| rollback_on_err(err, &entries[..len]))?;
+                    entries[len] = (
+                        uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                        uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                        ps & uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+                    );
+                    len += 1;
                 }
 
                 self.rmw_ec_bits_locked(
@@ -513,19 +511,26 @@ impl UwccBackend {
             }
         }
         if let Some(end) = charge_end_threshold {
-            let start = if end > 20 {
-                let max_start = end.saturating_sub(1).min(95);
-                self.read_charge_thresholds()
-                    .map(|(s, _)| s)
-                    .unwrap_or_else(|_| end.saturating_sub(5))
-                    .clamp(20, max_start)
-            } else {
-                20
-            };
-            if let Err(err) = self.set_charge_thresholds(start, end) {
-                tracing::warn!(charge_start_threshold = start, charge_end_threshold = end, %err, "Failed to reapply volatile EC charge threshold");
+            if end <= 20 {
+                let err = PlatformError::InvalidArgument(
+                    "charge_end_threshold must be > 20 to satisfy start < end",
+                );
+                tracing::warn!(charge_end_threshold = end, %err, "Skipping invalid volatile EC charge threshold");
                 if first_err.is_none() {
                     first_err = Some(err);
+                }
+            } else {
+                let max_start = end.saturating_sub(1).min(95);
+                let start = self
+                    .read_charge_thresholds()
+                    .map(|(s, _)| s)
+                    .unwrap_or_else(|_| end.saturating_sub(5))
+                    .clamp(20, max_start);
+                if let Err(err) = self.set_charge_thresholds(start, end) {
+                    tracing::warn!(charge_start_threshold = start, charge_end_threshold = end, %err, "Failed to reapply volatile EC charge threshold");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
         }

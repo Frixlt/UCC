@@ -42,12 +42,17 @@ impl LidDisplayHandler {
     }
 
     pub fn device_settings_changed(&mut self, json: &str) {
-        if let Ok(val) = serde_json::from_str::<Value>(json) {
-            self.lid_config = val
-                .get("lid")
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default();
+        match serde_json::from_str::<Value>(json) {
+            Ok(val) => {
+                self.lid_config = val
+                    .get("lid")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to parse device settings JSON in lid handler");
+            }
         }
     }
 
@@ -64,13 +69,18 @@ impl LidDisplayHandler {
     }
 
     pub fn active_profile_changed(&mut self, json: &str) {
-        if let Ok(val) = serde_json::from_str::<Value>(json) {
-            self.profile_lid_action = val
-                .get("display")
-                .and_then(|d| d.get("lidCloseAction"))
-                .and_then(|v| v.as_str())
-                .and_then(Self::normalize_lid_action)
-                .map(str::to_string);
+        match serde_json::from_str::<Value>(json) {
+            Ok(val) => {
+                self.profile_lid_action = val
+                    .get("display")
+                    .and_then(|d| d.get("lidCloseAction"))
+                    .and_then(|v| v.as_str())
+                    .and_then(Self::normalize_lid_action)
+                    .map(str::to_string);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to parse active profile JSON in lid handler");
+            }
         }
     }
 
@@ -146,7 +156,7 @@ impl LidDisplayHandler {
         if closed {
             self.started_with_lid_closed = false;
             let act = self.action_for_source_str(self.source);
-            if act != "screen_off" && act != "lock" {
+            if act != "screen_off" {
                 self.disabled_monitors.clear();
                 return Vec::new();
             }
@@ -164,11 +174,7 @@ impl LidDisplayHandler {
         } else {
             let was_started_closed = std::mem::take(&mut self.started_with_lid_closed);
             let act = self.action_for_source_str(self.source);
-            if !was_started_closed
-                && self.disabled_monitors.is_empty()
-                && act != "screen_off"
-                && act != "lock"
-            {
+            if !was_started_closed && self.disabled_monitors.is_empty() && act != "screen_off" {
                 return Vec::new();
             }
             let mut targets = std::mem::take(&mut self.disabled_monitors);
@@ -357,5 +363,30 @@ mod tests {
         // Invalid lid_config action falls back to default ("ignore" on AC).
         handler.device_settings_changed(r#"{"lid":{"ac":"bogus"}}"#);
         assert!(handler.on_lid_state_changed(true, &monitors).is_empty());
+    }
+
+    #[test]
+    fn lock_action_does_not_turn_dpms_off_or_on() {
+        let mut handler = LidDisplayHandler::new(RefreshBackend::Hyprland);
+        let monitors = vec!["eDP-1".to_string()];
+        handler.device_settings_changed(r#"{"lid":{"ac":"lock"}}"#);
+
+        assert!(handler.on_lid_state_changed(false, &monitors).is_empty());
+        assert!(handler.on_lid_state_changed(true, &monitors).is_empty());
+        assert!(handler.on_lid_state_changed(false, &monitors).is_empty());
+    }
+
+    #[test]
+    fn malformed_json_preserves_previous_lid_configuration() {
+        let mut handler = LidDisplayHandler::new(RefreshBackend::Hyprland);
+        let monitors = vec!["eDP-1".to_string()];
+        handler.device_settings_changed(r#"{"lid":{"ac":"screen_off"}}"#);
+        handler.device_settings_changed("{not valid json");
+        handler.active_profile_changed("{also invalid");
+
+        assert!(handler.on_lid_state_changed(false, &monitors).is_empty());
+        let close_cmds = handler.on_lid_state_changed(true, &monitors);
+        assert_eq!(close_cmds.len(), 1);
+        assert_eq!(close_cmds[0].1, vec!["dispatch", "dpms", "off", "eDP-1"]);
     }
 }

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#![allow(clippy::disallowed_methods)] // build-time/CI verifier; audited file reads use read_regular_bytes_nofollow
 #![forbid(unsafe_code)]
 pub mod arch_check;
 pub mod arch_docs;
@@ -54,6 +53,8 @@ pub fn resolve_cargo_target_dir(repo_root: &Path) -> Result<PathBuf, String> {
             .map_err(|e| e.to_string()),
     }
 }
+// Audited O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC regular-file open wrapper.
+#[allow(clippy::disallowed_methods)]
 pub fn read_regular_bytes_nofollow(path: &Path, max_bytes: Option<u64>) -> io::Result<Vec<u8>> {
     let mut o = OpenOptions::new();
     o.read(true);
@@ -168,6 +169,8 @@ pub fn verify_workspace_msrv_and_members(repo_root: &Path) -> Result<(String, us
     }
     Ok((msrv.into(), dirs.len()))
 }
+// Workspace discovery probe; manifests are subsequently opened via load_toml (O_NOFOLLOW).
+#[allow(clippy::disallowed_methods)]
 pub fn resolve_workspace_member_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
     let doc = load_toml(&root.join("Cargo.toml"))?;
     let mut dirs = Vec::new();

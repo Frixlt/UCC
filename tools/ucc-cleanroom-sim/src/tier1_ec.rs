@@ -156,7 +156,6 @@ pub const fn host_register_masks(addr: u16) -> Option<(u8, u8)> {
         ec_reg::AP_OEM => Some((ec_bits::AP_OEM_MASK, 0x00)),
         ec_reg::CTGP_DB_CTRL => Some((ec_bits::CTGP_DB_MASK, 0x00)),
         ec_reg::CTGP_WATTS | ec_reg::DB_TPP_TARGET | ec_reg::DB_MAX_TGP => Some((0xFF, 0x00)),
-        ec_reg::LIGHTBAR_AC_CTRL..=ec_reg::LIGHTBAR_AC_B => Some((0xFF, 0x00)),
         ec_reg::FN_LOCK => Some((ec_bits::FN_LOCK_MASK, 0x00)),
         ec_reg::FAN_MANUAL_MODE => Some((ec_bits::FAN_MANUAL_MASK, 0x00)),
         ec_reg::PERF_MODE => Some((0xFF, 0x00)),
@@ -171,8 +170,6 @@ pub const fn host_register_masks(addr: u16) -> Option<(u8, u8)> {
         ec_reg::AP_OEM_6 => Some((ec_bits::AP_OEM_6_MASK, 0x00)),
         ec_reg::LC_STATUS => Some((ec_bits::LC_STATUS_HOST_MASK, 0x00)),
         ec_reg::CHARGE_PRIO => Some((ec_bits::CHARGE_PRIO_MASK, 0x00)),
-        ec_reg::CHARGE_LIMIT_DOWN => Some((0xFF, 0x00)),
-        ec_reg::LIGHTBAR_BAT_CTRL..=ec_reg::LIGHTBAR_BAT_B => Some((0xFF, 0x00)),
         ec_reg::CUSTOM_MODE_AC_SHADOW => Some((ec_bits::CUSTOM_AC_SHADOW_MASK, 0x00)),
         ec_reg::STORAGE_DRAIN_TIMER_LO..=ec_reg::STORAGE_DRAIN_TARGET => Some((0xFF, 0x00)),
         XRAM_REG_FAN_TARGET_DUTY => Some((0xFF, 0x00)),
@@ -1572,12 +1569,9 @@ mod tests {
                 0x0706
                 | 0x0708..=0x0709
                 | 0x0744..=0x0746
-                | 0x0748..=0x074B
                 | 0x0752
                 | 0x0769..=0x076B
                 | 0x0783..=0x0787
-                | 0x07D0
-                | 0x07E2..=0x07E5
                 | 0x07F4..=0x07F6
                 | 0x0F00..=0x0F5F => Some((0xFF, 0x00)),
                 _ => None,
@@ -1957,55 +1951,34 @@ mod tests {
         let mut t0 = Tier0EcModel::new();
         let mut t1 = Tier1EcModel::new();
 
-        // Orphaned start > 0 with end == 0 must fail closed on Tier 1 just like Tier 0.
-        assert!(t1
-            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 50, 1_000)
-            .is_err());
-        assert!(t1
-            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 19, 1_000)
-            .is_err());
-        assert!(t1
-            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 96, 1_000)
-            .is_err());
+        // Inactive on N133MRO62 (X6AR55xY): host writes to 0x07D0 must fail closed.
+        assert!(matches!(
+            t1.write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 50, 1_000),
+            Err(EcModelError::ReadOnlyOrForbiddenRegister {
+                addr: ec_reg::CHARGE_LIMIT_DOWN
+            })
+        ));
+        assert!(matches!(
+            t1.write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 0, 1_100),
+            Err(EcModelError::ReadOnlyOrForbiddenRegister {
+                addr: ec_reg::CHARGE_LIMIT_DOWN
+            })
+        ));
 
-        // Set 0x07B9 = 80%, then verify SAFE-HW-008 >= 5% hysteresis on 0x07D0.
+        // Direct 0x07B9 charge end threshold remains active and matches Tier 0 observe().
         t0.set_charge_end_threshold(80).unwrap();
         t1.write_host_reg(ec_reg::CHARGE_CTRL, 80, 2_000).unwrap();
-        assert!(t1
-            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 80, 2_100)
-            .is_err());
-        assert!(t1
-            .write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 76, 2_200)
-            .is_err());
-        t0.set_charge_start_threshold(75).unwrap();
-        t1.write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 75, 2_300)
-            .unwrap();
         assert_eq!(t0.observe(), t1.observe());
 
-        // Lower 0x07D0 to 60%; lowering 0x07B9 below start + 5% (64, 60, 0) must fail closed.
-        t0.set_charge_start_threshold(60).unwrap();
-        t1.write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 60, 2_400)
-            .unwrap();
-        assert!(t1.write_host_reg(ec_reg::CHARGE_CTRL, 64, 2_500).is_err());
-        assert!(t1.write_host_reg(ec_reg::CHARGE_CTRL, 60, 2_600).is_err());
-        assert!(t1.write_host_reg(ec_reg::CHARGE_CTRL, 0, 2_700).is_err());
-        assert_eq!(t0.observe(), t1.observe());
-
-        // Verify Tier 0 vs Tier 1 observe() parity across the 60%..80% hysteresis band.
-        for soc in [55u8, 70, 80, 70, 61, 60, 75, 80] {
-            t0.set_battery_soc(soc);
-            t1.set_ec_battery_soc(soc);
-            assert_eq!(t0.observe(), t1.observe(), "parity mismatch at SoC={soc}%");
-        }
-
-        // Disabling 0x07D0 = 0 restores direct 0x07B9 threshold check.
-        t0.set_charge_start_threshold(0).unwrap();
-        t1.write_host_reg(ec_reg::CHARGE_LIMIT_DOWN, 0, 3_000)
-            .unwrap();
         t0.set_battery_soc(79);
         t1.set_ec_battery_soc(79);
         assert_eq!(t0.observe(), t1.observe());
         assert!(!t1.observe().charging.limit_reached);
+
+        t0.set_battery_soc(80);
+        t1.set_ec_battery_soc(80);
+        assert_eq!(t0.observe(), t1.observe());
+        assert!(t1.observe().charging.limit_reached);
     }
 
     #[test]

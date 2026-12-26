@@ -270,7 +270,10 @@ async fn charging_set_thresholds_end_only_emits_partial_json_indicator() {
         "unexpected warning: {warning}"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("Warning:"), "expected stderr warning: {stderr}");
+    assert!(
+        stderr.contains("Warning:"),
+        "expected stderr warning: {stderr}"
+    );
 }
 
 struct KeyboardMaxBrightnessBackend {

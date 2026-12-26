@@ -26,7 +26,6 @@
 | `0x0726..=0x0727` | `false` | `E6` | Custom power mode control (0x0726) and CUME enable (0x0727) |
 | `0x0741` | `false` | `E6` | AP_OEM manual control latch |
 | `0x0743..=0x0746` | `false` | `E6` | cTGP and Dynamic Boost control registers (incl. DB_MAX_TGP) |
-| `0x0748..=0x074B` | `false` | `E5` | Lightbar AC control and RGB registers |
 | `0x074E` | `false` | `E5` | Fn Lock register (RMW BIT(4)) |
 | `0x0751` | `true` | `E6` | Manual fan boost (BIT(6), dead-man gated per F-14) and performance control (BIT(7,5,4) UFME/HIGH/TBME) |
 | `0x0752` | `false` | `E5` | Performance profile control (excludes dangerous 0x0753 VRM limit) |
@@ -43,8 +42,6 @@
 | `0x07C6` | `true` | `E6` | AP_OEM_6 RamFan 1.5 curve latch and whisper level |
 | `0x07C7` | `false` | `E5` | Liquid-cooler status LC_CONNECTED (preserves RO BIT(4..2) OC level) |
 | `0x07CC` | `false` | `E5` | USB-C power priority CHARGE_PRIO |
-| `0x07D0` | `false` | `E5` | Lower battery charge threshold CHARGE_LIMIT_DOWN |
-| `0x07E2..=0x07E5` | `false` | `E5` | Battery-mode lightbar control and RGB registers |
 | `0x07E8` | `false` | `E5` | AC-replug shadow of CUME (RMW BIT(5)) |
 | `0x07F4..=0x07F6` | `false` | `E5` | Battery storage drain countdown timer (0x07F4..=0x07F5) and target percent (0x07F6) |
 | `0x0F00..=0x0F5F` | `true` | `E6` | RamFan 1.5 96-byte 16-point CPU/GPU curve tables and factory handshake |
@@ -92,6 +89,7 @@
 | `0x046C..=0x046D` | `E6` | Read-only GPU fan tachometer RPM registers |
 | `0x047D` | `E6` | Read-only EC firmware version low byte (UWCC_EC_REG_EC_VER_LO) |
 | `0x0740` | `E6` | Read-only EC_ADDR_PROJECT_ID chassis identity |
+| `0x0748..=0x074B` | `E5` | Inactive on N133MRO62 (X6AR55xY): 0 firmware references (legacy lightbar AC/RGB) |
 | `0x0753` | `E6` | Dangerous VRM limit register |
 | `0x0759..=0x075A` | `E6` | Dangerous direct fan PWM override bypassing thermal curve |
 | `0x075B..=0x075C` | `E6` | Read-only PWM readback registers |
@@ -104,6 +102,8 @@
 | `0x0781` | `E6` | Dangerous N133MRO62 ecBypassLimits power and fan override register |
 | `0x07A4..=0x07A5` | `E6` | Dangerous RO BIOS (0x07A4) and OEM_3 (0x07A5) registers |
 | `0x07C3` | `E6` | Read-only OEM and platform brand identifier |
+| `0x07D0` | `E5` | Inactive on N133MRO62 (X6AR55xY): 0 firmware references (legacy CHARGE_LIMIT_DOWN) |
+| `0x07E2..=0x07E5` | `E5` | Inactive on N133MRO62 (X6AR55xY): 0 firmware references (legacy battery lightbar) |
 | `0x07F8` | `E6` | Dangerous N133MRO62 direct PWM5 override register |
 | `0x07FD..=0x07FF` | `E6` | Dangerous N133MRO62 EC flash/reset magic registers |
 | `0x0800..=0x0AFF` | `E6` | Dangerous N133MRO62 internal EC XRAM (PL1/PL2 rails, SMBus/WMI FIFO, Keil C51 overlay) |

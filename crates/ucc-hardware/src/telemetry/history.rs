@@ -237,7 +237,17 @@ impl MetricsHistoryStore {
                 // backward timestamp jump cannot wipe live history.
                 return;
             } else {
-                let pos = buf.partition_point(|p| p.timestamp_ms <= timestamp_ms);
+                // Bound out-of-order insertion to the last `MAX_OUT_OF_ORDER_TAIL_SCAN` samples
+                // so deep backward timestamps cannot trigger O(N) shifts under `RwLock::write()`.
+                const MAX_OUT_OF_ORDER_TAIL_SCAN: usize = 64;
+                let tail_start = buf.len().saturating_sub(MAX_OUT_OF_ORDER_TAIL_SCAN);
+                if tail_start > 0 && buf[tail_start - 1].timestamp_ms > timestamp_ms {
+                    return;
+                }
+                let mut pos = buf.len();
+                while pos > tail_start && buf[pos - 1].timestamp_ms > timestamp_ms {
+                    pos -= 1;
+                }
                 buf.insert(pos, pt);
             }
         } else {
@@ -451,4 +461,25 @@ pub fn decode_history_binary(
     }
 
     Ok(series)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn out_of_order_insert_bounded_to_tail_window() {
+        let store = MetricsHistoryStore::new();
+        for i in 0..100i64 {
+            store.push(MetricId::CpuTemp, (i + 1) * 1000, i as f64);
+        }
+        // Within 64-sample tail window: accepted in chronological order.
+        store.push(MetricId::CpuTemp, 95_500, 99.5);
+        // Deeper than 64-sample tail window: dropped to avoid O(N) shift under write lock.
+        store.push(MetricId::CpuTemp, 10_500, 10.5);
+
+        let json = store.query_since_json(0);
+        assert!(json.contains("95500"));
+        assert!(!json.contains("10500"));
+    }
 }

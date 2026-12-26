@@ -10,12 +10,12 @@ pub mod tray;
 pub(crate) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub use launcher::{
-    activate_gui_dbus, activate_gui_dbus_on, activate_or_launch_gui, find_gui_binary, launch_gui,
-    GUI_DBUS_ACTIVATION_TIMEOUT, GUI_DBUS_INTERFACE, GUI_DBUS_PATH, GUI_DBUS_PREVIEW_PATH,
-    GUI_DBUS_PREVIEW_SERVICE, GUI_DBUS_SERVICE,
+    activate_gui_dbus, activate_gui_dbus_on, activate_or_launch_gui, drain_gui_wait_tasks,
+    find_gui_binary, launch_gui, GUI_DBUS_ACTIVATION_TIMEOUT, GUI_DBUS_INTERFACE, GUI_DBUS_PATH,
+    GUI_DBUS_PREVIEW_PATH, GUI_DBUS_PREVIEW_SERVICE, GUI_DBUS_SERVICE,
 };
-pub use reaper::drain_finished_children;
 pub use pidfd::{ProcessTerminator, TerminationReport, TerminationTarget};
+pub use reaper::drain_finished_children;
 pub use telemetry::{
     battery_summary, BatterySample, GpuCardSample, ProcessIdentity, SessionPaths, SessionReader,
     TelemetrySnapshot,

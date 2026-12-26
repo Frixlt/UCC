@@ -88,11 +88,9 @@ async fn validate_ec_ext_json_offloaded_accepts_valid_and_rejects_bad_payloads()
     .await;
     assert!(ok.is_ok(), "expected valid JSON patch to pass: {ok:?}");
 
-    let bad = super::validate_ec_ext_json_offloaded(
-        "{not json",
-        "too big",
-        |s| crate::ec_ext_dbus::parse_lightbar_battery_patch(s).map(|_| ()),
-    )
+    let bad = super::validate_ec_ext_json_offloaded("{not json", "too big", |s| {
+        crate::ec_ext_dbus::parse_lightbar_battery_patch(s).map(|_| ())
+    })
     .await;
     assert!(matches!(bad, Err(zbus::fdo::Error::InvalidArgs(_))));
 
@@ -106,41 +104,45 @@ async fn validate_ec_ext_json_offloaded_accepts_valid_and_rejects_bad_payloads()
     assert!(matches!(err, Err(zbus::fdo::Error::InvalidArgs(_))));
 
     let deep = format!("{}0{}", "[".repeat(32), "]".repeat(32));
-    let err = super::validate_ec_ext_json_offloaded(
-        &deep,
-        "too big",
-        |s| crate::ec_ext_dbus::parse_storage_drain_command(s).map(|_| ()),
-    )
+    let err = super::validate_ec_ext_json_offloaded(&deep, "too big", |s| {
+        crate::ec_ext_dbus::parse_storage_drain_command(s).map(|_| ())
+    })
     .await;
     assert!(matches!(err, Err(zbus::fdo::Error::InvalidArgs(_))));
 }
 
 #[test]
-fn primary_proxy_exposes_all_21_v2_ec_methods() {
+fn primary_proxy_exposes_all_24_primary_only_methods() {
     // Compile-time assertion that `primary::UccdProxy` has typed methods for
-    // all 21 v2 EcExtendedFeatures + cpu_load_l2 endpoints.
+    // all 24 primary-only endpoints (21 v2 EcExtendedFeatures + cpu_load_l2 + 3 dGPU tuning).
+    #[allow(dead_code)]
+    fn check_fut<F: std::future::Future>(_fut: F) {}
+    #[allow(dead_code)]
     fn _assert_methods<'a>(p: &'a crate::proxy::primary::UccdProxy<'a>) {
-        let _ = p.get_ec_extended_status_json();
-        let _ = p.get_ec_diagnostics_json();
-        let _ = p.get_cpu_load_l2_json();
-        let _ = p.get_has_discrete_gpu_ec();
-        let _ = p.get_win_key_lock();
-        let _ = p.set_win_key_lock(true);
-        let _ = p.get_touchpad_locked();
-        let _ = p.set_touchpad_locked(true);
-        let _ = p.get_type_c_power_priority();
-        let _ = p.set_type_c_power_priority("charging");
-        let _ = p.get_ac_auto_boot();
-        let _ = p.set_ac_auto_boot(true);
-        let _ = p.get_lightbar_battery_state_json();
-        let _ = p.set_lightbar_battery_state_json("{}");
-        let _ = p.get_storage_drain_json();
-        let _ = p.set_storage_drain_json("{}");
-        let _ = p.get_fan_switch_speed_json();
-        let _ = p.set_fan_switch_speed(true, 64);
-        let _ = p.get_tcc_target_temp_amd();
-        let _ = p.set_tcc_target_temp_amd(95);
-        let _ = p.set_turbo_mode_0x1a();
+        check_fut(p.get_ec_extended_status_json());
+        check_fut(p.get_ec_diagnostics_json());
+        check_fut(p.get_cpu_load_l2_json());
+        check_fut(p.get_has_discrete_gpu_ec());
+        check_fut(p.get_win_key_lock());
+        check_fut(p.set_win_key_lock(true));
+        check_fut(p.get_touchpad_locked());
+        check_fut(p.set_touchpad_locked(true));
+        check_fut(p.get_type_c_power_priority());
+        check_fut(p.set_type_c_power_priority("charging"));
+        check_fut(p.get_ac_auto_boot());
+        check_fut(p.set_ac_auto_boot(true));
+        check_fut(p.get_lightbar_battery_state_json());
+        check_fut(p.set_lightbar_battery_state_json("{}"));
+        check_fut(p.get_storage_drain_json());
+        check_fut(p.set_storage_drain_json("{}"));
+        check_fut(p.get_fan_switch_speed_json());
+        check_fut(p.set_fan_switch_speed(true, 64));
+        check_fut(p.get_tcc_target_temp_amd());
+        check_fut(p.set_tcc_target_temp_amd(95));
+        check_fut(p.set_turbo_mode_0x1a());
+        check_fut(p.get_dgpu_tuning_json());
+        check_fut(p.set_dgpu_tuning_json("{}"));
+        check_fut(p.reset_dgpu_tuning());
     }
 }
 
@@ -171,6 +173,12 @@ async fn v2_ec_setters_enforce_auth_before_parse_and_trim_priority() {
             true
         }
         fn set_tcc_target_temp_amd(&self, _temp_c: i32) -> bool {
+            true
+        }
+        fn set_dgpu_tuning_json(&self, _payload: &str) -> bool {
+            true
+        }
+        fn reset_dgpu_tuning(&self) -> bool {
             true
         }
     }
@@ -261,6 +269,18 @@ async fn v2_ec_setters_enforce_auth_before_parse_and_trim_priority() {
             .await,
         Err(zbus::fdo::Error::AccessDenied(_))
     ));
+    assert!(matches!(
+        deny_iface
+            .set_dgpu_tuning_json("{bad json".into(), &server_conn, hdr.clone())
+            .await,
+        Err(zbus::fdo::Error::AccessDenied(_))
+    ));
+    assert!(matches!(
+        deny_iface
+            .reset_dgpu_tuning(&server_conn, hdr.clone())
+            .await,
+        Err(zbus::fdo::Error::AccessDenied(_))
+    ));
 
     // Authorized caller with whitespace-padded priority receives trimmed string at backend.
     assert!(allow_iface
@@ -278,8 +298,24 @@ async fn v2_ec_setters_enforce_auth_before_parse_and_trim_priority() {
     ));
     assert!(matches!(
         allow_iface
-            .set_storage_drain_json("{bad".into(), &server_conn, hdr)
+            .set_storage_drain_json("{bad".into(), &server_conn, hdr.clone())
             .await,
         Err(zbus::fdo::Error::InvalidArgs(_))
     ));
+    assert!(matches!(
+        allow_iface
+            .set_dgpu_tuning_json("{bad".into(), &server_conn, hdr.clone())
+            .await,
+        Err(zbus::fdo::Error::InvalidArgs(_))
+    ));
+    assert!(matches!(
+        allow_iface
+            .set_dgpu_tuning_json("[]".into(), &server_conn, hdr.clone())
+            .await,
+        Err(zbus::fdo::Error::InvalidArgs(_))
+    ));
+    assert!(allow_iface
+        .reset_dgpu_tuning(&server_conn, hdr)
+        .await
+        .expect("authorized reset should succeed"));
 }

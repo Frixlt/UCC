@@ -38,9 +38,7 @@ pub(crate) use dto::validate_display_text;
 macro_rules! id_newtype {
     ($name:ident, $doc:literal) => {
         #[doc = $doc]
-        #[derive(
-            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Default,
-        )]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Default)]
         #[serde(transparent)]
         pub struct $name(pub String);
         impl<'de> Deserialize<'de> for $name {
@@ -59,7 +57,7 @@ macro_rules! id_newtype {
                 &self.0
             }
             pub fn is_empty(&self) -> bool {
-                self.0.trim().is_empty()
+                self.0.is_empty()
             }
         }
         impl fmt::Display for $name {
@@ -165,7 +163,8 @@ impl ChargingConfigV2 {
 }
 
 /// Battery-mode RGB lightbar state (`0x07E2..=0x07E5`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(try_from = "raw_de::RawLightbarBatteryStateV2")]
 pub struct LightbarBatteryStateV2 {
     pub enabled: bool,
     pub red: u8,
@@ -182,27 +181,6 @@ impl LightbarBatteryStateV2 {
             ));
         }
         Ok(())
-    }
-}
-
-impl<'de> Deserialize<'de> for LightbarBatteryStateV2 {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Raw {
-            enabled: bool,
-            red: u8,
-            green: u8,
-            blue: u8,
-        }
-        let r = Raw::deserialize(deserializer)?;
-        let s = Self {
-            enabled: r.enabled,
-            red: r.red,
-            green: r.green,
-            blue: r.blue,
-        };
-        s.validate().map_err(serde::de::Error::custom)?;
-        Ok(s)
     }
 }
 
@@ -475,11 +453,22 @@ impl ConfigV2 {
             }
         }
 
+        if self.power_routing.state_map.is_empty() {
+            return Err("power_routing.state_map must not be empty".to_string());
+        }
         for (slot, profile_id) in &self.power_routing.state_map {
             if !self.profiles.contains_key(profile_id) {
                 return Err(format!(
                     "power_routing.state_map[{}] references missing profile '{profile_id}'",
                     slot.as_str()
+                ));
+            }
+        }
+        if let Some(manual_slot) = self.power_routing.manual_slot_override {
+            if !self.power_routing.state_map.contains_key(&manual_slot) {
+                return Err(format!(
+                    "power_routing.manual_slot_override '{}' is not mapped in state_map",
+                    manual_slot.as_str()
                 ));
             }
         }

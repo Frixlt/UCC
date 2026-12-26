@@ -113,9 +113,6 @@
 #define UWCC_TPNV_MAX_LEN        0x1000U
 #define UWCC_AMI_SWSMI_PORT      0xB2U
 #define UWCC_AMI_SWSMI_MUX_CMD   0xB8U
-#define UWCC_CF9_RESET_PORT      0x0CF9ULL
-#define UWCC_CF9_RESET_HARD      0x06U
-#define UWCC_CF9_RESET_FULL      0x0EU
 
 enum uwcc_mux_backend_kind {
 	UWCC_MUX_BACKEND_NONE = 0,
@@ -402,13 +399,13 @@ static int uwcc_ec_write_locked(const struct uwcc_ec_write_fence *fence,
 			return ret;
 
 		dispatched_any = true;
-		if (addr == 0x1804U || addr == 0x1809U) {
-			spin_lock(&uwcc_deadman_lock);
-			uwcc_deadman.legacy_pwm_active = true;
-			spin_unlock(&uwcc_deadman_lock);
-		}
 		status = acpi_evaluate_object(uwcc_ecrw_handle, NULL, &params, NULL);
 		if (ACPI_SUCCESS(status)) {
+			if (addr == 0x1804U || addr == 0x1809U) {
+				spin_lock(&uwcc_deadman_lock);
+				uwcc_deadman.legacy_pwm_active = true;
+				spin_unlock(&uwcc_deadman_lock);
+			}
 			if (uwcc_ec_reg_affects_fan_cache(addr))
 				uwcc_invalidate_fan_cache_locked();
 			return 0;
@@ -1390,6 +1387,11 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
+
+	if (uwcc_deadman_is_quiescing()) {
+		mutex_unlock(&uwcc_ec_lock);
+		return -EBUSY;
+	}
 
 	if (!uwcc_acpi_handle || !uwcc_smrw_handle) {
 		mutex_unlock(&uwcc_ec_lock);
@@ -2736,6 +2738,8 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 	{
 		spin_lock(&uwcc_deadman_lock);
 		memset(&uwcc_deadman, 0, sizeof(uwcc_deadman));
+		uwcc_bounded_restore_cancel = false;
+		uwcc_bounded_restore_active = false;
 		spin_unlock(&uwcc_deadman_lock);
 	}
 
@@ -3120,7 +3124,7 @@ MODULE_DESCRIPTION("Uniwill INOU0000 EC/WMI/hwmon driver (no_std Rust)");
 #ifdef UWCC_MODULE_VERSION
 MODULE_VERSION(UWCC_MODULE_VERSION);
 #else
-MODULE_VERSION("1.2.0");
+MODULE_VERSION("1.3.0");
 #endif
 MODULE_INFO(uwcc_core, "rust-no-std");
 

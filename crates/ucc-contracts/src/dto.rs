@@ -92,6 +92,53 @@ pub struct GetDiagnosticsResponseDto {
     pub durability_unknown: bool,
 }
 
+impl GetDiagnosticsResponseDto {
+    /// Parses `thermal_safety` into the canonical [`ucc_core::execution::ThermalState`] enum
+    /// when it matches a known variant name (case-insensitive, ignoring underscores).
+    #[must_use]
+    pub fn parsed_thermal_safety(&self) -> Option<ucc_core::execution::ThermalState> {
+        use ucc_core::execution::ThermalState;
+        match self
+            .thermal_safety
+            .trim()
+            .to_ascii_lowercase()
+            .replace('_', "")
+            .as_str()
+        {
+            "autoverified" => Some(ThermalState::AutoVerified),
+            "manualarmed" => Some(ThermalState::ManualArmed),
+            "safetypending" => Some(ThermalState::SafetyPending),
+            "failsafeverified" => Some(ThermalState::FailsafeVerified),
+            "unknown" => Some(ThermalState::Unknown),
+            "notapplicable" => Some(ThermalState::NotApplicable),
+            _ => None,
+        }
+    }
+
+    /// Parses each `domain_health` entry into [`ucc_core::execution::HealthState`]
+    /// when it matches a known variant name (case-insensitive, ignoring underscores).
+    #[must_use]
+    pub fn parsed_domain_health(
+        &self,
+    ) -> BTreeMap<String, Option<ucc_core::execution::HealthState>> {
+        use ucc_core::execution::HealthState;
+        self.domain_health
+            .iter()
+            .map(|(k, v)| {
+                let parsed = match v.trim().to_ascii_lowercase().replace('_', "").as_str() {
+                    "ready" => Some(HealthState::Ready),
+                    "suspect" => Some(HealthState::Suspect),
+                    "poisoned" => Some(HealthState::Poisoned),
+                    "recovering" => Some(HealthState::Recovering),
+                    "unsupported" => Some(HealthState::Unsupported),
+                    _ => None,
+                };
+                (k.clone(), parsed)
+            })
+            .collect()
+    }
+}
+
 /// Edge transition for hardware input events (`M16 §2.2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

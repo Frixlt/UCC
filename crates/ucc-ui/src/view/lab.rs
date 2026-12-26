@@ -67,6 +67,7 @@ impl Lab {
     pub fn command(&mut self, cmd: &str, arg: &str, route: Route, en: bool) -> Option<()> {
         let t = |s: &'static str| tr(s, en);
         match cmd {
+            "lab" if !self.enabled => return None,
             "lab" => self.switch(if arg.is_empty() {
                 if self.open {
                     17

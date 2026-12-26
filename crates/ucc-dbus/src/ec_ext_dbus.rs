@@ -6,7 +6,11 @@
 
 use crate::MAX_JSON_PAYLOAD_BYTES;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use zbus::Connection;
+
+/// Maximum allowed duration for `StorageDrainCommand::Start` (24 hours).
+pub const MAX_STORAGE_DRAIN_MINUTES: u16 = 24 * 60;
 
 /// Accepted command payload for `SetStorageDrainJSON`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,8 +78,8 @@ pub fn parse_storage_drain_command(json: &str) -> Result<StorageDrainCommand, &'
         target_percent,
     } = cmd
     {
-        if minutes == 0 || target_percent > 100 {
-            return Err("storage drain requires minutes > 0 and target_percent 0..=100");
+        if minutes == 0 || minutes > MAX_STORAGE_DRAIN_MINUTES || target_percent > 100 {
+            return Err("storage drain requires minutes 1..=1440 and target_percent 0..=100");
         }
     }
     Ok(cmd)
@@ -93,8 +97,8 @@ pub fn is_valid_amd_tcc_temp(temp_c: i32) -> bool {
     (80..=120).contains(&temp_c)
 }
 
-/// Returns the SSOT [`crate::PrivilegeLevel`] for the 21 v2 `EcExtendedFeatures` + `cpu_load_l2`
-/// methods exposed exclusively on `com.uniwill.uccd`.
+/// Returns the SSOT [`crate::PrivilegeLevel`] for the 24 primary-only methods
+/// (21 v2 `EcExtendedFeatures` + `cpu_load_l2` + 3 NVIDIA dGPU tuning) on `com.uniwill.uccd`.
 #[must_use]
 pub(crate) fn ec_ext_method_privilege(method: &str) -> Option<crate::PrivilegeLevel> {
     match method {
@@ -142,9 +146,12 @@ pub fn validate_dgpu_tuning_json(payload: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Typed client wrapper for `com.uniwill.uccd` Phase 2 `EcExtendedFeatures` + `cpu_load_l2` methods.
+/// Typed client wrapper for `com.uniwill.uccd` Phase 2 `EcExtendedFeatures`, `cpu_load_l2`,
+/// and NVIDIA dGPU tuning methods.
 pub struct UccdEcExtClient<'a> {
     proxy: zbus::Proxy<'a>,
+    read_timeout: Duration,
+    write_timeout: Duration,
 }
 
 impl<'a> UccdEcExtClient<'a> {
@@ -160,95 +167,184 @@ impl<'a> UccdEcExtClient<'a> {
         path: impl TryInto<zbus::zvariant::ObjectPath<'a>, Error = impl Into<zbus::Error>>,
     ) -> zbus::Result<Self> {
         let proxy = zbus::Proxy::new(conn, destination, path, crate::DBUS_INTERFACE).await?;
-        Ok(Self { proxy })
+        Ok(Self {
+            proxy,
+            read_timeout: crate::proxy::DEFAULT_PROXY_RPC_TIMEOUT,
+            write_timeout: crate::proxy::DEFAULT_PROXY_WRITE_TIMEOUT,
+        })
+    }
+
+    /// Overrides the per-call read and write timeouts used by this client.
+    #[must_use]
+    pub fn with_timeouts(mut self, read_timeout: Duration, write_timeout: Duration) -> Self {
+        self.read_timeout = read_timeout;
+        self.write_timeout = write_timeout;
+        self
+    }
+
+    /// Returns the configured per-call read timeout.
+    #[must_use]
+    pub fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
+
+    /// Returns the configured per-call write timeout.
+    #[must_use]
+    pub fn write_timeout(&self) -> Duration {
+        self.write_timeout
+    }
+
+    /// Rebuilds the underlying proxy against `conn` using the existing destination and path.
+    pub async fn reconnect(&mut self, conn: &Connection) -> zbus::Result<()> {
+        let dest = self.proxy.destination().to_owned();
+        let path = self.proxy.path().to_owned();
+        let fresh = zbus::Proxy::new(conn, dest, path, crate::DBUS_INTERFACE).await?;
+        self.proxy = fresh;
+        Ok(())
+    }
+
+    /// Opens a fresh system D-Bus connection and returns a connected client.
+    pub async fn connect_system() -> zbus::Result<(Connection, UccdEcExtClient<'static>)> {
+        let conn = Connection::system().await?;
+        let client = UccdEcExtClient::new(&conn).await?;
+        Ok((conn, client))
+    }
+
+    async fn call_read<R>(&self, method: &'static str) -> zbus::Result<R>
+    where
+        R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
+    {
+        crate::proxy::call_with_timeout(self.read_timeout, self.proxy.call(method, &())).await
+    }
+
+    async fn call_write<B>(&self, method: &'static str, body: &B) -> zbus::Result<bool>
+    where
+        B: serde::ser::Serialize + zbus::zvariant::DynamicType,
+    {
+        crate::proxy::call_with_timeout(self.write_timeout, self.proxy.call(method, body)).await
     }
 
     pub async fn get_ec_extended_status_json(&self) -> zbus::Result<String> {
-        self.proxy.call("GetEcExtendedStatusJSON", &()).await
+        self.call_read("GetEcExtendedStatusJSON").await
     }
 
     pub async fn get_ec_diagnostics_json(&self) -> zbus::Result<String> {
-        self.proxy.call("GetEcDiagnosticsJSON", &()).await
+        self.call_read("GetEcDiagnosticsJSON").await
     }
 
     pub async fn get_cpu_load_l2_json(&self) -> zbus::Result<String> {
-        self.proxy.call("GetCpuLoadL2JSON", &()).await
+        self.call_read("GetCpuLoadL2JSON").await
     }
 
     pub async fn get_has_discrete_gpu_ec(&self) -> zbus::Result<bool> {
-        self.proxy.call("GetHasDiscreteGpuEc", &()).await
+        self.call_read("GetHasDiscreteGpuEc").await
     }
 
     pub async fn get_win_key_lock(&self) -> zbus::Result<bool> {
-        self.proxy.call("GetWinKeyLock", &()).await
+        self.call_read("GetWinKeyLock").await
     }
 
     pub async fn set_win_key_lock(&self, locked: bool) -> zbus::Result<bool> {
-        self.proxy.call("SetWinKeyLock", &(locked,)).await
+        self.call_write("SetWinKeyLock", &(locked,)).await
     }
 
     pub async fn get_touchpad_locked(&self) -> zbus::Result<bool> {
-        self.proxy.call("GetTouchpadLocked", &()).await
+        self.call_read("GetTouchpadLocked").await
     }
 
     pub async fn set_touchpad_locked(&self, locked: bool) -> zbus::Result<bool> {
-        self.proxy.call("SetTouchpadLocked", &(locked,)).await
+        self.call_write("SetTouchpadLocked", &(locked,)).await
     }
 
     pub async fn get_type_c_power_priority(&self) -> zbus::Result<String> {
-        self.proxy.call("GetTypeCPowerPriority", &()).await
+        self.call_read("GetTypeCPowerPriority").await
     }
 
     pub async fn set_type_c_power_priority(&self, priority: &str) -> zbus::Result<bool> {
-        self.proxy.call("SetTypeCPowerPriority", &(priority,)).await
+        if !is_valid_type_c_power_priority(priority) {
+            return Err(zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(
+                "type-C power priority must be 'charging' or 'performance'".to_string(),
+            ))));
+        }
+        self.call_write("SetTypeCPowerPriority", &(priority.trim(),))
+            .await
     }
 
     pub async fn get_ac_auto_boot(&self) -> zbus::Result<bool> {
-        self.proxy.call("GetAcAutoBoot", &()).await
+        self.call_read("GetAcAutoBoot").await
     }
 
     pub async fn set_ac_auto_boot(&self, enabled: bool) -> zbus::Result<bool> {
-        self.proxy.call("SetAcAutoBoot", &(enabled,)).await
+        self.call_write("SetAcAutoBoot", &(enabled,)).await
     }
 
     pub async fn get_lightbar_battery_state_json(&self) -> zbus::Result<String> {
-        self.proxy.call("GetLightbarBatteryStateJSON", &()).await
+        self.call_read("GetLightbarBatteryStateJSON").await
     }
 
     pub async fn set_lightbar_battery_state_json(&self, json: &str) -> zbus::Result<bool> {
-        self.proxy
-            .call("SetLightbarBatteryStateJSON", &(json,))
+        parse_lightbar_battery_patch(json).map_err(|msg| {
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(msg.to_string())))
+        })?;
+        self.call_write("SetLightbarBatteryStateJSON", &(json,))
             .await
     }
 
     pub async fn get_storage_drain_json(&self) -> zbus::Result<String> {
-        self.proxy.call("GetStorageDrainJSON", &()).await
+        self.call_read("GetStorageDrainJSON").await
     }
 
     pub async fn set_storage_drain_json(&self, json: &str) -> zbus::Result<bool> {
-        self.proxy.call("SetStorageDrainJSON", &(json,)).await
+        parse_storage_drain_command(json).map_err(|msg| {
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(msg.to_string())))
+        })?;
+        self.call_write("SetStorageDrainJSON", &(json,)).await
     }
 
     pub async fn get_fan_switch_speed_json(&self) -> zbus::Result<String> {
-        self.proxy.call("GetFanSwitchSpeedJSON", &()).await
+        self.call_read("GetFanSwitchSpeedJSON").await
     }
 
     pub async fn set_fan_switch_speed(&self, enabled: bool, level: u8) -> zbus::Result<bool> {
-        self.proxy
-            .call("SetFanSwitchSpeed", &(enabled, level))
+        if !is_valid_fan_switch_speed(level) {
+            return Err(zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(
+                "fan switch speed level must be 0..=127".to_string(),
+            ))));
+        }
+        self.call_write("SetFanSwitchSpeed", &(enabled, level))
             .await
     }
 
     pub async fn get_tcc_target_temp_amd(&self) -> zbus::Result<i32> {
-        self.proxy.call("GetTccTargetTempAmd", &()).await
+        self.call_read("GetTccTargetTempAmd").await
     }
 
     pub async fn set_tcc_target_temp_amd(&self, temp_c: i32) -> zbus::Result<bool> {
-        self.proxy.call("SetTccTargetTempAmd", &(temp_c,)).await
+        if !is_valid_amd_tcc_temp(temp_c) {
+            return Err(zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(
+                "AMD TCC target temperature must be 80..=120".to_string(),
+            ))));
+        }
+        self.call_write("SetTccTargetTempAmd", &(temp_c,)).await
     }
 
     pub async fn set_turbo_mode_0x1a(&self) -> zbus::Result<bool> {
-        self.proxy.call("SetTurboMode0x1A", &()).await
+        self.call_write("SetTurboMode0x1A", &()).await
+    }
+
+    pub async fn get_dgpu_tuning_json(&self) -> zbus::Result<String> {
+        self.call_read("GetDGpuTuningJSON").await
+    }
+
+    pub async fn set_dgpu_tuning_json(&self, payload: &str) -> zbus::Result<bool> {
+        validate_dgpu_tuning_json(payload).map_err(|msg| {
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(msg.to_string())))
+        })?;
+        self.call_write("SetDGpuTuningJSON", &(payload,)).await
+    }
+
+    pub async fn reset_dgpu_tuning(&self) -> zbus::Result<bool> {
+        self.call_write("ResetDGpuTuning", &()).await
     }
 }
 
@@ -298,6 +394,14 @@ mod tests {
         )
         .is_err());
         assert!(parse_storage_drain_command(
+            r#"{"action":"start","minutes":1441,"target_percent":60}"#
+        )
+        .is_err());
+        assert!(parse_storage_drain_command(
+            r#"{"action":"start","minutes":1440,"target_percent":60}"#
+        )
+        .is_ok());
+        assert!(parse_storage_drain_command(
             r#"{"action":"start","minutes":10,"target_percent":101}"#
         )
         .is_err());
@@ -307,7 +411,7 @@ mod tests {
         assert!(parse_lightbar_battery_patch(&deep).is_err());
         assert!(parse_storage_drain_command(&deep).is_err());
 
-        // All 9 mutating v2 EC methods require ManageHardware; all 12 getters require Read.
+        // All 11 mutating primary-only methods require ManageHardware; all 13 getters require Read.
         for mutator in [
             "SetWinKeyLock",
             "SetTouchpadLocked",

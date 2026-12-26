@@ -129,11 +129,18 @@ impl SettingsManager {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::Object(state_map)) => {
                 for (k, v) in state_map {
-                    if k.trim().is_empty() || k.trim() != k {
+                    if !matches!(
+                        k.as_str(),
+                        "power_ac" | "power_type_c" | "power_bat" | "power_wc"
+                    ) {
                         return None;
                     }
                     let val_str = v.as_str()?;
-                    if val_str.trim().is_empty() || val_str.trim() != val_str {
+                    if val_str.trim().is_empty()
+                        || val_str.trim() != val_str
+                        || val_str.len() > 256
+                        || val_str.chars().any(char::is_control)
+                    {
                         return None;
                     }
                     settings.state_map.insert(k.clone(), val_str.to_string());
@@ -147,7 +154,11 @@ impl SettingsManager {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::Object(profiles)) => {
                 for (k, v) in profiles {
-                    if k.trim().is_empty() || k.trim() != k {
+                    if k.trim().is_empty()
+                        || k.trim() != k
+                        || k.len() > 256
+                        || k.chars().any(char::is_control)
+                    {
                         return None;
                     }
                     validate_legacy_profile_pump_safety(k, v).ok()?;
@@ -162,7 +173,11 @@ impl SettingsManager {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::Object(kbps)) => {
                 for (k, v) in kbps {
-                    if k.trim().is_empty() || k.trim() != k {
+                    if k.trim().is_empty()
+                        || k.trim() != k
+                        || k.len() > 256
+                        || k.chars().any(char::is_control)
+                    {
                         return None;
                     }
                     settings
@@ -178,7 +193,11 @@ impl SettingsManager {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::Object(fps)) => {
                 for (k, v) in fps {
-                    if k.trim().is_empty() || k.trim() != k {
+                    if k.trim().is_empty()
+                        || k.trim() != k
+                        || k.len() > 256
+                        || k.chars().any(char::is_control)
+                    {
                         return None;
                     }
                     validate_legacy_custom_fan_entry_id(k, v).ok()?;
@@ -777,7 +796,9 @@ fn validate_legacy_manual_fan_speed(
 fn parse_legacy_curve_coord(v: &serde_json::Value) -> Option<i64> {
     v.as_i64().or_else(|| {
         v.as_f64()
-            .filter(|f| f.is_finite() && (0.0..=120.0).contains(f))
+            .filter(|f| {
+                f.is_finite() && (0.0..=f64::from(ucc_core::schema_v2::FAN_TEMP_MAX_C)).contains(f)
+            })
             .map(|f| f.round() as i64)
     })
 }
@@ -786,6 +807,13 @@ fn validate_legacy_pump_table(context: &str, v: &serde_json::Value) -> Result<()
     match v {
         serde_json::Value::Null => Ok(()),
         serde_json::Value::Array(arr) => {
+            if arr.len() > 512 {
+                return Err(ConfigError::Validation(format!(
+                    "{context} pump curve length {} out of range 2..=512",
+                    arr.len()
+                )));
+            }
+            let max_temp = i64::from(ucc_core::schema_v2::FAN_TEMP_MAX_C);
             let mut prev_temp: Option<i64> = None;
             let mut prev_speed: Option<i64> = None;
             for entry in arr {
@@ -800,9 +828,9 @@ fn validate_legacy_pump_table(context: &str, v: &serde_json::Value) -> Result<()
                     .ok_or_else(|| {
                         ConfigError::Validation(format!("Invalid {context} pump curve temp"))
                     })?;
-                if !(0..=120).contains(&temp) {
+                if !(0..=max_temp).contains(&temp) {
                     return Err(ConfigError::Validation(format!(
-                        "{context} pump curve temp {temp} out of range 0..=120"
+                        "{context} pump curve temp {temp} out of range 0..={max_temp}"
                     )));
                 }
                 if let Some(ptemp) = prev_temp {
@@ -833,6 +861,11 @@ fn validate_legacy_pump_table(context: &str, v: &serde_json::Value) -> Result<()
                 }
                 prev_speed = Some(speed);
             }
+            if arr.len() == 1 {
+                return Err(ConfigError::Validation(format!(
+                    "{context} pump curve length 1 out of range 2..=512"
+                )));
+            }
             Ok(())
         }
         _ => Err(ConfigError::Validation(format!(
@@ -845,6 +878,13 @@ fn validate_legacy_fan_table(context: &str, v: &serde_json::Value) -> Result<(),
     match v {
         serde_json::Value::Null => Ok(()),
         serde_json::Value::Array(arr) => {
+            if arr.len() > 512 {
+                return Err(ConfigError::Validation(format!(
+                    "{context} fan curve length {} out of range 2..=512",
+                    arr.len()
+                )));
+            }
+            let max_temp = i64::from(ucc_core::schema_v2::FAN_TEMP_MAX_C);
             let mut prev_temp: Option<i64> = None;
             let mut prev_speed: Option<i64> = None;
             for entry in arr {
@@ -859,9 +899,9 @@ fn validate_legacy_fan_table(context: &str, v: &serde_json::Value) -> Result<(),
                     .ok_or_else(|| {
                         ConfigError::Validation(format!("Invalid {context} fan curve temp"))
                     })?;
-                if !(0..=120).contains(&temp) {
+                if !(0..=max_temp).contains(&temp) {
                     return Err(ConfigError::Validation(format!(
-                        "{context} fan curve temp {temp} out of range 0..=120"
+                        "{context} fan curve temp {temp} out of range 0..={max_temp}"
                     )));
                 }
                 if let Some(ptemp) = prev_temp {
@@ -891,6 +931,11 @@ fn validate_legacy_fan_table(context: &str, v: &serde_json::Value) -> Result<(),
                     }
                 }
                 prev_speed = Some(speed);
+            }
+            if arr.len() == 1 {
+                return Err(ConfigError::Validation(format!(
+                    "{context} fan curve length 1 out of range 2..=512"
+                )));
             }
             Ok(())
         }

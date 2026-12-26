@@ -4,7 +4,7 @@
 
 ## 1. Адресация на шине и регистрация
 
-На Linux демон `uccd` работает на системной шине D-Bus (`system` bus). При заданной переменной `UCC_ALLOW_SESSION_BUS=1` и запуске от непривилегированного пользователя (`geteuid() != 0`) допускается fallback на сессионную шину (`session` bus). На Windows аналогичная поверхность из 137 методов экспортируется через Windows Named Pipe `\\.\pipe\ucc-rusted` (см. раздел 6).
+На Linux демон `uccd` работает на системной шине D-Bus (`system` bus). При заданной переменной `UCC_ALLOW_SESSION_BUS=1` и запуске от непривилегированного пользователя (`geteuid() != 0`) допускается fallback на сессионную шину (`session` bus). На Windows аналогичная поверхность из 161 метода экспортируется через Windows Named Pipe `\\.\pipe\ucc-rusted` (см. раздел 6).
 
 | Параметр | Основное значение (primary) | Устаревший псевдоним (legacy alias) |
 |---|---|---|
@@ -29,7 +29,7 @@
 
 ## 2. Модель авторизации Polkit и ограничения нагрузки
 
-Авторизация всех 137 методов (`130` legacy + `4` M16 + `TriggerLightbarNotification` + `GetLightbarPowerLimitPercent` + `SetLightbarPowerLimitPercent`) выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`). Классификация `Read` / `Control` / `ManageHardware` унифицирована 1-в-1 между D-Bus (`crates/ucc-dbus/src/interface.rs`) и JSON-RPC IPC (`crates/ucc-dbus/src/ipc.rs`, `method_privilege`): `83` статических `Read`, `27` статических `Control`, `13` статических `ManageHardware` и `14` payload-зависимых методов (fail-closed в `ManageHardware` без валидированного payload).
+Авторизация всех 161 метода (`137` v1.2 + v2 EC методы + `GetDGpuTuningJSON` + `SetDGpuTuningJSON` + `ResetDGpuTuning`) выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`). Классификация `Read` / `Control` / `ManageHardware` унифицирована 1-в-1 между D-Bus (`crates/ucc-dbus/src/interface.rs`) и JSON-RPC IPC (`crates/ucc-dbus/src/ipc.rs`, `method_privilege`): `83` статических `Read`, `27` статических `Control`, `13` статических `ManageHardware` и `14` payload-зависимых методов (fail-closed в `ManageHardware` без валидированного payload).
 
 ### Действия Polkit (`AuthAction`)
 
@@ -85,7 +85,7 @@
 
 ---
 
-## 3. Методы D-Bus (всего 137)
+## 3. Методы D-Bus (всего 161)
 
 Обозначения в столбце **Polkit**:
 - `Read` = `com.uniwill.uccd.read`
@@ -574,7 +574,7 @@
 
 ## 6. Windows Named Pipe IPC (`crates/ucc-dbus/src/ipc.rs`, `named_pipe.rs`)
 
-На Windows демон обслуживает идентичный набор из 137 методов `UccdBackend` (включая `HasTemporaryFanCurves` и `Get/SetLightbarPowerLimitPercent`) поверх именованного канала `\\.\pipe\ucc-rusted` (`WINDOWS_NAMED_PIPE_PATH`).
+На Windows демон обслуживает идентичный набор из 161 метода `UccdBackend` (включая `HasTemporaryFanCurves`, `Get/SetLightbarPowerLimitPercent` и `GetDGpuTuningJSON`/`SetDGpuTuningJSON`/`ResetDGpuTuning`) поверх именованного канала `\\.\pipe\ucc-rusted` (`WINDOWS_NAMED_PIPE_PATH`).
 
 ### Фрейминг и ограничения размера
 
@@ -671,7 +671,7 @@ gdbus monitor --system \
   - `experimental.hotkeyActions`: map from `VALID_HOTKEY_IDS` (`fn_f2`, `fn_f4`, `fn_f6`, `fn_f7`, `camera`, `fan_boost`, `mode_button`) to `VALID_HOTKEY_ACTIONS` (`default`, `firmware`, `disabled`, `lock_screen`, `cycle_profiles`, `toggle_custom_max`, `toggle_webcam`, `toggle_win_lock`, `emit_key_f13`..`emit_key_f20`).
 
 ### D-Bus / IPC Extensions (`com.uniwill.uccd`, `de.uniwill.uccd`, `\\.\pipe\ucc-rusted`)
-- `HasTemporaryFanCurves() -> b` (`AuthAction::Read` / `OffloadLane::Read`): additive read-only getter exposing live temporary fan-curve override state (137 methods / 7 signals total including `Get/SetLightbarPowerLimitPercent`, 1:1 parity across canonical, legacy, and Windows Named Pipe IPC).
+- `HasTemporaryFanCurves() -> b` (`AuthAction::Read` / `OffloadLane::Read`): additive read-only getter exposing live temporary fan-curve override state (161 methods / 7 signals total across canonical, legacy, and Windows Named Pipe IPC).
 - `GetCpuPowerValuesJSON() -> s`: optional `"pl1W"`, `"pl2W"`, `"pl4W"`, `"tccLimitC"`, `"pmscMode"` (`"office"|"gaming"|"turbo"|"custom"`).
 - `GetDGpuInfoValuesJSON() -> s`: optional `"ctgpW"`, `"dynamicBoostW"`.
 - `GetSystemInfoJSON() -> s` может возвращать `dynamicBoostRangeW` в виде пары `[min, max]` в ваттах. Редактор ограничивает аппаратный диапазон пределами схемы профиля 0–25 Вт. Отсутствие поля исключает редактирование Dynamic Boost.
@@ -680,3 +680,8 @@ gdbus monitor --system \
 - Experimental & hotkey methods (`Read` for getters, `ManageHardware` for setters):
   - `GetModeButtonAction() -> s`, `SetModeButtonAction(action: s) -> b`
   - `GetHotkeyActionsJSON() -> s`, `SetHotkeyAction(key: s, action: s) -> b`
+
+### v1.3.0 dGPU Tuning & Undervolting Methods
+- `GetDGpuTuningJSON() -> s` (`Read` / `OffloadLane::Read`): returns current NVIDIA GPU tuning state and V/F curve as JSON.
+- `SetDGpuTuningJSON(payload: s) -> b` (`ManageHardware` / `OffloadLane::PowerGpu`): applies core/VRAM clock offsets, optional locked clock bounds, or V/F curve flatten undervolt (`[256KB]`, validated via `ec_ext_dbus::validate_dgpu_tuning_json`).
+- `ResetDGpuTuning() -> b` (`ManageHardware` / `OffloadLane::PowerGpu`): resets all NVIDIA GPU clock offsets, locked clocks, and V/F curve to stock.

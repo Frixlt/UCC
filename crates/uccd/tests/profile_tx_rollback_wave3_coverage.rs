@@ -810,12 +810,10 @@ fn facade_m16_dispatch_channel_closed_and_worker_dropped_return_retryable_error(
         worker.join().unwrap();
         let resp: ExecuteActionResponseDto = serde_json::from_str(&raw).unwrap();
         match resp.outcome {
-            ActionOutcome::Rejected(err) => {
-                assert_eq!(err.code, ActionErrorCode::HardwareUnavailable);
-                assert!(err.retryable);
-                assert!(err.message.contains("dropped before replying"));
+            ActionOutcome::OutcomeUnknown { .. } => {}
+            other => {
+                panic!("expected OutcomeUnknown after worker drop post-enqueue, got {other:?}")
             }
-            other => panic!("expected HardwareUnavailable rejection, got {other:?}"),
         }
     }
 }

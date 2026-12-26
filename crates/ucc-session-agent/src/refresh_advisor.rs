@@ -622,6 +622,21 @@ impl RefreshAdvisor {
         false
     }
 
+    fn escape_lua_string(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\0' => {}
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
     /// Builds `hyprctl eval 'hl.monitor({...})'` arguments for Hyprland 0.55+ Lua configs.
     pub fn hyprland_lua_eval_args(plan: &RefreshPlan) -> Vec<String> {
         if !valid_output_name(&plan.output)
@@ -633,11 +648,12 @@ impl RefreshAdvisor {
             return Vec::new();
         }
         use std::fmt::Write;
-        let mut expr = String::with_capacity(plan.output.len() + 128);
+        let escaped_output = Self::escape_lua_string(&plan.output);
+        let mut expr = String::with_capacity(escaped_output.len() + 128);
         let _ = write!(
             expr,
-            "hl.monitor({{ output = \"{}\", mode = \"{}x{}@{:.2}\", position = ",
-            plan.output, plan.width, plan.height, plan.target_hz
+            "hl.monitor({{ output = \"{escaped_output}\", mode = \"{}x{}@{:.2}\", position = ",
+            plan.width, plan.height, plan.target_hz
         );
         match (plan.x, plan.y) {
             (Some(x), Some(y)) => {

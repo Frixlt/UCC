@@ -154,8 +154,8 @@ export component CoolingPage inherits VerticalLayout {
             bounds: root.chart-bounds;
             header-left: root.curve-left;
             header-right: root.curve-right;
-            pump-mode: false;
-            water-channel: root.channel == 2;
+            pump-mode: root.channel == 3;
+            water-channel: root.channel >= 2;
             readonly: !root.online;
             curve-path: root.curve-path;
             sensor-temp: root.sensor-temp;

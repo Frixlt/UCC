@@ -942,7 +942,7 @@ pub(crate) const NVML_CLOCK_OFFSET_VER1: c_uint =
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-struct NvApiVoltage {
+pub(crate) struct NvApiVoltage {
     version: u32,
     flags: u32,
     padding: [u32; 8],
@@ -978,9 +978,12 @@ pub(crate) struct NvApiState {
     pub(crate) fn_get_voltage: Option<unsafe extern "C" fn(*mut c_void, *mut NvApiVoltage) -> i32>,
     fn_get_bus_id: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
     fn_get_bus_slot_id: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
-    pub(crate) fn_get_vf_points_status: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
-    pub(crate) fn_get_clock_boost_table: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
-    pub(crate) fn_set_clock_boost_table: Option<unsafe extern "C" fn(*mut c_void, *const c_void) -> i32>,
+    pub(crate) fn_get_vf_points_status:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    pub(crate) fn_get_clock_boost_table:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>,
+    pub(crate) fn_set_clock_boost_table:
+        Option<unsafe extern "C" fn(*mut c_void, *const c_void) -> i32>,
     gpu_handles: Vec<usize>,
     bus_slot_handles: HashMap<(u32, u32), Option<usize>>,
     unverified_bound_bdf: Option<String>,
@@ -1390,7 +1393,7 @@ pub struct NvmlWrapper {
     fn_device_get_enforced_power_limit: unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_uint,
     pub(crate) fn_device_get_power_management_limit_constraints:
         unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut c_uint) -> c_uint,
-    fn_device_get_power_management_default_limit:
+    pub(crate) fn_device_get_power_management_default_limit:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_uint>,
     pub(crate) fn_device_get_power_management_limit:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_uint>,
@@ -1419,7 +1422,7 @@ pub struct NvmlWrapper {
     pub(crate) fn_device_get_clock_offsets:
         Option<unsafe extern "C" fn(*mut c_void, *mut NvmlClockOffset) -> c_uint>,
     pub(crate) fn_device_set_clock_offsets:
-        Option<unsafe extern "C" fn(*mut c_void, *const NvmlClockOffset) -> c_uint>,
+        Option<unsafe extern "C" fn(*mut c_void, *mut NvmlClockOffset) -> c_uint>,
     pub(crate) fn_device_get_gpc_clk_vf_offset:
         Option<unsafe extern "C" fn(*mut c_void, *mut i32) -> c_uint>,
     pub(crate) fn_device_set_gpc_clk_vf_offset:
@@ -1615,7 +1618,7 @@ impl NvmlWrapper {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     fn new_with_loader<F>(power_guard: NvidiaPowerGuard, load_lib: F) -> Result<Self, NvmlError>
     where
         F: FnOnce() -> Result<Library, libloading::Error>,
@@ -1633,11 +1636,7 @@ impl NvmlWrapper {
             let lib = unsafe {
                 Library::new("libnvidia-ml.so.1").or_else(|_| Library::new("libnvidia-ml.so"))
             }?;
-            Self::from_library(
-                power_guard,
-                lib,
-                Some(PathBuf::from("libnvidia-api.so.1")),
-            )
+            Self::from_library(power_guard, lib, Some(PathBuf::from("libnvidia-api.so.1")))
         }
         #[cfg(windows)]
         {
@@ -1845,7 +1844,7 @@ impl NvmlWrapper {
                 .ok()
                 .map(|s| *s);
             let fn_device_set_clock_offsets = lib
-                .get::<unsafe extern "C" fn(*mut c_void, *const NvmlClockOffset) -> c_uint>(
+                .get::<unsafe extern "C" fn(*mut c_void, *mut NvmlClockOffset) -> c_uint>(
                     b"nvmlDeviceSetClockOffsets",
                 )
                 .ok()
@@ -2288,13 +2287,6 @@ impl NvmlWrapper {
     ) -> Result<(RwLockReadGuard<'_, ()>, *mut c_void), NvmlError> {
         self.resolve_pinned_handle_and_bdf_by_index(index)
             .map(|(session_guard, handle, _)| (session_guard, handle))
-    }
-
-    pub(crate) fn resolve_pinned_handle_and_bdf_by_index_pub(
-        &self,
-        index: u32,
-    ) -> Result<(RwLockReadGuard<'_, ()>, *mut c_void, String), NvmlError> {
-        self.resolve_pinned_handle_and_bdf_by_index(index)
     }
 
     pub(crate) fn resolve_pinned_handle_by_bdf(

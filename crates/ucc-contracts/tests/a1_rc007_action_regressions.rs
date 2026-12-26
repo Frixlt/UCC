@@ -599,7 +599,10 @@ fn p1_02_temp_profile_lease_inspects_nested_profile_json() {
     })
     .to_string();
     let req = temp_profile_lease_request(json!({"profile_json": priv_profile}));
-    assert_eq!(req.payload.required_privilege(), PrivilegeLevel::ManageHardware);
+    assert_eq!(
+        req.payload.required_privilege(),
+        PrivilegeLevel::ManageHardware
+    );
     assert_eq!(
         req.validate_pre_auth_and_privilege()
             .expect("valid privileged nested"),
@@ -619,7 +622,10 @@ fn p1_02_temp_profile_lease_inspects_nested_profile_json() {
         .expect_err("V12 inside profile_json must be rejected");
     assert_eq!(err.code, ActionErrorCode::SafetyRejected);
     assert_eq!(
-        req.payload.validate_safety().expect_err("safety check").code,
+        req.payload
+            .validate_safety()
+            .expect_err("safety check")
+            .code,
         ActionErrorCode::SafetyRejected
     );
 

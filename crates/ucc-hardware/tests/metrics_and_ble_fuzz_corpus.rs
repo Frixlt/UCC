@@ -967,13 +967,24 @@ fn bluez_cooler_discovery_and_selection_fuzz_invariants() {
             rng.gen_vec(256)
         };
         let name = String::from_utf8_lossy(&raw);
-        let lower = name.to_ascii_lowercase();
-        let expected = if lower.contains("lct22002") {
-            Some(LctDeviceModel::Lct22002)
-        } else if lower.contains("lct21001")
-            || lower.contains("coolingsystem")
-            || lower.contains("aquaris")
+        let trimmed = name.trim();
+        let has_token = |prefix: &str| {
+            trimmed.len() >= prefix.len()
+                && trimmed
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                && matches!(
+                    trimmed.as_bytes().get(prefix.len()),
+                    None | Some(b' ' | b'-' | b'_')
+                )
+        };
+        let expected = if has_token("lct22002")
+            || has_token("coolingsystem lct22002")
+            || has_token("coolingsystem-lct22002")
+            || has_token("coolingsystem_lct22002")
         {
+            Some(LctDeviceModel::Lct22002)
+        } else if has_token("lct21001") || has_token("coolingsystem") || has_token("aquaris") {
             Some(LctDeviceModel::Lct21001)
         } else {
             None

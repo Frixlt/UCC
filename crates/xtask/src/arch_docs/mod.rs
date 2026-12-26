@@ -119,6 +119,8 @@ fn is_valid_prerelease_id(s: &str) -> bool {
     }
 }
 
+// Checks presence of mandatory architecture documentation files.
+#[allow(clippy::disallowed_methods)]
 pub fn run_arch_docs_check(cfg: &ArchDocsConfig) -> ArchDocsReport {
     let mut errors = Vec::new();
     let root = &cfg.repo_root;
@@ -328,6 +330,8 @@ fn check_dbus_and_manifest_parity(
     }
 }
 
+// Checks that legacy plan file has been removed.
+#[allow(clippy::disallowed_methods)]
 fn check_stale_plan_refs(root: &Path, errors: &mut Vec<String>) {
     if root.join("docs/architecture").join(OLD_PLAN_NAME).exists() {
         errors.push(format!(

@@ -500,6 +500,11 @@ impl RamFanController {
         table: &EncodedRamFanTable,
         prev: Option<&EncodedRamFanTable>,
     ) -> Result<(), PlatformError> {
+        if contains_rom_reset_handshake(table) {
+            return Err(PlatformError::InvalidArgument(
+                "RamFan table duty[13..=15] matches EC ROM-reset handshake sequence",
+            ));
+        }
         for i in 0..RAMFAN_POINTS {
             let offset = i as u16;
             if prev.is_none_or(|p| p.up[i] != table.up[i]) {

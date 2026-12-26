@@ -40,7 +40,10 @@ fn cpu_policy_v2_enforces_core0_cap_freq_and_token_charset() {
     assert!(serde_json::from_str::<CpuPolicyV2>(r#"{"min_freq_khz":0}"#).is_err());
     assert!(serde_json::from_str::<CpuPolicyV2>(r#"{"min_freq_khz":99999}"#).is_err());
     assert!(serde_json::from_str::<CpuPolicyV2>(r#"{"max_freq_khz":10000001}"#).is_err());
-    assert!(serde_json::from_str::<CpuPolicyV2>(r#"{"min_freq_khz":100000,"max_freq_khz":10000000}"#).is_ok());
+    assert!(serde_json::from_str::<CpuPolicyV2>(
+        r#"{"min_freq_khz":100000,"max_freq_khz":10000000}"#
+    )
+    .is_ok());
 
     // Strict governor / EPP charset
     for bad in ["", "perf;rm -rf", "../etc/passwd", "power save", "a\nb"] {
@@ -156,13 +159,19 @@ fn id_newtypes_and_lease_variants_validate_on_deserialize() {
 
     // LeaseLifetime standalone
     assert!(serde_json::from_str::<LeaseLifetime>(r#"{"kind":"ttl_seconds","value":0}"#).is_err());
-    assert!(serde_json::from_str::<LeaseLifetime>(r#"{"kind":"ttl_seconds","value":86401}"#).is_err());
+    assert!(
+        serde_json::from_str::<LeaseLifetime>(r#"{"kind":"ttl_seconds","value":86401}"#).is_err()
+    );
     assert!(serde_json::from_str::<LeaseLifetime>(r#"{"kind":"ttl_seconds","value":1}"#).is_ok());
-    assert!(serde_json::from_str::<LeaseLifetime>(r#"{"kind":"ttl_seconds","value":86400}"#).is_ok());
+    assert!(
+        serde_json::from_str::<LeaseLifetime>(r#"{"kind":"ttl_seconds","value":86400}"#).is_ok()
+    );
 
     // LeaseTarget standalone
     assert!(serde_json::from_str::<LeaseTarget>(r#"{"kind":"profile","value":""}"#).is_err());
-    assert!(serde_json::from_str::<LeaseTarget>(r#"{"kind":"device_policy","value":"\n"}"#).is_err());
+    assert!(
+        serde_json::from_str::<LeaseTarget>(r#"{"kind":"device_policy","value":"\n"}"#).is_err()
+    );
     assert!(serde_json::from_str::<LeaseTarget>(r#"{"kind":"profile","value":"quiet"}"#).is_ok());
 }
 
@@ -196,19 +205,28 @@ fn dto_validation_and_deserialize_guards() {
     // Wrong schema_version
     let mut bad_ver = valid_snap.clone();
     bad_ver.schema_version = 1;
-    assert!(serde_json::from_str::<StateSnapshotV2Dto>(&serde_json::to_string(&bad_ver).unwrap()).is_err());
+    assert!(
+        serde_json::from_str::<StateSnapshotV2Dto>(&serde_json::to_string(&bad_ver).unwrap())
+            .is_err()
+    );
 
     // Missing active_profile_id in profiles
     let mut bad_active = valid_snap.clone();
     bad_active.active_profile_id = ProfileId::new("missing");
-    assert!(serde_json::from_str::<StateSnapshotV2Dto>(&serde_json::to_string(&bad_active).unwrap()).is_err());
+    assert!(serde_json::from_str::<StateSnapshotV2Dto>(
+        &serde_json::to_string(&bad_active).unwrap()
+    )
+    .is_err());
 
     // Dangling state_map target
     let mut bad_map = valid_snap;
     bad_map
         .state_map
         .insert(PowerSlot::Battery, ProfileId::new("ghost"));
-    assert!(serde_json::from_str::<StateSnapshotV2Dto>(&serde_json::to_string(&bad_map).unwrap()).is_err());
+    assert!(
+        serde_json::from_str::<StateSnapshotV2Dto>(&serde_json::to_string(&bad_map).unwrap())
+            .is_err()
+    );
 
     // ConfigPatchV2Dto default is valid, invalid nested charging fails
     assert!(serde_json::from_str::<ConfigPatchV2Dto>("{}").is_ok());
@@ -234,5 +252,8 @@ fn dto_validation_and_deserialize_guards() {
         },
     };
     let env_json = serde_json::to_string(&ok_env).unwrap();
-    assert_eq!(serde_json::from_str::<EventEnvelopeV2>(&env_json).unwrap(), ok_env);
+    assert_eq!(
+        serde_json::from_str::<EventEnvelopeV2>(&env_json).unwrap(),
+        ok_env
+    );
 }

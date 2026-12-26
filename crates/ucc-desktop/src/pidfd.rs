@@ -148,6 +148,27 @@ impl ProcessTerminator {
         rc > 0 && (pfd.revents & nix::libc::POLLIN) != 0
     }
 
+    #[cfg(target_os = "linux")]
+    fn wait_for_late_target_grace(fd: &OwnedFd, pid: i64, grace: Duration) {
+        #[allow(clippy::disallowed_methods)] // monotonic grace period for late pidfd target
+        let deadline = safe_deadline(Instant::now(), grace);
+        #[allow(clippy::disallowed_methods)] // monotonic grace period for late pidfd target
+        while Instant::now() < deadline {
+            if Self::pidfd_exited(fd) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if Self::pidfd_exited(fd) {
+            return;
+        }
+        if let Err(e) = Self::pidfd_send_signal(fd, nix::libc::SIGKILL) {
+            if e.raw_os_error() != Some(nix::libc::ESRCH) {
+                tracing::warn!("PID {pid}: late SIGKILL failed: {e}");
+            }
+        }
+    }
+
     #[cfg(not(target_os = "linux"))]
     pub async fn terminate(&self, targets: &[TerminationTarget]) -> TerminationReport {
         let mut report = TerminationReport::default();
@@ -182,6 +203,7 @@ impl ProcessTerminator {
         }
 
         let reader = self.reader.clone();
+        let escalation = self.escalation;
         let targets_owned = targets.to_vec();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
@@ -277,12 +299,12 @@ impl ProcessTerminator {
                         }
                     };
                     if let Some(late_fd) = late_fd {
-                        tracing::warn!("PID {}: late after timeout; sending SIGKILL", target.pid);
-                        if let Err(e) = Self::pidfd_send_signal(&late_fd, nix::libc::SIGKILL) {
-                            if e.raw_os_error() != Some(nix::libc::ESRCH) {
-                                tracing::warn!("PID {}: late SIGKILL failed: {e}", target.pid);
-                            }
-                        }
+                        tracing::warn!(
+                            "PID {}: late after timeout; waiting {:?} grace period before SIGKILL",
+                            target.pid,
+                            escalation
+                        );
+                        Self::wait_for_late_target_grace(&late_fd, target.pid, escalation);
                         break;
                     }
                 }
