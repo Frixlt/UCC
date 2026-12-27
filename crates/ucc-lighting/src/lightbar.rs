@@ -4,7 +4,9 @@
 
 #[cfg(test)]
 use crate::hid_transport::LIGHTBAR_FRONT_ZONES;
-use crate::transport::{LightbarCapabilities, LightingError, LightingTransport, RgbColor};
+use crate::transport::{
+    HwEffectSpec, LightbarCapabilities, LightingError, LightingTransport, RgbColor,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -162,6 +164,7 @@ pub struct LightbarPowerProfile {
     pub brightness_val: u8,
     pub mode: LightbarAnimation,
     pub color_mode: LightbarColorMode,
+    pub hw_effect: Option<HwEffectSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +176,7 @@ pub struct LidLogoSettings {
     pub respect_dnd: bool,
     pub welcome_anim: bool,
     pub notify_enabled: bool,
+    pub hw_effect: Option<HwEffectSpec>,
     pub ac: Option<LightbarPowerProfile>,
     pub type_c: Option<LightbarPowerProfile>,
     pub bat: Option<LightbarPowerProfile>,
@@ -188,6 +192,7 @@ impl Default for LidLogoSettings {
             respect_dnd: true,
             welcome_anim: false,
             notify_enabled: false,
+            hw_effect: None,
             ac: None,
             type_c: None,
             bat: None,
@@ -212,6 +217,7 @@ impl LidLogoSettings {
                 brightness_val: self.brightness,
                 mode: LightbarAnimation::Pulse,
                 color_mode: LightbarColorMode::Fixed(self.color),
+                hw_effect: self.hw_effect,
             },
         }
     }
@@ -222,6 +228,7 @@ impl LidLogoSettings {
             || !self.respect_dnd
             || self.welcome_anim
             || self.notify_enabled
+            || self.hw_effect.is_some()
             || self.ac.is_some()
             || self.type_c.is_some()
             || self.bat.is_some()
@@ -250,18 +257,21 @@ impl Default for LightbarSettings {
                 brightness_val: 255,
                 mode: LightbarAnimation::Pulse,
                 color_mode: LightbarColorMode::Auto,
+                hw_effect: None,
             },
             type_c: LightbarPowerProfile {
                 enabled: true,
                 brightness_val: 150,
                 mode: LightbarAnimation::Pulse,
                 color_mode: LightbarColorMode::Auto,
+                hw_effect: None,
             },
             bat: LightbarPowerProfile {
                 enabled: false,
                 brightness_val: 50,
                 mode: LightbarAnimation::Pulse,
                 color_mode: LightbarColorMode::Auto,
+                hw_effect: None,
             },
             lid_logo: None,
         }
@@ -375,6 +385,13 @@ impl LightbarSettings {
                         )?);
                     }
                 }
+                if let Some(fx) = prof_obj.get("hw_effect") {
+                    target.hw_effect = if fx.is_null() {
+                        None
+                    } else {
+                        Some(HwEffectSpec::from_json(fx)?)
+                    };
+                }
             }
         }
 
@@ -418,6 +435,13 @@ impl LightbarSettings {
                     LightingError::InvalidConfig("Invalid lid_logo notify_enabled flag".into())
                 })?;
             }
+            if let Some(fx) = logo_obj.get("hw_effect") {
+                logo.hw_effect = if fx.is_null() {
+                    None
+                } else {
+                    Some(HwEffectSpec::from_json(fx)?)
+                };
+            }
             if let Some(ps_val) = logo_obj.get("power_settings").filter(|v| !v.is_null()) {
                 let ps = ps_val.as_object().ok_or_else(|| {
                     LightingError::InvalidConfig(
@@ -445,6 +469,7 @@ impl LightbarSettings {
                         brightness_val: logo.brightness,
                         mode: LightbarAnimation::Pulse,
                         color_mode: LightbarColorMode::Fixed(logo.color),
+                        hw_effect: logo.hw_effect,
                     });
                     if let Some(en) = prof_obj.get("enabled") {
                         target.enabled = en.as_bool().ok_or_else(|| {
@@ -476,6 +501,13 @@ impl LightbarSettings {
                             )?);
                         }
                     }
+                    if let Some(fx) = prof_obj.get("hw_effect") {
+                        target.hw_effect = if fx.is_null() {
+                            None
+                        } else {
+                            Some(HwEffectSpec::from_json(fx)?)
+                        };
+                    }
                     *slot = Some(target);
                 }
             }
@@ -491,12 +523,15 @@ impl LightbarSettings {
                 LightbarColorMode::Auto => json!("Auto"),
                 LightbarColorMode::Fixed(c) => json!([c.r, c.g, c.b]),
             };
-            json!({
-                "enabled": p.enabled,
-                "brightness_val": p.brightness_val,
-                "mode": p.mode.as_str(),
-                "color_mode": color_mode,
-            })
+            let mut obj = serde_json::Map::new();
+            obj.insert("enabled".into(), json!(p.enabled));
+            obj.insert("brightness_val".into(), json!(p.brightness_val));
+            obj.insert("mode".into(), json!(p.mode.as_str()));
+            obj.insert("color_mode".into(), color_mode);
+            if let Some(ref fx) = p.hw_effect {
+                obj.insert("hw_effect".into(), fx.to_json());
+            }
+            Value::Object(obj)
         };
 
         let mut out = json!({
@@ -522,6 +557,9 @@ impl LightbarSettings {
                 logo_map.insert("respect_dnd".into(), json!(logo.respect_dnd));
                 logo_map.insert("welcome_anim".into(), json!(logo.welcome_anim));
                 logo_map.insert("notify_enabled".into(), json!(logo.notify_enabled));
+                if let Some(ref fx) = logo.hw_effect {
+                    logo_map.insert("hw_effect".into(), fx.to_json());
+                }
                 let mut ps_map = serde_json::Map::new();
                 if let Some(ref p) = logo.ac {
                     ps_map.insert("ac".into(), profile_to_json(p));
@@ -1044,7 +1082,26 @@ impl LightbarController {
             return Ok(());
         }
         let (on, rgb, br) = self.resolve_lid_logo_idle(&logo);
-        if let Err(e) = self.write_lid_logo_raw(on, rgb, br) {
+        let logo_fx = on
+            .then(|| logo.effective_profile(self.power_mode).hw_effect)
+            .flatten();
+        let apply_res = if let Some(mut spec) = logo_fx {
+            spec.brightness = br;
+            match self.transport.write_lightbar_effect(true, &spec) {
+                Ok(()) => {
+                    self.lid_logo_last_written_color = Some(rgb);
+                    Ok(())
+                }
+                Err(LightingError::Unavailable) => self.write_lid_logo_raw(on, rgb, br),
+                Err(err) => {
+                    self.lid_logo_last_written_color = None;
+                    Err(err)
+                }
+            }
+        } else {
+            self.write_lid_logo_raw(on, rgb, br)
+        };
+        if let Err(e) = apply_res {
             self.set_lid_logo_error(e.to_string());
             return Err(e);
         }
@@ -2091,6 +2148,24 @@ impl LightbarController {
             if !shared_zone_logo {
                 self.write_brightness_result(0)?;
             }
+        } else if let Some(mut fx) = prof.hw_effect {
+            fx.brightness = prof.brightness_val;
+            match self.transport.write_lightbar_effect(false, &fx) {
+                Ok(()) => {
+                    self.last_written_brightness = Some(u32::from(prof.brightness_val));
+                    self.last_written_color = Some(fx.palette[0]);
+                }
+                Err(LightingError::Unavailable) => {
+                    self.write_brightness_result(prof.brightness_val)?;
+                    self.write_color_result(idle_color)?;
+                }
+                Err(err) => {
+                    self.last_written_brightness = None;
+                    self.last_written_color = None;
+                    self.set_front_error(err.to_string());
+                    return Err(err);
+                }
+            }
         } else if idle_color == RgbColor::BLACK {
             // Clear Flash/PulseOff or disabled idle color before restoring front lightbar brightness.
             self.write_color_result(RgbColor::BLACK)?;
@@ -2105,7 +2180,29 @@ impl LightbarController {
         // so 048D:7000 zone 5 is not overwritten by write_lightbar_color.
         if let Some((logo_on, logo_rgb, logo_br)) = lid_logo_idle {
             if logo_on {
-                if let Err(e) = self.write_lid_logo_raw(true, logo_rgb, logo_br) {
+                let logo_fx = self
+                    .config
+                    .lid_logo
+                    .and_then(|l| l.effective_profile(self.power_mode).hw_effect);
+                let logo_res = if let Some(mut spec) = logo_fx {
+                    spec.brightness = logo_br;
+                    match self.transport.write_lightbar_effect(true, &spec) {
+                        Ok(()) => {
+                            self.lid_logo_last_written_color = Some(logo_rgb);
+                            Ok(())
+                        }
+                        Err(LightingError::Unavailable) => {
+                            self.write_lid_logo_raw(true, logo_rgb, logo_br)
+                        }
+                        Err(err) => {
+                            self.lid_logo_last_written_color = None;
+                            Err(err)
+                        }
+                    }
+                } else {
+                    self.write_lid_logo_raw(true, logo_rgb, logo_br)
+                };
+                if let Err(e) = logo_res {
                     self.set_lid_logo_error(e.to_string());
                     return Err(e);
                 }

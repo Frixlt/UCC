@@ -10,7 +10,8 @@ use crate::hidraw_linux::HidrawDeviceTransport;
 #[cfg(not(windows))]
 use crate::transport::SysfsLedTransport;
 use crate::transport::{
-    KeyboardCapabilities, LightbarCapabilities, LightingError, LightingTransport, RgbColor,
+    HwEffectSpec, KeyboardCapabilities, LightbarCapabilities, LightingError, LightingTransport,
+    RgbColor,
 };
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -117,6 +118,20 @@ pub enum Ite7001Effect {
     Clash = 0x04,
     Catchup = 0x05,
     Meteor = 0x06,
+}
+
+impl Ite7001Effect {
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0x01 => Some(Self::Static),
+            0x02 => Some(Self::Breathing),
+            0x03 => Some(Self::Wave),
+            0x04 => Some(Self::Clash),
+            0x05 => Some(Self::Catchup),
+            0x06 => Some(Self::Meteor),
+            _ => None,
+        }
+    }
 }
 
 /// Maps UI speed level (`0..=4`, slowest -> fastest) to OEM ITE inverted raw speed values
@@ -1031,6 +1046,7 @@ impl UniwillHidTransport {
         if !state.lightbar_7001_powered {
             let pwr_on = [0x1A, 0x02, 0x01, 0x04, 0x00, 0x00, 0x00, 0x01];
             self.hid.send_feature_report(&dev.path, &pwr_on)?;
+            self.protocol_delay(ITE_7001_STOP_FX_DELAY);
             state.lightbar_7001_powered = true;
         }
         Ok(())
@@ -1044,6 +1060,7 @@ impl UniwillHidTransport {
         if !state.lightbar_7001_zone3_powered {
             let pwr_on = [0x1A, 0x03, 0x01, 0x04, 0x00, 0x00, 0x00, 0x01];
             self.hid.send_feature_report(&dev.path, &pwr_on)?;
+            self.protocol_delay(ITE_7001_STOP_FX_DELAY);
             state.lightbar_7001_zone3_powered = true;
         }
         Ok(())
@@ -2008,6 +2025,217 @@ impl UniwillHidTransport {
             )
         })
     }
+
+    /// Applies a native hardware effect on ITE `048D:600B` (`PerKey126`) or `048D:CE00` (`FourZone`).
+    pub fn write_keyboard_effect(&self, spec: &HwEffectSpec) -> Result<(), LightingError> {
+        let mut state = self.keyboard.lock().unwrap_or_else(|e| e.into_inner());
+        if spec.code == 0 || spec.code == 0x33 {
+            return Err(LightingError::InvalidConfig(format!(
+                "Invalid keyboard hardware effect code 0x{:02X}",
+                spec.code
+            )));
+        }
+        let level = Self::scale_keyboard_brightness(u32::from(spec.brightness));
+        let speed_raw = ite_speed_level_to_raw(spec.speed.saturating_sub(1).min(4), false);
+        let color_arg = if spec.cycle { 0x08 } else { 0x01 };
+        let hw_dir = match spec.direction {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            3 => 4,
+            _ => 0,
+        };
+        let slots: usize = if spec.cycle { 7 } else { 1 };
+        self.with_cached_device_retry(&mut *state, |state, dev| {
+            if level == 0 {
+                let off = [0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                return self.hid.send_feature_report(&dev.path, &off);
+            }
+            if matches!(
+                self.keyboard_kind_for(state, dev),
+                IteKeyboardKind::FourZone
+            ) {
+                let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                let reset_fx = [0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                self.hid.send_feature_report(&dev.path, &stop_fx)?;
+                self.hid.send_feature_report(&dev.path, &reset_fx)?;
+                self.protocol_delay(ITE_CE00_STOP_RESET_DELAY);
+            }
+            for (idx, c) in spec.palette.iter().take(slots).enumerate() {
+                let pkt = [0x14, 0x00, (idx + 1) as u8, c.r, c.g, c.b, 0x00, 0x00];
+                self.hid.send_feature_report(&dev.path, &pkt)?;
+            }
+            let apply = [
+                0x08, 0x02, spec.code, speed_raw, level, color_arg, hw_dir, 0x00,
+            ];
+            self.hid.send_feature_report(&dev.path, &apply)
+        })?;
+        state.cached_brightness = Some(u32::from(spec.brightness));
+        Ok(())
+    }
+
+    /// Applies a native hardware effect (`Ite7001Effect`) to the front lightbar (`is_logo = false`,
+    /// Zone 2 `0x22`) or lid logo (`is_logo = true`, Zone 3 `0x23`) on `048D:7001` / `048D:7000`.
+    pub fn write_lightbar_effect(
+        &self,
+        is_logo: bool,
+        spec: &HwEffectSpec,
+    ) -> Result<(), LightingError> {
+        let Some(effect) = Ite7001Effect::from_code(spec.code) else {
+            return Err(LightingError::InvalidConfig(format!(
+                "Unsupported lightbar hardware effect code 0x{:02X} (expected 1..=6)",
+                spec.code
+            )));
+        };
+        if spec.brightness == 0 {
+            return if is_logo {
+                self.write_lid_logo(false, RgbColor::BLACK, 0)
+            } else {
+                self.write_lightbar_brightness(0)
+            };
+        }
+        let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_z2_active = state.lightbar_7001_zone2_active;
+        let saved_z2_powered = state.lightbar_7001_powered || saved_z2_active;
+        let saved_z2_colors = state.cached_7001_zone2_colors;
+        let saved_brightness = state.cached_brightness;
+        let saved_lid_logo_active = state.lid_logo_active;
+        let speed_raw = ite_speed_level_to_raw(spec.speed.saturating_sub(1).min(4), is_logo);
+        let color_arg = if spec.cycle { 0x08 } else { 0x01 };
+        let hw_dir = match spec.direction {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            3 => 4,
+            _ => 0,
+        };
+        let slots: usize = if spec.cycle { 7 } else { 1 };
+        self.with_cached_device_retry(&mut *state, |state, dev| {
+            if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
+                let mask = self.ite7000_mask_once(state, dev);
+                if is_logo && !mask.has_logo() {
+                    return Err(LightingError::Unavailable);
+                }
+                self.ensure_lightbar_ec_power_on(state)?;
+                let zone = if is_logo {
+                    Ite7000Zone::Logo
+                } else {
+                    Ite7000Zone::Base
+                };
+                let level = Self::scale_keyboard_brightness(u32::from(spec.brightness));
+                for (idx, c) in spec.palette.iter().take(slots).enumerate() {
+                    let pkt = [
+                        0x14,
+                        zone.color_flag(),
+                        (idx + 1) as u8,
+                        c.r,
+                        c.g,
+                        c.b,
+                        0x00,
+                        0x00,
+                    ];
+                    self.hid.send_feature_report(&dev.path, &pkt)?;
+                }
+                let apply = [
+                    0x08,
+                    zone.effect_ctrl(),
+                    effect as u8,
+                    speed_raw,
+                    level,
+                    color_arg,
+                    hw_dir,
+                    0x00,
+                ];
+                self.hid.send_feature_report(&dev.path, &apply)?;
+                if is_logo {
+                    state.lid_logo_active = true;
+                } else {
+                    state.cached_brightness = Some(u32::from(spec.brightness));
+                    state.lightbar_7000_active_zones |= Ite7000ZoneMask::BASE;
+                }
+                return Ok(());
+            }
+            if is_logo && self.ec_lid_logo_hook.is_none() {
+                return Err(LightingError::Unavailable);
+            }
+            self.ensure_lightbar_ec_power_on(state)?;
+            // Mandatory Stop FX (0x08 0x05) + >= 20 ms delay on 048D:7001 FW 31.05 before
+            // switching hardware effects to prevent USB WDT reset (ENODEV).
+            let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+            self.hid.send_feature_report(&dev.path, &stop_fx)?;
+            self.protocol_delay(ITE_7001_STOP_FX_DELAY);
+            state.lightbar_7001_powered = false;
+            state.lightbar_7001_zone2_active = false;
+            state.lightbar_7001_zone3_powered = false;
+
+            let zone_id: u8 = if is_logo { 0x03 } else { 0x02 };
+            let zone_ctrl: u8 = if is_logo { 0x23 } else { 0x22 };
+            if is_logo {
+                self.ensure_7001_zone3_power_on(state, dev)?;
+            } else {
+                self.ensure_7001_zone2_power_on(state, dev)?;
+            }
+            for (idx, c) in spec.palette.iter().take(slots).enumerate() {
+                let pkt = [0x14, zone_id, (idx + 1) as u8, c.r, c.g, c.b, 0x00, 0x00];
+                self.hid.send_feature_report(&dev.path, &pkt)?;
+            }
+            let raw_level = Self::scale_lightbar_7001_brightness(u32::from(spec.brightness));
+            let lb_level = if is_logo {
+                raw_level
+            } else {
+                Self::limit_lightbar_7001_brightness_with_percent(
+                    raw_level,
+                    &spec.palette[..slots],
+                    self.lightbar_power_limit_percent(),
+                )
+            };
+            let pkt = build_7001_effect_packet(
+                zone_ctrl, effect, speed_raw, lb_level, color_arg, hw_dir, false,
+            )?;
+            self.hid.send_feature_report(&dev.path, &pkt)?;
+            if is_logo {
+                if let Some(ref hook) = self.ec_lid_logo_hook {
+                    hook(true, spec.palette[0], spec.brightness)?;
+                }
+                state.lid_logo_active = true;
+                // Restore Zone 2 front bar if Stop FX extinguished an active front lightbar.
+                if saved_z2_powered && saved_brightness.is_none_or(|b| b > 0) {
+                    if let Some(z2_colors) = saved_z2_colors {
+                        if z2_colors.iter().any(|&c| c != RgbColor::BLACK) {
+                            let z2_level = Self::limit_lightbar_7001_brightness_with_percent(
+                                saved_brightness
+                                    .map(Self::scale_lightbar_7001_brightness)
+                                    .unwrap_or(100),
+                                &z2_colors,
+                                self.lightbar_power_limit_percent(),
+                            );
+                            if z2_level > 0 && self.ensure_7001_zone2_power_on(state, dev).is_ok() {
+                                let mut ok = true;
+                                for (idx, c) in z2_colors.iter().enumerate() {
+                                    let p = [0x14, 0x02, (idx + 1) as u8, c.r, c.g, c.b, 0, 0];
+                                    if self.hid.send_feature_report(&dev.path, &p).is_err() {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    let apply_z2 = [0x08, 0x22, 0x01, 0x01, z2_level, 0x01, 0, 0];
+                                    if self.hid.send_feature_report(&dev.path, &apply_z2).is_ok() {
+                                        state.lightbar_7001_zone2_active = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                state.lightbar_7001_zone2_active = true;
+                state.cached_brightness = Some(u32::from(spec.brightness));
+                state.lid_logo_active = saved_lid_logo_active;
+            }
+            Ok(())
+        })
+    }
 }
 
 impl LightingTransport for UniwillHidTransport {
@@ -2641,6 +2869,18 @@ impl LightingTransport for UniwillHidTransport {
         brightness: u8,
     ) -> Result<(), LightingError> {
         UniwillHidTransport::write_lid_logo(self, enabled, rgb, brightness)
+    }
+
+    fn write_keyboard_effect(&self, spec: &HwEffectSpec) -> Result<(), LightingError> {
+        UniwillHidTransport::write_keyboard_effect(self, spec)
+    }
+
+    fn write_lightbar_effect(
+        &self,
+        is_logo: bool,
+        spec: &HwEffectSpec,
+    ) -> Result<(), LightingError> {
+        UniwillHidTransport::write_lightbar_effect(self, is_logo, spec)
     }
 }
 

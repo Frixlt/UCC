@@ -1605,6 +1605,68 @@ impl LiveUccdBackend {
             );
             return false;
         }
+        if let Ok(Value::Object(ref obj)) =
+            serde_json::from_str::<Value>(keyboard_backlight_states_json)
+        {
+            if let Some(fx_val) = obj.get("hwEffect").filter(|_| !obj.contains_key("states")) {
+                let Ok(spec) = ucc_lighting::HwEffectSpec::from_json(fx_val) else {
+                    tracing::warn!(
+                        "set_keyboard_backlight_states_json rejected: invalid hwEffect payload"
+                    );
+                    return false;
+                };
+                if self.write_aborted_by_shutdown() || self.is_tx_journal_blocked() {
+                    return false;
+                }
+                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || self.is_hid_lighting_poisoned()
+                    || !self.allows_runtime_mutation()
+                    || self.is_tx_journal_blocked()
+                {
+                    return false;
+                }
+                if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
+                    return true;
+                }
+                let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy();
+                let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+                if self.write_aborted_by_shutdown()
+                    || self.cooler_suspending.load(Ordering::SeqCst)
+                    || self.is_ec_poisoned()
+                    || self.is_hid_lighting_poisoned()
+                    || !self.allows_runtime_mutation()
+                    || self.is_tx_journal_blocked()
+                {
+                    return false;
+                }
+                if !ctrl.is_available() {
+                    if let Err(err) = ctrl.init() {
+                        tracing::warn!(
+                            "set_keyboard_backlight_states_json (hwEffect): keyboard init failed: {err}"
+                        );
+                    }
+                }
+                let blanked_under_lid = self.is_lid_closed() && blank_kbd_on_lid_close;
+                let mut effective_spec = spec;
+                if blanked_under_lid {
+                    effective_spec.brightness = 0;
+                }
+                self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                let res = ctrl.apply_effect(&effective_spec);
+                self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst);
+                if let Err(err) = res {
+                    tracing::warn!(
+                        "set_keyboard_backlight_states_json (hwEffect) rejected: ctrl.apply_effect failed: {err}"
+                    );
+                    return false;
+                }
+                return true;
+            }
+        }
         let Some((states, kb_profile_id)) =
             Self::parse_keyboard_states_payload(keyboard_backlight_states_json)
         else {

@@ -88,16 +88,31 @@ pub(super) fn painted(v: &Vm) -> Option<Vec<Value>> {
     let mut rows = canvas(v).to_vec();
     let rgb = v.draft.fields.get("rgb0-0");
     let level = v.draft.fields.get("level0-0");
-    for &i in &v.draft.zones {
-        let row = rows.get_mut(i)?;
-        let mut s: KeyboardBacklightState = serde_json::from_value(row.clone()).ok()?;
-        if let Some(value) = rgb {
-            [s.red, s.green, s.blue] = parse_rgb(value)?
+    if v.draft.zones.is_empty() {
+        if rgb.is_some() || level.is_some() {
+            for row in &mut rows {
+                let mut s: KeyboardBacklightState = serde_json::from_value(row.clone()).ok()?;
+                if let Some(value) = rgb {
+                    [s.red, s.green, s.blue] = parse_rgb(value)?;
+                }
+                if let Some(value) = level {
+                    s.brightness = value.parse().ok()?;
+                }
+                *row = json!(s);
+            }
         }
-        if let Some(value) = level {
-            s.brightness = value.parse().ok()?
+    } else {
+        for &i in &v.draft.zones {
+            let row = rows.get_mut(i)?;
+            let mut s: KeyboardBacklightState = serde_json::from_value(row.clone()).ok()?;
+            if let Some(value) = rgb {
+                [s.red, s.green, s.blue] = parse_rgb(value)?
+            }
+            if let Some(value) = level {
+                s.brightness = value.parse().ok()?
+            }
+            *row = json!(s);
         }
-        *row = json!(s);
     }
     checked(v, &rows)?;
     Some(rows)
@@ -169,6 +184,9 @@ pub fn controls(v: &mut Vm, op: &str, arg: &str, call: &mut Option<Call>) -> Opt
             scene.code = code;
             scene.restart();
             scene.focus = None;
+            if tab == 0 && code != 51 {
+                v.draft.key_id.clear();
+            }
         }
         "fx-speed" => v.draft.scenes[tab].speed = num()?.clamp(1, 5),
         "fx-dir" => v.draft.scenes[tab].dir = num()?.min(5),

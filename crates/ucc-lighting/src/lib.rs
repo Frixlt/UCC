@@ -48,8 +48,8 @@ pub use lightbar::{
     LightbarPowerProfile, LightbarSettings, LIGHTBAR_FRAME_INTERVAL,
 };
 pub use transport::{
-    KeyboardCapabilities, LightbarCapabilities, LightingError, LightingOp, LightingTransport,
-    MockLightingTransport, RgbColor, SysfsLedTransport,
+    HwEffectSpec, KeyboardCapabilities, LightbarCapabilities, LightingError, LightingOp,
+    LightingTransport, MockLightingTransport, RgbColor, SysfsLedTransport,
 };
 #[cfg(windows)]
 pub use windows_hid::LiveWinHidSysApi;

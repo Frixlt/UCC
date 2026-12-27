@@ -169,49 +169,103 @@ pub fn write(v: &Vm) -> Option<Call> {
     let (rgb, b) = current(v);
     let [r, g, blue] = parse_rgb(&rgb)?;
     let level = b.parse::<u8>().ok()?;
+    let scene = v.draft.scenes.get(v.route.1)?;
     if v.route.1 == 0 {
-        if v.draft.scenes[0].code != 51 || (v.draft.keymap.is_none() && v.draft.zones.is_empty()) {
+        if scene.code == 51 {
+            let has_edit = v.draft.keymap.is_some()
+                || !v.draft.zones.is_empty()
+                || v.draft.fields.contains_key("rgb0-0")
+                || v.draft.fields.contains_key("level0-0");
+            if !has_edit {
+                return None;
+            }
+            let rows = painted(v)?;
+            let payload = if let Some(row) = saved(v).find(|r| {
+                r["id"] == v.draft.key_id
+                    && array(r["json"].get("states").unwrap_or(&r["json"])) == rows
+            }) {
+                json!({"keyboardProfileId":row["id"],"states":rows})
+            } else {
+                json!(rows)
+            };
+            return Some(Call::Text(
+                "SetKeyboardBacklightStatesJSON",
+                "json",
+                payload.to_string(),
+            ));
+        }
+        if !crate::effects::Scene::is_hardware_supported(0, scene.code) {
             return None;
         }
-        let rows = painted(v)?;
-        let payload = if let Some(row) = saved(v).find(|r| {
-            r["id"] == v.draft.key_id
-                && array(r["json"].get("states").unwrap_or(&r["json"])) == rows
-        }) {
-            json!({"keyboardProfileId":row["id"],"states":rows})
-        } else {
-            json!(rows)
-        };
+        let mut palette = scene.slots;
+        if !scene.cycle {
+            palette[0] = [r, g, blue];
+        }
+        let payload = json!({
+            "hwEffect": {
+                "code": scene.code,
+                "speed": scene.speed,
+                "direction": scene.dir,
+                "brightness": level,
+                "palette": palette,
+                "cycle": scene.cycle,
+            }
+        });
         return Some(Call::Text(
             "SetKeyboardBacklightStatesJSON",
             "json",
             payload.to_string(),
         ));
     }
-    if !matches!(v.draft.scenes[v.route.1].code, 1 | 255) {
+    if !crate::effects::Scene::is_hardware_supported(v.route.1, scene.code) {
         return None;
     }
-    let level = if v.draft.scenes[v.route.1].code == 255 {
-        0
+    let level = if scene.code == 255 { 0 } else { level };
+    let hw_effect = if (2..=6).contains(&scene.code) && level > 0 {
+        let mut palette = scene.slots;
+        if !scene.cycle {
+            palette[0] = [r, g, blue];
+        }
+        json!({
+            "code": scene.code,
+            "speed": scene.speed,
+            "direction": scene.dir,
+            "brightness": level,
+            "palette": palette,
+            "cycle": scene.cycle,
+        })
     } else {
-        level
+        Value::Null
     };
     let mut payload = v.get("GetLightbarSettingsJSON").clone();
-    let (item, ck, bk) = if v.route.1 == 1 {
-        (
-            payload
-                .get_mut("power_settings")?
-                .get_mut(MODES[v.selected.min(2)])?,
-            "color_mode",
-            "brightness_val",
-        )
+    if !payload.is_object() {
+        payload = json!({});
+    }
+    if v.route.1 == 1 {
+        payload
+            .as_object_mut()?
+            .insert("managed".into(), json!(true));
+        let obj = payload
+            .get_mut("power_settings")?
+            .get_mut(MODES[v.selected.min(2)])?
+            .as_object_mut()?;
+        obj.insert("color_mode".into(), json!([r, g, blue]));
+        obj.insert("brightness_val".into(), json!(level));
+        obj.insert("enabled".into(), json!(level > 0));
+        obj.insert("hw_effect".into(), hw_effect);
     } else {
-        (payload.get_mut("lid_logo")?, "color", "brightness")
-    };
-    let obj = item.as_object_mut()?;
-    obj.insert(ck.into(), json!([r, g, blue]));
-    obj.insert(bk.into(), json!(level));
-    obj.insert("enabled".into(), json!(level > 0));
+        let root_obj = payload.as_object_mut()?;
+        if !root_obj.get("lid_logo").is_some_and(Value::is_object) {
+            root_obj.insert("lid_logo".into(), json!({}));
+        }
+        let obj = root_obj.get_mut("lid_logo")?.as_object_mut()?;
+        obj.insert("color".into(), json!([r, g, blue]));
+        obj.insert("brightness".into(), json!(level));
+        obj.insert("enabled".into(), json!(level > 0));
+        obj.insert("silent_mode".into(), json!(false));
+        obj.insert("power_settings".into(), Value::Null);
+        obj.insert("hw_effect".into(), hw_effect);
+    }
     Some(Call::Text(
         "SetLightbarSettingsJSON",
         "json",

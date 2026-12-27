@@ -484,6 +484,29 @@ impl KeyboardBacklightController {
         Ok(())
     }
 
+    /// Applies a native controller hardware lighting effect (`048D:600B` / `048D:CE00`).
+    pub fn apply_effect(
+        &mut self,
+        spec: &crate::transport::HwEffectSpec,
+    ) -> Result<(), LightingError> {
+        if !self.is_available() {
+            self.init()?;
+        }
+        let caps = self
+            .capabilities
+            .as_ref()
+            .filter(|c| c.zones > 0)
+            .ok_or(LightingError::Unavailable)?;
+        let clamped_brightness = u32::from(spec.brightness).min(caps.max_brightness).min(255) as u8;
+        let mut eff = *spec;
+        eff.brightness = clamped_brightness;
+        self.transport.write_keyboard_effect(&eff)?;
+        for state in &mut self.current_states {
+            state.brightness = clamped_brightness;
+        }
+        Ok(())
+    }
+
     fn apply_raw_states(&mut self, raw: Vec<KeyboardStateDto>) -> Result<(), LightingError> {
         let caps = self
             .capabilities

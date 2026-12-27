@@ -109,7 +109,10 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
         saved_name,
         saved_id,
         name: v.draft.value("led-name").into(),
-        staged: v.draft.keymap.is_some(),
+        staged: v.draft.keymap.is_some()
+            || v.draft.fields.contains_key("rgb0-0")
+            || v.draft.fields.contains_key("level0-0")
+            || (tab == 0 && s.code != 51 && Scene::is_hardware_supported(0, s.code)),
         picker: v.draft.dropper,
         hint: if tab == 0 && s.reactive() {
             v.t(FxTap)
@@ -117,11 +120,7 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
             ""
         }
         .into(),
-        preview: if tab == 0 {
-            s.code != 51
-        } else {
-            !matches!(s.code, 1 | 255)
-        },
+        preview: !Scene::is_hardware_supported(tab, s.code),
         notice: v.t(if tab == 0 { FxPreview } else { FxBarPreview }).into(),
         has_hidden_builtins: !v.pref.hidden_builtin_lighting_presets.is_empty(),
     });

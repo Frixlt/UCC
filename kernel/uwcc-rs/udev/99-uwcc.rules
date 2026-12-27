@@ -6,6 +6,10 @@ ACTION!="add|change", GOTO="uwcc_end"
 # Uniwill EC/WMI character device (/dev/uwcc): root-owned daemon access only.
 SUBSYSTEM=="misc", KERNEL=="uwcc", OWNER="root", GROUP="root", MODE="0600", TAG+="systemd", GOTO="uwcc_end"
 
+# Enable USB autosuspend on backlight-only ITE HID controllers (key input uses PS/2 on these
+# chassis, so keeping power/control=on blocks xHCI/SoC s0ix sleep and pins PMC2:XHCI LTR).
+SUBSYSTEM=="usb", ATTR{idVendor}=="048d", ATTR{idProduct}=="600b|7000|7001", TEST=="power/control", ATTR{power/control}="auto", GOTO="uwcc_end"
+
 SUBSYSTEM!="hidraw", GOTO="uwcc_end"
 
 # ITE 8291r3 per-key / 4-zone RGB keyboard lighting interfaces (048D:600B, 048D:600C, 048D:CE00, interface 01 only — excludes boot keyboard 00)

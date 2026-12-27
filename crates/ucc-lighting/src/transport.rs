@@ -31,6 +31,123 @@ impl RgbColor {
     }
 }
 
+/// Hardware lighting effect specification for ITE USB HID controllers (`048D:600B` and `048D:7001`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HwEffectSpec {
+    /// Firmware effect code (`1..=6` for `048D:7001`, `1..=21` for `048D:600B`).
+    pub code: u8,
+    /// UI speed level `1..=5` (slowest to fastest).
+    pub speed: u8,
+    /// Direction (`0..=5`, mapped to controller direction `0..=4`).
+    pub direction: u8,
+    /// Brightness (`0..=255`).
+    pub brightness: u8,
+    /// 7-slot RGB palette uploaded via `0x14` slots `1..=7`.
+    pub palette: [RgbColor; 7],
+    /// When `true`, uses `color_arg = 0x08` (7-color palette cycle); otherwise `0x01` (slot 1).
+    pub cycle: bool,
+}
+
+impl HwEffectSpec {
+    /// Parses a JSON object `{ code, speed?, direction?, brightness?, palette?, cycle? }`
+    /// where each palette entry may be either `[r, g, b]` or `{ "r": r, "g": g, "b": b }`.
+    pub fn from_json(val: &serde_json::Value) -> Result<Self, LightingError> {
+        let obj = val.as_object().ok_or_else(|| {
+            LightingError::InvalidConfig("hw_effect must be a JSON object".into())
+        })?;
+        let parse_u8 = |key: &str, default: Option<u8>| -> Result<u8, LightingError> {
+            match obj.get(key) {
+                Some(v) => {
+                    let n = v.as_i64().ok_or_else(|| {
+                        LightingError::InvalidConfig(format!("Invalid hw_effect.{key}"))
+                    })?;
+                    if !(0..=255).contains(&n) {
+                        return Err(LightingError::InvalidConfig(format!(
+                            "hw_effect.{key} out of range 0..=255"
+                        )));
+                    }
+                    Ok(n as u8)
+                }
+                None => default.ok_or_else(|| {
+                    LightingError::InvalidConfig(format!("Missing hw_effect.{key}"))
+                }),
+            }
+        };
+        let code = parse_u8("code", None)?;
+        let speed = parse_u8("speed", Some(3))?.clamp(1, 5);
+        let direction = parse_u8("direction", Some(0))?.min(5);
+        let brightness = parse_u8("brightness", Some(255))?;
+        let cycle = match obj.get("cycle") {
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| LightingError::InvalidConfig("Invalid hw_effect.cycle".into()))?,
+            None => true,
+        };
+        let mut palette = [RgbColor::WHITE; 7];
+        if let Some(p_val) = obj.get("palette").filter(|v| !v.is_null()) {
+            let arr = p_val.as_array().ok_or_else(|| {
+                LightingError::InvalidConfig("hw_effect.palette must be an array".into())
+            })?;
+            if arr.is_empty() || arr.len() > 7 {
+                return Err(LightingError::InvalidConfig(
+                    "hw_effect.palette must have 1..=7 entries".into(),
+                ));
+            }
+            for (idx, item) in arr.iter().enumerate() {
+                let rgb = if let Some(rgb_arr) = item.as_array() {
+                    if rgb_arr.len() != 3 {
+                        return Err(LightingError::InvalidConfig(
+                            "Invalid hw_effect.palette RGB entry".into(),
+                        ));
+                    }
+                    let ch = |v: &serde_json::Value| -> Result<u8, LightingError> {
+                        let n = v.as_i64().ok_or_else(|| {
+                            LightingError::InvalidConfig("Invalid hw_effect RGB channel".into())
+                        })?;
+                        if !(0..=255).contains(&n) {
+                            return Err(LightingError::InvalidConfig(
+                                "hw_effect RGB channel out of range".into(),
+                            ));
+                        }
+                        Ok(n as u8)
+                    };
+                    RgbColor::new(ch(&rgb_arr[0])?, ch(&rgb_arr[1])?, ch(&rgb_arr[2])?)
+                } else {
+                    serde_json::from_value::<RgbColor>(item.clone()).map_err(|_| {
+                        LightingError::InvalidConfig("Invalid hw_effect.palette RGB entry".into())
+                    })?
+                };
+                palette[idx] = rgb;
+            }
+            // Repeat last provided color to fill remaining slots if < 7 provided.
+            let last = palette[arr.len() - 1];
+            for slot in &mut palette[arr.len()..] {
+                *slot = last;
+            }
+        }
+        Ok(Self {
+            code,
+            speed,
+            direction,
+            brightness,
+            palette,
+            cycle,
+        })
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let palette: Vec<[u8; 3]> = self.palette.iter().map(|c| [c.r, c.g, c.b]).collect();
+        serde_json::json!({
+            "code": self.code,
+            "speed": self.speed,
+            "direction": self.direction,
+            "brightness": self.brightness,
+            "palette": palette,
+            "cycle": self.cycle,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyboardCapabilities {
@@ -117,6 +234,21 @@ pub trait LightingTransport: Send + Sync {
         _enabled: bool,
         _rgb: RgbColor,
         _brightness: u8,
+    ) -> Result<(), LightingError> {
+        Err(LightingError::Unavailable)
+    }
+
+    /// Applies a native hardware lighting effect to the keyboard controller (`048D:600B` / `048D:CE00`).
+    fn write_keyboard_effect(&self, _spec: &HwEffectSpec) -> Result<(), LightingError> {
+        Err(LightingError::Unavailable)
+    }
+
+    /// Applies a native hardware lighting effect to the front lightbar (`is_logo = false`) or
+    /// lid logo (`is_logo = true`) on `048D:7001` / `048D:7000`.
+    fn write_lightbar_effect(
+        &self,
+        _is_logo: bool,
+        _spec: &HwEffectSpec,
     ) -> Result<(), LightingError> {
         Err(LightingError::Unavailable)
     }

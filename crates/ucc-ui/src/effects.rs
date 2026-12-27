@@ -236,6 +236,17 @@ impl Scene {
             BAR
         }
     }
+
+    /// Returns `true` when the effect code can be applied directly to hardware via `uccd`
+    /// (`048D:7001` Lightbar/Logo `1..=6 | 255`, `048D:600B` Keyboard `51` per-key or native
+    /// firmware effects `1..=6 | 9 | 10 | 14 | 15 | 17 | 18 | 21`).
+    pub fn is_hardware_supported(tab: usize, code: u8) -> bool {
+        if tab != 0 {
+            return matches!(code, 1..=6 | 255);
+        }
+        matches!(code, 51 | 1..=6 | 9 | 10 | 14 | 15 | 17 | 18 | 21)
+    }
+
     pub fn restart(&mut self) {
         self.start = monotonic_now();
     }

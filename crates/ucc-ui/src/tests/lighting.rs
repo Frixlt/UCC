@@ -108,7 +108,7 @@ fn pending_rows_show_differences_and_reset_the_right_light() -> Result<()> {
 }
 
 #[test]
-fn effect_gallery_is_local_and_animates_every_dynamic_mode() {
+fn effect_gallery_animates_dynamic_modes_and_writes_hardware_effects() -> Result<()> {
     use crate::effects::{Frame, Scene};
     for tab in 0..3 {
         let mut v = vm(4, tab);
@@ -119,7 +119,33 @@ fn effect_gallery_is_local_and_animates_every_dynamic_mode() {
             let f = Frame::new(&v);
             assert_eq!(f.scene.code, code);
             if f.scene.animated() {
-                assert!(keyboard::write(&v).is_none());
+                if Scene::is_hardware_supported(tab, code) {
+                    let write = keyboard::write(&v).ok_or("missing hardware effect write")?;
+                    match write {
+                        Call::Text("SetKeyboardBacklightStatesJSON", _, payload) if tab == 0 => {
+                            let val: Value = serde_json::from_str(&payload)?;
+                            assert_eq!(val["hwEffect"]["code"], code);
+                        }
+                        Call::Text("SetLightbarSettingsJSON", _, payload) if tab != 0 => {
+                            let val: Value = serde_json::from_str(&payload)?;
+                            if tab == 1 {
+                                assert_eq!(val["managed"], true);
+                                assert_eq!(val["power_settings"]["ac"]["hw_effect"]["code"], code);
+                            } else {
+                                assert_eq!(val["lid_logo"]["enabled"], true);
+                                assert_eq!(val["lid_logo"]["hw_effect"]["code"], code);
+                                assert!(val["lid_logo"]["power_settings"].is_null());
+                            }
+                        }
+                        other => {
+                            return Err(
+                                format!("unexpected call for {tab}/{code}: {other:?}").into()
+                            )
+                        }
+                    }
+                } else {
+                    assert!(keyboard::write(&v).is_none());
+                }
                 let changes = (0..=20).any(|x| {
                     let x = x as f32 / 20.;
                     let first = f.sample("W", x, 0.5, 0.);
@@ -130,6 +156,40 @@ fn effect_gallery_is_local_and_animates_every_dynamic_mode() {
         }
         assert!(v.draft.dirty.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn keyboard_brightness_applies_without_zone_selection_and_logo_initializes_when_null() -> Result<()>
+{
+    // 1. Adjusting brightness on keyboard without selecting individual keys applies to all zones.
+    let mut v = vm(4, 0);
+    v.command("brightness-slider:180");
+    let Some(Call::Text("SetKeyboardBacklightStatesJSON", _, payload)) = v.command("lights") else {
+        return Err("missing keyboard brightness write".into());
+    };
+    let rows: Value = serde_json::from_str(&payload)?;
+    assert!(rows
+        .as_array()
+        .is_some_and(|a| !a.is_empty() && a.iter().all(|r| r["brightness"] == 180)));
+
+    // 2. Logo apply succeeds even when GetLightbarSettingsJSON has lid_logo: null or stale bat=false.
+    let mut v = vm(4, 2);
+    v.data.insert(
+        "GetLightbarSettingsJSON",
+        json!({"managed": false, "power_settings": {"ac": {}, "type_c": {}, "bat": {}}, "lid_logo": null}),
+    );
+    v.command("swatch:#00FFAA");
+    v.command("brightness-slider:200");
+    let Some(Call::Text("SetLightbarSettingsJSON", _, payload)) = v.command("lights") else {
+        return Err("missing lid_logo write".into());
+    };
+    let val: Value = serde_json::from_str(&payload)?;
+    assert_eq!(val["lid_logo"]["enabled"], true);
+    assert_eq!(val["lid_logo"]["brightness"], 200);
+    assert_eq!(val["lid_logo"]["color"], json!([0, 255, 170]));
+    assert!(val["lid_logo"]["power_settings"].is_null());
+    Ok(())
 }
 
 #[test]
