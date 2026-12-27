@@ -172,13 +172,6 @@ pub fn write(v: &Vm) -> Option<Call> {
     let scene = v.draft.scenes.get(v.route.1)?;
     if v.route.1 == 0 {
         if scene.code == 51 {
-            let has_edit = v.draft.keymap.is_some()
-                || !v.draft.zones.is_empty()
-                || v.draft.fields.contains_key("rgb0-0")
-                || v.draft.fields.contains_key("level0-0");
-            if !has_edit {
-                return None;
-            }
             let rows = painted(v)?;
             let payload = if let Some(row) = saved(v).find(|r| {
                 r["id"] == v.draft.key_id

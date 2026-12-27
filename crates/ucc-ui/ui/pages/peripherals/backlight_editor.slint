@@ -341,7 +341,7 @@ export component PeripheralsBacklightEditor inherits VerticalLayout {
                     spacing: 8px;
                     alignment: end;
                     ActionButton { text: root.t.discard; disabled: !root.dirty; clicked => { root.action("discard"); } }
-                    ActionButton { text: root.t.apply; primary: true; disabled: !root.online || root.fx.preview || (root.tab == 0 && !root.fx.staged && root.selected-count == 0); clicked => { root.action("lights"); } }
+                    ActionButton { text: root.t.apply; primary: true; disabled: !root.online || root.fx.preview; clicked => { root.action("lights"); } }
                 }
             }
         }

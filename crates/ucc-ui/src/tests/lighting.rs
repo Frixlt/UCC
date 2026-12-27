@@ -307,7 +307,7 @@ fn keyboard_layers_do_not_overwrite_unselected_keys_and_reject_bad_payloads() ->
         json!([{"id":"bad","name":"wrong size","json":[data[0]]}]),
     );
     assert!(v.command("led-load:bad").is_none());
-    assert!(keyboard::write(&v).is_none());
+    assert!(v.draft.keymap.is_none());
     Ok(())
 }
 
@@ -431,3 +431,17 @@ fn notifications_humanize_deduplicate_filter_dismiss_and_clear() {
     assert_eq!(v.event_filter, 0);
     assert!(!v.has_unread);
 }
+
+#[test]
+fn keyboard_apply_works_without_zone_selection_or_staged_edit() {
+    let mut v = vm(4, 0);
+    assert!(v.draft.zones.is_empty());
+    assert!(v.draft.keymap.is_none());
+    assert!(!v.draft.fields.contains_key("rgb0-0"));
+    assert!(!v.draft.fields.contains_key("level0-0"));
+    assert!(matches!(
+        v.command("lights"),
+        Some(Call::Text("SetKeyboardBacklightStatesJSON", "json", _))
+    ));
+}
+

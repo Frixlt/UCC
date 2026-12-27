@@ -109,7 +109,7 @@ export component PeripheralsKeyboardTab inherits VerticalLayout {
                 ActionButton { text: root.t.clear; compact: true; clicked => { root.action("keys-clear"); } }
                 Rectangle { horizontal-stretch: 1; }
                 ActionButton { text: root.t.discard; compact: true; disabled: !root.dirty; clicked => { root.action("discard"); } }
-                ActionButton { text: root.t.apply; primary: true; compact: true; disabled: !root.online || (!root.fx.staged && root.selected-count == 0); clicked => { root.action("lights"); } }
+                ActionButton { text: root.t.apply; primary: true; compact: true; disabled: !root.online; clicked => { root.action("lights"); } }
             }
         }
     }
