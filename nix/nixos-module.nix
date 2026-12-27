@@ -92,6 +92,8 @@ in
         "dbus.service"
         "systemd-modules-load.service"
         "systemd-udev-trigger.service"
+        "nvidia-persistenced.service"
+        "nvidia-powerd.service"
         "systemd-suspend.service"
         "systemd-hibernate.service"
         "systemd-hybrid-sleep.service"

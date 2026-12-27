@@ -670,3 +670,103 @@ fn nvapi_singleton_drift_before_first_sample_and_domain_collisions_fail_closed()
         None
     );
 }
+
+#[test]
+fn nvml_poll_error_logs_once_per_transition_and_clears_on_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let c_path = tmp.path().join("nvml_transient_eperm.c");
+    let so_path = tmp.path().join("nvml_transient_eperm.so");
+    std::fs::write(
+        &c_path,
+        r#"
+        #include <string.h>
+        static int init_calls = 0;
+        unsigned nvmlInit_v2(void) {
+            init_calls++;
+            /* Fail during NvmlWrapper::with_library_path (call 1) and first 2 polls (calls 2..3),
+               then recover on call 4 (simulating late nvidia driver / cgroup device availability). */
+            return (init_calls <= 3) ? 4 : 0;
+        }
+        unsigned nvmlShutdown(void) { return 0; }
+        unsigned nvmlDeviceGetCount_v2(unsigned *out) { *out = 1; return 0; }
+        unsigned nvmlDeviceGetHandleByIndex_v2(unsigned i, void **out) { static int d; *out = &d; return 0; }
+        unsigned nvmlDeviceGetHandleByPciBusId_v2(const char *b, void **out) { static int d; *out = &d; return 0; }
+        unsigned nvmlDeviceGetName(void *d, char *out, unsigned n) { strcpy(out, "RTX 5080 Mock"); return 0; }
+        unsigned nvmlDeviceGetTemperature(void *d, unsigned s, unsigned *out) { *out = 52; return 0; }
+        unsigned nvmlDeviceGetPowerUsage(void *d, unsigned *out) { *out = 14200; return 0; }
+        unsigned nvmlDeviceGetEnforcedPowerLimit(void *d, unsigned *out) { *out = 150000; return 0; }
+        unsigned nvmlDeviceGetPowerManagementLimitConstraints(void *d, unsigned *mn, unsigned *mx) { *mn = 30000; *mx = 175000; return 0; }
+        unsigned nvmlDeviceSetPowerManagementLimit(void *d, unsigned l) { return 0; }
+        unsigned nvmlDeviceGetUtilizationRates(void *d, unsigned *out) { out[0] = 10; out[1] = 5; return 0; }
+        typedef struct { unsigned long long total, free, used; } MemV1;
+        unsigned nvmlDeviceGetMemoryInfo(void *d, MemV1 *out) {
+            out->total = 17179869184ULL; out->free = 16000000000ULL; out->used = 1179869184ULL;
+            return 0;
+        }
+        "#,
+    )
+    .unwrap();
+    assert!(Command::new("cc")
+        .args(["-shared", "-fPIC"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&so_path)
+        .status()
+        .unwrap()
+        .success());
+
+    let pci_root = tmp.path().join("sys/bus/pci/devices");
+    write_nvidia_pci_dev(&pci_root, "0000:02:00.0", "active", "on");
+
+    let sysfs = MockSysfs::new();
+    let dev_base = tmp.path().join("sys/bus/pci/devices/0000:02:00.0");
+    sysfs.set_file(dev_base.join("vendor"), "0x10de\n");
+    sysfs.set_file(dev_base.join("device"), "0x2c19\n");
+    sysfs.set_file(dev_base.join("class"), "0x030000\n");
+    sysfs.set_file(dev_base.join("power/runtime_status"), "active\n");
+    sysfs.set_file(dev_base.join("power/control"), "on\n");
+
+    let nvml = Arc::new(
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci_root), &so_path) }
+            .expect("NvmlWrapper loads even when initial nvmlInit_v2 returns EPERM"),
+    );
+
+    let history = Arc::new(MetricsHistoryStore::new());
+    let mut collector = TelemetryCollector::new(
+        Arc::new(sysfs),
+        TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            nvml: Some(nvml),
+            ..Default::default()
+        },
+        history,
+    );
+
+    let t0 = Instant::now();
+    let s1 = collector.poll(t0, 1000);
+    assert!(s1.dgpu.is_none());
+    assert_eq!(
+        collector.last_nvidia_poll_error("0000:02:00.0"),
+        Some("NVML returned error code 4")
+    );
+    assert_eq!(collector.nvidia_poll_error_transitions(), 1);
+
+    // Repeating the same NVML error must not spam additional warning transitions.
+    let s2 = collector.poll(t0 + Duration::from_secs(1), 2000);
+    assert!(s2.dgpu.is_none());
+    assert_eq!(
+        collector.last_nvidia_poll_error("0000:02:00.0"),
+        Some("NVML returned error code 4")
+    );
+    assert_eq!(collector.nvidia_poll_error_transitions(), 1);
+
+    // Once NVML recovers, telemetry resumes and the latched error clears.
+    let s3 = collector.poll(t0 + Duration::from_secs(2), 3000);
+    let dgpu = s3
+        .dgpu
+        .expect("dGPU telemetry should populate once NVML recovers");
+    assert_eq!(dgpu.temp_c, Some(52.0));
+    assert_eq!(collector.last_nvidia_poll_error("0000:02:00.0"), None);
+    assert_eq!(collector.nvidia_poll_error_transitions(), 1);
+}
+

@@ -422,6 +422,7 @@ fn lightbar_settings_lid_logo_validation_type_c_and_scoped_merges() {
             brightness_val: 77,
             mode: LightbarAnimation::Pulse,
             color_mode: LightbarColorMode::Fixed(RgbColor::new(1, 2, 3)),
+            hw_effect: None,
         }
     );
 }

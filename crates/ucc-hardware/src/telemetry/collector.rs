@@ -180,6 +180,8 @@ pub struct TelemetryCollector {
     history: Arc<MetricsHistoryStore>,
     cycle_counter: u32,
     nvidia_cache: HashMap<String, (DGpuSnapshot, Option<Duration>)>,
+    nvidia_poll_errors: HashMap<String, String>,
+    nvidia_poll_error_transitions: u64,
     amd_cache: Option<(DGpuSnapshot, Option<Duration>)>,
     dgpu_d0_metrics: bool,
 }
@@ -206,9 +208,22 @@ impl TelemetryCollector {
             history,
             cycle_counter: 0,
             nvidia_cache: HashMap::new(),
+            nvidia_poll_errors: HashMap::new(),
+            nvidia_poll_error_transitions: 0,
             amd_cache: None,
             dgpu_d0_metrics: true,
         }
+    }
+
+    /// Returns the most recent non-D3cold NVML poll error for a given PCI BDF, if still failing.
+    pub fn last_nvidia_poll_error(&self, bdf: &str) -> Option<&str> {
+        self.nvidia_poll_errors.get(bdf).map(String::as_str)
+    }
+
+    /// Number of distinct NVML poll error transitions logged (for unit/integration tests).
+    #[doc(hidden)]
+    pub fn nvidia_poll_error_transitions(&self) -> u64 {
+        self.nvidia_poll_error_transitions
     }
 
     /// Enables or disables active D0 telemetry polling for discrete GPUs.
@@ -963,7 +978,15 @@ impl TelemetryCollector {
         }
 
         let snap = match nvml.get_telemetry_snapshot_by_bdf(&active_dev.bdf) {
-            Ok(snap) => snap,
+            Ok(snap) => {
+                if self.nvidia_poll_errors.remove(&active_dev.bdf).is_some() {
+                    tracing::info!(
+                        bdf = %active_dev.bdf,
+                        "NVIDIA NVML telemetry poll recovered"
+                    );
+                }
+                snap
+            }
             Err(NvmlError::GpuSuspended) => {
                 self.nvidia_cache.remove(&active_dev.bdf);
                 return (
@@ -975,8 +998,25 @@ impl TelemetryCollector {
                     false,
                 );
             }
-            Err(_) => {
+            Err(err) => {
                 self.nvidia_cache.remove(&active_dev.bdf);
+                let err_text = err.to_string();
+                if self
+                    .nvidia_poll_errors
+                    .get(&active_dev.bdf)
+                    .map(String::as_str)
+                    != Some(err_text.as_str())
+                {
+                    self.nvidia_poll_error_transitions =
+                        self.nvidia_poll_error_transitions.saturating_add(1);
+                    tracing::warn!(
+                        bdf = %active_dev.bdf,
+                        error = %err_text,
+                        "NVIDIA NVML telemetry poll failed on awake dGPU; if uccd started before the nvidia kernel module loaded, restart uccd.service or load nvidia via modules-load.d"
+                    );
+                    self.nvidia_poll_errors
+                        .insert(active_dev.bdf.clone(), err_text);
+                }
                 return (true, None, false);
             }
         };

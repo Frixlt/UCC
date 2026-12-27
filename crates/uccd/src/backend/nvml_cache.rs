@@ -119,10 +119,16 @@ impl LiveUccdBackend {
                 }
             }
             Err(ucc_hardware::NvmlError::GpuSuspended) => false,
+            Err(ucc_hardware::NvmlError::NoGpuFound) => {
+                self.nvml_permanently_unavailable
+                    .store(true, Ordering::Release);
+                tracing::debug!("No NVIDIA GPU found during lazy NVML init; disabling retries");
+                false
+            }
             Err(err) => {
                 self.nvml_permanently_unavailable
                     .store(true, Ordering::Release);
-                tracing::debug!(%err, "Lazy NVML init permanently unavailable; disabling retries");
+                tracing::warn!(%err, "Lazy NVML init permanently unavailable; disabling retries");
                 false
             }
         }

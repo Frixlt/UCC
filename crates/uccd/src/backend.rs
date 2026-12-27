@@ -1579,9 +1579,13 @@ impl LiveUccdBackend {
                             "Deferring NVML initialization while NVIDIA dGPU is suspended (D3cold)"
                         );
                     }
+                    Err(ucc_hardware::NvmlError::NoGpuFound) => {
+                        nvml_perm_unavail_bg.store(true, Ordering::Release);
+                        tracing::debug!("No NVIDIA GPU found at startup; disabling lazy NVML retry");
+                    }
                     Err(err) => {
                         nvml_perm_unavail_bg.store(true, Ordering::Release);
-                        tracing::debug!(%err, "NVML unavailable at startup; disabling lazy retry");
+                        tracing::warn!(%err, "NVML unavailable at startup; disabling lazy retry");
                     }
                 }
             }) {
