@@ -991,6 +991,13 @@ impl HidDeviceTransport for HidrawDeviceTransport {
     fn requires_explicit_interface_metadata(&self) -> bool {
         true
     }
+
+    #[cfg(target_os = "linux")]
+    fn release_handle(&self, path: &str) {
+        if let Some(name) = self.hidraw_name_from_path(path) {
+            self.open_files.close(name);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1292,5 +1299,29 @@ mod tests {
                 Duration::from_millis(1)
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn release_handle_closes_and_evicts_cached_hidraw_fd() {
+        let transport = HidrawDeviceTransport::new();
+        transport.open_files.seed_handle(
+            "hidraw0",
+            fs::File::open("/dev/null").expect("open /dev/null"),
+        );
+        transport.open_files.seed_handle(
+            "hidraw1",
+            fs::File::open("/dev/null").expect("open /dev/null"),
+        );
+
+        transport.release_handle("/dev/hidraw0");
+        assert_eq!(transport.open_files.keys(), vec!["hidraw1".to_string()]);
+
+        // Invalid or non-matching paths must not evict unrelated handles.
+        transport.release_handle("/dev/../etc/passwd");
+        assert_eq!(transport.open_files.keys(), vec!["hidraw1".to_string()]);
+
+        transport.release_handle("/dev//hidraw1");
+        assert!(transport.open_files.keys().is_empty());
     }
 }

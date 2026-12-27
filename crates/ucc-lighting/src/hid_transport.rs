@@ -434,6 +434,24 @@ pub trait HidDeviceTransport: Send + Sync {
     fn sleep_protocol_delay(&self, duration: Duration) {
         std::thread::sleep(duration);
     }
+
+    /// Releases any cached OS handle for `path` after a high-level HID transaction finishes.
+    ///
+    /// Linux [`HidrawDeviceTransport`] closes its cached `/dev/hidraw*` file descriptor so the
+    /// kernel `usbhid` driver can suspend idle USB HID lighting controllers (`power/control=auto`)
+    /// and allow the xHCI host controller and CPU package to enter deep C-states.
+    fn release_handle(&self, _path: &str) {}
+}
+
+struct HandleReleaseGuard<'a, T: HidDeviceTransport + ?Sized> {
+    hid: &'a T,
+    path: &'a str,
+}
+
+impl<T: HidDeviceTransport + ?Sized> Drop for HandleReleaseGuard<'_, T> {
+    fn drop(&mut self) {
+        self.hid.release_handle(self.path);
+    }
 }
 
 /// Recorded HID operation or protocol delay in [`MockHidTransport`].
@@ -458,6 +476,7 @@ pub struct MockHidTransport {
     output_report_byte_lengths: Mutex<BTreeMap<String, usize>>,
     interface_numbers: Mutex<BTreeMap<String, i32>>,
     fail_writes: Mutex<bool>,
+    released_paths: Mutex<Vec<String>>,
 }
 
 impl MockHidTransport {
@@ -475,6 +494,7 @@ impl MockHidTransport {
             output_report_byte_lengths: Mutex::new(BTreeMap::new()),
             interface_numbers: Mutex::new(BTreeMap::new()),
             fail_writes: Mutex::new(false),
+            released_paths: Mutex::new(Vec::new()),
         }
     }
 
@@ -545,6 +565,13 @@ impl MockHidTransport {
             .clone()
     }
 
+    pub fn recorded_releases(&self) -> Vec<String> {
+        self.released_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn clear_reports(&self) {
         self.reports
             .lock()
@@ -555,6 +582,10 @@ impl MockHidTransport {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.released_paths
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -669,6 +700,13 @@ impl HidDeviceTransport for MockHidTransport {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(MockHidEvent::Delay(duration));
+    }
+
+    fn release_handle(&self, path: &str) {
+        self.released_paths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(path.to_string());
     }
 }
 
@@ -1209,7 +1247,14 @@ impl UniwillHidTransport {
         let Some(dev) = self.find_device_cached(state)? else {
             return Err(LightingError::Unavailable);
         };
-        match op(state, &dev) {
+        let first_res = {
+            let _release = HandleReleaseGuard {
+                hid: self.hid.as_ref(),
+                path: &dev.path,
+            };
+            op(state, &dev)
+        };
+        match first_res {
             Ok(val) => Ok(val),
             Err(first_err) => {
                 if matches!(first_err, LightingError::InvalidConfig(_)) {
@@ -1233,7 +1278,13 @@ impl UniwillHidTransport {
                     let fresh = Arc::new(fresh);
                     state.invalidate();
                     state.set_cached_dev(Some(Arc::clone(&fresh)), new_epoch, self);
-                    let retry_res = op(state, &fresh);
+                    let retry_res = {
+                        let _release = HandleReleaseGuard {
+                            hid: self.hid.as_ref(),
+                            path: &fresh.path,
+                        };
+                        op(state, &fresh)
+                    };
                     if retry_res.is_err() {
                         state.invalidate();
                     }
@@ -1275,7 +1326,13 @@ impl UniwillHidTransport {
                 }
                 let fresh = Arc::new(fresh);
                 state.set_cached_dev(Some(Arc::clone(&fresh)), new_epoch, self);
-                let retry_res = op(state, &fresh);
+                let retry_res = {
+                    let _release = HandleReleaseGuard {
+                        hid: self.hid.as_ref(),
+                        path: &fresh.path,
+                    };
+                    op(state, &fresh)
+                };
                 if retry_res.is_err() {
                     state.invalidate();
                 }
@@ -1288,6 +1345,10 @@ impl UniwillHidTransport {
         &self,
         dev: &HidDeviceInfo,
     ) -> Result<Option<Ite7000ZoneMask>, LightingError> {
+        let _release = HandleReleaseGuard {
+            hid: self.hid.as_ref(),
+            path: &dev.path,
+        };
         let probe = [0xA2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         self.hid.send_feature_report(&dev.path, &probe)?;
         let resp = self.hid.get_feature_report(&dev.path, 8)?;
@@ -1498,6 +1559,10 @@ impl UniwillHidTransport {
     pub fn query_ite_fw_version(&self, path: &str) -> Result<[u8; 4], LightingError> {
         let _kbd_guard = self.keyboard.lock().unwrap_or_else(|e| e.into_inner());
         let _lb_guard = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let _release = HandleReleaseGuard {
+            hid: self.hid.as_ref(),
+            path,
+        };
         let probe = [0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         self.hid.send_feature_report(path, &probe)?;
         let resp = self.hid.get_feature_report(path, 8)?;
@@ -1517,6 +1582,10 @@ impl UniwillHidTransport {
     pub fn query_ite_current_effect(&self, path: &str) -> Result<[u8; 8], LightingError> {
         let _kbd_guard = self.keyboard.lock().unwrap_or_else(|e| e.into_inner());
         let _lb_guard = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let _release = HandleReleaseGuard {
+            hid: self.hid.as_ref(),
+            path,
+        };
         let probe = [0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         self.hid.send_feature_report(path, &probe)?;
         let resp = self.hid.get_feature_report(path, 8)?;
@@ -3690,5 +3759,57 @@ mod tests {
                 && pkt[2] == 0x33),
             "must not commit partial rollback when cached_colors.len() < 21"
         );
+    }
+
+    #[test]
+    fn high_level_hid_operations_release_handles_on_ok_err_and_probe() {
+        let kbd = HidDeviceInfo {
+            path: "/dev/hidraw1".to_string(),
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_ID,
+        };
+        let lb7000 = HidDeviceInfo {
+            path: "/dev/hidraw0".to_string(),
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+        };
+        let mock = Arc::new(MockHidTransport::new(vec![kbd, lb7000]));
+        mock.set_feature_response("/dev/hidraw0", 0xA2, vec![0xA2, 0x03, 0, 0, 0, 0, 0, 0]);
+        mock.set_feature_response("/dev/hidraw1", 0x80, vec![0x80, 1, 2, 3, 4, 0, 0, 0]);
+        mock.set_feature_response("/dev/hidraw1", 0x88, vec![0x88, 1, 2, 3, 4, 5, 6, 7]);
+
+        let transport = UniwillHidTransport::new(mock.clone());
+
+        // 1. Successful write releases handle once after the batch.
+        transport.write_keyboard_brightness(50).unwrap();
+        assert_eq!(mock.recorded_releases(), vec!["/dev/hidraw1".to_string()]);
+        mock.clear_reports();
+
+        // 2. Failed write still releases handle.
+        mock.set_fail_writes(true);
+        assert!(transport.write_keyboard_brightness(25).is_err());
+        assert!(!mock.recorded_releases().is_empty());
+        assert!(mock.recorded_releases().iter().all(|p| p == "/dev/hidraw1"));
+        mock.set_fail_writes(false);
+        mock.clear_reports();
+
+        // 3. Direct firmware/effect queries release handles.
+        assert_eq!(
+            transport.query_ite_fw_version("/dev/hidraw1").unwrap(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(mock.recorded_releases(), vec!["/dev/hidraw1".to_string()]);
+        mock.clear_reports();
+
+        assert_eq!(
+            transport.query_ite_current_effect("/dev/hidraw1").unwrap(),
+            [0x88, 1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(mock.recorded_releases(), vec!["/dev/hidraw1".to_string()]);
+        mock.clear_reports();
+
+        // 4. ITE 7000 topology probe releases handle.
+        assert!(transport.detect_lightbar().unwrap().is_some());
+        assert_eq!(mock.recorded_releases(), vec!["/dev/hidraw0".to_string()]);
     }
 }

@@ -51,6 +51,29 @@ impl<H> HandleSlotCache<H> {
         self.slots.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
+    /// Closes and evicts the cached handle for `key`, if one is currently held.
+    ///
+    /// On Linux `/dev/hidraw*`, dropping the cached `fs::File` invokes `usbhid_close()` so the
+    /// kernel can place idle USB HID lighting controllers into runtime autosuspend.
+    pub(crate) fn close(&self, key: &str) {
+        let slot = {
+            let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(key).cloned()
+        };
+        let Some(slot) = slot else {
+            return;
+        };
+        let mut guard = slot.lock().unwrap_or_else(|e| {
+            let mut g = e.into_inner();
+            *g = None;
+            slot.clear_poison();
+            g
+        });
+        *guard = None;
+        drop(guard);
+        self.evict_slot(key, &slot);
+    }
+
     fn evict_slot(&self, key: &str, slot: &HandleSlot<H>) {
         let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if map.get(key).is_some_and(|cur| {
@@ -247,5 +270,58 @@ mod tests {
             .expect("subsequent call must reuse fresh handle");
         assert_eq!(reused, 2u32);
         assert_eq!(open_count.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn close_drops_handle_evicts_slot_and_reopens_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let cache: HandleSlotCache<DropCounter> = HandleSlotCache::default();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let opens = AtomicUsize::new(0);
+
+        cache
+            .with_handle(
+                "hidraw0",
+                || {
+                    opens.fetch_add(1, Ordering::AcqRel);
+                    Ok(DropCounter(Arc::clone(&drops)))
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(opens.load(Ordering::Acquire), 1);
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+
+        cache.close("hidraw0");
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert!(cache
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+
+        // Closing a missing key is a no-op.
+        cache.close("hidraw0");
+
+        cache
+            .with_handle(
+                "hidraw0",
+                || {
+                    opens.fetch_add(1, Ordering::AcqRel);
+                    Ok(DropCounter(Arc::clone(&drops)))
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(opens.load(Ordering::Acquire), 2);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
     }
 }
