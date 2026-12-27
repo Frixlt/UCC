@@ -16,7 +16,9 @@ pub(super) fn update_diagnostics(ui: &Shell, v: &Vm) {
         .iter()
         .filter_map(|n| n.as_u64().map(|w| w.to_string()))
         .collect();
-    let limits_str = if limits.is_empty() {
+    let limits_str = if active["id"] == "unapplied" {
+        String::from("—")
+    } else if limits.is_empty() {
         t(Defaults).to_string()
     } else {
         format!("{} W", limits.join(" / "))
@@ -146,6 +148,13 @@ pub(super) fn update_diagnostics(ui: &Shell, v: &Vm) {
             tone: 0,
         },
     ];
+    if let Some(blocked) = diag["durability_unknown"].as_bool() {
+        svc_rows.push(DiagPair {
+            label: "TxJournal".into(),
+            value: format!("durability_unknown = {blocked}").into(),
+            tone: if blocked { 3 } else { 0 },
+        });
+    }
     let safety = first_str(diag, &["thermal_safety"]);
     if !safety.is_empty() {
         svc_rows.push(DiagPair {

@@ -217,3 +217,88 @@ fn dgpu_voltage_series_and_water_cooler_led_wire_paths() -> Result<()> {
         .is_err());
     Ok(())
 }
+
+#[test]
+fn journal_alert_is_visible_once_and_survives_transport_errors() {
+    use ucc_i18n::Message::*;
+    let mut vm = Vm::new(Preferences::default());
+    let snapshot = |blocked: bool| {
+        let mut u = Update {
+            connected: true,
+            ..Default::default()
+        };
+        u.data
+            .insert("GetDiagnosticsJSON", json!({"durability_unknown":blocked}));
+        u.data.insert("PowerdDsmError", json!(true));
+        u
+    };
+    vm.apply(snapshot(true));
+    assert_eq!(vm.profile_warning(), Some(ProfileJournalBlocked));
+    assert!(vm.has_unread);
+    assert_eq!(vm.events.len(), 2);
+    vm.change(Route(8, 0));
+    vm.apply(snapshot(true));
+    assert!(!vm.has_unread);
+    assert_eq!(vm.events.len(), 2);
+    for _ in 0..2 {
+        vm.apply(Update {
+            connected: true,
+            failed: vec!["GetDiagnosticsJSON"],
+            ..Default::default()
+        });
+    }
+    assert_eq!(vm.events.len(), 3);
+    assert_eq!(vm.profile_warning(), Some(ProfileJournalBlocked));
+    vm.apply(snapshot(false));
+    assert_eq!(vm.profile_warning(), None);
+    assert_eq!(vm.events.len(), 4);
+    vm.apply(Update {
+        connected: true,
+        result: Some(Err("SetActiveProfile".into())),
+        ..Default::default()
+    });
+    assert_eq!(vm.failure, vm.t(ProfileRejected));
+}
+
+#[test]
+fn diagnostics_read_once_on_full_and_incremental_polls() {
+    for hub in [0, 1, 7, 8, 9] {
+        let v = vm(hub, 0);
+        for full in [true, false] {
+            let mut work = job(&v, None);
+            work.full = full;
+            let mut mock = Mock::default();
+            let update = ipc::collect(&mut mock, work);
+            assert!(update.data.contains_key("GetDiagnosticsJSON"));
+            assert_eq!(
+                mock.calls
+                    .iter()
+                    .filter(|n| matches!(n, Call::Read("GetDiagnosticsJSON")))
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn unapplied_limits_and_driver_fault_are_not_silent() {
+    use ucc_i18n::Message::*;
+    let mut vm = Vm::new(Preferences::default());
+    for _ in 0..2 {
+        let mut u = Update {
+            connected: true,
+            ..Default::default()
+        };
+        u.data
+            .insert("GetDriverHealthJSON", json!({"available":false}));
+        u.data.insert(
+            "GetActiveProfileJSON",
+            json!({"id":"unapplied","odmPowerLimits":{"tdpValues":[0,0,0]}}),
+        );
+        vm.apply(u);
+    }
+    assert_eq!(vm.profile_warning(), Some(ProfileNotApplied));
+    assert_eq!(vm.events.len(), 2);
+    assert!(view::metrics::profile_limits(vm.get("GetActiveProfileJSON")).is_null());
+}

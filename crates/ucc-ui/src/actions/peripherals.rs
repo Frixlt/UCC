@@ -28,7 +28,9 @@ fn handle_inner(vm: &mut Vm, k: &str, arg: &str, call: &mut Option<Call>) -> Opt
     match k {
         "layout" => vm.pref.iso = flag,
         "bar" => vm.selected = num()?.min(2),
-        op if hub == 4 && (op.starts_with("fx") || op.starts_with("led-")) => {
+        op if hub == 4
+            && (op.starts_with("fx") || op.starts_with("led-") || op.starts_with("lb-")) =>
+        {
             keyboard::controls(vm, op, arg, call)?
         }
         "link-light" if hub == 1 => keyboard::assign(vm, arg)?,

@@ -15,7 +15,7 @@ pub use self::{
         CURVE_TEMP_MAX, CURVE_TEMP_MIN,
     },
     draft::{profile_brightness, Draft},
-    state::{RespawnSnapshot, Vm},
+    state::{EventSeverity, NotificationEvent, RespawnSnapshot, Vm},
 };
 
 use serde_json::Value;

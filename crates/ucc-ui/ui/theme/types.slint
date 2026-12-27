@@ -323,6 +323,18 @@ export struct LightPanel {
  colors:[color], cycle:bool, slot:int, saved:[Choice], saved-name:string, saved-id:string,
  name:string, staged:bool, picker:bool, hint:string, preview:bool, notice:string,
  has-hidden-builtins:bool,
+ lb-notify:bool, lb-modes:[Choice], lb-mode:string, lb-welcome:bool,
+ lb-notify-label:string, lb-mode-label:string, lb-welcome-label:string,
+}
+
+export struct NotificationRow {
+    id: string,
+    severity: int,
+    severity-label: string,
+    source: string,
+    title: string,
+    detail: string,
+    count-label: string,
 }
 
 export struct LabRow {

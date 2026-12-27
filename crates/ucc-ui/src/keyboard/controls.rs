@@ -118,12 +118,16 @@ pub(super) fn painted(v: &Vm) -> Option<Vec<Value>> {
     Some(rows)
 }
 
-pub fn reset(v: &mut Vm) {
+pub fn clear_staged(v: &mut Vm) {
     v.draft.keymap = None;
     v.draft.key_id.clear();
     v.draft.zones.clear();
     v.draft.fields.remove("rgb0-0");
     v.draft.fields.remove("level0-0");
+}
+
+pub fn reset(v: &mut Vm) {
+    clear_staged(v);
     v.draft.scenes[0].code = 51;
 }
 
@@ -199,13 +203,43 @@ pub fn controls(v: &mut Vm, op: &str, arg: &str, call: &mut Option<Call>) -> Opt
             scene.focus = Some(i);
             scene.cycle = true;
         }
-        "fx-notify" if tab == 1 => {
+        "fx-notify" if tab == 1 || tab == 2 => {
             v.draft.scenes[tab].trigger_flash();
             *call = Some(Call::Switch(
                 "TriggerLightbarNotification",
                 "dndActive",
                 false,
             ))
+        }
+        "lb-notify" if tab == 1 || tab == 2 => {
+            let next = !super::lightbar_notify(v, tab);
+            let key = if tab == 2 { "lb-notify2" } else { "lb-notify1" };
+            v.draft
+                .fields
+                .insert(key.into(), if next { "1" } else { "0" }.into());
+            v.draft.mark(4);
+        }
+        "lb-mode" if tab == 1 || tab == 2 => {
+            let mode = *super::LIGHTBAR_MODES.get(num()?)?;
+            let key = if tab == 2 {
+                "mode2-0".to_string()
+            } else {
+                format!("mode1-{}", v.selected.min(2))
+            };
+            v.draft.fields.insert(key, mode.into());
+            v.draft.mark(4);
+        }
+        "lb-welcome" if tab == 1 || tab == 2 => {
+            let next = !super::lightbar_welcome(v, tab);
+            let key = if tab == 2 {
+                "lb-welcome2"
+            } else {
+                "lb-welcome1"
+            };
+            v.draft
+                .fields
+                .insert(key.into(), if next { "1" } else { "0" }.into());
+            v.draft.mark(4);
         }
         "fx-static" if tab == 0 => stage(v, capture(v)?, String::new())?,
         "led-fill" if tab == 0 && !v.draft.zones.is_empty() => {

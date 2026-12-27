@@ -57,7 +57,7 @@ use utility::update_diagnostics;
 use crate::{ipc::Route, model::*, settings::HUBS, style, threads, Result};
 use serde_json::Value;
 use ucc_i18n::Message::*;
-use ucc_ui::{BannerItem, LeaseRowData, SearchHit, Shell, Style};
+use ucc_ui::{BannerItem, LeaseRowData, NotificationRow, SearchHit, Shell, Style};
 
 pub struct View {
     tokens: Value,
@@ -373,12 +373,99 @@ impl View {
             6 => update_settings(ui, v, self.backend, opaque, side_eff),
             7 => update_diagnostics(ui, v),
             _ => {
-                let evs: Vec<SharedString> = v
+                let en = v.pref.english;
+                let total = v.events.len();
+                let mut err_n = 0usize;
+                let mut warn_n = 0usize;
+                let mut info_n = 0usize;
+                for e in &v.events {
+                    match e.severity {
+                        EventSeverity::Error => err_n += 1,
+                        EventSeverity::Warning => warn_n += 1,
+                        EventSeverity::Success | EventSeverity::Info => info_n += 1,
+                    }
+                }
+                let fmt_tab = |label: &str, count: usize| -> String {
+                    if count > 0 {
+                        format!("{label} ({count})")
+                    } else {
+                        label.to_owned()
+                    }
+                };
+                let filters = vec![
+                    choice(
+                        &fmt_tab(if en { "All" } else { "Все" }, total),
+                        "event-filter:0",
+                        v.event_filter == 0,
+                    ),
+                    choice(
+                        &fmt_tab(if en { "Errors" } else { "Ошибки" }, err_n),
+                        "event-filter:1",
+                        v.event_filter == 1,
+                    ),
+                    choice(
+                        &fmt_tab(if en { "Warnings" } else { "Предупр." }, warn_n),
+                        "event-filter:2",
+                        v.event_filter == 2,
+                    ),
+                    choice(
+                        &fmt_tab(if en { "Events" } else { "События" }, info_n),
+                        "event-filter:3",
+                        v.event_filter == 3,
+                    ),
+                ];
+                let mut ranked: Vec<(usize, &NotificationEvent)> = v
                     .events
                     .iter()
-                    .map(|e| SharedString::from(e.as_str()))
+                    .enumerate()
+                    .filter(|(_, e)| match v.event_filter {
+                        1 => e.severity == EventSeverity::Error,
+                        2 => e.severity == EventSeverity::Warning,
+                        3 => matches!(e.severity, EventSeverity::Success | EventSeverity::Info),
+                        _ => true,
+                    })
+                    .collect();
+                ranked.sort_by(|(ia, a), (ib, b)| {
+                    b.severity.cmp(&a.severity).then_with(|| ia.cmp(ib))
+                });
+                let evs: Vec<NotificationRow> = ranked
+                    .into_iter()
+                    .map(|(_, e)| {
+                        let sev_label = match e.severity {
+                            EventSeverity::Error => if en { "Error" } else { "Ошибка" },
+                            EventSeverity::Warning => if en { "Warning" } else { "Предупр." },
+                            EventSeverity::Success => if en { "Done" } else { "Готово" },
+                            EventSeverity::Info => if en { "Info" } else { "Инфо" },
+                        };
+                        NotificationRow {
+                            id: e.id.to_string().into(),
+                            severity: e.severity.code(),
+                            severity_label: sev_label.into(),
+                            source: e.source.clone().into(),
+                            title: e.title.clone().into(),
+                            detail: e.detail.clone().into(),
+                            count_label: if e.count > 1 {
+                                format!("×{}", e.count).into()
+                            } else {
+                                SharedString::default()
+                            },
+                        }
+                    })
                     .collect();
                 set_model(ui.get_events(), |m| ui.set_events(m), evs);
+                set_model(ui.get_event_filters(), |m| ui.set_event_filters(m), filters);
+                ui.set_event_total(total as i32);
+                ui.set_event_clear_label(
+                    if en { "Clear all" } else { "Очистить всё" }.into(),
+                );
+                ui.set_event_empty_filter_label(
+                    if en {
+                        "No notifications in this category"
+                    } else {
+                        "Нет уведомлений в этой категории"
+                    }
+                    .into(),
+                );
             }
         }
         Ok(())
@@ -412,6 +499,20 @@ pub(crate) fn update_pending(ui: &Shell, v: &Vm) {
         banners.push(BannerItem {
             level: 1,
             text: format!("uwcc-rs · {}", t(Unsupported)).into(),
+            action_label: t(Diagnostics).into(),
+            action_id: "jump:7:0".into(),
+            secondary_label: Default::default(),
+            secondary_id: Default::default(),
+        });
+    }
+    if let Some(warning) = v.profile_warning() {
+        banners.push(BannerItem {
+            level: if warning == ProfileJournalBlocked {
+                0
+            } else {
+                1
+            },
+            text: t(warning).into(),
             action_label: t(Diagnostics).into(),
             action_id: "jump:7:0".into(),
             secondary_label: Default::default(),

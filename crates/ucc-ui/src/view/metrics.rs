@@ -7,6 +7,9 @@ use ucc_i18n::Message::*;
 use ucc_ui::{MetricStat, MetricTileData};
 
 pub(crate) fn profile_limits(active: &Value) -> &Value {
+    if active["id"] == "unapplied" {
+        return &Value::Null;
+    }
     let limits = &active["odmPowerLimits"];
     limits.get("tdpValues").unwrap_or(limits)
 }
@@ -52,7 +55,13 @@ pub(crate) fn cpu(v: &Vm, temp: &Value, samples: &[f64]) -> MetricTileData {
     let profile = profile_limits(v.get("GetActiveProfileJSON"));
     let freq = reading(v.get("GetCpuFrequencyMHz"))
         .map_or_else(|| "—".into(), |f| format!("{:.1} GHz", f / 1000.));
-    let live = ["pl1W", "pl2W", "pl4W"].map(|key| &cpu[key]);
+    let live = ["pl1W", "pl2W", "pl4W"].map(|key| {
+        if v.get("GetActiveProfileJSON")["id"] == "unapplied" && cpu[key].as_f64() == Some(0.) {
+            &Value::Null
+        } else {
+            &cpu[key]
+        }
+    });
     // Never mix a configured target or a hardware maximum into a live readback.
     let use_profile = live.iter().all(|n| reading(n).is_none()) && profile.is_array();
     let limits = ["PL1", "PL2", "PL4"]

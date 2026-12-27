@@ -83,6 +83,25 @@ fn handle_inner(
             }
             return Some(Dispatch::Done);
         }
+        "events-clear" => {
+            vm.events.clear();
+            vm.event_filter = 0;
+            vm.has_unread = false;
+            return Some(Dispatch::Done);
+        }
+        "event-dismiss" => {
+            let id = arg.parse::<u64>().ok()?;
+            vm.events.retain(|e| e.id != id);
+            if vm.events.is_empty() {
+                vm.event_filter = 0;
+                vm.has_unread = false;
+            }
+            return Some(Dispatch::Done);
+        }
+        "event-filter" => {
+            vm.event_filter = num()?.min(3);
+            return Some(Dispatch::Done);
+        }
         "back" => {
             if vm.search.is_some() {
                 vm.search = None;

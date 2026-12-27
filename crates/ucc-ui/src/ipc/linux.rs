@@ -12,6 +12,8 @@ pub struct Live {
     bus: Option<zbus::blocking::Connection>,
     fallback_bus: Mutex<Option<zbus::blocking::Connection>>,
     terminate_rt: Option<tokio::runtime::Runtime>,
+    powerd_checked: Option<std::time::Instant>,
+    powerd_error: bool,
     alt: bool,
     l2_cache: BTreeMap<u32, u64>,
     read_only_preview: bool,
@@ -23,6 +25,8 @@ impl Default for Live {
             bus: None,
             fallback_bus: Mutex::new(None),
             terminate_rt: None,
+            powerd_checked: None,
+            powerd_error: false,
             alt: false,
             l2_cache: BTreeMap::new(),
             read_only_preview: super::is_read_only_preview(),
@@ -184,6 +188,43 @@ impl Live {
 }
 
 impl Client for Live {
+    // Historical event only. Never infer a power limit or a GPU fault from idle telemetry.
+    fn powerd_dsm_error(&mut self) -> bool {
+        if self.powerd_error
+            || self
+                .powerd_checked
+                .is_some_and(|t| t.elapsed().as_secs() < 60)
+        {
+            return self.powerd_error;
+        }
+        // RATIONALE: Low-level Linux IPC worker throttles the journalctl DSM probe to once per 60s.
+        #[allow(clippy::disallowed_methods)]
+        let now = std::time::Instant::now();
+        self.powerd_checked = Some(now);
+        // Bound journal access on the IPC worker. Do not copy arbitrary log content to the UI.
+        self.powerd_error = std::process::Command::new("/usr/bin/timeout")
+            .args([
+                "-k",
+                "0.1s",
+                "0.5s",
+                "/usr/bin/journalctl",
+                "--no-pager",
+                "-q",
+                "-b",
+                "-u",
+                "nvidia-powerd.service",
+                "-n",
+                "1",
+                "-o",
+                "cat",
+                "--grep=DsmConfig3xStatic.*failed|Error creating DSM Config 3x",
+            ])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|out| out.status.success() && !out.stdout.is_empty());
+        self.powerd_error
+    }
+
     fn backup_power(&self) -> Option<bool> {
         self.fallback()
     }

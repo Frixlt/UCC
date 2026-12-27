@@ -5,7 +5,7 @@ import {
     Choice, ColorSwatchItem, CoolPresetTileData, CoreClusterData, CoreSingleData, CurveKnot,
     DevicePolicyRow, DiagPair, FanMeterData, HomeModuleData, HomeRow, Icons, KeyTileData, LabData,
     Labels, LangOptionData, LeaseRowData, LightPanel, MetricFilterItem, MetricStat, MetricTileData,
-    Palette, PendingChangeItem, PolicyTripleRow, ProcessRowData, ProfileListItem, SearchHit, Style,
+    NotificationRow, Palette, PendingChangeItem, PolicyTripleRow, ProcessRowData, ProfileListItem, SearchHit, Style,
     ThreadTileData,
 } from "theme.slint";
 import { ActionButton, CurvePromptAnchor, CurvePromptLayer, Picker, PickerLayer, SegmentedControl } from "widgets.slint";
@@ -177,7 +177,9 @@ export component Shell inherits Window {
     in property <[AboutDocItem]> about-license-docs; in property <[AboutDocItem]> about-credit-docs;
     in property <[AboutDocBlock]> about-open-doc-blocks; in-out property <string> about-pkg-query;
     in property <int> about-pkg-total; in property <[AboutPackageRow]> about-packages;
-    in property <[string]> events; in-out property <string> search-query;
+    in property <[NotificationRow]> events; in property <[Choice]> event-filters;
+    in property <int> event-total; in property <string> event-clear-label; in property <string> event-empty-filter-label;
+    in-out property <string> search-query;
     in property <int> search-group; in property <string> search-found-label; in property <[SearchHit]> search-hits;
 
     in property <int> sensor-temp: -1;
@@ -450,7 +452,10 @@ export component Shell inherits Window {
                                 action(a) => { root.action(a); } edit(k, v) => { root.edit(k, v); }
                             }
                             if !root.search && !root.lab.open && root.hub == 8: NotificationsPage {
-                                t: root.t; events: root.events;
+                                t: root.t; events: root.events; event-filters: root.event-filters;
+                                event-total: root.event-total; clear-label: root.event-clear-label;
+                                empty-filter-label: root.event-empty-filter-label;
+                                action(a) => { root.action(a); }
                             }
                         }
                     }

@@ -252,16 +252,18 @@ fn handle_inner(
             }
             vm.draft.fields.remove(&format!("rgb{arg}"));
             vm.draft.fields.remove(&format!("level{arg}"));
+            vm.draft.fields.remove(&format!("mode{arg}"));
+            if tab == 1 {
+                vm.draft.fields.remove("lb-notify1");
+                vm.draft.fields.remove("lb-welcome1");
+            } else if tab == 2 {
+                vm.draft.fields.remove("lb-notify2");
+                vm.draft.fields.remove("lb-welcome2");
+            }
             if tab == 0 {
                 keyboard::reset(vm);
             }
-            if vm.draft.keymap.is_none()
-                && !vm
-                    .draft
-                    .fields
-                    .keys()
-                    .any(|k| k.starts_with("rgb") || k.starts_with("level"))
-            {
+            if !keyboard::has_light_draft(vm) {
                 vm.draft.dirty.remove(&4);
             }
         }

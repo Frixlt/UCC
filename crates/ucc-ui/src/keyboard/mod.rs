@@ -2,7 +2,7 @@
 mod controls;
 mod geometry;
 
-pub use controls::{assign, controls, link_name, linked, press, reset, saved};
+pub use controls::{assign, clear_staged, controls, link_name, linked, press, reset, saved};
 pub use geometry::{geometry, is_calibrated, tiles};
 
 use crate::{
@@ -242,18 +242,29 @@ pub fn write(v: &Vm) -> Option<Call> {
         payload = json!({});
     }
     if v.route.1 == 1 {
-        payload
-            .as_object_mut()?
-            .insert("managed".into(), json!(true));
-        let obj = payload
+        let notify = lightbar_notify(v, 1);
+        let mut mode = lightbar_mode(v, 1);
+        if !notify && level > 0 && matches!(mode.as_str(), "Pulse (stays off)" | "Flash (stays off)")
+        {
+            mode = "Pulse (stays on)".into();
+        }
+        let root_obj = payload.as_object_mut()?;
+        root_obj.insert("managed".into(), json!(true));
+        root_obj.insert("silent_mode".into(), json!(!notify));
+        root_obj.insert("welcome_anim".into(), json!(lightbar_welcome(v, 1)));
+        let obj = root_obj
             .get_mut("power_settings")?
             .get_mut(MODES[v.selected.min(2)])?
             .as_object_mut()?;
         obj.insert("color_mode".into(), json!([r, g, blue]));
         obj.insert("brightness_val".into(), json!(level));
         obj.insert("enabled".into(), json!(level > 0));
+        obj.insert("mode".into(), json!(mode));
         obj.insert("hw_effect".into(), hw_effect);
     } else {
+        let notify = lightbar_notify(v, 2);
+        let mode = lightbar_mode(v, 2);
+        let welcome = lightbar_welcome(v, 2);
         let root_obj = payload.as_object_mut()?;
         if !root_obj.get("lid_logo").is_some_and(Value::is_object) {
             root_obj.insert("lid_logo".into(), json!({}));
@@ -262,8 +273,28 @@ pub fn write(v: &Vm) -> Option<Call> {
         obj.insert("color".into(), json!([r, g, blue]));
         obj.insert("brightness".into(), json!(level));
         obj.insert("enabled".into(), json!(level > 0));
-        obj.insert("silent_mode".into(), json!(false));
-        obj.insert("power_settings".into(), Value::Null);
+        obj.insert("notify_enabled".into(), json!(notify));
+        obj.insert("silent_mode".into(), json!(!notify));
+        obj.insert("welcome_anim".into(), json!(welcome));
+        if notify {
+            let prof = json!({
+                "enabled": level > 0,
+                "brightness_val": level,
+                "mode": mode,
+                "color_mode": [r, g, blue],
+                "hw_effect": hw_effect,
+            });
+            obj.insert(
+                "power_settings".into(),
+                json!({
+                    "ac": prof,
+                    "type_c": prof,
+                    "bat": prof,
+                }),
+            );
+        } else {
+            obj.insert("power_settings".into(), Value::Null);
+        }
         obj.insert("hw_effect".into(), hw_effect);
     }
     Some(Call::Text(
@@ -271,6 +302,93 @@ pub fn write(v: &Vm) -> Option<Call> {
         "json",
         payload.to_string(),
     ))
+}
+
+pub const LIGHTBAR_MODES: &[&str] = &[
+    "Pulse (stays on)",
+    "Pulse (stays off)",
+    "Flash (stays off)",
+    "Rainbow",
+    "Police Strobe",
+    "Disco",
+];
+
+pub fn lightbar_mode_label(mode: &str, english: bool) -> &'static str {
+    match (mode, english) {
+        ("Pulse (stays on)", true) => "Pulse (stays on)",
+        ("Pulse (stays on)", false) => "Пульс (горит)",
+        ("Pulse (stays off)", true) => "Pulse (stays off)",
+        ("Pulse (stays off)", false) => "Пульс (погашен)",
+        ("Flash (stays off)", true) => "Flash (stays off)",
+        ("Flash (stays off)", false) => "Вспышка (погашен)",
+        ("Rainbow", true) => "Rainbow",
+        ("Rainbow", false) => "Радуга",
+        ("Police Strobe", true) => "Police Strobe",
+        ("Police Strobe", false) => "Стробоскоп",
+        ("Disco", true) => "Disco",
+        ("Disco", false) => "Диско",
+        (_, true) => "Pulse (stays on)",
+        (_, false) => "Пульс (горит)",
+    }
+}
+
+pub fn lightbar_mode(v: &Vm, tab: usize) -> String {
+    let key = if tab == 2 {
+        "mode2-0".to_string()
+    } else {
+        format!("mode1-{}", v.selected.min(2))
+    };
+    if let Some(m) = v.draft.fields.get(&key) {
+        return m.clone();
+    }
+    let settings = v.get("GetLightbarSettingsJSON");
+    let raw = if tab == 2 {
+        settings["lid_logo"]["power_settings"]["ac"]["mode"].as_str()
+    } else {
+        settings["power_settings"][MODES[v.selected.min(2)]]["mode"].as_str()
+    };
+    raw.filter(|m| LIGHTBAR_MODES.contains(m))
+        .unwrap_or("Pulse (stays on)")
+        .into()
+}
+
+pub fn lightbar_notify(v: &Vm, tab: usize) -> bool {
+    let key = if tab == 2 { "lb-notify2" } else { "lb-notify1" };
+    if let Some(s) = v.draft.fields.get(key) {
+        return s == "1";
+    }
+    let settings = v.get("GetLightbarSettingsJSON");
+    if tab == 2 {
+        let logo = &settings["lid_logo"];
+        logo["notify_enabled"].as_bool().unwrap_or(false)
+            && !logo["silent_mode"].as_bool().unwrap_or(false)
+    } else {
+        !settings["silent_mode"].as_bool().unwrap_or(false)
+    }
+}
+
+pub fn lightbar_welcome(v: &Vm, tab: usize) -> bool {
+    let key = if tab == 2 { "lb-welcome2" } else { "lb-welcome1" };
+    if let Some(s) = v.draft.fields.get(key) {
+        return s == "1";
+    }
+    let settings = v.get("GetLightbarSettingsJSON");
+    if tab == 2 {
+        settings["lid_logo"]["welcome_anim"].as_bool().unwrap_or(false)
+    } else {
+        settings["welcome_anim"].as_bool().unwrap_or(false)
+    }
+}
+
+pub fn has_light_draft(v: &Vm) -> bool {
+    v.draft.keymap.is_some()
+        || v.draft.fields.keys().any(|k| {
+            k.starts_with("rgb")
+                || k.starts_with("level")
+                || k.starts_with("mode")
+                || k.starts_with("lb-notify")
+                || k.starts_with("lb-welcome")
+        })
 }
 
 pub fn dark_text([r, g, b]: [u8; 3]) -> bool {

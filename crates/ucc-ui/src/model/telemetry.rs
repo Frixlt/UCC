@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{array, Vm, FAN_ALPHA};
+use super::{array, EventSeverity, NotificationEvent, Vm, FAN_ALPHA};
 use crate::{
     ipc::{sleeping, Route, Update},
     settings::PowerSource,
@@ -10,6 +10,252 @@ use ucc_core::FanProfile;
 use ucc_i18n::Message as M;
 
 impl Vm {
+    pub fn profile_warning(&self) -> Option<M> {
+        if !self.online {
+            return None;
+        }
+        if self.get("GetDiagnosticsJSON")["durability_unknown"] == true {
+            Some(M::ProfileJournalBlocked)
+        } else if self.get("GetActiveProfileJSON")["id"] == "unapplied" {
+            Some(M::ProfileNotApplied)
+        } else {
+            None
+        }
+    }
+
+    pub fn push_event(
+        &mut self,
+        severity: EventSeverity,
+        source: impl Into<String>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        mark_unread: bool,
+    ) {
+        let source = source.into();
+        let title = title.into();
+        let detail = detail.into();
+        if let Some(front) = self.events.front_mut() {
+            if front.severity == severity
+                && front.source == source
+                && front.title == title
+                && front.detail == detail
+            {
+                front.count = front.count.saturating_add(1);
+                if mark_unread {
+                    self.has_unread |= self.route != Route(8, 0);
+                }
+                return;
+            }
+        }
+        let id = self.event_next_id;
+        self.event_next_id = self.event_next_id.saturating_add(1);
+        self.events.push_front(NotificationEvent {
+            id,
+            severity,
+            source,
+            title,
+            detail,
+            count: 1,
+        });
+        self.events.truncate(50);
+        if mark_unread {
+            self.has_unread |= self.route != Route(8, 0);
+        }
+    }
+
+    fn diagnostic_event(&mut self, msg: M) {
+        let en = self.pref.english;
+        let (severity, source) = match msg {
+            M::DriverHealthError | M::DiagReadError => (
+                EventSeverity::Error,
+                if en { "Diagnostics" } else { "Диагностика" },
+            ),
+            M::PowerdDsmError => (
+                EventSeverity::Error,
+                if en { "Power" } else { "Питание" },
+            ),
+            M::ProfileJournalBlocked | M::ProfileNotApplied => (
+                EventSeverity::Warning,
+                if en { "Profiles" } else { "Профили" },
+            ),
+            M::ProfileJournalReady => (
+                EventSeverity::Success,
+                if en { "Profiles" } else { "Профили" },
+            ),
+            _ => (EventSeverity::Info, "uccd"),
+        };
+        let title = self.t(msg).to_owned();
+        self.push_event(severity, source, title, "", true);
+    }
+
+    fn describe_command_event(
+        &self,
+        method: &str,
+    ) -> Option<(EventSeverity, &'static str, &'static str, String)> {
+        let en = self.pref.english;
+        let (sev, src, title, detail) = match method {
+            "GetFanProfile" => return None,
+            "SetLightbarSettingsJSON"
+            | "SetLightbarBatteryStateJSON"
+            | "SetLightbarPowerLimitPercent" => (
+                EventSeverity::Success,
+                if en { "Lighting" } else { "Подсветка" },
+                if en {
+                    "Lightbar and logo settings applied"
+                } else {
+                    "Настройки световой панели и логотипа применены"
+                },
+                String::new(),
+            ),
+            "SetKeyboardBacklightStatesJSON" => (
+                EventSeverity::Success,
+                if en { "Lighting" } else { "Подсветка" },
+                if en {
+                    "Keyboard backlight applied"
+                } else {
+                    "Подсветка клавиатуры применена"
+                },
+                String::new(),
+            ),
+            "SaveCustomKeyboardProfile" => (
+                EventSeverity::Success,
+                if en { "Lighting" } else { "Подсветка" },
+                if en {
+                    "Lighting profile saved"
+                } else {
+                    "Профиль подсветки сохранён"
+                },
+                String::new(),
+            ),
+            "DeleteCustomKeyboardProfile" => (
+                EventSeverity::Info,
+                if en { "Lighting" } else { "Подсветка" },
+                if en {
+                    "Lighting profile deleted"
+                } else {
+                    "Профиль подсветки удалён"
+                },
+                String::new(),
+            ),
+            "TriggerLightbarNotification" => (
+                EventSeverity::Info,
+                if en { "Lighting" } else { "Подсветка" },
+                if en {
+                    "Lightbar notification test triggered"
+                } else {
+                    "Запущен тест уведомления подсветки"
+                },
+                String::new(),
+            ),
+            "SetActiveProfile" => (
+                EventSeverity::Success,
+                if en { "Profiles" } else { "Профили" },
+                if en {
+                    "Active performance profile updated"
+                } else {
+                    "Активный профиль производительности изменён"
+                },
+                String::new(),
+            ),
+            "SaveCustomProfile" | "UpdateCustomProfile" => (
+                EventSeverity::Success,
+                if en { "Profiles" } else { "Профили" },
+                if en {
+                    "Performance profile saved"
+                } else {
+                    "Профиль производительности сохранён"
+                },
+                String::new(),
+            ),
+            "DeleteCustomProfile" => (
+                EventSeverity::Info,
+                if en { "Profiles" } else { "Профили" },
+                if en {
+                    "Performance profile deleted"
+                } else {
+                    "Профиль производительности удалён"
+                },
+                String::new(),
+            ),
+            "ApplyFanProfiles" | "SaveCustomFanProfile" => (
+                EventSeverity::Success,
+                if en { "Cooling" } else { "Охлаждение" },
+                if en {
+                    "Fan profile applied"
+                } else {
+                    "Профиль вентиляторов применён"
+                },
+                String::new(),
+            ),
+            "RevertFanProfiles" => (
+                EventSeverity::Info,
+                if en { "Cooling" } else { "Охлаждение" },
+                if en {
+                    "Fans restored to automatic mode"
+                } else {
+                    "Вентиляторы возвращены в автоматический режим"
+                },
+                String::new(),
+            ),
+            "DeleteCustomFanProfile" => (
+                EventSeverity::Info,
+                if en { "Cooling" } else { "Охлаждение" },
+                if en {
+                    "Fan profile deleted"
+                } else {
+                    "Профиль вентиляторов удалён"
+                },
+                String::new(),
+            ),
+            "SetWaterCoolerFanSpeed"
+            | "SetWaterCoolerAutoControl"
+            | "SetWaterCoolerLEDColor"
+            | "SetWaterCoolerPumpVoltage" => (
+                EventSeverity::Success,
+                if en { "Liquid cooling" } else { "СЖО" },
+                if en {
+                    "Liquid cooler settings updated"
+                } else {
+                    "Настройки водяного охлаждения обновлены"
+                },
+                String::new(),
+            ),
+            "SetPowerDeviceSettingsJSON"
+            | "SetChargingProfile"
+            | "SetChargingPriority" => (
+                EventSeverity::Success,
+                if en { "Power" } else { "Питание" },
+                if en {
+                    "Power and battery settings applied"
+                } else {
+                    "Настройки питания и батареи применены"
+                },
+                String::new(),
+            ),
+            "SetMuxBootMode" => (
+                EventSeverity::Warning,
+                if en { "Graphics" } else { "Графика" },
+                if en {
+                    "Display MUX mode changed — reboot required"
+                } else {
+                    "Режим MUX изменён — требуется перезагрузка"
+                },
+                String::new(),
+            ),
+            other => (
+                EventSeverity::Info,
+                "uccd",
+                if en {
+                    "Service action completed"
+                } else {
+                    "Операция службы выполнена"
+                },
+                other.to_owned(),
+            ),
+        };
+        Some((sev, src, title, detail))
+    }
+
     pub fn poll(&self, visible: bool) -> Option<u64> {
         if !visible || self.search.is_some() || self.pending {
             return None;
@@ -213,6 +459,31 @@ impl Vm {
                 self.battery_history.clear();
             }
         }
+        let unhealthy = |health: &Value| {
+            health["healthy"]
+                .as_bool()
+                .or_else(|| health["available"].as_bool())
+                == Some(false)
+        };
+        if u.data.get("GetDriverHealthJSON").is_some_and(unhealthy)
+            && !unhealthy(self.get("GetDriverHealthJSON"))
+        {
+            self.diagnostic_event(M::DriverHealthError);
+        }
+        let previous = self.profile_warning();
+        let was_blocked = self.get("GetDiagnosticsJSON")["durability_unknown"] == true;
+        let new_powerd_error = u.data.get("PowerdDsmError") == Some(&Value::Bool(true))
+            && self.get("PowerdDsmError") != true;
+        if u.failed.contains(&"GetDiagnosticsJSON") {
+            if self.get("DiagReadError") != true {
+                self.diagnostic_event(M::DiagReadError);
+            }
+            self.data.insert("DiagReadError", Value::Bool(true));
+            // A transport failure does not resolve a known journal fault.
+            u.failed.retain(|name| *name != "GetDiagnosticsJSON");
+        } else if u.data.contains_key("GetDiagnosticsJSON") {
+            self.data.remove("DiagReadError");
+        }
         if let Some(res) = u.result {
             match res {
                 Ok(n) => {
@@ -239,20 +510,20 @@ impl Vm {
                         }
                         if let Some(key) = u.light_form.take() {
                             if key == "0-0" {
-                                crate::keyboard::reset(self)
+                                crate::keyboard::clear_staged(self)
                             }
                             self.draft.fields.remove(&format!("rgb{key}"));
                             self.draft.fields.remove(&format!("level{key}"));
+                            self.draft.fields.remove(&format!("mode{key}"));
+                            if key.starts_with("1-") {
+                                self.draft.fields.remove("lb-notify1");
+                                self.draft.fields.remove("lb-welcome1");
+                            } else if key.starts_with("2-") {
+                                self.draft.fields.remove("lb-notify2");
+                                self.draft.fields.remove("lb-welcome2");
+                            }
                         }
-                        if hub != 0
-                            && (hub != 4
-                                || self.draft.keymap.is_none()
-                                    && !self
-                                        .draft
-                                        .fields
-                                        .keys()
-                                        .any(|k| k.starts_with("rgb") || k.starts_with("level")))
-                        {
+                        if hub != 0 && (hub != 4 || !crate::keyboard::has_light_draft(self)) {
                             self.draft.dirty.remove(&hub);
                         }
                         if n == "DeleteCustomFanProfile" && !self.draft.dirty.contains(&2) {
@@ -307,16 +578,34 @@ impl Vm {
                     } else if n == "RevertFanProfiles" {
                         self.fan_boost = false;
                     }
-                    self.events.push_front(n);
+                    if let Some((sev, src, title, detail)) = self.describe_command_event(&n) {
+                        self.push_event(sev, src, title, detail, false);
+                    }
                 }
                 Err(e) => {
-                    self.failure = e.chars().take(100).collect();
+                    let is_profile_reject = e == "SetActiveProfile";
+                    self.failure = if is_profile_reject {
+                        self.t(M::ProfileRejected).to_owned()
+                    } else {
+                        e.chars().take(160).collect()
+                    };
                     self.message = Some(M::Failed);
-                    self.events.push_front(self.failure.clone());
-                    self.has_unread = true;
+                    let en = self.pref.english;
+                    let (title, detail) = if is_profile_reject {
+                        (self.failure.clone(), String::new())
+                    } else {
+                        (
+                            if en {
+                                "Command failed".to_owned()
+                            } else {
+                                "Ошибка выполнения команды".to_owned()
+                            },
+                            self.failure.clone(),
+                        )
+                    };
+                    self.push_event(EventSeverity::Error, "uccd", title, detail, true);
                 }
             }
-            self.events.truncate(50);
         }
         let cooling_sample = u.connected
             && matches!(self.route, Route(2, 0 | 2))
@@ -338,6 +627,15 @@ impl Vm {
             }
         }
         self.data.append(&mut u.data);
+        if new_powerd_error {
+            self.diagnostic_event(M::PowerdDsmError);
+        }
+        if was_blocked && self.get("GetDiagnosticsJSON")["durability_unknown"] == false {
+            self.diagnostic_event(M::ProfileJournalReady);
+        }
+        if let Some(warning) = self.profile_warning().filter(|w| Some(*w) != previous) {
+            self.diagnostic_event(warning);
+        }
         if let Some(item) = u.removed {
             self.after_removal(item);
         }

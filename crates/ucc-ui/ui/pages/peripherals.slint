@@ -114,7 +114,7 @@ export component PeripheralsPage inherits VerticalLayout {
                     changed(n) => { root.action("fx-speed:" + n); }
                 }
                 if root.tab > 0: Rectangle { horizontal-stretch: 1; }
-                if root.tab == 1: ActionButton {
+                if root.tab == 1 || root.tab == 2: ActionButton {
                     text: root.t.fx-test;
                     compact: true;
                     disabled: !root.online;

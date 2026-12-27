@@ -85,6 +85,18 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
             format!("led-delete:{id}"),
         ));
     }
+    let lb_current = keyboard::lightbar_mode(v, tab);
+    let lb_modes: Vec<_> = keyboard::LIGHTBAR_MODES
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            choice(
+                keyboard::lightbar_mode_label(m, v.pref.english),
+                format!("lb-mode:{i}"),
+                *m == lb_current,
+            )
+        })
+        .collect();
     ui.set_fx(LightPanel {
         presets: list(
             PRESETS
@@ -123,6 +135,28 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
         preview: !Scene::is_hardware_supported(tab, s.code),
         notice: v.t(if tab == 0 { FxPreview } else { FxBarPreview }).into(),
         has_hidden_builtins: !v.pref.hidden_builtin_lighting_presets.is_empty(),
+        lb_notify: keyboard::lightbar_notify(v, tab),
+        lb_modes: list(lb_modes),
+        lb_mode: keyboard::lightbar_mode_label(&lb_current, v.pref.english).into(),
+        lb_welcome: keyboard::lightbar_welcome(v, tab),
+        lb_notify_label: if v.pref.english {
+            "React to notifications"
+        } else {
+            "Реакция на уведомления"
+        }
+        .into(),
+        lb_mode_label: if v.pref.english {
+            "Notification mode"
+        } else {
+            "Режим уведомлений"
+        }
+        .into(),
+        lb_welcome_label: if v.pref.english {
+            "Welcome"
+        } else {
+            "Приветствие"
+        }
+        .into(),
     });
     view.frame = Some(frame);
     view.advance_light(ui)

@@ -156,6 +156,19 @@ fn effect_gallery_animates_dynamic_modes_and_writes_hardware_effects() -> Result
         }
         assert!(v.draft.dirty.is_empty());
     }
+    assert!(Scene::is_hardware_supported(0, 52));
+    assert!(!Scene::is_hardware_supported(0, 34));
+
+    // Applying a keyboard hardware effect must preserve the selected effect instead of jumping back to 51.
+    let mut v = vm(4, 0);
+    assert!(v.command("fx:52").is_none());
+    assert_eq!(v.draft.scenes[0].code, 52);
+    let mut reply = crate::ipc::Update::default();
+    reply.version = v.draft.revision;
+    reply.result = Some(Ok("SetKeyboardBacklightStatesJSON".into()));
+    reply.light_form = Some("0-0".into());
+    v.apply(reply);
+    assert_eq!(v.draft.scenes[0].code, 52);
     Ok(())
 }
 
@@ -189,6 +202,74 @@ fn keyboard_brightness_applies_without_zone_selection_and_logo_initializes_when_
     assert_eq!(val["lid_logo"]["brightness"], 200);
     assert_eq!(val["lid_logo"]["color"], json!([0, 255, 170]));
     assert!(val["lid_logo"]["power_settings"].is_null());
+
+    // 3. Lightbar notification reaction toggle + mode + welcome_anim emit exact uccd fields.
+    let mut v = vm(4, 1);
+    v.data.insert(
+        "GetLightbarSettingsJSON",
+        json!({
+            "managed": true,
+            "silent_mode": false,
+            "welcome_anim": false,
+            "power_settings": {
+                "ac": {"enabled": true, "brightness_val": 255, "mode": "Pulse (stays off)", "color_mode": [255, 255, 255]},
+                "type_c": {"enabled": true, "brightness_val": 100, "mode": "Flash (stays off)", "color_mode": [255, 255, 255]},
+                "bat": {"enabled": true, "brightness_val": 50, "mode": "Pulse (stays on)", "color_mode": [255, 255, 255]}
+            }
+        }),
+    );
+    assert!(crate::keyboard::lightbar_notify(&v, 1));
+    assert_eq!(crate::keyboard::lightbar_mode(&v, 1), "Pulse (stays off)");
+    v.command("lb-mode:0");
+    v.command("lb-welcome");
+    v.command("swatch:#8FB5FF");
+    v.command("brightness-slider:255");
+    let Some(Call::Text("SetLightbarSettingsJSON", _, payload)) = v.command("lights") else {
+        return Err("missing lightbar write".into());
+    };
+    let val: Value = serde_json::from_str(&payload)?;
+    assert_eq!(val["silent_mode"], false);
+    assert_eq!(val["welcome_anim"], true);
+    assert_eq!(val["power_settings"]["ac"]["enabled"], true);
+    assert_eq!(val["power_settings"]["ac"]["mode"], "Pulse (stays on)");
+    assert_eq!(
+        val["power_settings"]["ac"]["color_mode"],
+        json!([143, 181, 255])
+    );
+
+    // 4. Turning notification reaction OFF on lightbar sets silent_mode=true and upgrades stays-off to stays-on.
+    v.command("lb-mode:1");
+    v.command("lb-notify");
+    assert!(!crate::keyboard::lightbar_notify(&v, 1));
+    let Some(Call::Text("SetLightbarSettingsJSON", _, payload)) = v.command("lights") else {
+        return Err("missing lightbar silent write".into());
+    };
+    let val: Value = serde_json::from_str(&payload)?;
+    assert_eq!(val["silent_mode"], true);
+    assert_eq!(val["power_settings"]["ac"]["mode"], "Pulse (stays on)");
+
+    // 5. Lid logo notification reaction toggle expands mode + welcome_anim and populates lid_logo.power_settings.
+    let mut v = vm(4, 2);
+    v.data.insert(
+        "GetLightbarSettingsJSON",
+        json!({
+            "managed": true,
+            "power_settings": {"ac": {}, "type_c": {}, "bat": {}},
+            "lid_logo": {"enabled": true, "brightness": 255, "color": [255, 255, 255], "notify_enabled": false, "silent_mode": true}
+        }),
+    );
+    assert!(!crate::keyboard::lightbar_notify(&v, 2));
+    v.command("lb-notify");
+    v.command("lb-mode:3");
+    v.command("lb-welcome");
+    let Some(Call::Text("SetLightbarSettingsJSON", _, payload)) = v.command("lights") else {
+        return Err("missing lid_logo notify write".into());
+    };
+    let val: Value = serde_json::from_str(&payload)?;
+    assert_eq!(val["lid_logo"]["notify_enabled"], true);
+    assert_eq!(val["lid_logo"]["silent_mode"], false);
+    assert_eq!(val["lid_logo"]["welcome_anim"], true);
+    assert_eq!(val["lid_logo"]["power_settings"]["ac"]["mode"], "Rainbow");
     Ok(())
 }
 
@@ -312,4 +393,41 @@ fn builtin_lighting_presets_can_be_hidden_undone_and_restored() {
     assert!(v.confirm_removal.is_none());
     v.command("restore-builtin-lights");
     assert!(v.pref.hidden_builtin_lighting_presets.is_empty());
+}
+
+#[test]
+fn notifications_humanize_deduplicate_filter_dismiss_and_clear() {
+    let mut v = vm(8, 0);
+    v.pref.english = false;
+    for _ in 0..3 {
+        v.apply(Update {
+            connected: true,
+            result: Some(Ok("SetLightbarSettingsJSON".into())),
+            ..Default::default()
+        });
+    }
+    assert_eq!(v.events.len(), 1);
+    assert_eq!(v.events[0].count, 3);
+    assert_eq!(v.events[0].severity, crate::model::EventSeverity::Success);
+    assert_eq!(v.events[0].source, "Подсветка");
+    assert!(!v.events[0].title.contains("SetLightbarSettingsJSON"));
+
+    v.apply(Update {
+        connected: true,
+        result: Some(Err("dbus timeout".into())),
+        ..Default::default()
+    });
+    assert_eq!(v.events.len(), 2);
+    assert_eq!(v.events[0].severity, crate::model::EventSeverity::Error);
+    assert_eq!(v.events[0].detail, "dbus timeout");
+
+    let err_id = v.events[0].id;
+    assert!(v.command("event-filter:1").is_none());
+    assert_eq!(v.event_filter, 1);
+    assert!(v.command(&format!("event-dismiss:{err_id}")).is_none());
+    assert_eq!(v.events.len(), 1);
+    assert!(v.command("events-clear").is_none());
+    assert!(v.events.is_empty());
+    assert_eq!(v.event_filter, 0);
+    assert!(!v.has_unread);
 }

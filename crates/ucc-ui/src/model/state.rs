@@ -10,6 +10,30 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use ucc_core::{FanProfile, UccProfile};
 use ucc_i18n::{Language, Message as M};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EventSeverity {
+    Info = 0,
+    Success = 1,
+    Warning = 2,
+    Error = 3,
+}
+
+impl EventSeverity {
+    pub const fn code(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationEvent {
+    pub id: u64,
+    pub severity: EventSeverity,
+    pub source: String,
+    pub title: String,
+    pub detail: String,
+    pub count: u32,
+}
+
 pub struct Vm {
     pub pref: Preferences,
     pub lab: crate::view::lab::Lab,
@@ -55,7 +79,9 @@ pub struct Vm {
     pub confirm_removal: Option<Removal>,
     pub undo_removal: Option<Removal>,
     pub confirmation: Option<String>,
-    pub events: VecDeque<String>,
+    pub events: VecDeque<NotificationEvent>,
+    pub event_next_id: u64,
+    pub event_filter: usize,
     pub metric: usize,
     pub horizon: i64,
     pub pending: bool,
@@ -147,6 +173,8 @@ impl Vm {
             undo_removal: None,
             confirmation: None,
             events: VecDeque::new(),
+            event_next_id: 1,
+            event_filter: 0,
             metric: 0,
             horizon: 5,
             pending: false,
@@ -399,9 +427,13 @@ impl Vm {
 
     pub fn clear_lighting(&mut self) {
         crate::keyboard::reset(self);
-        self.draft
-            .fields
-            .retain(|k, _| !k.starts_with("rgb") && !k.starts_with("level"));
+        self.draft.fields.retain(|k, _| {
+            !k.starts_with("rgb")
+                && !k.starts_with("level")
+                && !k.starts_with("mode")
+                && !k.starts_with("lb-notify")
+                && !k.starts_with("lb-welcome")
+        });
         self.draft.dirty.remove(&4);
     }
 

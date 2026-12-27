@@ -19,7 +19,14 @@ pub(super) fn update_overview(ui: &Shell, v: &Vm) {
     let disp = active["display"]["brightness"].as_u64().unwrap_or(65);
 
     ui.set_profile_caption(t(Active).into());
-    ui.set_profile_name(active["name"].as_str().unwrap_or("—").into());
+    ui.set_profile_name(
+        if active["id"] == "unapplied" {
+            t(ProfileNotApplied)
+        } else {
+            active["name"].as_str().unwrap_or("—")
+        }
+        .into(),
+    );
     ui.set_profile_detail(format!("{pl1}  ·  {fan_name}  ·  {} {disp}%", t(Screen)).into());
 
     let mut qps: Vec<Choice> = array(v.get("GetProfilesJSON"))

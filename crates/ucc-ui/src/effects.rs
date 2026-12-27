@@ -238,13 +238,13 @@ impl Scene {
     }
 
     /// Returns `true` when the effect code can be applied directly to hardware via `uccd`
-    /// (`048D:7001` Lightbar/Logo `1..=6 | 255`, `048D:600B` Keyboard `51` per-key or native
-    /// firmware effects `1..=6 | 9 | 10 | 14 | 15 | 17 | 18 | 21`).
+    /// (`048D:7001` Lightbar/Logo `1..=6 | 255`, `048D:600B` Keyboard `51` per-key or any native
+    /// ITE firmware effect in `KEYS` except `34` (`Music · Demo`, which has no audio FFT daemon)).
     pub fn is_hardware_supported(tab: usize, code: u8) -> bool {
         if tab != 0 {
             return matches!(code, 1..=6 | 255);
         }
-        matches!(code, 51 | 1..=6 | 9 | 10 | 14 | 15 | 17 | 18 | 21)
+        code != 34 && KEYS.iter().any(|&(c, _)| c == code)
     }
 
     pub fn restart(&mut self) {

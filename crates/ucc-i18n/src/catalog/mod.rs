@@ -16,6 +16,13 @@ macro_rules! define_messages {
 }
 
 define_messages!(
+    DriverHealthError,
+    ProfileJournalBlocked,
+    ProfileJournalReady,
+    ProfileNotApplied,
+    PowerdDsmError,
+    DiagReadError,
+    ProfileRejected,
     General,
     Experimental,
     Summary,

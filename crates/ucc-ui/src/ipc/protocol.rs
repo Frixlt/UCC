@@ -10,6 +10,9 @@ pub type Reply = Result<Value, String>;
 
 pub trait Client {
     fn call(&mut self, req: &Call) -> Reply;
+    fn powerd_dsm_error(&mut self) -> bool {
+        false
+    }
     fn backup_power(&self) -> Option<bool> {
         None
     }
@@ -277,7 +280,10 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
     };
     out.connected = true;
     out.data.insert("GetPowerPolicyJSON", policy);
-    let mut gets = vec![];
+    if client.powerd_dsm_error() {
+        out.data.insert("PowerdDsmError", Value::Bool(true));
+    }
+    let mut gets = vec!["GetDiagnosticsJSON"];
     if w.full {
         gets.extend([
             "GetDeviceName",
@@ -356,7 +362,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetModeButtonAction",
             ]),
             9 => gets.extend(["GetSystemInfoJSON", "GetMuxStateJSON"]),
-            7 | 8 => gets.extend(["GetDiagnosticsJSON", "GetSystemInfoJSON", "UccdVersion"]),
+            7 | 8 => gets.extend(["GetSystemInfoJSON", "UccdVersion"]),
             _ => {}
         }
         super::ec_ext::append_route_reads(&mut gets, w.route.0, w.full);

@@ -4,6 +4,21 @@ use crate::Language;
 
 pub(super) const fn text(lang: Language, key: Message) -> Option<&'static str> {
     Some(match (lang, key) {
+        (Language::En, DriverHealthError) => "UCC detected a driver problem. Open Diagnostics.",
+        (Language::Ru, DriverHealthError) => "UCC обнаружил проблему с драйвером. Откройте диагностику.",
+        (Language::En, ProfileJournalBlocked) => "Profile changes blocked. UCC could not verify the transaction journal.",
+        (Language::Ru, ProfileJournalBlocked) => "UCC заблокировал смену профиля. Проверьте журнал транзакций.",
+        (Language::En, ProfileJournalReady) => "UCC cleared the profile journal warning.",
+        (Language::Ru, ProfileJournalReady) => "UCC снял блокировку журнала профилей.",
+        (Language::En, ProfileNotApplied) => "The configured profile has not been applied.",
+        (Language::Ru, ProfileNotApplied) => "Профиль не применён",
+        (Language::En, PowerdDsmError) => "nvidia-powerd reported a DSM configuration error during this boot. Check Dynamic Boost.",
+        (Language::Ru, PowerdDsmError) => "При этой загрузке nvidia-powerd сообщил об ошибке настройки DSM. Проверьте Dynamic Boost.",
+        (Language::En, DiagReadError) => "Could not read UCC diagnostics.",
+        (Language::Ru, DiagReadError) => "Не удалось получить диагностику UCC.",
+        (Language::En, ProfileRejected) => "UCC rejected the profile switch.",
+        (Language::Ru, ProfileRejected) => "UCC отклонил смену профиля.",
+
         (Language::En, General) => "General",
         (Language::Ru, General) => "Общие",
         (Language::En, Experimental) => "Experimental",
