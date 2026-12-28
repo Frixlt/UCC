@@ -72,6 +72,8 @@ fn handle_inner(vm: &mut Vm, k: &str, arg: &str, call: &mut Option<Call>) -> Opt
             vm.draft.mark(4);
         }
         "lights" => *call = Some(keyboard::write(vm)?),
+        "boot-flash-save" => *call = Some(keyboard::save_boot_flash(vm)?),
+        "boot-flash-read" => *call = Some(Call::Read("GetHardwareBootLightingJSON")),
         "toggle-wheel" => vm.color_wheel_open = !vm.color_wheel_open,
         "wheel-pick" => {
             let (xs, ys) = idx()?;

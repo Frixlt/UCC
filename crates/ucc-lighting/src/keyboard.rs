@@ -507,6 +507,38 @@ impl KeyboardBacklightController {
         Ok(())
     }
 
+    /// Reads the current ITE `0x88` hardware effect register from the keyboard controller.
+    pub fn read_hw_effect(
+        &mut self,
+    ) -> Result<Option<crate::transport::HwEffectReadback>, LightingError> {
+        if !self.is_available() {
+            let _ = self.init();
+        }
+        self.transport.read_keyboard_hw_effect()
+    }
+
+    /// Saves a pre-OS welcome/boot animation into keyboard MCU Flash (`0x14` + `0x08 ctrl=0x03` + `0x1A`, `save=1`).
+    pub fn save_boot_effect(
+        &mut self,
+        enabled: bool,
+        timeout: u8,
+        spec: &crate::transport::HwEffectSpec,
+    ) -> Result<(), LightingError> {
+        if !self.is_available() {
+            self.init()?;
+        }
+        let caps = self
+            .capabilities
+            .as_ref()
+            .filter(|c| c.zones > 0)
+            .ok_or(LightingError::Unavailable)?;
+        let clamped_brightness = u32::from(spec.brightness).min(caps.max_brightness).min(255) as u8;
+        let mut eff = *spec;
+        eff.brightness = clamped_brightness;
+        self.transport
+            .save_keyboard_boot_effect(enabled, timeout, &eff)
+    }
+
     fn apply_raw_states(&mut self, raw: Vec<KeyboardStateDto>) -> Result<(), LightingError> {
         let caps = self
             .capabilities

@@ -346,4 +346,41 @@ export component PeripheralsBacklightEditor inherits VerticalLayout {
             }
         }
     }
+
+    Card {
+        dense: true;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.fx.boot-flash-title;
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: Style.p.ink;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                ActionButton {
+                    text: root.fx.boot-flash-read-label;
+                    compact: true;
+                    disabled: !root.online;
+                    clicked => { root.action("boot-flash-read"); }
+                }
+                ActionButton {
+                    text: root.fx.boot-flash-save-label;
+                    compact: true;
+                    disabled: !root.online || root.fx.preview;
+                    clicked => { root.action("boot-flash-save"); }
+                }
+            }
+            Text {
+                text: root.fx.boot-flash-info;
+                font-size: 11px;
+                color: Style.p.sub;
+                wrap: word-wrap;
+            }
+        }
+    }
 }

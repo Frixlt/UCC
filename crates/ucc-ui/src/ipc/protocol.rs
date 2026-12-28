@@ -355,6 +355,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetKeyboardBacklightStatesJSON",
                 "GetLightbarSettingsJSON",
                 "GetLightbarStatusJSON",
+                "GetHardwareBootLightingJSON",
             ]),
             6 => gets.extend([
                 "GetMuxStateJSON",

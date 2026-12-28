@@ -387,3 +387,123 @@ pub fn has_light_draft(v: &Vm) -> bool {
 pub fn dark_text([r, g, b]: [u8; 3]) -> bool {
     299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) > 148000
 }
+
+pub fn save_boot_flash(v: &Vm) -> Option<Call> {
+    let tab = v.route.1;
+    let (rgb, b) = current(v);
+    let [r, g, blue] = parse_rgb(&rgb)?;
+    let level = b.parse::<u8>().ok()?;
+    let scene = v.draft.scenes.get(tab)?;
+    let target = match tab {
+        0 => "keyboard",
+        1 => "lightbar",
+        2 => "lid_logo",
+        _ => return None,
+    };
+    let (enabled, code) = if tab == 0 {
+        let hw_code = if scene.code == 51 || scene.code == 0 {
+            1
+        } else if crate::effects::Scene::is_hardware_supported(0, scene.code) {
+            scene.code
+        } else {
+            return None;
+        };
+        (level > 0, hw_code)
+    } else if scene.code == 255 {
+        (false, 1)
+    } else if crate::effects::Scene::is_hardware_supported(tab, scene.code) {
+        (level > 0, scene.code)
+    } else {
+        return None;
+    };
+    let mut palette = scene.slots;
+    if !scene.cycle || (tab == 0 && scene.code == 51) {
+        palette[0] = [r, g, blue];
+    }
+    let cycle = if tab == 0 && scene.code == 51 {
+        false
+    } else {
+        scene.cycle
+    };
+    let payload = json!({
+        "target": target,
+        "enabled": enabled,
+        "timeout": 4,
+        "hw_effect": {
+            "code": code,
+            "speed": scene.speed,
+            "direction": scene.dir,
+            "brightness": level,
+            "palette": palette,
+            "cycle": cycle,
+        }
+    });
+    Some(Call::Text(
+        "SaveHardwareBootLightingJSON",
+        "json",
+        payload.to_string(),
+    ))
+}
+
+pub fn boot_flash_summary(v: &Vm, tab: usize) -> String {
+    let en = v.pref.english;
+    let key = match tab {
+        0 => "keyboard",
+        1 => "lightbar",
+        _ => "lid_logo",
+    };
+    let data = &v.get("GetHardwareBootLightingJSON")[key];
+    let mut parts = Vec::new();
+    if let Some(live) = data.get("live_0x88").filter(|x| x.is_object()) {
+        let ctrl = live["ctrl"].as_u64().unwrap_or(0) as u8;
+        let code = live["effect_code"].as_u64().unwrap_or(0) as u8;
+        let brt = live["brightness_raw"].as_u64().unwrap_or(0);
+        let eff_name = crate::effects::effect_title(tab, code, en);
+        let ctrl_name = match (ctrl, en) {
+            (0x01, true) => "Off",
+            (0x01, false) => "Выкл",
+            (0x02, true) => "Active",
+            (0x02, false) => "Активный",
+            (0x03, true) => "Welcome",
+            (0x03, false) => "Приветствие",
+            (0x21, true) => "Hinge",
+            (0x21, false) => "Петля",
+            (0x22, true) => "Front",
+            (0x22, false) => "Полоса",
+            (0x23, true) => "Logo",
+            (0x23, false) => "Логотип",
+            _ => "",
+        };
+        let raw_hex = live["raw_hex"].as_str().unwrap_or("");
+        if en {
+            parts.push(format!(
+                "MCU (0x88): {eff_name} (0x{code:02X}) · {ctrl_name} (0x{ctrl:02X}) · lvl {brt} · [{raw_hex}]"
+            ));
+        } else {
+            parts.push(format!(
+                "MCU (0x88): {eff_name} (0x{code:02X}) · {ctrl_name} (0x{ctrl:02X}) · ур. {brt} · [{raw_hex}]"
+            ));
+        }
+    } else if en {
+        parts.push("MCU (0x88): unavailable".into());
+    } else {
+        parts.push("MCU (0x88): нет ответа".into());
+    }
+
+    if let Some(saved) = data.get("saved").filter(|x| x.is_object()) {
+        let enabled = saved["enabled"].as_bool().unwrap_or(true);
+        let code = saved["hw_effect"]["code"].as_u64().unwrap_or(1) as u8;
+        let spd = saved["hw_effect"]["speed"].as_u64().unwrap_or(3);
+        let eff_name = if !enabled {
+            if en { "Off" } else { "Выкл" }
+        } else {
+            crate::effects::effect_title(tab, code, en)
+        };
+        if en {
+            parts.push(format!("Saved Flash: {eff_name} · speed {spd}"));
+        } else {
+            parts.push(format!("Зашито: {eff_name} · скорость {spd}"));
+        }
+    }
+    parts.join("  |  ")
+}

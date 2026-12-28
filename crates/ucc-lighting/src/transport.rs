@@ -148,6 +148,66 @@ impl HwEffectSpec {
     }
 }
 
+/// Decoded ITE HID `0x88` (Get Effect) readback response from `048D:600B` or `048D:7001`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HwEffectReadback {
+    /// Controller mode/zone byte (`rx[1]`: e.g. `0x01`=Off, `0x02`=Active, `0x03`=Welcome, `0x21..=0x23`=Lightbar zones).
+    pub ctrl: u8,
+    /// Firmware effect code (`rx[2]`).
+    pub effect_code: u8,
+    /// Raw ITE inverted speed (`rx[3]`, typically `1..=10`).
+    pub speed_raw: u8,
+    /// Raw hardware brightness (`rx[4]`: `0..=50` on keyboard, `0..=100` on `048D:7001`).
+    pub brightness_raw: u8,
+    /// Color argument (`rx[5]`: `0x01`=single slot, `0x08`=7-slot cycle).
+    pub color_arg: u8,
+    /// Hardware direction byte (`rx[6]`).
+    pub direction: u8,
+    /// Complete unframed 8-byte `0x88` response payload.
+    pub raw: [u8; 8],
+}
+
+impl HwEffectReadback {
+    /// Parses an 8-byte unframed `0x88` response `[0x88, ctrl, effect, speed, bright, color_arg, dir, trailing]`.
+    pub fn from_raw(raw: [u8; 8]) -> Option<Self> {
+        if raw[0] != 0x88 {
+            return None;
+        }
+        Some(Self {
+            ctrl: raw[1],
+            effect_code: raw[2],
+            speed_raw: raw[3],
+            brightness_raw: raw[4],
+            color_arg: raw[5],
+            direction: raw[6],
+            raw,
+        })
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let raw_hex = format!(
+            "{:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X} {:02X}",
+            self.raw[0],
+            self.raw[1],
+            self.raw[2],
+            self.raw[3],
+            self.raw[4],
+            self.raw[5],
+            self.raw[6],
+            self.raw[7],
+        );
+        serde_json::json!({
+            "ctrl": self.ctrl,
+            "effect_code": self.effect_code,
+            "speed_raw": self.speed_raw,
+            "brightness_raw": self.brightness_raw,
+            "color_arg": self.color_arg,
+            "direction": self.direction,
+            "raw_hex": raw_hex,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyboardCapabilities {
@@ -248,6 +308,37 @@ pub trait LightingTransport: Send + Sync {
     fn write_lightbar_effect(
         &self,
         _is_logo: bool,
+        _spec: &HwEffectSpec,
+    ) -> Result<(), LightingError> {
+        Err(LightingError::Unavailable)
+    }
+
+    /// Reads the current hardware effect packet (`0x88`) from the keyboard HID controller.
+    fn read_keyboard_hw_effect(&self) -> Result<Option<HwEffectReadback>, LightingError> {
+        Ok(None)
+    }
+
+    /// Reads the current hardware effect packet (`0x88`) from the lightbar HID controller.
+    fn read_lightbar_hw_effect(&self) -> Result<Option<HwEffectReadback>, LightingError> {
+        Ok(None)
+    }
+
+    /// Persists a pre-OS boot/welcome lighting animation into keyboard MCU Flash (`0x14` + `0x08 ctrl=0x03` + `0x1A` with `save=1`).
+    fn save_keyboard_boot_effect(
+        &self,
+        _enabled: bool,
+        _timeout: u8,
+        _spec: &HwEffectSpec,
+    ) -> Result<(), LightingError> {
+        Err(LightingError::Unavailable)
+    }
+
+    /// Persists a pre-OS boot/welcome lighting animation into lightbar/logo MCU Flash (`0x1A` + `0x14` + `0x08` with `save=1`).
+    fn save_lightbar_boot_effect(
+        &self,
+        _is_logo: bool,
+        _enabled: bool,
+        _timeout: u8,
         _spec: &HwEffectSpec,
     ) -> Result<(), LightingError> {
         Err(LightingError::Unavailable)

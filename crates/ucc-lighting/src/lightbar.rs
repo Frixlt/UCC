@@ -1495,6 +1495,33 @@ impl LightbarController {
         })
     }
 
+    /// Reads the current ITE `0x88` hardware effect register from the lightbar controller.
+    pub fn read_hw_effect(
+        &self,
+    ) -> Result<Option<crate::transport::HwEffectReadback>, LightingError> {
+        self.transport.read_lightbar_hw_effect()
+    }
+
+    /// Saves a pre-OS welcome/boot animation into lightbar/logo MCU Flash (`0x1A` + `0x14` + `0x08`, `save=1`).
+    pub fn save_boot_effect(
+        &mut self,
+        is_logo: bool,
+        enabled: bool,
+        timeout: u8,
+        spec: &crate::transport::HwEffectSpec,
+    ) -> Result<(), LightingError> {
+        let res = self
+            .transport
+            .save_lightbar_boot_effect(is_logo, enabled, timeout, spec);
+        if let Err(ref err) = res {
+            self.set_front_error(err.to_string());
+        } else {
+            self.last_ok = true;
+            self.last_error.clear();
+        }
+        res
+    }
+
     pub fn set_power_mode(&mut self, mode: LightbarPowerMode) {
         if self.power_mode == mode {
             return;

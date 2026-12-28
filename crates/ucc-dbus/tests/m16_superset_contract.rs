@@ -136,9 +136,9 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
             }
 
             let expected_len = if iface == "com.uniwill.uccd" {
-                161
+                163
             } else {
-                137
+                139
             };
             assert_eq!(
                 methods.len(),

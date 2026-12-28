@@ -117,6 +117,26 @@ impl Vm {
                 },
                 String::new(),
             ),
+            "SaveHardwareBootLightingJSON" => (
+                EventSeverity::Success,
+                if en { "Lighting" } else { "Подсветка" },
+                if en {
+                    "Boot animation saved to controller Flash"
+                } else {
+                    "Анимация включения сохранена в память контроллера"
+                },
+                String::new(),
+            ),
+            "GetHardwareBootLightingJSON" => (
+                EventSeverity::Info,
+                if en { "Lighting" } else { "Подсветка" },
+                if en {
+                    "Controller lighting state read (0x88)"
+                } else {
+                    "Считано состояние контроллера (0x88)"
+                },
+                String::new(),
+            ),
             "SaveCustomKeyboardProfile" => (
                 EventSeverity::Success,
                 if en { "Lighting" } else { "Подсветка" },

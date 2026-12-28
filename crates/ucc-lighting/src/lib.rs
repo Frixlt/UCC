@@ -25,11 +25,12 @@ pub use hid_transport::{
     EcLidLogoHook, EcLightbarPowerHook, HidDeviceInfo, HidDeviceTransport, Ite7000Zone,
     Ite7001Effect, IteKeyboardKind, MockHidTransport, UniwillHidTransport,
     EC_LIGHTBAR_POWER_REG_PRIMARY, EC_LIGHTBAR_POWER_REG_SECONDARY, ITE_7001_SAVE_DELAY,
-    ITE_7001_STOP_FX_DELAY, ITE_KEYBOARD_MAX_HW_BRIGHTNESS, ITE_KEYBOARD_PRODUCT_ID,
-    ITE_KEYBOARD_PRODUCT_IDS, ITE_KEYBOARD_PRODUCT_ID_600C, ITE_KEYBOARD_PRODUCT_ID_CE00,
-    ITE_LIGHTBAR_PRODUCT_IDS, ITE_LIGHTBAR_PRODUCT_ID_4ZONE, ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
-    ITE_USAGE_PAGE_4ZONE, ITE_USAGE_PAGE_EXCLUDED_FF89, ITE_USAGE_PAGE_LEGACY,
-    ITE_USAGE_PAGE_PER_KEY, ITE_VENDOR_ID, LIGHTBAR_FRONT_ZONES, LIGHTBAR_LID_LOGO_ZONE_ID,
+    ITE_7001_STOP_FX_DELAY, ITE_FLASH_POST_DELAY, ITE_FLASH_PRE_DELAY,
+    ITE_KEYBOARD_MAX_HW_BRIGHTNESS, ITE_KEYBOARD_PRODUCT_ID, ITE_KEYBOARD_PRODUCT_IDS,
+    ITE_KEYBOARD_PRODUCT_ID_600C, ITE_KEYBOARD_PRODUCT_ID_CE00, ITE_LIGHTBAR_PRODUCT_IDS,
+    ITE_LIGHTBAR_PRODUCT_ID_4ZONE, ITE_LIGHTBAR_PRODUCT_ID_5ZONE, ITE_USAGE_PAGE_4ZONE,
+    ITE_USAGE_PAGE_EXCLUDED_FF89, ITE_USAGE_PAGE_LEGACY, ITE_USAGE_PAGE_PER_KEY, ITE_VENDOR_ID,
+    LIGHTBAR_FRONT_ZONES, LIGHTBAR_LID_LOGO_ZONE_ID,
 };
 pub use hidraw_linux::{
     hidiocgfeature_request, hidiocsfeature_request, parse_hid_id_from_uevent,
@@ -48,8 +49,8 @@ pub use lightbar::{
     LightbarPowerProfile, LightbarSettings, LIGHTBAR_FRAME_INTERVAL,
 };
 pub use transport::{
-    HwEffectSpec, KeyboardCapabilities, LightbarCapabilities, LightingError, LightingOp,
-    LightingTransport, MockLightingTransport, RgbColor, SysfsLedTransport,
+    HwEffectReadback, HwEffectSpec, KeyboardCapabilities, LightbarCapabilities, LightingError,
+    LightingOp, LightingTransport, MockLightingTransport, RgbColor, SysfsLedTransport,
 };
 #[cfg(windows)]
 pub use windows_hid::LiveWinHidSysApi;

@@ -1487,6 +1487,28 @@ macro_rules! impl_uccd_methods {
                 self.offload_or(OffloadLane::Read, || "{}".to_string(), |b| b.get_lightbar_status_json()).await
             }
 
+            #[zbus(name = "GetHardwareBootLightingJSON")]
+            pub async fn get_hardware_boot_lighting_json(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) -> String {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return "{}".to_string();
+                }
+                self.offload_or(
+                    OffloadLane::Lighting,
+                    || "{}".to_string(),
+                    |b| b.get_hardware_boot_lighting_json(),
+                )
+                .await
+            }
+
             #[zbus(name = "GetDriverHealthJSON")]
             pub async fn get_driver_health_json(
                 &self,
@@ -1582,6 +1604,37 @@ macro_rules! impl_uccd_methods {
                     sender,
                     || false,
                     move |b| b.set_lightbar_settings_json(&json),
+                )
+                .await
+            }
+
+            #[zbus(name = "SaveHardwareBootLightingJSON")]
+            pub async fn save_hardware_boot_lighting_json(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+                json: &str,
+            ) -> bool {
+                if !payload_within_limit("SaveHardwareBootLightingJSON", json)
+                    || !json_depth_within_limit("SaveHardwareBootLightingJSON", json)
+                {
+                    return false;
+                }
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Control)
+                    .await
+                {
+                    return false;
+                }
+                let json = json.to_owned();
+                self.offload_or_checked(
+                    OffloadLane::Lighting,
+                    conn,
+                    sender,
+                    || false,
+                    move |b| b.save_hardware_boot_lighting_json(&json),
                 )
                 .await
             }

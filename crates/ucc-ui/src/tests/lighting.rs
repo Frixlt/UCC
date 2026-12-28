@@ -445,3 +445,47 @@ fn keyboard_apply_works_without_zone_selection_or_staged_edit() {
     ));
 }
 
+#[test]
+fn boot_flash_save_and_read_commands_and_summary() {
+    let mut v = vm(4, 0);
+    assert!(matches!(
+        v.command("boot-flash-read"),
+        Some(Call::Read("GetHardwareBootLightingJSON"))
+    ));
+    let Some(Call::Text("SaveHardwareBootLightingJSON", "json", payload)) =
+        v.command("boot-flash-save")
+    else {
+        panic!("expected SaveHardwareBootLightingJSON for keyboard boot flash");
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(parsed["target"], "keyboard");
+    assert_eq!(parsed["enabled"], true);
+    assert_eq!(parsed["hw_effect"]["code"], 1);
+
+    v.data.insert(
+        "GetHardwareBootLightingJSON",
+        json!({
+            "keyboard": {
+                "live_0x88": {
+                    "ctrl": 3,
+                    "effect_code": 3,
+                    "speed_raw": 5,
+                    "brightness_raw": 50,
+                    "color_arg": 8,
+                    "direction": 1,
+                    "raw_hex": "88 03 03 05 32 08 01 00"
+                },
+                "saved": {
+                    "enabled": true,
+                    "timeout": 4,
+                    "hw_effect": { "code": 3, "speed": 3 }
+                }
+            }
+        }),
+    );
+    let summary = crate::keyboard::boot_flash_summary(&v, 0);
+    assert!(summary.contains("0x03"));
+    assert!(summary.contains("88 03 03 05 32 08 01 00"));
+    assert!(summary.contains("Зашито"));
+}
+

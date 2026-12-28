@@ -822,6 +822,7 @@ pub struct LiveUccdBackend {
 
     pub(super) keyboard_ctrl: Arc<Mutex<KeyboardBacklightController>>,
     pub(super) lightbar_ctrl: Arc<Mutex<LightbarController>>,
+    pub(super) boot_lighting_saved: Mutex<serde_json::Map<String, serde_json::Value>>,
     pub(super) lightbar_animating: AtomicBool,
     pub(super) lightbar_mode_reapply_pending: AtomicBool,
     pub(super) pending_facade_partial_degraded_epoch: AtomicU64,
@@ -1321,6 +1322,7 @@ impl LiveUccdBackend {
             sleep_epoch: AtomicU64::new(0),
             keyboard_ctrl: Arc::new(Mutex::new(keyboard_ctrl)),
             lightbar_ctrl: Arc::new(Mutex::new(lightbar_ctrl)),
+            boot_lighting_saved: Mutex::new(serde_json::Map::new()),
             lightbar_animating: AtomicBool::new(false),
             lightbar_mode_reapply_pending: AtomicBool::new(false),
             pending_facade_partial_degraded_epoch: AtomicU64::new(u64::MAX),

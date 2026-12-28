@@ -157,6 +157,25 @@ pub(super) fn update(view: &mut View, ui: &Shell, v: &Vm) {
             "Приветствие"
         }
         .into(),
+        boot_flash_title: if v.pref.english {
+            "Controller Flash (pre-OS boot)"
+        } else {
+            "Память контроллера (до загрузки ОС)"
+        }
+        .into(),
+        boot_flash_info: keyboard::boot_flash_summary(v, tab).into(),
+        boot_flash_save_label: if v.pref.english {
+            "Save to Flash"
+        } else {
+            "Сохранить в память"
+        }
+        .into(),
+        boot_flash_read_label: if v.pref.english {
+            "Read (0x88)"
+        } else {
+            "Считать (0x88)"
+        }
+        .into(),
     });
     view.frame = Some(frame);
     view.advance_light(ui)

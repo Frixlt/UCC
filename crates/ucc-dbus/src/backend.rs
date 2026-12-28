@@ -106,6 +106,12 @@ pub trait UccdBackend: Send + Sync + 'static {
     fn get_lightbar_status_json(&self) -> String {
         "{}".to_string()
     }
+    fn get_hardware_boot_lighting_json(&self) -> String {
+        "{}".to_string()
+    }
+    fn save_hardware_boot_lighting_json(&self, _json: &str) -> bool {
+        false
+    }
     fn get_driver_health_json(&self) -> String {
         "{}".to_string()
     }

@@ -269,13 +269,15 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
         "TriggerLightbarNotification",
         "GetLightbarPowerLimitPercent",
         "SetLightbarPowerLimitPercent",
+        "GetHardwareBootLightingJSON",
+        "SaveHardwareBootLightingJSON",
     ] {
         expected_methods.insert(extra.to_string());
     }
     assert_eq!(
         expected_methods.len(),
-        137,
-        "expected exactly 137 D-Bus methods (130 legacy + 4 additive M16 + 1 notification DND + 2 lightbar power limit)"
+        139,
+        "expected exactly 139 D-Bus methods (130 legacy + 4 additive M16 + 1 notification DND + 2 lightbar power limit + 2 boot flash lighting)"
     );
 
     let v2_ec_methods: std::collections::BTreeSet<String> = [
@@ -311,8 +313,8 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
         expected_methods.union(&v2_ec_methods).cloned().collect();
     assert_eq!(
         expected_primary_methods.len(),
-        161,
-        "expected exactly 161 primary D-Bus methods (137 legacy + 21 v2 EC + 3 dGPU tuning)"
+        163,
+        "expected exactly 163 primary D-Bus methods (139 legacy + 21 v2 EC + 3 dGPU tuning)"
     );
 
     let mut actual_by_iface = std::collections::BTreeMap::new();

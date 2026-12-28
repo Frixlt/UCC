@@ -656,6 +656,7 @@ pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
         | "SaveCustomKeyboardProfile"
         | "DeleteCustomKeyboardProfile"
         | "SetLightbarSettingsJSON"
+        | "SaveHardwareBootLightingJSON"
         | "TriggerLightbarAnimation"
         | "TriggerLightbarNotification"
         | "ScanPowerDevices"
@@ -696,6 +697,7 @@ pub fn method_privilege(method: &str) -> Option<PrivilegeLevel> {
         | "GetPowerDeviceStatusJSON"
         | "GetLightbarSettingsJSON"
         | "GetLightbarStatusJSON"
+        | "GetHardwareBootLightingJSON"
         | "GetDriverHealthJSON"
         | "GetMuxStateJSON"
         | "GetFanProfileNames"
@@ -1320,6 +1322,10 @@ fn dispatch_inner(
         "GetLightbarStatusJSON" => {
             IpcResponse::success(req.id, Value::String(backend.get_lightbar_status_json()))
         }
+        "GetHardwareBootLightingJSON" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_hardware_boot_lighting_json()),
+        ),
         "GetDriverHealthJSON" => {
             IpcResponse::success(req.id, Value::String(backend.get_driver_health_json()))
         }
@@ -2030,6 +2036,21 @@ fn dispatch_inner(
             IpcResponse::success(
                 req.id,
                 Value::Bool(backend.set_lightbar_settings_json(json_str)),
+            )
+        }
+        "SaveHardwareBootLightingJSON" => {
+            let Some(json_str) = str_param(p, "json") else {
+                return IpcResponse::failure(req.id, "missing string param 'json'");
+            };
+            if let Err(resp) = check_payload_size(req.id, "json", json_str) {
+                return resp;
+            }
+            if let Err(resp) = check_json_depth_param(req.id, "json", json_str) {
+                return resp;
+            }
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.save_hardware_boot_lighting_json(json_str)),
             )
         }
         "TriggerLightbarAnimation" => {

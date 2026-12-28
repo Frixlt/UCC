@@ -2305,6 +2305,99 @@ impl LiveUccdBackend {
         .is_some()
     }
 
+    pub(super) fn get_hardware_boot_lighting_json_impl(&self) -> String {
+        let kb_live = self
+            .lock_mutex(&self.keyboard_ctrl)
+            .read_hw_effect()
+            .ok()
+            .flatten()
+            .map(|r| r.to_json());
+        let lb_live = self
+            .lock_mutex(&self.lightbar_ctrl)
+            .read_hw_effect()
+            .ok()
+            .flatten()
+            .map(|r| r.to_json());
+        let saved = self.lock_mutex(&self.boot_lighting_saved).clone();
+        serde_json::json!({
+            "keyboard": {
+                "live_0x88": kb_live,
+                "saved": saved.get("keyboard").cloned().unwrap_or(Value::Null),
+            },
+            "lightbar": {
+                "live_0x88": lb_live,
+                "saved": saved.get("lightbar").cloned().unwrap_or(Value::Null),
+            },
+            "lid_logo": {
+                "live_0x88": lb_live,
+                "saved": saved.get("lid_logo").cloned().unwrap_or(Value::Null),
+            },
+        })
+        .to_string()
+    }
+
+    pub(super) fn save_hardware_boot_lighting_json_impl(&self, json_str: &str) -> bool {
+        if json_str.len() > 1024 * 1024 {
+            tracing::warn!(
+                len = json_str.len(),
+                "save_hardware_boot_lighting_json rejected: payload exceeds 1 MiB"
+            );
+            return false;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(json_str) else {
+            return false;
+        };
+        let Some(obj) = val.as_object() else {
+            return false;
+        };
+        let Some(target) = obj.get("target").and_then(Value::as_str) else {
+            return false;
+        };
+        let enabled = obj
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let timeout = obj
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .map(|n| n.clamp(0, 30) as u8)
+            .unwrap_or(4);
+        let Some(hw_val) = obj.get("hw_effect").or_else(|| obj.get("hwEffect")) else {
+            return false;
+        };
+        let Ok(spec) = ucc_lighting::HwEffectSpec::from_json(hw_val) else {
+            return false;
+        };
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
+        let write_res = match target {
+            "keyboard" => self
+                .lock_mutex(&self.keyboard_ctrl)
+                .save_boot_effect(enabled, timeout, &spec),
+            "lightbar" => self
+                .lock_mutex(&self.lightbar_ctrl)
+                .save_boot_effect(false, enabled, timeout, &spec),
+            "lid_logo" => self
+                .lock_mutex(&self.lightbar_ctrl)
+                .save_boot_effect(true, enabled, timeout, &spec),
+            _ => return false,
+        };
+        if let Err(err) = write_res {
+            tracing::warn!(target, error = %err, "save_hardware_boot_lighting_json failed");
+            return false;
+        }
+        self.lock_mutex(&self.boot_lighting_saved).insert(
+            target.to_string(),
+            serde_json::json!({
+                "enabled": enabled,
+                "timeout": timeout,
+                "hw_effect": spec.to_json(),
+            }),
+        );
+        true
+    }
+
     /// Atomically toggles the chassis lightbar `enabled` flag for the active power mode under
     /// a single `lightbar_ctrl` lock acquisition while preserving `lid_logo` and all other fields (`W5-01`).
     pub(super) fn toggle_lightbar_for_current_mode_impl(&self) -> Option<(&'static str, bool)> {

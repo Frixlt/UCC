@@ -106,13 +106,13 @@ async fn export_introspection() {
         .collect();
         assert_eq!(
             legacy_methods.len(),
-            137,
-            "{path} de.uniwill.uccd must expose 130 legacy + 4 additive M16 + 1 notification DND + 2 lightbar power limit methods (137 total)"
+            139,
+            "{path} de.uniwill.uccd must expose 130 legacy + 4 additive M16 + 1 notification DND + 2 lightbar power limit + 2 boot flash lighting methods (139 total)"
         );
         assert_eq!(
             primary_methods.len(),
-            161,
-            "{path} com.uniwill.uccd must expose 137 legacy + 21 v2 EC + 3 dGPU tuning methods (161 total)"
+            163,
+            "{path} com.uniwill.uccd must expose 139 legacy + 21 v2 EC + 3 dGPU tuning methods (163 total)"
         );
         for additive in [
             "GetCapabilitiesJSON",
@@ -122,6 +122,8 @@ async fn export_introspection() {
             "TriggerLightbarNotification",
             "GetLightbarPowerLimitPercent",
             "SetLightbarPowerLimitPercent",
+            "GetHardwareBootLightingJSON",
+            "SaveHardwareBootLightingJSON",
         ] {
             assert!(
                 legacy_methods.contains(additive) && primary_methods.contains(additive),
@@ -206,7 +208,7 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
     let xml = proxy.introspect().await.unwrap();
     let primary_block = extract_iface(&xml, "com.uniwill.uccd");
     let primary_methods = extract_names(primary_block, "method");
-    assert_eq!(primary_methods.len(), 161);
+    assert_eq!(primary_methods.len(), 163);
 
     for method in &primary_methods {
         let priv_level = method_privilege(method).unwrap_or_else(|| {
@@ -336,6 +338,7 @@ async fn rca_dbus_and_ipc_privilege_and_method_parity() {
         "SaveCustomKeyboardProfile",
         "DeleteCustomKeyboardProfile",
         "SetLightbarSettingsJSON",
+        "SaveHardwareBootLightingJSON",
         "TriggerLightbarAnimation",
         "TriggerLightbarNotification",
         "ScanPowerDevices",

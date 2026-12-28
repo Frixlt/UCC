@@ -146,8 +146,14 @@ pub mod primary {
         #[zbus(name = "SetMuxBootMode")]
         fn set_mux_boot_mode(&self, mode: &str) -> zbus::Result<bool>;
 
+        #[zbus(name = "GetHardwareBootLightingJSON")]
+        fn get_hardware_boot_lighting_json(&self) -> zbus::Result<String>;
+
         #[zbus(name = "SetLightbarSettingsJSON")]
         fn set_lightbar_settings_json(&self, json: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "SaveHardwareBootLightingJSON")]
+        fn save_hardware_boot_lighting_json(&self, json: &str) -> zbus::Result<bool>;
 
         #[zbus(name = "TriggerLightbarAnimation")]
         fn trigger_lightbar_animation(&self, force: bool) -> zbus::Result<bool>;
@@ -688,8 +694,14 @@ pub mod legacy {
         #[zbus(name = "SetMuxBootMode")]
         fn set_mux_boot_mode(&self, mode: &str) -> zbus::Result<bool>;
 
+        #[zbus(name = "GetHardwareBootLightingJSON")]
+        fn get_hardware_boot_lighting_json(&self) -> zbus::Result<String>;
+
         #[zbus(name = "SetLightbarSettingsJSON")]
         fn set_lightbar_settings_json(&self, json: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "SaveHardwareBootLightingJSON")]
+        fn save_hardware_boot_lighting_json(&self, json: &str) -> zbus::Result<bool>;
 
         #[zbus(name = "TriggerLightbarAnimation")]
         fn trigger_lightbar_animation(&self, force: bool) -> zbus::Result<bool>;

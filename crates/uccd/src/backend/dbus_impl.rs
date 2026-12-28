@@ -969,6 +969,25 @@ impl UccdBackend for LiveUccdBackend {
         val.to_string()
     }
 
+    fn get_hardware_boot_lighting_json(&self) -> String {
+        self.get_hardware_boot_lighting_json_impl()
+    }
+
+    fn save_hardware_boot_lighting_json(&self, json_str: &str) -> bool {
+        if self
+            .check_mutation_gate(MutationGatePolicy::PreLock)
+            .is_err()
+        {
+            return false;
+        }
+        self.run_arbited_write(
+            HardwareDomain::HidLighting,
+            ArbiterPriority::P2Interactive,
+            || self.save_hardware_boot_lighting_json_impl(json_str),
+        )
+        .unwrap_or(false)
+    }
+
     fn set_lightbar_settings_json(&self, json_str: &str) -> bool {
         if self
             .check_mutation_gate(MutationGatePolicy::PreLock)

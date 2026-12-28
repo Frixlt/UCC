@@ -10,8 +10,8 @@ use crate::hidraw_linux::HidrawDeviceTransport;
 #[cfg(not(windows))]
 use crate::transport::SysfsLedTransport;
 use crate::transport::{
-    HwEffectSpec, KeyboardCapabilities, LightbarCapabilities, LightingError, LightingTransport,
-    RgbColor,
+    HwEffectReadback, HwEffectSpec, KeyboardCapabilities, LightbarCapabilities, LightingError,
+    LightingTransport, RgbColor,
 };
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -68,6 +68,10 @@ pub const ITE_7000_BASE_REPEAT_DELAY: Duration = Duration::from_millis(500);
 pub const ITE_7001_STOP_FX_DELAY: Duration = Duration::from_millis(20);
 /// Additional flash-commit delay after `0x14` with `save = 1` on `048D:7001` / `048D:600B`.
 pub const ITE_7001_SAVE_DELAY: Duration = Duration::from_millis(100);
+/// Mandatory pre-commit pause before any `save = 1` MCU Flash write on ITE `048D:600B` / `048D:7001`.
+pub const ITE_FLASH_PRE_DELAY: Duration = Duration::from_millis(100);
+/// Mandatory post-commit pause after any `save = 1` MCU Flash write to prevent USB `ENODEV` / Flash corruption.
+pub const ITE_FLASH_POST_DELAY: Duration = Duration::from_millis(120);
 /// Default `048D:7001` RGB power limit percentage (`10..=100`, `100` = uncapped).
 pub const ITE_7001_DEFAULT_POWER_LIMIT_PERCENT: u8 = 39;
 /// Minimum configurable `048D:7001` RGB power limit percentage.
@@ -2305,6 +2309,246 @@ impl UniwillHidTransport {
             Ok(())
         })
     }
+
+    fn send_flash_feature_report(&self, path: &str, report: &[u8]) -> Result<(), LightingError> {
+        self.protocol_delay(ITE_FLASH_PRE_DELAY);
+        let res = self.hid.send_feature_report(path, report);
+        self.protocol_delay(ITE_FLASH_POST_DELAY);
+        res
+    }
+
+    /// Reads the current ITE `0x88` (Get Effect) register from the keyboard HID controller.
+    pub fn read_keyboard_hw_effect(&self) -> Result<Option<HwEffectReadback>, LightingError> {
+        let mut state = self.keyboard.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dev) = self.find_device_cached(&mut *state)? else {
+            return Ok(None);
+        };
+        let _release = HandleReleaseGuard {
+            hid: self.hid.as_ref(),
+            path: &dev.path,
+        };
+        let probe = [0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        self.hid.send_feature_report(&dev.path, &probe)?;
+        let resp = self.hid.get_feature_report(&dev.path, 8)?;
+        if resp.len() < 8 {
+            return Err(LightingError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated ITE 0x88 keyboard effect readback response",
+            )));
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&resp[..8]);
+        Ok(HwEffectReadback::from_raw(raw))
+    }
+
+    /// Reads the current ITE `0x88` (Get Effect) register from the lightbar HID controller.
+    pub fn read_lightbar_hw_effect(&self) -> Result<Option<HwEffectReadback>, LightingError> {
+        let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dev) = self.find_device_cached(&mut *state)? else {
+            return Ok(None);
+        };
+        let _release = HandleReleaseGuard {
+            hid: self.hid.as_ref(),
+            path: &dev.path,
+        };
+        let probe = [0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        self.hid.send_feature_report(&dev.path, &probe)?;
+        let resp = self.hid.get_feature_report(&dev.path, 8)?;
+        if resp.len() < 8 {
+            return Err(LightingError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated ITE 0x88 lightbar effect readback response",
+            )));
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&resp[..8]);
+        Ok(HwEffectReadback::from_raw(raw))
+    }
+
+    /// Commits a pre-OS welcome/boot animation into ITE keyboard MCU Flash (`048D:600B` / `048D:CE00`).
+    ///
+    /// Sends `0x14` palette slots (`save = 1`), `0x08` with `ctrl = 0x03` (Welcome) and `save = 1`,
+    /// and `0x1A` (`enable`, `timeout`, `save = 1`) with mandatory `100 ms` pre / `120 ms` post delays.
+    pub fn save_keyboard_boot_effect(
+        &self,
+        enabled: bool,
+        timeout: u8,
+        spec: &HwEffectSpec,
+    ) -> Result<(), LightingError> {
+        if spec.code == 0 || spec.code == 0x33 {
+            return Err(LightingError::InvalidConfig(format!(
+                "Invalid keyboard boot effect code 0x{:02X} (must be a native MCU effect)",
+                spec.code
+            )));
+        }
+        let mut state = self.keyboard.lock().unwrap_or_else(|e| e.into_inner());
+        let level = Self::scale_keyboard_brightness(u32::from(spec.brightness));
+        let speed_raw = ite_speed_level_to_raw(spec.speed.saturating_sub(1).min(4), false);
+        let color_arg = if spec.cycle { 0x08 } else { 0x01 };
+        let hw_dir = match spec.direction {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            3 => 4,
+            _ => 0,
+        };
+        let slots: usize = if spec.cycle { 7 } else { 1 };
+        let effective_timeout = if enabled { timeout.clamp(1, 30) } else { 0 };
+        self.with_cached_device_retry(&mut *state, |_state, dev| {
+            if enabled && level > 0 {
+                for (idx, c) in spec.palette.iter().take(slots).enumerate() {
+                    let pkt = [0x14, 0x00, (idx + 1) as u8, c.r, c.g, c.b, 0x00, 0x01];
+                    self.send_flash_feature_report(&dev.path, &pkt)?;
+                }
+                let welcome_apply = [
+                    0x08, 0x03, spec.code, speed_raw, level, color_arg, hw_dir, 0x01,
+                ];
+                self.send_flash_feature_report(&dev.path, &welcome_apply)?;
+            }
+            let welcome_ctrl = [
+                0x1A,
+                0x00,
+                u8::from(enabled && level > 0),
+                if enabled && level > 0 { effective_timeout } else { 0 },
+                0x00,
+                0x00,
+                0x00,
+                0x01,
+            ];
+            self.send_flash_feature_report(&dev.path, &welcome_ctrl)
+        })
+    }
+
+    /// Commits a pre-OS welcome/boot animation into ITE `048D:7001` / `048D:7000` MCU Flash.
+    ///
+    /// Enforces `Stop FX` (`0x08 0x05`) + `20 ms`, then writes `0x1A`, `0x14` palette slots, and
+    /// `0x08` effect with `save = 1` and `100 ms` pre / `120 ms` post Flash commit delays.
+    pub fn save_lightbar_boot_effect(
+        &self,
+        is_logo: bool,
+        enabled: bool,
+        timeout: u8,
+        spec: &HwEffectSpec,
+    ) -> Result<(), LightingError> {
+        let Some(effect) = Ite7001Effect::from_code(spec.code) else {
+            return Err(LightingError::InvalidConfig(format!(
+                "Unsupported lightbar boot effect code 0x{:02X} (expected 1..=6)",
+                spec.code
+            )));
+        };
+        let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let speed_raw = ite_speed_level_to_raw(spec.speed.saturating_sub(1).min(4), is_logo);
+        let color_arg = if spec.cycle { 0x08 } else { 0x01 };
+        let hw_dir = match spec.direction {
+            0 => 1,
+            1 => 2,
+            2 => 3,
+            3 => 4,
+            _ => 0,
+        };
+        let slots: usize = if spec.cycle { 7 } else { 1 };
+        let active = enabled && spec.brightness > 0;
+        let effective_timeout = if active { timeout.clamp(1, 30) } else { 0 };
+        self.with_cached_device_retry(&mut *state, |state, dev| {
+            if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
+                let mask = self.ite7000_mask_once(state, dev);
+                if is_logo && !mask.has_logo() {
+                    return Err(LightingError::Unavailable);
+                }
+                let zone = if is_logo {
+                    Ite7000Zone::Logo
+                } else {
+                    Ite7000Zone::Base
+                };
+                if active {
+                    let level = Self::scale_keyboard_brightness(u32::from(spec.brightness));
+                    for (idx, c) in spec.palette.iter().take(slots).enumerate() {
+                        let pkt = [
+                            0x14,
+                            zone.color_flag(),
+                            (idx + 1) as u8,
+                            c.r,
+                            c.g,
+                            c.b,
+                            0x00,
+                            0x01,
+                        ];
+                        self.send_flash_feature_report(&dev.path, &pkt)?;
+                    }
+                    let apply = [
+                        0x08,
+                        zone.effect_ctrl(),
+                        effect as u8,
+                        speed_raw,
+                        level,
+                        color_arg,
+                        hw_dir,
+                        0x01,
+                    ];
+                    self.send_flash_feature_report(&dev.path, &apply)?;
+                } else {
+                    let off = [0x08, 0x01, zone.color_flag(), 0x00, 0x00, 0x00, 0x00, 0x01];
+                    self.send_flash_feature_report(&dev.path, &off)?;
+                }
+                return Ok(());
+            }
+            if is_logo && self.ec_lid_logo_hook.is_none() {
+                return Err(LightingError::Unavailable);
+            }
+            self.ensure_lightbar_ec_power_on(state)?;
+            let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+            self.hid.send_feature_report(&dev.path, &stop_fx)?;
+            self.protocol_delay(ITE_7001_STOP_FX_DELAY);
+            state.lightbar_7001_powered = false;
+            state.lightbar_7001_zone2_active = false;
+            state.lightbar_7001_zone3_powered = false;
+
+            let zone_id: u8 = if is_logo { 0x03 } else { 0x02 };
+            let zone_ctrl: u8 = if is_logo { 0x23 } else { 0x22 };
+            let ctrl_1a = [
+                0x1A,
+                zone_id,
+                u8::from(active),
+                effective_timeout,
+                0x00,
+                0x00,
+                0x00,
+                0x01,
+            ];
+            self.send_flash_feature_report(&dev.path, &ctrl_1a)?;
+            if active {
+                for (idx, c) in spec.palette.iter().take(slots).enumerate() {
+                    let pkt = [0x14, zone_id, (idx + 1) as u8, c.r, c.g, c.b, 0x00, 0x01];
+                    self.send_flash_feature_report(&dev.path, &pkt)?;
+                }
+                let raw_level = Self::scale_lightbar_7001_brightness(u32::from(spec.brightness));
+                let lb_level = if is_logo {
+                    raw_level
+                } else {
+                    Self::limit_lightbar_7001_brightness_with_percent(
+                        raw_level,
+                        &spec.palette[..slots],
+                        self.lightbar_power_limit_percent(),
+                    )
+                };
+                let pkt = build_7001_effect_packet(
+                    zone_ctrl, effect, speed_raw, lb_level, color_arg, hw_dir, true,
+                )?;
+                self.send_flash_feature_report(&dev.path, &pkt)?;
+                if is_logo {
+                    state.lightbar_7001_zone3_powered = true;
+                    state.lid_logo_active = true;
+                } else {
+                    state.lightbar_7001_powered = true;
+                    state.lightbar_7001_zone2_active = true;
+                }
+            } else {
+                let off_pkt = build_7001_zone_off_packet(zone_ctrl, true)?;
+                self.send_flash_feature_report(&dev.path, &off_pkt)?;
+            }
+            Ok(())
+        })
+    }
 }
 
 impl LightingTransport for UniwillHidTransport {
@@ -2950,6 +3194,33 @@ impl LightingTransport for UniwillHidTransport {
         spec: &HwEffectSpec,
     ) -> Result<(), LightingError> {
         UniwillHidTransport::write_lightbar_effect(self, is_logo, spec)
+    }
+
+    fn read_keyboard_hw_effect(&self) -> Result<Option<HwEffectReadback>, LightingError> {
+        UniwillHidTransport::read_keyboard_hw_effect(self)
+    }
+
+    fn read_lightbar_hw_effect(&self) -> Result<Option<HwEffectReadback>, LightingError> {
+        UniwillHidTransport::read_lightbar_hw_effect(self)
+    }
+
+    fn save_keyboard_boot_effect(
+        &self,
+        enabled: bool,
+        timeout: u8,
+        spec: &HwEffectSpec,
+    ) -> Result<(), LightingError> {
+        UniwillHidTransport::save_keyboard_boot_effect(self, enabled, timeout, spec)
+    }
+
+    fn save_lightbar_boot_effect(
+        &self,
+        is_logo: bool,
+        enabled: bool,
+        timeout: u8,
+        spec: &HwEffectSpec,
+    ) -> Result<(), LightingError> {
+        UniwillHidTransport::save_lightbar_boot_effect(self, is_logo, enabled, timeout, spec)
     }
 }
 
@@ -3811,5 +4082,86 @@ mod tests {
         // 4. ITE 7000 topology probe releases handle.
         assert!(transport.detect_lightbar().unwrap().is_some());
         assert_eq!(mock.recorded_releases(), vec!["/dev/hidraw0".to_string()]);
+    }
+
+    #[test]
+    fn boot_flash_save_and_0x88_readback_keyboard_and_lightbar() {
+        let mock = Arc::new(MockHidTransport::new(vec![
+            HidDeviceInfo {
+                vendor_id: ITE_VENDOR_ID,
+                product_id: ITE_KEYBOARD_PRODUCT_ID,
+                path: "/dev/hidraw1".into(),
+            },
+            HidDeviceInfo {
+                vendor_id: ITE_VENDOR_ID,
+                product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+                path: "/dev/hidraw2".into(),
+            },
+        ]));
+        mock.set_device_usage_page("/dev/hidraw1", ITE_USAGE_PAGE_PER_KEY);
+        mock.set_device_usage_page("/dev/hidraw2", ITE_USAGE_PAGE_PER_KEY);
+        mock.set_device_usage("/dev/hidraw2", 0x0002);
+        mock.set_feature_response("/dev/hidraw1", 0x88, vec![0x88, 0x03, 0x03, 0x05, 0x32, 0x08, 0x01, 0x00]);
+        mock.set_feature_response("/dev/hidraw2", 0x88, vec![0x88, 0x22, 0x02, 0x05, 0x64, 0x01, 0x00, 0x00]);
+
+        let transport = UniwillHidTransport::new(mock.clone());
+        let kb_rb = transport.read_keyboard_hw_effect().unwrap().unwrap();
+        assert_eq!(kb_rb.ctrl, 0x03);
+        assert_eq!(kb_rb.effect_code, 0x03);
+        assert_eq!(kb_rb.brightness_raw, 0x32);
+
+        let lb_rb = transport.read_lightbar_hw_effect().unwrap().unwrap();
+        assert_eq!(lb_rb.ctrl, 0x22);
+        assert_eq!(lb_rb.effect_code, 0x02);
+        assert_eq!(lb_rb.brightness_raw, 0x64);
+
+        mock.clear_reports();
+        let spec = HwEffectSpec {
+            code: 3,
+            speed: 3,
+            direction: 0,
+            brightness: 255,
+            palette: [RgbColor::new(10, 20, 30); 7],
+            cycle: false,
+        };
+        transport.save_keyboard_boot_effect(true, 4, &spec).unwrap();
+        let kb_reports = mock.recorded_reports();
+        assert_eq!(kb_reports.len(), 3);
+        // 0x14 slot 1 save=1
+        assert_eq!(kb_reports[0].1, vec![0x14, 0x00, 0x01, 10, 20, 30, 0x00, 0x01]);
+        // 0x08 ctrl=0x03 (Welcome) save=1
+        assert_eq!(kb_reports[1].1, vec![0x08, 0x03, 0x03, 0x05, 50, 0x01, 0x01, 0x01]);
+        // 0x1A enable=1 timeout=4 save=1
+        assert_eq!(kb_reports[2].1, vec![0x1A, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(
+            mock.recorded_delays(),
+            vec![
+                ITE_FLASH_PRE_DELAY,
+                ITE_FLASH_POST_DELAY,
+                ITE_FLASH_PRE_DELAY,
+                ITE_FLASH_POST_DELAY,
+                ITE_FLASH_PRE_DELAY,
+                ITE_FLASH_POST_DELAY,
+            ]
+        );
+
+        mock.clear_reports();
+        transport
+            .save_lightbar_boot_effect(false, true, 4, &spec)
+            .unwrap();
+        let lb_reports = mock.recorded_reports();
+        assert_eq!(lb_reports.len(), 4);
+        // Stop FX
+        assert_eq!(lb_reports[0].1, vec![0x08, 0x05, 0, 0, 0, 0, 0, 0]);
+        // 0x1A zone=2 enable=1 timeout=4 save=1
+        assert_eq!(lb_reports[1].1, vec![0x1A, 0x02, 0x01, 0x04, 0, 0, 0, 0x01]);
+        // 0x14 zone=2 slot=1 save=1
+        assert_eq!(lb_reports[2].1, vec![0x14, 0x02, 0x01, 10, 20, 30, 0, 0x01]);
+        // 0x08 zone_ctrl=0x22 save=1
+        assert_eq!(lb_reports[3].1[0], 0x08);
+        assert_eq!(lb_reports[3].1[1], 0x22);
+        assert_eq!(lb_reports[3].1[2], 0x03);
+        assert_eq!(lb_reports[3].1[7], 0x01);
+        assert_eq!(lb_reports[3].1[5], 0x01);
     }
 }
