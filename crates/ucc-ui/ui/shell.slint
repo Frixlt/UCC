@@ -92,11 +92,11 @@ export component Shell inherits Window {
 
     // Cooling properties
     in property <bool> fan-sync; in property <int> fan-preview: -1; in property <int> fan-other;
-    in property <[Choice]> fan-compare; in property <string> current-fan-name; in property <string> new-fan-name;
+    in property <[Choice]> fan-compare; in property <string> current-fan-name; in property <bool> current-fan-builtin; in property <string> new-fan-name;
     in property <string> fan-base-name; in property <[Choice]> fan-base-choices;
     in property <bool> fan-has-hidden-builtins; in property <bool> temp-override-active;
     in property <[Choice]> cool-preset-choices; in property <[CoolPresetTileData]> cool-presets;
-    in property <string> assigned-profiles-text; in property <int> cool-channel; in property <[Choice]> channel-choices;
+    in property <string> assigned-profiles-text; in property <int> cool-channel; in property <[Choice]> channel-choices; in property <[Choice]> wc-channel-choices;
     in property <string> curve-left; in property <string> curve-right; in property <string> curve-path;
     in property <string> curve-trail-path; in property <[CurveKnot]> curve-trail; in property <int> curve-actual-pct;
     in property <string> curve-forecast-path; in property <float> curve-target-temp: -1; in property <float> curve-target-pct;
@@ -349,11 +349,13 @@ export component Shell inherits Window {
                                 chart-bounds: root.chart-bounds; t: root.t; tab: root.tab; online: root.online; dirty: root.dirty;
                                 fan-preview: root.fan-preview; fan-other: root.fan-other; fan-sync: root.fan-sync;
                                 fan-compare: root.fan-compare; current-fan-name: root.current-fan-name;
+                                current-fan-builtin: root.current-fan-builtin;
                                 new-fan-name: root.new-fan-name; fan-base-name: root.fan-base-name;
                                 fan-base-choices: root.fan-base-choices; has-hidden-builtins: root.fan-has-hidden-builtins;
                                 temp-override-active: root.temp-override-active; preset-choices: root.cool-preset-choices;
                                 presets: root.cool-presets; assigned-profiles-text: root.assigned-profiles-text;
-                                channel: root.cool-channel; channel-choices: root.channel-choices; curve-left: root.curve-left;
+                                channel: root.cool-channel; channel-choices: root.channel-choices;
+                                wc-channel-choices: root.wc-channel-choices; curve-left: root.curve-left;
                                 curve-right: root.curve-right; curve-path: root.curve-path; sensor-temp: root.sensor-temp;
                                 trail-path: root.curve-trail-path; trail: root.curve-trail; actual-pct: root.curve-actual-pct;
                                 forecast-path: root.curve-forecast-path; target-temp: root.curve-target-temp;

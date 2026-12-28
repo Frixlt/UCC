@@ -32,7 +32,10 @@ pub(super) fn update_cooling(ui: &Shell, v: &Vm) {
             lbl
         }
     };
+    let custom_fans = array(v.get("GetCustomFanProfilesJSON"));
+    let current_is_builtin = !custom_fans.iter().any(|e| v.fan_same(e, &cur_key));
     ui.set_current_fan_name(fan_name.into());
+    ui.set_current_fan_builtin(current_is_builtin);
     ui.set_new_fan_name(v.draft.value("fan-name").into());
     ui.set_temp_override_active(v.get("HasTemporaryFanCurves") == true);
     ui.set_cool_channel(c as i32);
@@ -41,7 +44,15 @@ pub(super) fn update_cooling(ui: &Shell, v: &Vm) {
     set_model(
         ui.get_channel_choices(),
         |m| ui.set_channel_choices(m),
-        choices(&["CPU", "dGPU", t(CoolerShort), t(Pump)], "channel", c),
+        choices(&["CPU", "dGPU"], "channel", c),
+    );
+    set_model(
+        ui.get_wc_channel_choices(),
+        |m| ui.set_wc_channel_choices(m),
+        vec![
+            choice(t(CoolerShort), "channel:2", c == 2),
+            choice(t(Pump), "channel:3", c == 3),
+        ],
     );
     let fan_base = v.fan_base().and_then(|f| f["name"].as_str()).unwrap_or("—");
     let fan_base_choices: Vec<Choice> = v
@@ -94,7 +105,6 @@ pub(super) fn update_cooling(ui: &Shell, v: &Vm) {
         .collect();
     ui.set_assigned_profiles_text(owners.join(" · ").into());
 
-    let custom_fans = array(v.get("GetCustomFanProfilesJSON"));
     let mut presets = Vec::new();
     for entry in v.visible_builtins() {
         let id = string(&entry["id"]);
@@ -374,7 +384,7 @@ pub(super) fn update_cooling(ui: &Shell, v: &Vm) {
     );
     set_model(ui.get_knots(), |m| ui.set_knots(m), knots);
 
-    if v.route.1 == 2 && wc_auto {
+    if v.route.1 == 2 && wc_auto && c == 3 {
         let active_step = sel.map_or(usize::MAX, |i| points[i].1 as usize);
         set_model(
             ui.get_wc_pump_choices(),

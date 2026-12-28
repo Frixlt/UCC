@@ -381,6 +381,11 @@ impl Vm {
                 .get(&(r.0, r.1))
                 .copied()
                 .unwrap_or((0, if r == Route(2, 2) { 3 } else { 0 }));
+            if r == Route(2, 0) && self.channel >= 2 {
+                self.channel = 0;
+            } else if r == Route(2, 2) && self.channel < 2 {
+                self.channel = 3;
+            }
             self.last_tab[r.0] = r.1;
         }
         self.route = r;

@@ -320,11 +320,38 @@ impl Vm {
         }
         let json = json!({"tableCPU":c.cpu,"tableGPU":c.gpu,"tableWaterCoolerFan":c.water_cooler_fan,"tablePump":c.pump}).to_string();
         if save {
-            let name = self.draft.value("fan-name").trim();
-            if name.is_empty() {
-                return None;
+            let typed = self.draft.value("fan-name").trim();
+            if !typed.is_empty() {
+                return Some(Call::SaveFan(fresh_id(), typed.into(), json));
             }
-            Some(Call::SaveFan(fresh_id(), name.into(), json))
+            let cur_key = if f.id != "draft" && !f.id.is_empty() {
+                f.id.as_str()
+            } else {
+                f.name.as_str()
+            };
+            if let Some(existing) = super::array(self.get("GetCustomFanProfilesJSON"))
+                .iter()
+                .find(|e| self.fan_same(e, cur_key))
+            {
+                let id = existing["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(cur_key)
+                    .to_string();
+                let name = existing["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&f.name)
+                    .to_string();
+                return Some(Call::SaveFan(id, name, json));
+            }
+            let base = f.name.trim();
+            let auto_name = if base.is_empty() {
+                "Custom".to_string()
+            } else {
+                format!("{base} Custom")
+            };
+            Some(Call::SaveFan(fresh_id(), auto_name, json))
         } else {
             Some(Call::Text("ApplyFanProfiles", "fanProfilesJson", json))
         }

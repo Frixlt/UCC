@@ -3821,6 +3821,22 @@ pub async fn run_water_cooler_ble_loop(
     }
 
     if let Some(sess) = active_session {
+        // Explicitly stop fan and pump before tearing down BLE so the LCT/Aquaris
+        // firmware does not trigger its lost-link watchdog spin-up on reboot/shutdown.
+        let fan_off = ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_FAN);
+        let pump_off = ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_PUMP);
+        if tokio::time::timeout(Duration::from_millis(1500), sess.write_packet(fan_off))
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(ucc_hardware::BLE_WRITE_GAP).await;
+        }
+        if tokio::time::timeout(Duration::from_millis(1500), sess.write_packet(pump_off))
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(ucc_hardware::BLE_WRITE_GAP).await;
+        }
         let _ = tokio::time::timeout(Duration::from_secs(2), sess.disconnect()).await;
     }
 }

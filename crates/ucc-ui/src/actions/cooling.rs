@@ -290,7 +290,12 @@ fn handle_inner(
             }
             vm.changes_open = false;
         }
-        "apply-fan" | "save-fan" => *call = Some(vm.cooling_call(k == "save-fan")?),
+        "apply-fan" => *call = Some(vm.cooling_call(false)?),
+        "save-fan" => {
+            let c = vm.cooling_call(true)?;
+            vm.draft.fields.remove("fan-name");
+            *call = Some(c);
+        }
         "revert" => *call = Some(Call::Read("RevertFanProfiles")),
         "ble" => {
             *call = Some(Call::Switch(

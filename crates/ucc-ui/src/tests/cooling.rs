@@ -217,3 +217,63 @@ fn cooling_sync_undo_and_hidden_template_inheritance() -> Result<()> {
     assert_eq!(v.draft.fans, Some(profile));
     Ok(())
 }
+
+#[test]
+fn save_fan_overwrites_custom_auto_names_builtin_and_splits_wc_channels() -> Result<()> {
+    let mut v = vm(2, 0);
+    let mut builtin = ucc_core::FanProfile::new("Quiet", "Quiet");
+    builtin.table_cpu = vec![
+        ucc_core::FanPoint::new(20, 20),
+        ucc_core::FanPoint::new(80, 80),
+        ucc_core::FanPoint::new(90, 100),
+    ];
+    builtin.table_gpu = builtin.table_cpu.clone();
+    builtin.table_water_cooler_fan = vec![
+        ucc_core::FanPoint::new(20, 10),
+        ucc_core::FanPoint::new(90, 100),
+    ];
+    builtin.table_pump = vec![
+        ucc_core::PumpPoint::new(20, 0),
+        ucc_core::PumpPoint::new(60, 2),
+    ];
+    v.draft.fans = Some(builtin.clone());
+    v.draft.original_fans = Some(builtin);
+
+    // Saving a built-in profile without typing a name creates "<Name> Custom".
+    assert!(matches!(
+        v.command("save-fan"),
+        Some(Call::SaveFan(_, name, _)) if name == "Quiet Custom"
+    ));
+
+    // Typing a custom name saves with that exact name and clears the field.
+    v.edit("fan-name", "My Silent".into());
+    assert!(matches!(
+        v.command("save-fan"),
+        Some(Call::SaveFan(_, name, _)) if name == "My Silent"
+    ));
+    assert!(v.draft.value("fan-name").is_empty());
+
+    // Editing an existing custom profile overwrites it in-place with the same id & name.
+    v.data.insert(
+        "GetCustomFanProfilesJSON".into(),
+        json!([{"id": "custom-1", "name": "My Silent", "json": "{}"}]),
+    );
+    if let Some(f) = v.draft.fans.as_mut() {
+        f.id = "custom-1".into();
+        f.name = "My Silent".into();
+    }
+    assert!(matches!(
+        v.command("save-fan"),
+        Some(Call::SaveFan(id, name, _)) if id == "custom-1" && name == "My Silent"
+    ));
+
+    // Water cooler channels (2, 3) live in Route(2, 2); air channels (0, 1) live in Route(2, 0).
+    v.change(Route(2, 2));
+    assert!((2..=3).contains(&v.channel));
+    v.command("channel:2");
+    assert_eq!(v.channel, 2);
+    v.change(Route(2, 0));
+    assert!(v.channel < 2);
+    Ok(())
+}
+

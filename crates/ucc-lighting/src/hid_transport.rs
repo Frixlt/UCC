@@ -2536,6 +2536,9 @@ impl UniwillHidTransport {
                 )?;
                 self.send_flash_feature_report(&dev.path, &pkt)?;
                 if is_logo {
+                    if let Some(ref hook) = self.ec_lid_logo_hook {
+                        hook(true, spec.palette[0], spec.brightness)?;
+                    }
                     state.lightbar_7001_zone3_powered = true;
                     state.lid_logo_active = true;
                 } else {
@@ -2545,6 +2548,12 @@ impl UniwillHidTransport {
             } else {
                 let off_pkt = build_7001_zone_off_packet(zone_ctrl, true)?;
                 self.send_flash_feature_report(&dev.path, &off_pkt)?;
+                if is_logo {
+                    if let Some(ref hook) = self.ec_lid_logo_hook {
+                        hook(false, RgbColor::BLACK, 0)?;
+                    }
+                    state.lid_logo_active = false;
+                }
             }
             Ok(())
         })

@@ -37,6 +37,7 @@ export component CoolingPage inherits VerticalLayout {
     in property <int> fan-other;
     in property <[Choice]> fan-compare;
     in property <string> current-fan-name;
+    in property <bool> current-fan-builtin;
     in property <string> new-fan-name;
     in property <string> fan-base-name;
     in property <[Choice]> fan-base-choices;
@@ -49,6 +50,7 @@ export component CoolingPage inherits VerticalLayout {
     // Curve editor
     in property <int> channel;
     in property <[Choice]> channel-choices;
+    in property <[Choice]> wc-channel-choices;
     in property <string> curve-left;
     in property <string> curve-right;
     in property <string> curve-path;
@@ -105,7 +107,7 @@ export component CoolingPage inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 10px;
                 DropdownPicker {
-                    width: 240px;
+                    width: 220px;
                     horizontal-stretch: 0;
                     value: root.current-fan-name + (root.dirty ? " *" : "");
                     options: root.preset-choices;
@@ -113,9 +115,22 @@ export component CoolingPage inherits VerticalLayout {
                     clicked => { root.action("cycle-fan-preset"); }
                 }
                 Rectangle { horizontal-stretch: 1; }
+                if root.current-fan-builtin && root.dirty: InputBox {
+                    width: 155px;
+                    horizontal-stretch: 0;
+                    value: root.new-fan-name;
+                    placeholder: root.t.new-profile;
+                    edited(s) => { root.edit("fan-name", s); }
+                }
+                ActionButton {
+                    text: root.t.save;
+                    primary: true;
+                    compact: true;
+                    disabled: !root.online;
+                    clicked => { root.action("save-fan"); }
+                }
                 ActionButton {
                     text: root.t.apply-temporarily;
-                    primary: true;
                     compact: true;
                     disabled: !root.online;
                     clicked => { root.action("apply-fan"); }
@@ -204,11 +219,13 @@ export component CoolingPage inherits VerticalLayout {
         edit(k, v) => { root.edit(k, v); }
     }
 
-    // Tab 2: Water Cooler BLE + stepped pump curve
+    // Tab 2: Water Cooler BLE + unified WC fan & pump curves
     if root.tab == 2: WaterCoolerTab {
         chart-bounds: root.chart-bounds;
         t: root.t;
         online: root.online;
+        channel: root.channel;
+        wc-channel-choices: root.wc-channel-choices;
         wc-supported: root.wc-supported;
         wc-connected: root.wc-connected;
         wc-enabled: root.wc-enabled;
@@ -224,6 +241,14 @@ export component CoolingPage inherits VerticalLayout {
         curve-left: root.curve-left;
         curve-right: root.curve-right;
         curve-path: root.curve-path;
+        trail-path: root.trail-path;
+        trail: root.trail;
+        actual-pct: root.actual-pct;
+        forecast-path: root.forecast-path;
+        target-temp: root.target-temp;
+        target-pct: root.target-pct;
+        actual-label: root.actual-label;
+        target-label: root.target-label;
         knots: root.knots;
         curve-pending-kind: root.curve-pending-kind;
         curve-pending-x: root.curve-pending-x;
@@ -234,6 +259,7 @@ export component CoolingPage inherits VerticalLayout {
         can-undo: root.can-undo;
         can-redo: root.can-redo;
         sensor-temp: root.sensor-temp;
+        ctrl-held: root.ctrl-held;
         anim-tick: root.anim-tick;
         anim-active: root.anim-active;
         plot(idx, horizontal, x, y) => { root.plot(idx, horizontal, x, y); }
