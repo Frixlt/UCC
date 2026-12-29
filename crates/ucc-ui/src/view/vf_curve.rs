@@ -89,9 +89,13 @@ pub struct VfGraphPaths {
     pub point_x: f32,
     pub point_y: f32,
     pub point_label: String,
+    pub target_x: f32,
+    pub target_label: String,
     pub x_min_label: String,
+    pub x_mid_label: String,
     pub x_max_label: String,
     pub y_min_label: String,
+    pub y_mid_label: String,
     pub y_max_label: String,
 }
 
@@ -225,6 +229,14 @@ pub fn build_vf_graph(v: &Value, draft: &DgpuTuningDraft) -> VfGraphPaths {
         _ => (false, 0.0, 0.0, String::new()),
     };
 
+    let target_x = if draft.uv_target_mv >= v_min && draft.uv_target_mv <= v_max {
+        map_x(draft.uv_target_mv) / VF_W
+    } else {
+        -1.0
+    };
+    let v_mid = v_min.saturating_add(v_max.saturating_sub(v_min) / 2);
+    let f_mid = f_min.saturating_add(f_max.saturating_sub(f_min) / 2);
+
     VfGraphPaths {
         stock_dashed_path,
         tuned_path,
@@ -233,9 +245,13 @@ pub fn build_vf_graph(v: &Value, draft: &DgpuTuningDraft) -> VfGraphPaths {
         point_x,
         point_y,
         point_label,
+        target_x,
+        target_label: format!("{} mV", draft.uv_target_mv),
         x_min_label: format!("{v_min} mV"),
+        x_mid_label: format!("{v_mid} mV"),
         x_max_label: format!("{v_max} mV"),
         y_min_label: format!("{f_min} MHz"),
+        y_mid_label: format!("{f_mid} MHz"),
         y_max_label: format!("{f_max} MHz"),
     }
 }

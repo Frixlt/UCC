@@ -127,9 +127,13 @@ fn update_tuning(ui: &Shell, v: &Vm, sleeping: bool) {
     ui.set_dgpu_vf_point_x(g.point_x);
     ui.set_dgpu_vf_point_y(g.point_y);
     ui.set_dgpu_vf_point_label(g.point_label.into());
+    ui.set_dgpu_vf_target_x(g.target_x);
+    ui.set_dgpu_vf_target_label(g.target_label.into());
     ui.set_dgpu_vf_x_min(g.x_min_label.into());
+    ui.set_dgpu_vf_x_mid(g.x_mid_label.into());
     ui.set_dgpu_vf_x_max(g.x_max_label.into());
     ui.set_dgpu_vf_y_min(g.y_min_label.into());
+    ui.set_dgpu_vf_y_mid(g.y_mid_label.into());
     ui.set_dgpu_vf_y_max(g.y_max_label.into());
 }
 
@@ -143,8 +147,24 @@ pub(super) fn mux_label(mode: &str) -> &str {
     }
 }
 
+/// Normalizes the reported MUX boot mode for non-DDS chassis where EC reports
+/// `"dynamic"` (Uniwill hybrid default) while `supportedModes` exposes `"mshybrid"`.
+pub(crate) fn effective_mux_boot_mode(mux: &serde_json::Value) -> Option<&str> {
+    let raw = mux["bootMode"].as_str()?;
+    if raw == "dynamic"
+        && mux["supportsDds"] != true
+        && array(&mux["supportedModes"])
+            .iter()
+            .any(|m| m == "mshybrid")
+    {
+        return Some("mshybrid");
+    }
+    Some(raw)
+}
+
 pub(super) fn update_mux(ui: &Shell, v: &Vm) {
     let mux = v.get("GetMuxStateJSON");
+    let effective_mode = effective_mux_boot_mode(mux);
     ui.set_mux_writable(mux["writable"] == true);
     let mux_c: Vec<Choice> = array(&mux["supportedModes"])
         .iter()
@@ -152,7 +172,7 @@ pub(super) fn update_mux(ui: &Shell, v: &Vm) {
             choice(
                 mux_label(m.as_str().unwrap_or("")),
                 format!("mux:{}", string(m)),
-                mux["bootMode"] == *m,
+                effective_mode == m.as_str(),
             )
         })
         .collect();

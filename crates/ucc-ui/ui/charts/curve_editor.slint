@@ -175,8 +175,8 @@ export component CurveEditorCard inherits Card {
                     border-color: Style.p.bad.with-alpha(0.35);
                 }
 
-                property <length> actual-y: self.height * (138 - 1.34 * root.actual-pct) / 140;
-                property <length> target-y: self.height * (138 - 1.34 * root.target-pct) / 140;
+                property <length> actual-y: self.height * (root.pump-mode ? (138 - 134 * root.actual-pct / 3) : (138 - 1.34 * root.actual-pct)) / 140;
+                property <length> target-y: self.height * (root.pump-mode ? (138 - 134 * root.target-pct / 3) : (138 - 1.34 * root.target-pct)) / 140;
                 property <length> live-x: clamp((root.sensor-temp - 20) / 80, 0, 1) * self.width;
                 if root.actual-pct >= 0: Rectangle {
                     y: plot-box.actual-y - 1px;

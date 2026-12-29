@@ -107,6 +107,30 @@ fn mux_same_boot_mode_does_not_prompt_or_confirm() {
 }
 
 #[test]
+fn mux_dynamic_normalizes_to_mshybrid_when_dds_unsupported() {
+    let mut v = vm(6, 2);
+    v.data.insert(
+        "GetMuxStateJSON",
+        json!({
+            "bootMode": "dynamic",
+            "supportsDds": false,
+            "writable": true,
+            "supportedModes": ["dgpu_only", "igpu_only", "mshybrid"]
+        }),
+    );
+    assert_eq!(
+        view::effective_mux_boot_mode(v.get("GetMuxStateJSON")),
+        Some("mshybrid")
+    );
+    // Clicking MSHybrid must be treated as already active (no confirmation prompt).
+    assert!(v.command("mux:mshybrid").is_none());
+    assert_eq!(v.confirmation, None);
+    // Switching to dgpu_only still prompts normally.
+    assert!(v.command("mux:dgpu_only").is_none());
+    assert_eq!(v.confirmation.as_deref(), Some("mux:dgpu_only"));
+}
+
+#[test]
 fn power_label_uses_only_the_selected_connected_supply() {
     let mut v = vm(0, 0);
     assert_eq!(view::metrics::power_source(&v), "AC 330 W");

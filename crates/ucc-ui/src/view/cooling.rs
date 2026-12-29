@@ -299,42 +299,78 @@ pub(super) fn update_cooling(ui: &Shell, v: &Vm) {
     ui.set_sensor_temp(sensor.unwrap_or(-1));
     ui.set_curve_path(curve_path.into());
 
-    let actual = v.fan_duty(c);
-    let forecast = sensor
-        .filter(|t| (20..=100).contains(t))
-        .zip(actual)
-        .zip(v.fan_history.get(c))
-        .map(|((temp, duty), history)| {
-            crate::forecast::project(
-                &points,
-                c == 2,
-                min_speed,
-                off_available,
-                history,
-                (temp as f32, duty as f32),
-            )
-        })
-        .unwrap_or_default();
+    let actual = if c == 3 {
+        if v.get("GetWaterCoolerConnected") == true {
+            v.get("GetWaterCoolerPumpLevel")
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .and_then(|n| ucc_core::SafePumpVoltage::from_discrete_code(n).ok())
+                .map(|p| i32::from(p.speed_level()))
+        } else {
+            None
+        }
+    } else {
+        v.fan_duty(c)
+    };
+    let forecast = if c == 3 {
+        Vec::new()
+    } else {
+        sensor
+            .filter(|t| (20..=100).contains(t))
+            .zip(actual)
+            .zip(v.fan_history.get(c))
+            .map(|((temp, duty), history)| {
+                crate::forecast::project(
+                    &points,
+                    c == 2,
+                    min_speed,
+                    off_available,
+                    history,
+                    (temp as f32, duty as f32),
+                )
+            })
+            .unwrap_or_default()
+    };
     let end = forecast.last().copied().or_else(|| {
-        sensor.filter(|_| c < 3).map(|t| {
-            (
-                t as f32,
-                crate::forecast::target(&points, t as f32, c == 2, min_speed, off_available),
-            )
+        sensor.map(|t| {
+            if c == 3 {
+                let target_lvl = points
+                    .iter()
+                    .rev()
+                    .find(|(pt, _)| t >= *pt)
+                    .map_or(0, |(_, lvl)| i32::from(*lvl));
+                (t as f32, target_lvl as f32)
+            } else {
+                (
+                    t as f32,
+                    crate::forecast::target(&points, t as f32, c == 2, min_speed, off_available),
+                )
+            }
         })
     });
     ui.set_curve_forecast_path(crate::forecast::dashed_path(&forecast).into());
     ui.set_curve_target_temp(end.map_or(-1., |(t, _)| t));
     ui.set_curve_target_pct(end.map_or(-1., |(_, y)| y));
     let pct = |n: Option<i32>| n.map_or_else(|| "—".to_string(), |v| format!("{v}%"));
+    let pump_lbl = |n: Option<i32>| {
+        n.and_then(|l| levels.get(l as usize))
+            .copied()
+            .unwrap_or("—")
+    };
     ui.set_curve_actual_pct(actual.unwrap_or(-1));
     ui.set_curve_actual_label(if c == 3 {
-        Default::default()
+        format!("{} {}", t(ActualWord), pump_lbl(actual)).into()
     } else {
         format!("EWMA · {} {}", t(ActualWord), pct(actual)).into()
     });
     ui.set_curve_target_label(if c == 3 {
-        Default::default()
+        end.map_or_else(
+            || "—".into(),
+            |(temp, lvl)| {
+                let idx = lvl.round() as i32;
+                format!("{} {temp:.0} °C · {}", t(TargetWord), pump_lbl(Some(idx))).into()
+            },
+        )
     } else {
         let label = if forecast.is_empty() {
             t(TargetWord)

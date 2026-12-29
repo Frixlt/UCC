@@ -78,9 +78,13 @@ export component DgpuPage inherits VerticalLayout {
     in property <float> vf-point-x;
     in property <float> vf-point-y;
     in property <string> vf-point-label;
+    in property <float> vf-target-x: -1;
+    in property <string> vf-target-label;
     in property <string> vf-x-min;
+    in property <string> vf-x-mid;
     in property <string> vf-x-max;
     in property <string> vf-y-min;
+    in property <string> vf-y-mid;
     in property <string> vf-y-max;
     callback action(string);
     spacing: 14px;
@@ -317,56 +321,104 @@ export component DgpuPage inherits VerticalLayout {
                 }
                 // V/F Curve SVG Graph
                 if root.vf-has-curve: VerticalLayout {
-                    spacing: 4px;
-                    Rectangle {
-                        height: 160px;
-                        border-radius: 8px;
-                        background: Style.p.solid;
-                        border-width: 1px;
-                        border-color: Style.p.line;
-                        clip: true;
-                        Path {
-                            x: 0px; y: 0px; width: parent.width; height: parent.height;
-                            viewbox-width: 560; viewbox-height: 160;
-                            commands: root.vf-stock-path;
-                            stroke: Style.p.sub.with-alpha(0.55);
-                            stroke-width: 1.5px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        // Y-axis frequency labels
+                        VerticalLayout {
+                            width: 58px;
+                            height: 200px;
+                            alignment: space-between;
+                            Text { text: root.vf-y-max; font-size: 10px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                            Text { text: root.vf-y-mid; font-size: 10px; color: Style.p.mut-fg; horizontal-alignment: right; }
+                            Text { text: root.vf-y-min; font-size: 10px; color: Style.p.mut-fg; horizontal-alignment: right; }
                         }
-                        Path {
-                            x: 0px; y: 0px; width: parent.width; height: parent.height;
-                            viewbox-width: 560; viewbox-height: 160;
-                            commands: root.vf-tuned-path;
-                            stroke: Style.p.gpu;
-                            stroke-width: 2px;
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            height: 200px;
+                            border-radius: 8px;
+                            background: Style.p.solid;
+                            border-width: 1px;
+                            border-color: Style.p.line;
+                            clip: true;
+                            // Horizontal grid lines
+                            for i in 5: Rectangle {
+                                y: (parent.height - 1px) * i / 4;
+                                height: 1px;
+                                width: parent.width;
+                                background: Style.p.line.with-alpha(0.65);
+                            }
+                            // Vertical grid lines
+                            for i in 5: Rectangle {
+                                x: (parent.width - 1px) * i / 4;
+                                width: 1px;
+                                height: parent.height;
+                                background: Style.p.line.with-alpha(0.65);
+                            }
+                            // Target undervolt voltage marker
+                            if root.vf-target-x >= 0 && root.vf-target-x <= 1: Rectangle {
+                                x: parent.width * root.vf-target-x - 0.5px;
+                                width: 1.5px;
+                                height: parent.height;
+                                background: Style.p.warn.with-alpha(0.6);
+                            }
+                            if root.vf-target-x >= 0 && root.vf-target-x <= 1: Text {
+                                x: clamp(parent.width * root.vf-target-x + 5px, 6px, parent.width - 54px);
+                                y: 4px;
+                                text: root.vf-target-label;
+                                font-size: 10px;
+                                color: Style.p.warn;
+                            }
+                            // Operating point subtle crosshair
+                            if root.vf-has-point: Rectangle {
+                                x: parent.width * root.vf-point-x - 0.5px;
+                                width: 1px;
+                                height: parent.height;
+                                background: Style.p.accent.with-alpha(0.32);
+                            }
+                            if root.vf-has-point: Rectangle {
+                                y: parent.height * root.vf-point-y - 0.5px;
+                                height: 1px;
+                                width: parent.width;
+                                background: Style.p.accent.with-alpha(0.32);
+                            }
+                            Path {
+                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                fit: fill;
+                                viewbox-x: 0; viewbox-y: 0;
+                                viewbox-width: 560; viewbox-height: 160;
+                                fill: transparent;
+                                commands: root.vf-stock-path;
+                                stroke: Style.p.sub.with-alpha(0.65);
+                                stroke-width: 1.5px;
+                            }
+                            Path {
+                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                fit: fill;
+                                viewbox-x: 0; viewbox-y: 0;
+                                viewbox-width: 560; viewbox-height: 160;
+                                fill: transparent;
+                                commands: root.vf-tuned-path;
+                                stroke: Style.p.gpu;
+                                stroke-width: 2.2px;
+                                stroke-line-join: round;
+                            }
+                            if root.vf-has-point: Rectangle {
+                                x: parent.width * root.vf-point-x - 5px;
+                                y: parent.height * root.vf-point-y - 5px;
+                                width: 10px; height: 10px; border-radius: 5px;
+                                background: Style.p.accent;
+                                border-width: 2px; border-color: Style.p.solid;
+                            }
                         }
-                        if root.vf-has-point: Rectangle {
-                            x: parent.width * root.vf-point-x - 5px;
-                            y: parent.height * root.vf-point-y - 5px;
-                            width: 10px; height: 10px; border-radius: 5px;
-                            background: Style.p.accent;
-                            border-width: 2px; border-color: Style.p.solid;
-                        }
-                        Text {
-                            x: 8px; y: 4px;
-                            text: root.vf-y-max;
-                            font-size: 10px; color: Style.p.mut-fg;
-                        }
-                        Text {
-                            x: 8px; y: parent.height - 16px;
-                            text: root.vf-y-min;
-                            font-size: 10px; color: Style.p.mut-fg;
-                        }
-                        Text {
-                            x: parent.width - 70px; y: parent.height - 16px;
-                            width: 62px; horizontal-alignment: right;
-                            text: root.vf-x-max;
-                            font-size: 10px; color: Style.p.mut-fg;
-                        }
-                        Text {
-                            x: 70px; y: parent.height - 16px;
-                            text: root.vf-x-min;
-                            font-size: 10px; color: Style.p.mut-fg;
-                        }
+                    }
+                    // X-axis voltage labels
+                    HorizontalLayout {
+                        padding-left: 66px;
+                        alignment: space-between;
+                        Text { text: root.vf-x-min; font-size: 10px; color: Style.p.mut-fg; }
+                        Text { text: root.vf-x-mid; font-size: 10px; color: Style.p.mut-fg; }
+                        Text { text: root.vf-x-max; font-size: 10px; color: Style.p.mut-fg; }
                     }
                     HorizontalLayout {
                         spacing: 12px;

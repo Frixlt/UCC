@@ -29,6 +29,7 @@ pub(crate) use charts::{sample_at, tip_rows};
 pub(crate) use curves::fan_curve_path;
 pub(crate) use curves::{builtin_preset_curves, curve_line_hit};
 use curves::{curve_hit, curve_readout, mini_curve_path};
+pub(crate) use dgpu::effective_mux_boot_mode;
 pub(crate) use helpers::choice_removable;
 use helpers::{
     coolant_path, fan_icon_path, first_str, list, localize_battery_status, scaled_num, scaled_unit,
@@ -432,10 +433,34 @@ impl View {
                     .into_iter()
                     .map(|(_, e)| {
                         let sev_label = match e.severity {
-                            EventSeverity::Error => if en { "Error" } else { "Ошибка" },
-                            EventSeverity::Warning => if en { "Warning" } else { "Предупр." },
-                            EventSeverity::Success => if en { "Done" } else { "Готово" },
-                            EventSeverity::Info => if en { "Info" } else { "Инфо" },
+                            EventSeverity::Error => {
+                                if en {
+                                    "Error"
+                                } else {
+                                    "Ошибка"
+                                }
+                            }
+                            EventSeverity::Warning => {
+                                if en {
+                                    "Warning"
+                                } else {
+                                    "Предупр."
+                                }
+                            }
+                            EventSeverity::Success => {
+                                if en {
+                                    "Done"
+                                } else {
+                                    "Готово"
+                                }
+                            }
+                            EventSeverity::Info => {
+                                if en {
+                                    "Info"
+                                } else {
+                                    "Инфо"
+                                }
+                            }
                         };
                         NotificationRow {
                             id: e.id.to_string().into(),
@@ -456,7 +481,12 @@ impl View {
                 set_model(ui.get_event_filters(), |m| ui.set_event_filters(m), filters);
                 ui.set_event_total(total as i32);
                 ui.set_event_clear_label(
-                    if en { "Clear all" } else { "Очистить всё" }.into(),
+                    if en {
+                        "Clear all"
+                    } else {
+                        "Очистить всё"
+                    }
+                    .into(),
                 );
                 ui.set_event_empty_filter_label(
                     if en {

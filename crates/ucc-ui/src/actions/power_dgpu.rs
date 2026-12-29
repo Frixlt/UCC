@@ -202,7 +202,7 @@ fn handle_inner(
         "stop" => vm.confirmation = Some(cmd.into()),
         "mux" => {
             let mux = vm.get("GetMuxStateJSON");
-            if mux["bootMode"].as_str() == Some(arg) {
+            if crate::view::effective_mux_boot_mode(mux) == Some(arg) {
                 if vm
                     .confirmation
                     .as_deref()
@@ -250,7 +250,7 @@ fn handle_inner(
                 *call = Some(Call::Terminate(pid, start))
             } else if op == "mux"
                 && vm.get("GetMuxStateJSON")["writable"] == true
-                && vm.get("GetMuxStateJSON")["bootMode"].as_str() != Some(s)
+                && crate::view::effective_mux_boot_mode(vm.get("GetMuxStateJSON")) != Some(s)
                 && array(&vm.get("GetMuxStateJSON")["supportedModes"])
                     .iter()
                     .any(|m| m == s)

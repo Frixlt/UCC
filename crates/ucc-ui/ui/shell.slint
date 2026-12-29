@@ -141,8 +141,9 @@ export component Shell inherits Window {
     in property <int> dgpu-tune-uv-mv: 900; in property <int> dgpu-tune-uv-boost: 150;
     in property <bool> dgpu-vf-has-curve; in property <string> dgpu-vf-stock-path; in property <string> dgpu-vf-tuned-path;
     in property <bool> dgpu-vf-has-point; in property <float> dgpu-vf-point-x; in property <float> dgpu-vf-point-y;
-    in property <string> dgpu-vf-point-label; in property <string> dgpu-vf-x-min; in property <string> dgpu-vf-x-max;
-    in property <string> dgpu-vf-y-min; in property <string> dgpu-vf-y-max;
+    in property <string> dgpu-vf-point-label; in property <float> dgpu-vf-target-x: -1; in property <string> dgpu-vf-target-label;
+    in property <string> dgpu-vf-x-min; in property <string> dgpu-vf-x-mid; in property <string> dgpu-vf-x-max;
+    in property <string> dgpu-vf-y-min; in property <string> dgpu-vf-y-mid; in property <string> dgpu-vf-y-max;
     in property <[LeaseRowData]> leases;
 
     // Peripherals properties
@@ -409,8 +410,9 @@ export component Shell inherits Window {
                                 vf-tuned-path: root.dgpu-vf-tuned-path; vf-has-point: root.dgpu-vf-has-point;
                                 vf-point-x: root.dgpu-vf-point-x; vf-point-y: root.dgpu-vf-point-y;
                                 vf-point-label: root.dgpu-vf-point-label;
-                                vf-x-min: root.dgpu-vf-x-min; vf-x-max: root.dgpu-vf-x-max;
-                                vf-y-min: root.dgpu-vf-y-min; vf-y-max: root.dgpu-vf-y-max;
+                                vf-target-x: root.dgpu-vf-target-x; vf-target-label: root.dgpu-vf-target-label;
+                                vf-x-min: root.dgpu-vf-x-min; vf-x-mid: root.dgpu-vf-x-mid; vf-x-max: root.dgpu-vf-x-max;
+                                vf-y-min: root.dgpu-vf-y-min; vf-y-mid: root.dgpu-vf-y-mid; vf-y-max: root.dgpu-vf-y-max;
                                 action(a) => { root.action(a); }
                             }
                             if !root.search && !root.lab.open && root.hub == 4: PeripheralsPage {
