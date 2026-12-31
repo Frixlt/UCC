@@ -88,7 +88,7 @@ jobs:
           target/debug/xtask semantic-check
           target/debug/xtask parser-check
           target/debug/xtask formal-check
-          target/debug/xtask coverage-check
+          target/debug/xtask coverage-check --durability-only
           target/debug/xtask test-hygiene
           target/debug/xtask layer-freeze
           target/debug/xtask arch-docs

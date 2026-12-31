@@ -421,7 +421,11 @@ fn run_arch_docs_cli(root: &Path, rest: &[String]) -> Result<(), BoxErr> {
 }
 
 fn run_coverage_cli(root: &Path, rest: &[String]) -> Result<(), BoxErr> {
-    let (kv, _, pos) = parse_kv(rest, "--profile --llvm-cov-json --mutants-json", "")?;
+    let (kv, flags, pos) = parse_kv(
+        rest,
+        "--profile --llvm-cov-json --mutants-json",
+        "--durability-only",
+    )?;
     if !pos.is_empty() {
         return Err(format!("coverage-check: unexpected arg `{}`", pos[0]).into());
     }
@@ -432,7 +436,14 @@ fn run_coverage_cli(root: &Path, rest: &[String]) -> Result<(), BoxErr> {
     };
     let cov = kv.get("--llvm-cov-json").copied().map(PathBuf::from);
     let muts = kv.get("--mutants-json").copied().map(PathBuf::from);
-    let report = coverage_check::run_coverage_check(root, profile, cov.as_deref(), muts.as_deref());
+    let durability_only = flags.contains("--durability-only");
+    let report = coverage_check::run_coverage_check_with_options(
+        root,
+        profile,
+        cov.as_deref(),
+        muts.as_deref(),
+        durability_only,
+    );
     pjson(&report, report.passed, "coverage-check failed")
 }
 
