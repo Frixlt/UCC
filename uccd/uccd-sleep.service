@@ -9,9 +9,9 @@ StopWhenUnneeded=yes
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/lib/ucc/ucc-sleep prepare
+ExecStart=-/usr/lib/ucc/ucc-sleep prepare
 # Also recover when preparing sleep failed after the daemon was stopped.
-ExecStopPost=/usr/lib/ucc/ucc-sleep resume
+ExecStopPost=-/usr/lib/ucc/ucc-sleep resume
 TimeoutStartSec=60s
 TimeoutStopSec=30s
 RuntimeDirectory=ucc

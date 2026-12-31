@@ -19,8 +19,8 @@ mod unix_impl {
     use ucc_hardware::traits::Clock;
     use ucc_hardware::{DmiInfo, RealSysfs, Sysfs};
     use uccd::{
-        prepare_sleep_with_ec_handoff, resolve_systemctl_bin, select_platform_backend,
-        SleepOperations, SleepState, SleepStateStore, WakeupPolicy, ENV_PLATFORM_BACKEND,
+        resolve_systemctl_bin, select_platform_backend, SleepOperations, SleepState,
+        SleepStateStore, WakeupPolicy, ENV_PLATFORM_BACKEND,
     };
 
     fn resolve_dbus_targets(
@@ -112,6 +112,17 @@ mod unix_impl {
         }
     }
 
+    pub(super) fn build_systemctl_args(verb: &str) -> Vec<&str> {
+        let mut args = vec![verb, "uccd.service", "--no-pager", "--no-ask-password"];
+        match verb {
+            "show" => args.extend(["--property=ActiveState", "--value"]),
+            // Avoid circular deadlock from uccd-sleep ExecStopPost (After=systemd-suspend.service).
+            "start" => args.push("--no-block"),
+            _ => {}
+        }
+        args
+    }
+
     fn run_systemctl(verb: &str) -> Result<String, String> {
         let mut cmd = Command::new(systemctl_bin());
         cmd.env_remove("LD_PRELOAD")
@@ -125,13 +136,7 @@ mod unix_impl {
                 "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             )
             .env("LANG", "C")
-            .arg(verb)
-            .arg("uccd.service")
-            .arg("--no-pager")
-            .arg("--no-ask-password");
-        if verb == "show" {
-            cmd.arg("--property=ActiveState").arg("--value");
-        }
+            .args(build_systemctl_args(verb));
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -377,6 +382,10 @@ mod unix_impl {
         (wake_only, platform_choice)
     }
 
+    fn is_corrupt_snapshot_err(err: &str) -> bool {
+        err == "Invalid sleep snapshot" || err == "Sleep snapshot exceeds maximum size"
+    }
+
     fn run() -> Result<(), String> {
         if is_read_only_preview() {
             return Err("Sleep integration is disabled in read-only previews".to_string());
@@ -401,9 +410,27 @@ mod unix_impl {
                     wakeup_res.failed, wakeup_res.enabled, wakeup_res.disabled
                 ));
             }
-            prepare_sleep_with_ec_handoff(&store, &ops, || {
-                restore_platform_safe_sleep_state(platform_choice.as_deref());
-            })
+            let active = ops.is_daemon_active()?;
+            let loaded = store.load();
+            if active {
+                return match loaded {
+                    Ok(Some(_)) => store.clear(),
+                    Ok(None) => Ok(()),
+                    Err(e) if is_corrupt_snapshot_err(&e) => {
+                        let _ = store.clear();
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+            }
+            match loaded {
+                Ok(Some(_)) => {}
+                Ok(None) => store.save(&SleepState::default())?,
+                Err(e) if is_corrupt_snapshot_err(&e) => store.save(&SleepState::default())?,
+                Err(e) => return Err(e),
+            }
+            restore_platform_safe_sleep_state(platform_choice.as_deref());
+            Ok(())
         } else {
             let restore_if_inactive = || {
                 if matches!(ops.is_daemon_active(), Ok(false)) {
@@ -429,9 +456,7 @@ mod unix_impl {
                     Ok(())
                 }
                 Err(err) => {
-                    if err == "Invalid sleep snapshot"
-                        || err == "Sleep snapshot exceeds maximum size"
-                    {
+                    if is_corrupt_snapshot_err(&err) {
                         super::write_stderr_line(&format!(
                             "ucc-sleep: clearing corrupted sleep snapshot: {err}"
                         ));
@@ -455,6 +480,10 @@ mod unix_impl {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "../ucc_sleep_tests.rs"]
+mod tests;
 
 use uccd::write_stderr_line;
 

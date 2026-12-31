@@ -3025,13 +3025,29 @@ impl NvmlWrapper {
     }
 }
 
+fn shutdown_on_drop_if_awake(
+    guard: &NvidiaPowerGuard,
+    init_ok: &AtomicBool,
+    fn_shutdown: unsafe extern "C" fn() -> c_uint,
+) -> bool {
+    let do_shutdown = guard.is_dgpu_awake() && init_ok.swap(false, Ordering::SeqCst);
+    init_ok.store(false, Ordering::SeqCst);
+    if do_shutdown {
+        unsafe {
+            let _ = fn_shutdown();
+        }
+    }
+    do_shutdown
+}
+
 impl Drop for NvmlWrapper {
     fn drop(&mut self) {
+        let dgpu_awake = self.power_guard.is_dgpu_awake();
         {
             let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(unload) = nvapi.fn_unload.take() {
+            if let Some(u) = nvapi.fn_unload.take().filter(|_| dgpu_awake) {
                 unsafe {
-                    let _ = unload();
+                    let _ = u();
                 }
             }
             nvapi.fn_get_voltage = None;
@@ -3039,11 +3055,7 @@ impl Drop for NvmlWrapper {
             nvapi.bus_slot_handles.clear();
             nvapi._lib = None;
         }
-        if self.init_ok.swap(false, Ordering::SeqCst) {
-            unsafe {
-                (self.fn_shutdown)();
-            }
-        }
+        let _ = shutdown_on_drop_if_awake(&self.power_guard, &self.init_ok, self.fn_shutdown);
     }
 }
 
@@ -4069,3 +4081,7 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
         assert!(NvmlWrapper::check_pre_load_power_guard(&guard_active).is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "nvml_drop_tests.rs"]
+mod drop_tests;

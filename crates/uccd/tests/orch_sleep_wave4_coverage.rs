@@ -1396,7 +1396,12 @@ case "$FAKE_SYSTEMCTL_MODE:$verb" in
   fail_start_inactive:start) echo "start denied" >&2; exit 1 ;;
   fail_start_inactive:show) echo "inactive"; exit 0 ;;
   *:stop) exit 0 ;;
-  *:start) exit 0 ;;
+  *:start)
+    if [ -n "${FAKE_SYSTEMCTL_LOG:-}" ]; then
+      printf '%s\n' "$*" >> "$FAKE_SYSTEMCTL_LOG"
+    fi
+    exit 0
+    ;;
   *) echo "inactive"; exit 0 ;;
 esac
 "#,
@@ -1430,87 +1435,56 @@ HOME="$UCCD_RT_DIR" \
 UCCD_PID=$!
 trap 'kill -TERM "$UCCD_PID" 2>/dev/null || true; wait "$UCCD_PID" 2>/dev/null || true' EXIT
 
-# Wait until uccd owns com.uniwill.uccd (up to 4s) by probing with ucc-sleep prepare dry check.
-i=0
-while [ "$i" -lt 40 ]; do
-    if FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=1 UCCD_DBUS_SERVICE=com.uniwill.uccd \
-        "$UCC_SLEEP_BIN" prepare 2>/dev/null; then
-        break
-    fi
-    sleep 0.1
-    i=$((i + 1))
-done
-if [ ! -f /run/ucc/sleep-state.json ]; then
-    cat "$UCCD_RT_DIR/uccd.log" >&2 || true
-    FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=1 UCCD_DBUS_SERVICE=com.uniwill.uccd "$UCC_SLEEP_BIN" prepare || true
-    exit 1
-fi
+# 1. prepare with active daemon does NOT stop uccd, does NOT require D-Bus, and clears stale snapshot.
+mkdir -p /run/ucc
+chmod 0700 /run/ucc
+printf '{"version":1,"wasActive":true,"manualMode":"auto","coolerEnabled":false}' > /run/ucc/sleep-state.json
+chmod 0600 /run/ucc/sleep-state.json
+FAKE_SYSTEMCTL_MODE=active "$UCC_SLEEP_BIN" prepare
+test ! -f /run/ucc/sleep-state.json
 
-# 2. Production must ignore session and service overrides.
-FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=yes UCCD_DBUS_SERVICE=de.uniwill.uccd \
+# 2. Active prepare succeeds even if stop would fail or D-Bus is unreachable.
+FAKE_SYSTEMCTL_MODE=fail_stop UCCD_DBUS_SESSION=1 UCCD_DBUS_SERVICE=com.uniwill.uccd \
+    DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent/sys.sock" \
     "$UCC_SLEEP_BIN" prepare
+test ! -f /run/ucc/sleep-state.json
 
-# 3. prepare with UCCD_DBUS_SERVICE unset + UCCD_DBUS_SESSION=true (default target list)
-unset UCCD_DBUS_SERVICE
-FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=true \
-    "$UCC_SLEEP_BIN" prepare
+# 3. Corrupted safe snapshot is cleared on active prepare.
+printf '{corrupted-json' > /run/ucc/sleep-state.json
+chmod 0600 /run/ucc/sleep-state.json
+FAKE_SYSTEMCTL_MODE=active "$UCC_SLEEP_BIN" prepare
+test ! -f /run/ucc/sleep-state.json
 
 # 4. prepare when daemon is inactive / failed / unstable
 FAKE_SYSTEMCTL_MODE=inactive UCCD_DBUS_SESSION=on "$UCC_SLEEP_BIN" prepare
+test -f /run/ucc/sleep-state.json
 FAKE_SYSTEMCTL_MODE=failed UCCD_DBUS_SESSION=on "$UCC_SLEEP_BIN" prepare
 if FAKE_SYSTEMCTL_MODE=unstable UCCD_DBUS_SESSION=1 "$UCC_SLEEP_BIN" prepare 2>/dev/null; then
     echo "expected unstable prepare to fail" >&2
     exit 1
 fi
 
-# 5. prepare when stop_daemon fails
-if FAKE_SYSTEMCTL_MODE=fail_stop UCCD_DBUS_SESSION=1 UCCD_DBUS_SERVICE=com.uniwill.uccd \
-    "$UCC_SLEEP_BIN" prepare 2>/dev/null; then
-    echo "expected fail_stop prepare to fail" >&2
-    exit 1
-fi
-
-# 6. prepare with UCCD_DBUS_SESSION=0 / false / bogus & invalid/nonexistent destinations
-if FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=0 UCCD_DBUS_SERVICE=com.uniwill.uccd.Wave4Missing \
-    DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent/sys.sock" \
-    "$UCC_SLEEP_BIN" prepare 2>/dev/null; then
-    echo "expected session=0 prepare to fail" >&2
-    exit 1
-fi
-# Invalid service overrides cannot redirect this privileged helper. A dead
-# session endpoint must not interfere while the private system bus is live.
-FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=1 UCCD_DBUS_SERVICE="not a valid bus name!!!" \
-    DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/session.sock" "$UCC_SLEEP_BIN" prepare
-FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=bogus UCCD_DBUS_SERVICE=com.uniwill.uccd.Wave4Missing \
-    "$UCC_SLEEP_BIN" prepare
-if FAKE_SYSTEMCTL_MODE=active UCCD_DBUS_SESSION=false UCCD_DBUS_SERVICE=com.uniwill.uccd.Wave4Missing \
-    DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent/sys.sock" \
-    "$UCC_SLEEP_BIN" prepare 2>/dev/null; then
-    echo "expected session=false prepare to fail" >&2
-    exit 1
-fi
-
-# 7. resume matrix:
-# 7a: was_active == true, start succeeds
-mkdir -p /run/ucc
-chmod 0700 /run/ucc
+# 5. resume matrix:
+# 5a: was_active == true, start succeeds and receives --no-block
+rm -f "$UCCD_RT_DIR/systemctl.log"
 printf '{"version":1,"wasActive":true,"manualMode":"auto","coolerEnabled":false}' > /run/ucc/sleep-state.json
 chmod 0600 /run/ucc/sleep-state.json
-FAKE_SYSTEMCTL_MODE=active "$UCC_SLEEP_BIN" resume
+FAKE_SYSTEMCTL_MODE=active FAKE_SYSTEMCTL_LOG="$UCCD_RT_DIR/systemctl.log" "$UCC_SLEEP_BIN" resume
+grep -q -- '--no-block' "$UCCD_RT_DIR/systemctl.log"
 
-# 7b: was_active == true, start fails + inactive -> restore_if_inactive runs
+# 5b: was_active == true, start fails + inactive -> restore_if_inactive runs
 if FAKE_SYSTEMCTL_MODE=fail_start_inactive "$UCC_SLEEP_BIN" resume 2>/dev/null; then
     echo "expected fail_start_inactive resume to fail" >&2
     exit 1
 fi
 
-# 7c: was_active == false -> clears snapshot + restore_if_inactive
+# 5c: was_active == false -> clears snapshot + restore_if_inactive
 printf '{"version":1,"wasActive":false,"manualMode":"auto","coolerEnabled":false}' > /run/ucc/sleep-state.json
 chmod 0600 /run/ucc/sleep-state.json
 FAKE_SYSTEMCTL_MODE=inactive "$UCC_SLEEP_BIN" resume
 test ! -f /run/ucc/sleep-state.json
 
-# 7d: corrupted JSON snapshot -> clears snapshot, calls restore_if_inactive, exits non-zero
+# 5d: corrupted JSON snapshot -> clears snapshot, calls restore_if_inactive, exits non-zero
 printf '{corrupted-json' > /run/ucc/sleep-state.json
 chmod 0600 /run/ucc/sleep-state.json
 if FAKE_SYSTEMCTL_MODE=inactive "$UCC_SLEEP_BIN" resume 2>/dev/null; then
@@ -1519,7 +1493,7 @@ if FAKE_SYSTEMCTL_MODE=inactive "$UCC_SLEEP_BIN" resume 2>/dev/null; then
 fi
 test ! -f /run/ucc/sleep-state.json
 
-# 7e: Ok(None) with inactive daemon -> restore_if_inactive runs, exits 0
+# 5e: Ok(None) with inactive daemon -> restore_if_inactive runs, exits 0
 FAKE_SYSTEMCTL_MODE=inactive "$UCC_SLEEP_BIN" resume
 "#,
     )

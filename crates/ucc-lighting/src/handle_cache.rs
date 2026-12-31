@@ -55,6 +55,7 @@ impl<H> HandleSlotCache<H> {
     ///
     /// On Linux `/dev/hidraw*`, dropping the cached `fs::File` invokes `usbhid_close()` so the
     /// kernel can place idle USB HID lighting controllers into runtime autosuspend.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn close(&self, key: &str) {
         let slot = {
             let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());

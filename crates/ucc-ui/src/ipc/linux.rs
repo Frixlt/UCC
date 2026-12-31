@@ -57,9 +57,24 @@ impl Live {
         }
     }
 
+    fn service_has_owner(bus: &zbus::blocking::Connection, service: &str) -> bool {
+        let Ok(proxy) = zbus::blocking::Proxy::new(
+            bus,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        ) else {
+            return false;
+        };
+        proxy.call("NameHasOwner", &(service,)).unwrap_or(false)
+    }
+
     fn fetch_cpu_load_l2(&mut self) -> Option<Value> {
         let (service, path, interface) = self.endpoint();
         let bus = self.ensure_bus().ok()?;
+        if !Self::service_has_owner(bus, service) {
+            return None;
+        }
         let proxy = zbus::blocking::Proxy::new(bus, service, path, interface).ok()?;
         let raw: String = proxy.call("GetCpuLoadL2JSON", &()).ok()?;
         let (load, l2_map) = parse_cpu_load_l2_json(&raw, now_epoch_ms())?;
@@ -72,6 +87,9 @@ impl Live {
     fn query(&self, q: &Call) -> Reply {
         let (service, path, interface) = self.endpoint();
         let bus = self.bus.as_ref().ok_or("bus")?;
+        if !Self::service_has_owner(bus, service) {
+            return Err("uccd service not running".into());
+        }
         let run = || -> zbus::Result<Value> {
             let p = zbus::blocking::Proxy::new(bus, service, path, interface)?;
             let n = q.name();
