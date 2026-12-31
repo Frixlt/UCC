@@ -1553,11 +1553,10 @@ mod unix_dbus_tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn auth_polkit_primary_and_fallback_cancel_error_and_timeout() {
+    async fn run_polkit_timeout_mode(mode: PolkitMode) {
         let bus = PrivateDbusDaemon::spawn().await;
         let state = Arc::new(MockPolkitState {
-            mode: Mutex::new(PolkitMode::PrimaryTimeoutAndCancelTimeout),
+            mode: Mutex::new(mode),
             check_entered: Arc::new(Notify::new()),
             cancel_called: Arc::new(Notify::new()),
             cancelled_ids: Mutex::new(Vec::new()),
@@ -1585,32 +1584,25 @@ mod unix_dbus_tests {
             .expect("polkit client conn");
         let sender = client_conn.unique_name().unwrap().as_str().to_string();
         let authorizer = PolkitAuthorizer::new();
-
-        // 1. Primary Read timeout (5s) + CancelCheckAuthorization timeout (>2s) -> invalidates proxy (auth.rs:965-967).
-        {
-            *state.mode.lock().unwrap() = PolkitMode::PrimaryTimeoutAndCancelTimeout;
-            let ok = authorizer
+        assert!(
+            !authorizer
                 .check_auth(&client_conn, Some(&sender), AuthAction::Read)
-                .await;
-            assert!(!ok);
-        }
+                .await
+        );
+    }
 
-        // 2. Fallback Read timeout (5s) + CancelCheckAuthorization returns MethodError (auth.rs:1022).
-        {
-            *state.mode.lock().unwrap() = PolkitMode::FallbackTimeoutAndCancelError;
-            let ok = authorizer
-                .check_auth(&client_conn, Some(&sender), AuthAction::Read)
-                .await;
-            assert!(!ok);
-        }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_polkit_primary_timeout_and_cancel_timeout() {
+        run_polkit_timeout_mode(PolkitMode::PrimaryTimeoutAndCancelTimeout).await;
+    }
 
-        // 3. Fallback Read timeout (5s) + CancelCheckAuthorization timeout (>2s) -> invalidates proxy (auth.rs:1023-1025).
-        {
-            *state.mode.lock().unwrap() = PolkitMode::FallbackTimeoutAndCancelTimeout;
-            let ok = authorizer
-                .check_auth(&client_conn, Some(&sender), AuthAction::Read)
-                .await;
-            assert!(!ok);
-        }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_polkit_fallback_timeout_and_cancel_error() {
+        run_polkit_timeout_mode(PolkitMode::FallbackTimeoutAndCancelError).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_polkit_fallback_timeout_and_cancel_timeout() {
+        run_polkit_timeout_mode(PolkitMode::FallbackTimeoutAndCancelTimeout).await;
     }
 }
