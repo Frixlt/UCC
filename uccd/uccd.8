@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH UCCD 8 "2026-12-19" "ucc-rusted 1.2.0-rc.2" "System Administration Manual"
+.TH UCCD 8 "2026-12-31" "ucc-rusted 1.3.0-rc.1" "System Administration Manual"
 .SH NAME
 uccd \- Uniwill Control Center system control daemon
 .SH SYNOPSIS
@@ -37,10 +37,7 @@ The daemon exposes the
 .B com.uniwill.uccd
 interface on the system D-Bus at object path
 .I /com/uniwill/uccd
-with 137 methods (130 legacy, 4 M16,
-.BR TriggerLightbarNotification ", "
-.BR GetLightbarPowerLimitPercent ", and "
-.BR SetLightbarPowerLimitPercent ),
+with 163 methods (139 legacy, 24 v1.2/v1.3 extensions including M16, lightbar power limiter, and dGPU tuning),
 7 signals, and a 256\~KiB IPC payload limit.
 Release verification metadata tracks E6 PQC signing
 .RB ( "ML-DSA-87 + Ed25519" ", "

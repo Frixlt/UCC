@@ -4,6 +4,7 @@ mod baseline;
 mod clock_hygiene;
 mod loc_limit;
 mod manifests;
+mod os_boundaries;
 mod phase2;
 pub(crate) mod rust_ast;
 mod safety_contract;
@@ -13,6 +14,10 @@ pub use loc_limit::{check_loc_limit_500, LOC_BASELINE_REL_PATH, LOC_LIMIT};
 pub use manifests::{
     check_no_sim_deps_in_lock_content, check_no_sim_deps_in_prod_lock, load_workspace_inventory,
     run_semantic_clippy_check,
+};
+pub use os_boundaries::{
+    check_dbus_no_auto_start_client_hygiene, check_nvml_drop_d3cold_guard,
+    check_systemctl_no_block_in_sleep_hooks, check_systemd_unit_invariants,
 };
 pub use phase2::{check_kernel_validation_bounds, check_validation_gen_zero_diff};
 pub use rust_ast::check_no_hardcoded_o_nofollow_octal;
@@ -80,11 +85,21 @@ pub fn run_arch_check(repo_root: &Path) -> Value {
         clock_hygiene::check_clock_hygiene_with(repo_root, c["error"].is_null().then_some(&parsed));
     let b = check_no_sim_deps_in_prod_lock(repo_root);
     let d = check_loc_limit_500(repo_root);
-    let passed = [&a, &b, &c, &d].iter().all(|x| x["passed"] == true);
+    let e = check_systemd_unit_invariants(repo_root);
+    let f = check_systemctl_no_block_in_sleep_hooks(repo_root);
+    let g = check_dbus_no_auto_start_client_hygiene(repo_root);
+    let h = check_nvml_drop_d3cold_guard(repo_root);
+    let passed = [&a, &b, &c, &d, &e, &f, &g, &h]
+        .iter()
+        .all(|x| x["passed"] == true);
     json!({
         "passed": passed, "clock_hygiene": a,
         "no_sim_deps_in_prod_lock": b, "no_hardcoded_o_nofollow_octal": c,
         "loc_limit_500": d,
+        "systemd_unit_invariants": e,
+        "systemctl_no_block_in_sleep_hooks": f,
+        "dbus_no_auto_start_client_hygiene": g,
+        "nvml_drop_d3cold_guard": h,
     })
 }
 pub fn run_phase2_check(repo_root: &Path) -> Value {

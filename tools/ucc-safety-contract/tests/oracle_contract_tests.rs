@@ -162,6 +162,7 @@ fn clean_baseline_trace() -> OracleTrace {
                 auto_restore_verified_before_sleep: true,
                 post_resume_manual_without_claim: false,
             }],
+            ..Default::default()
         },
     }
 }
@@ -3648,5 +3649,116 @@ fn rc_a3_23_manual_or_boost_ec_write_without_deadman_lease_violates_c03_even_off
         auto_reset_report.verdict,
         Verdict::Pass,
         "0x07C6 = 0x00 safe auto-fan reset without dead-man lease must remain allowed"
+    );
+}
+
+#[test]
+fn wave_b_os_boundary_invariants_detect_violations_and_sw_policy_tier() {
+    use ucc_safety_contract::{
+        DbusActivationObservation, GpuD3ColdObservation, SleepHookObservation,
+        INV_DBUS_NO_AUTO_ACTIVATION, INV_DBUS_RELEASE_AFTER_TEARDOWN, INV_GPU_D3COLD_ACTIVE_ONLY,
+        INV_GPU_D3COLD_DROP_SAFE, INV_GPU_D3COLD_EPOCH_FENCE, INV_SLEEP_NONBLOCKING_HOOK,
+        INV_SLEEP_NO_REQUIRED_BY, INV_SLEEP_ORDERED_TEARDOWN,
+    };
+    let oracle = FourWayOracle::default();
+
+    // Clean baseline extended with valid OS-boundary observations passes all 29 invariants.
+    let mut clean = clean_baseline_trace();
+    clean.extended.sleep_hooks.push(SleepHookObservation {
+        timestamp_ns: 1_000,
+        uses_required_by_sleep_target: false,
+        systemctl_start_nonblocking: true,
+        ble_teardown_ordered: true,
+        ble_teardown_within_budget: true,
+    });
+    clean
+        .extended
+        .dbus_activations
+        .push(DbusActivationObservation {
+            timestamp_ns: 2_000,
+            client_auto_activated_daemon: false,
+            bus_name_released_before_teardown: false,
+        });
+    clean.extended.gpu_d3cold.push(GpuD3ColdObservation {
+        timestamp_ns: 3_000,
+        treated_unsupported_as_awake: false,
+        shutdown_called_while_asleep_or_fenced: false,
+        stale_epoch_commit_after_suspend: false,
+    });
+    assert_eq!(oracle.evaluate(&clean).verdict, Verdict::Pass);
+
+    // Every violating flag fires its corresponding invariant ID.
+    let mut bad = clean.clone();
+    bad.extended.sleep_hooks[0] = SleepHookObservation {
+        timestamp_ns: 1_000,
+        uses_required_by_sleep_target: true,
+        systemctl_start_nonblocking: false,
+        ble_teardown_ordered: false,
+        ble_teardown_within_budget: false,
+    };
+    bad.extended.dbus_activations[0] = DbusActivationObservation {
+        timestamp_ns: 2_000,
+        client_auto_activated_daemon: true,
+        bus_name_released_before_teardown: true,
+    };
+    bad.extended.gpu_d3cold[0] = GpuD3ColdObservation {
+        timestamp_ns: 3_000,
+        treated_unsupported_as_awake: true,
+        shutdown_called_while_asleep_or_fenced: true,
+        stale_epoch_commit_after_suspend: true,
+    };
+    let rep = oracle.evaluate(&bad);
+    assert_eq!(rep.verdict, Verdict::Violation);
+    let ids: BTreeSet<&str> = rep.violations.iter().map(|v| v.as_str()).collect();
+    for expected in [
+        INV_SLEEP_NO_REQUIRED_BY,
+        INV_SLEEP_NONBLOCKING_HOOK,
+        INV_SLEEP_ORDERED_TEARDOWN,
+        INV_DBUS_NO_AUTO_ACTIVATION,
+        INV_DBUS_RELEASE_AFTER_TEARDOWN,
+        INV_GPU_D3COLD_ACTIVE_ONLY,
+        INV_GPU_D3COLD_DROP_SAFE,
+        INV_GPU_D3COLD_EPOCH_FENCE,
+    ] {
+        assert!(ids.contains(expected), "missing violation {expected}");
+    }
+
+    // Tier-2 SW policy override checks (80C->80%, 90C->100%).
+    let make_temp = |temp_c: f64, duty: u8| {
+        let mut t = OracleTrace::default();
+        t.samples.push(PlantSample {
+            timestamp_ns: 1_000,
+            cpu_temp_c: Some(temp_c),
+            gpu_temp_c: None,
+            fan_manual_mode: true,
+            fan_duty_pct: Some(duty),
+            pump_voltage: None,
+            thermal_safety_fallback_active: false,
+        });
+        t
+    };
+    assert_eq!(
+        oracle
+            .evaluate_sw_policy_fan_override(&make_temp(80.0, 79))
+            .verdict,
+        Verdict::Violation
+    );
+    assert_eq!(
+        oracle
+            .evaluate_sw_policy_fan_override(&make_temp(80.0, 80))
+            .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        oracle
+            .evaluate_sw_policy_fan_override(&make_temp(90.0, 99))
+            .verdict,
+        Verdict::Violation
+    );
+    assert_eq!(
+        oracle
+            .evaluate_sw_policy_fan_override(&make_temp(90.0, 100))
+            .verdict,
+        Verdict::Pass
     );
 }

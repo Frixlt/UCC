@@ -569,7 +569,7 @@ fn ha3_09_all_15_mutation_categories_across_3_classes_have_zero_survivors() {
             .evaluate(&pump_v12_trace)
             .violations
             .contains(&InvariantId::from(INV_HW_NO_PUMP_V12));
-        assert_eq!(DEFAULT_SAFETY_CATALOG.len(), 21);
+        assert_eq!(DEFAULT_SAFETY_CATALOG.len(), 29);
 
         results.push(MutantResult {
             id: "MUT-15-ORACLE-CATALOG-AND-LIMIT-MUTANTS",

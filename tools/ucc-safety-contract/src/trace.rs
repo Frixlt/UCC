@@ -640,6 +640,36 @@ pub struct SuspendLifecycleObservation {
     pub post_resume_manual_without_claim: bool,
 }
 
+/// Observed sleep hook & BLE teardown metadata for `SAFE-SLEEP-001..003`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SleepHookObservation {
+    pub timestamp_ns: u64,
+    pub uses_required_by_sleep_target: bool,
+    pub systemctl_start_nonblocking: bool,
+    pub ble_teardown_ordered: bool,
+    pub ble_teardown_within_budget: bool,
+}
+
+/// Observed D-Bus activation / shutdown ordering metadata for `SAFE-DBUS-001..002`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbusActivationObservation {
+    pub timestamp_ns: u64,
+    pub client_auto_activated_daemon: bool,
+    pub bus_name_released_before_teardown: bool,
+}
+
+/// Observed dGPU D3cold guard / drop / epoch metadata for `SAFE-GPU-D3COLD-001..003`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpuD3ColdObservation {
+    pub timestamp_ns: u64,
+    pub treated_unsupported_as_awake: bool,
+    pub shutdown_called_while_asleep_or_fenced: bool,
+    pub stale_epoch_commit_after_suspend: bool,
+}
+
 /// Optional extended HA3-04 safety observations (backward-compatible via `#[serde(default)]`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -660,6 +690,12 @@ pub struct ExtendedOracleObservations {
     pub heartbeat_seqs: Vec<HeartbeatSeqObservation>,
     #[serde(default)]
     pub suspend_lifecycle: Vec<SuspendLifecycleObservation>,
+    #[serde(default)]
+    pub sleep_hooks: Vec<SleepHookObservation>,
+    #[serde(default)]
+    pub dbus_activations: Vec<DbusActivationObservation>,
+    #[serde(default)]
+    pub gpu_d3cold: Vec<GpuD3ColdObservation>,
 }
 
 /// Complete multi-domain execution trace evaluated by [`crate::FourWayOracle`].

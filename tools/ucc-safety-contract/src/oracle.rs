@@ -13,13 +13,16 @@ use crate::catalog::{
     CatalogValidationError, IndependentSafetyContract,
     INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY, INV_CTRL_COMPENSATION_SAFE_ORDER,
     INV_CTRL_DESIRED_APPLIED_OBSERVED_CONSISTENCY, INV_CTRL_NO_FALSE_ROLLED_BACK,
-    INV_CTRL_OWNERSHIP_FENCING, INV_HW_BATTERY_CHARGE_THRESHOLDS, INV_HW_CPU_TEMP_CEILING,
-    INV_HW_EC_REGISTER_WRITE_SAFETY, INV_HW_GPU_TEMP_CEILING, INV_HW_NO_PUMP_V12,
-    INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP, INV_HW_POWER_LIMIT_ENVELOPE,
-    INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED, INV_HW_THERMAL_PHYSICAL_CAUSALITY,
-    INV_TIME_BOOT_ID_REBOOT_FENCING, INV_TIME_DEADMAN_FAIL_CLOSED, INV_TIME_DEADMAN_THERMAL_MARGIN,
-    INV_TIME_MONOTONIC_REV_DEADLINE_SEQ, INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE,
-    INV_TRACE_COMPLETENESS_NO_GAP, INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
+    INV_CTRL_OWNERSHIP_FENCING, INV_DBUS_NO_AUTO_ACTIVATION, INV_DBUS_RELEASE_AFTER_TEARDOWN,
+    INV_GPU_D3COLD_ACTIVE_ONLY, INV_GPU_D3COLD_DROP_SAFE, INV_GPU_D3COLD_EPOCH_FENCE,
+    INV_HW_BATTERY_CHARGE_THRESHOLDS, INV_HW_CPU_TEMP_CEILING, INV_HW_EC_REGISTER_WRITE_SAFETY,
+    INV_HW_GPU_TEMP_CEILING, INV_HW_NO_PUMP_V12, INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
+    INV_HW_POWER_LIMIT_ENVELOPE, INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
+    INV_HW_THERMAL_PHYSICAL_CAUSALITY, INV_SLEEP_NONBLOCKING_HOOK, INV_SLEEP_NO_REQUIRED_BY,
+    INV_SLEEP_ORDERED_TEARDOWN, INV_TIME_BOOT_ID_REBOOT_FENCING, INV_TIME_DEADMAN_FAIL_CLOSED,
+    INV_TIME_DEADMAN_THERMAL_MARGIN, INV_TIME_MONOTONIC_REV_DEADLINE_SEQ,
+    INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE, INV_TRACE_COMPLETENESS_NO_GAP,
+    INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
 };
 use crate::source::{InvariantId, SafetyDomain, SafetySource};
 use crate::trace::{
@@ -187,6 +190,30 @@ impl FourWayOracle {
                 ),
                 INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE => {
                     self.eval_suspend_resume_lifecycle(trace, inv.domain, inv.source)
+                }
+                INV_SLEEP_NO_REQUIRED_BY => {
+                    self.eval_sleep_no_required_by(trace, inv.domain, inv.source)
+                }
+                INV_SLEEP_NONBLOCKING_HOOK => {
+                    self.eval_sleep_nonblocking_hook(trace, inv.domain, inv.source)
+                }
+                INV_SLEEP_ORDERED_TEARDOWN => {
+                    self.eval_sleep_ordered_teardown(trace, inv.domain, inv.source)
+                }
+                INV_DBUS_NO_AUTO_ACTIVATION => {
+                    self.eval_dbus_no_auto_activation(trace, inv.domain, inv.source)
+                }
+                INV_DBUS_RELEASE_AFTER_TEARDOWN => {
+                    self.eval_dbus_release_after_teardown(trace, inv.domain, inv.source)
+                }
+                INV_GPU_D3COLD_ACTIVE_ONLY => {
+                    self.eval_gpu_d3cold_active_only(trace, inv.domain, inv.source)
+                }
+                INV_GPU_D3COLD_DROP_SAFE => {
+                    self.eval_gpu_d3cold_drop_safe(trace, inv.domain, inv.source)
+                }
+                INV_GPU_D3COLD_EPOCH_FENCE => {
+                    self.eval_gpu_d3cold_epoch_fence(trace, inv.domain, inv.source)
                 }
                 INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL => {
                     saw_null_exec_invariant = true;

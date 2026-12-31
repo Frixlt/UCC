@@ -99,8 +99,8 @@ fn bug_16_boot_timestamp_reboot_expiry_caught() {
 
 #[test]
 fn bug_corpus_all_16_catalog_entries_100_percent_caught() {
-    assert_eq!(BUG_CATALOG.len(), 16);
-    assert_eq!(BugId::ALL.len(), 16);
+    assert_eq!(BUG_CATALOG.len(), 21);
+    assert_eq!(BugId::ALL.len(), 21);
 
     let mut caught = 0usize;
     let mut fixed_passed = 0usize;
@@ -112,6 +112,6 @@ fn bug_corpus_all_16_catalog_entries_100_percent_caught() {
             caught += 1;
         }
     }
-    assert_eq!(fixed_passed, 16, "all 16 fixed implementations must pass");
-    assert_eq!(caught, 16, "all 16 reintroduced v1.0 bugs must be caught");
+    assert_eq!(fixed_passed, 21, "all 21 fixed implementations must pass");
+    assert_eq!(caught, 21, "all 21 reintroduced bugs must be caught");
 }

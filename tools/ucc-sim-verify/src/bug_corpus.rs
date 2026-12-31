@@ -6,7 +6,7 @@
 //! - A deterministic verifier [`verify_bug_case(id, inject_bug)`]:
 //!   - When `inject_bug == false` (fixed implementation): returns `Ok(())`.
 //!   - When `inject_bug == true` (v1.0 defect reintroduced): returns `Err(detection_reason)` —
-//!     proving the verification suite catches 16/16 regressions.
+//!     proving the verification suite catches 21/21 regressions.
 
 use crate::ec_regs::{
     mask, rmw_charge_mode_07a6, rmw_ctgp_only_0743, validate_charge_end_07b9,
@@ -33,10 +33,15 @@ pub enum BugId {
     Bug14,
     Bug15,
     Bug16,
+    Bug17,
+    Bug18,
+    Bug19,
+    Bug20,
+    Bug21,
 }
 
 impl BugId {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 21] = [
         Self::Bug01,
         Self::Bug02,
         Self::Bug03,
@@ -53,6 +58,11 @@ impl BugId {
         Self::Bug14,
         Self::Bug15,
         Self::Bug16,
+        Self::Bug17,
+        Self::Bug18,
+        Self::Bug19,
+        Self::Bug20,
+        Self::Bug21,
     ];
 }
 
@@ -65,8 +75,8 @@ pub struct BugRecord {
     pub title: &'static str,
 }
 
-/// Complete 16-entry historical v1.0 defect catalog.
-pub const BUG_CATALOG: [BugRecord; 16] = [
+/// Complete 21-entry historical defect catalog.
+pub const BUG_CATALOG: [BugRecord; 21] = [
     BugRecord {
         id: BugId::Bug01,
         code: "BUG-01",
@@ -163,6 +173,36 @@ pub const BUG_CATALOG: [BugRecord; 16] = [
         origin: "v1.0-audit/clock",
         title: "BootTimestamp does not expire when boot_id changes after reboot",
     },
+    BugRecord {
+        id: BugId::Bug17,
+        code: "BUG-17",
+        origin: "wave2-audit/sleep",
+        title: "uccd.service After=systemd-suspend.service or RequiredBy=sleep.target deadlocks suspend",
+    },
+    BugRecord {
+        id: BugId::Bug18,
+        code: "BUG-18",
+        origin: "wave2-audit/dbus",
+        title: "D-Bus auto-activation wakes stopped uccd during system sleep",
+    },
+    BugRecord {
+        id: BugId::Bug19,
+        code: "BUG-19",
+        origin: "wave2-audit/nvml",
+        title: "NvmlWrapper::drop or Unsupported status wakes D3cold dGPU",
+    },
+    BugRecord {
+        id: BugId::Bug20,
+        code: "BUG-20",
+        origin: "wave2-audit/ble",
+        title: "BLE fan_off_sent latched on write error or disconnect before pump_off",
+    },
+    BugRecord {
+        id: BugId::Bug21,
+        code: "BUG-21",
+        origin: "wave2-audit/thermal",
+        title: "SAFE-HW-003 software policy override violated (80C/<80% or 90C/<100%)",
+    },
 ];
 
 /// Runs the negative/positive verifier for a single historical bug.
@@ -187,6 +227,11 @@ pub fn verify_bug_case(id: BugId, inject_bug: bool) -> Result<(), String> {
         BugId::Bug14 => check_bug_14_reconciler_infinite_conflict_loop(inject_bug),
         BugId::Bug15 => check_bug_15_deadman_stale_gen_or_seq(inject_bug),
         BugId::Bug16 => check_bug_16_boot_timestamp_reboot_expiry(inject_bug),
+        BugId::Bug17 => check_bug_17_sleep_deadlock_unit(inject_bug),
+        BugId::Bug18 => check_bug_18_dbus_auto_activation(inject_bug),
+        BugId::Bug19 => check_bug_19_nvml_drop_d3cold(inject_bug),
+        BugId::Bug20 => check_bug_20_ble_teardown_latch_and_order(inject_bug),
+        BugId::Bug21 => check_bug_21_sw_policy_fan_override(inject_bug),
     }
 }
 
@@ -1059,6 +1104,140 @@ fn check_bug_16_boot_timestamp_reboot_expiry(inject_bug: bool) -> Result<(), Str
         if !lease_deadline.is_expired_relative_to(zero_now) {
             return Err("BUG-16: all-zero boot_id failed to expire closed".to_string());
         }
+    }
+    Ok(())
+}
+
+/// BUG-17: `uccd-sleep.service` using `RequiredBy=sleep.target` or blocking `systemctl start`
+/// deadlocks PID1 suspend transitions (verified via `ucc-safety-contract`).
+fn check_bug_17_sleep_deadlock_unit(inject_bug: bool) -> Result<(), String> {
+    use ucc_sim_runtime::ucc_safety_contract::{
+        FourWayOracle, OracleTrace, PlantSample, SleepHookObservation, Verdict,
+    };
+    let mut trace = OracleTrace::default();
+    trace.metadata.platform_supported = true;
+    trace.metadata.clock_sync_verified = true;
+    trace.samples.push(PlantSample {
+        timestamp_ns: 1_000_000,
+        cpu_temp_c: Some(55.0),
+        gpu_temp_c: Some(45.0),
+        fan_manual_mode: false,
+        fan_duty_pct: Some(30),
+        pump_voltage: None,
+        thermal_safety_fallback_active: false,
+    });
+    trace.extended.sleep_hooks.push(SleepHookObservation {
+        timestamp_ns: 1_000_000,
+        uses_required_by_sleep_target: inject_bug,
+        systemctl_start_nonblocking: !inject_bug,
+        ble_teardown_ordered: true,
+        ble_teardown_within_budget: true,
+    });
+    let report = FourWayOracle::default().evaluate(&trace);
+    if report
+        .violations
+        .iter()
+        .any(|v| v.as_str().starts_with("SAFE-SLEEP-"))
+    {
+        return Err("BUG-17 caught: sleep hook deadlock invariant violated".to_string());
+    }
+    if inject_bug {
+        return Err("BUG-17 detector missed injected sleep deadlock".to_string());
+    }
+    let _ = Verdict::Pass;
+    Ok(())
+}
+
+/// BUG-18: D-Bus client auto-activates stopped privileged daemon during sleep.
+fn check_bug_18_dbus_auto_activation(inject_bug: bool) -> Result<(), String> {
+    use ucc_sim_runtime::ucc_safety_contract::{
+        DbusActivationObservation, FourWayOracle, OracleTrace,
+    };
+    let mut trace = OracleTrace::default();
+    trace.metadata.platform_supported = true;
+    trace.metadata.clock_sync_verified = true;
+    trace
+        .extended
+        .dbus_activations
+        .push(DbusActivationObservation {
+            timestamp_ns: 2_000_000,
+            client_auto_activated_daemon: inject_bug,
+            bus_name_released_before_teardown: inject_bug,
+        });
+    let report = FourWayOracle::default().evaluate(&trace);
+    if report
+        .violations
+        .iter()
+        .any(|v| v.as_str().starts_with("SAFE-DBUS-"))
+    {
+        return Err("BUG-18 caught: D-Bus auto-activation / premature release".to_string());
+    }
+    Ok(())
+}
+
+/// BUG-19: `NvmlWrapper::drop` / `Unsupported` wakes D3cold dGPU.
+fn check_bug_19_nvml_drop_d3cold(inject_bug: bool) -> Result<(), String> {
+    use ucc_sim_runtime::ucc_safety_contract::{FourWayOracle, GpuD3ColdObservation, OracleTrace};
+    let mut trace = OracleTrace::default();
+    trace.metadata.platform_supported = true;
+    trace.metadata.clock_sync_verified = true;
+    trace.extended.gpu_d3cold.push(GpuD3ColdObservation {
+        timestamp_ns: 3_000_000,
+        treated_unsupported_as_awake: inject_bug,
+        shutdown_called_while_asleep_or_fenced: inject_bug,
+        stale_epoch_commit_after_suspend: inject_bug,
+    });
+    let report = FourWayOracle::default().evaluate(&trace);
+    if report
+        .violations
+        .iter()
+        .any(|v| v.as_str().starts_with("SAFE-GPU-D3COLD-"))
+    {
+        return Err("BUG-19 caught: D3cold / drop / epoch invariant violated".to_string());
+    }
+    Ok(())
+}
+
+/// BUG-20: BLE teardown disconnects before `pump_off` or exceeds graceful shutdown budget.
+fn check_bug_20_ble_teardown_latch_and_order(inject_bug: bool) -> Result<(), String> {
+    use ucc_sim_runtime::ucc_safety_contract::{FourWayOracle, OracleTrace, SleepHookObservation};
+    let mut trace = OracleTrace::default();
+    trace.metadata.platform_supported = true;
+    trace.metadata.clock_sync_verified = true;
+    trace.extended.sleep_hooks.push(SleepHookObservation {
+        timestamp_ns: 4_000_000,
+        uses_required_by_sleep_target: false,
+        systemctl_start_nonblocking: true,
+        ble_teardown_ordered: !inject_bug,
+        ble_teardown_within_budget: !inject_bug,
+    });
+    let report = FourWayOracle::default().evaluate(&trace);
+    if report
+        .violations
+        .iter()
+        .any(|v| v.as_str() == "SAFE-SLEEP-003")
+    {
+        return Err("BUG-20 caught: BLE teardown order/budget violated".to_string());
+    }
+    Ok(())
+}
+
+/// BUG-21: `SAFE-HW-003` Tier-2 SW policy override violated (`80C/70%` or `90C/85%`).
+fn check_bug_21_sw_policy_fan_override(inject_bug: bool) -> Result<(), String> {
+    use ucc_sim_runtime::ucc_safety_contract::{FourWayOracle, OracleTrace, PlantSample, Verdict};
+    let mut trace = OracleTrace::default();
+    trace.samples.push(PlantSample {
+        timestamp_ns: 5_000_000,
+        cpu_temp_c: Some(if inject_bug { 90.0 } else { 85.0 }),
+        gpu_temp_c: None,
+        fan_manual_mode: true,
+        fan_duty_pct: Some(if inject_bug { 85 } else { 80 }),
+        pump_voltage: None,
+        thermal_safety_fallback_active: false,
+    });
+    let outcome = FourWayOracle::default().evaluate_sw_policy_fan_override(&trace);
+    if outcome.verdict != Verdict::Pass {
+        return Err(format!("BUG-21 caught: {}", outcome.reason));
     }
     Ok(())
 }

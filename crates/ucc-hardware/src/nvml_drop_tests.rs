@@ -92,3 +92,90 @@ fn gpu_runtime_status_unsupported_fails_closed_for_d3cold_guards() {
     assert!(!GpuRuntimeStatus::Unknown.is_awake());
     assert!(GpuRuntimeStatus::Active.is_awake());
 }
+
+#[cfg(unix)]
+#[test]
+fn real_nvml_wrapper_drop_respects_d3cold_unsupported_and_skip_flag_via_mock_so() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let c_path = dir.path().join("mock_nvml.c");
+    let so_path = dir.path().join("libmock_nvml.so");
+    std::fs::write(
+        &c_path,
+        r#"
+#include <stdint.h>
+static int g_shutdowns = 0;
+unsigned int nvmlInit_v2(void) { return 0; }
+unsigned int nvmlShutdown(void) { g_shutdowns++; return 0; }
+int mock_get_shutdown_count(void) { return g_shutdowns; }
+void mock_reset_shutdown_count(void) { g_shutdowns = 0; }
+unsigned int nvmlDeviceGetCount_v2(unsigned int *c) { if (c) *c = 1; return 0; }
+unsigned int nvmlDeviceGetHandleByIndex_v2(unsigned int i, void **h) { (void)i; if (h) *h = (void*)1; return 0; }
+unsigned int nvmlDeviceGetName(void *h, char *b, unsigned int l) { (void)h; if (b && l) b[0] = 0; return 0; }
+unsigned int nvmlDeviceGetTemperature(void *h, unsigned int t, unsigned int *v) { (void)h;(void)t; if (v) *v = 40; return 0; }
+unsigned int nvmlDeviceGetPowerUsage(void *h, unsigned int *v) { (void)h; if (v) *v = 1000; return 0; }
+unsigned int nvmlDeviceGetEnforcedPowerLimit(void *h, unsigned int *v) { (void)h; if (v) *v = 80000; return 0; }
+unsigned int nvmlDeviceGetPowerManagementLimitConstraints(void *h, unsigned int *mn, unsigned int *mx) { (void)h; if (mn) *mn = 30000; if (mx) *mx = 150000; return 0; }
+unsigned int nvmlDeviceSetPowerManagementLimit(void *h, unsigned int v) { (void)h;(void)v; return 0; }
+unsigned int nvmlDeviceGetUtilizationRates(void *h, void *u) { (void)h;(void)u; return 0; }
+unsigned int nvmlDeviceGetMemoryInfo(void *h, void *m) { (void)h;(void)m; return 0; }
+"#,
+    )
+    .expect("write mock_nvml.c");
+    let status = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(&so_path)
+        .arg(&c_path)
+        .status()
+        .expect("run cc");
+    assert!(status.success(), "cc failed to build mock NVML .so");
+
+    let make_guard = |runtime_status: &str| {
+        let gdir = tempfile::tempdir().expect("pci tempdir");
+        let dev = gdir.path().join("0000:02:00.0");
+        std::fs::create_dir_all(dev.join("power")).expect("create power dir");
+        std::fs::write(dev.join("vendor"), "0x10de\n").expect("vendor");
+        std::fs::write(dev.join("class"), "0x030000\n").expect("class");
+        std::fs::write(
+            dev.join("power/runtime_status"),
+            format!("{runtime_status}\n"),
+        )
+        .expect("runtime_status");
+        (NvidiaPowerGuard::new(gdir.path()), gdir)
+    };
+
+    let read_count = || unsafe {
+        let lib = Library::new(&so_path).expect("reload mock so");
+        let f: libloading::Symbol<unsafe extern "C" fn() -> std::os::raw::c_int> =
+            lib.get(b"mock_get_shutdown_count").expect("counter sym");
+        f()
+    };
+    let reset_count = || unsafe {
+        let lib = Library::new(&so_path).expect("reload mock so");
+        let f: libloading::Symbol<unsafe extern "C" fn()> =
+            lib.get(b"mock_reset_shutdown_count").expect("reset sym");
+        f();
+    };
+
+    for (status_str, skip, expected_calls) in [
+        ("suspended", false, 0),
+        ("unsupported", false, 0),
+        ("active", true, 0),
+        ("active", false, 1),
+    ] {
+        reset_count();
+        let (guard, _gdir) = make_guard(status_str);
+        let wrapper = unsafe {
+            NvmlWrapper::with_library_paths(guard, &so_path, None).expect("load mock NvmlWrapper")
+        };
+        wrapper.init_ok.store(true, Ordering::SeqCst);
+        if skip {
+            wrapper.mark_skip_shutdown_on_drop();
+        }
+        drop(wrapper);
+        assert_eq!(
+            read_count(),
+            expected_calls,
+            "unexpected nvmlShutdown count for status={status_str} skip={skip}"
+        );
+    }
+}

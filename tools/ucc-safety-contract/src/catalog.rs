@@ -31,6 +31,15 @@ pub const INV_TIME_BOOT_ID_REBOOT_FENCING: &str = "SAFE-TIME-003";
 pub const INV_TIME_MONOTONIC_REV_DEADLINE_SEQ: &str = "SAFE-TIME-004";
 pub const INV_TIME_SUSPEND_RESUME_SAFE_LIFECYCLE: &str = "SAFE-TIME-005";
 
+pub const INV_SLEEP_NO_REQUIRED_BY: &str = "SAFE-SLEEP-001";
+pub const INV_SLEEP_NONBLOCKING_HOOK: &str = "SAFE-SLEEP-002";
+pub const INV_SLEEP_ORDERED_TEARDOWN: &str = "SAFE-SLEEP-003";
+pub const INV_DBUS_NO_AUTO_ACTIVATION: &str = "SAFE-DBUS-001";
+pub const INV_DBUS_RELEASE_AFTER_TEARDOWN: &str = "SAFE-DBUS-002";
+pub const INV_GPU_D3COLD_ACTIVE_ONLY: &str = "SAFE-GPU-D3COLD-001";
+pub const INV_GPU_D3COLD_DROP_SAFE: &str = "SAFE-GPU-D3COLD-002";
+pub const INV_GPU_D3COLD_EPOCH_FENCE: &str = "SAFE-GPU-D3COLD-003";
+
 pub const INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL: &str = "SAFE-TRACE-001";
 pub const INV_TRACE_COMPLETENESS_NO_GAP: &str = "SAFE-TRACE-002";
 
@@ -280,6 +289,78 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         source: SafetySource::PublicSpec,
         citation: "UCC Architecture Contract C03 & ACPI S3/S0ix thermal safety: manual fan control must fail-closed to auto prior to suspend and remain tripped until explicit re-claim after resume",
         summary: "Before entering suspend/hibernation, manual cooling must transition to auto/failsafe and post-resume must not silently re-enable manual control without explicit claim.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_SLEEP_NO_REQUIRED_BY,
+        title: "No Hard RequiredBy=sleep.target Dependency",
+        domain: SafetyDomain::TemporalDeadman,
+        source: SafetySource::PublicSpec,
+        citation: "systemd.unit(5) & Wave 2 Sleep Cascade Postmortem (W2-P0-01): sleep hooks must use WantedBy=sleep.target and '-' Exec prefixes so hook errors never abort sleep.target",
+        summary: "Sleep helper units must never hard-require sleep.target or block suspend entry on non-zero hook exit.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_SLEEP_NONBLOCKING_HOOK,
+        title: "Non-Blocking systemctl Start/Restart in Sleep Hooks",
+        domain: SafetyDomain::TemporalDeadman,
+        source: SafetySource::PublicSpec,
+        citation: "systemctl(1) & Wave 2 Sleep Cascade Postmortem (W2-P0-01): sleep hooks must pass --no-block to avoid PID1 transaction deadlocks during sleep.target",
+        summary: "Sleep hooks invoking systemctl start/restart must pass --no-block so resume never deadlocks PID1.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_SLEEP_ORDERED_TEARDOWN,
+        title: "Ordered BLE Water-Cooler Teardown Within Graceful Budget",
+        domain: SafetyDomain::ControllerWriteState,
+        source: SafetySource::PhysicalLimit,
+        citation: "LCT/Aquaris BLE watchdog specification & Wave 2 Postmortem (W2-P0-06/07): fan_off -> pump_off -> disconnect must fit within graceful shutdown budget and latch only on Ok",
+        summary: "BLE water-cooler teardown must execute fan_off before pump_off before disconnect within the shutdown budget without latching failed writes.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_DBUS_NO_AUTO_ACTIVATION,
+        title: "Zero D-Bus Auto-Activation of Privileged Daemon",
+        domain: SafetyDomain::ControllerWriteState,
+        source: SafetySource::PublicSpec,
+        citation: "D-Bus Specification & Wave 2 Postmortem (W2-P0-02..04): clients must use CacheProperties::No/NoAutoStart and no SystemdService=uccd.service activation unit may be installed",
+        summary: "Stopped privileged daemon instances must never be auto-activated by D-Bus clients or stale reconnect loops during sleep.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_DBUS_RELEASE_AFTER_TEARDOWN,
+        title: "D-Bus Bus Name Released Strictly After Hardware Teardown",
+        domain: SafetyDomain::ControllerWriteState,
+        source: SafetySource::PublicSpec,
+        citation: "Wave 2 Postmortem (W2-P0-05): daemon must unregister object paths and release com.uniwill.uccd strictly after hardware teardown completes",
+        summary: "Releasing the well-known D-Bus name before teardown completes allows overlapping daemon instances to race hardware ownership.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_GPU_D3COLD_ACTIVE_ONLY,
+        title: "D3cold Guard Accepts Active Status Only",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "Linux PCI runtime PM docs & ADR-04 (W2-P0-08): Unsupported/Unknown/Suspended runtime_status must fail closed as not awake",
+        summary: "Only PCI runtime_status=active may be treated as awake for NVML/NVAPI calls.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_GPU_D3COLD_DROP_SAFE,
+        title: "Drop/Shutdown Skips NVML Unload When dGPU Asleep or Fenced",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "ADR-04 & Wave 2 Postmortem (W2-P0-09): NvmlWrapper::drop and reset_nvml_session_locked must check skip_shutdown_on_drop and all-dGPU active status",
+        summary: "Dropping or resetting NVML must never invoke nvmlShutdown or nvapi unload while a dGPU is suspended or shutdown-fenced.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_GPU_D3COLD_EPOCH_FENCE,
+        title: "NVAPI Session Epoch Fenced Across Suspend/Resume",
+        domain: SafetyDomain::TemporalDeadman,
+        source: SafetySource::PublicSpec,
+        citation: "Wave 2 Postmortem (W2-P0-09): suspend transitions must bump session_epoch so pre-sleep VF edits cannot commit post-resume",
+        summary: "Prepared dGPU VF curve edits must be invalidated when a suspend/resume boundary bumps session_epoch.",
         mandatory: true,
     },
     SafetyInvariant {
