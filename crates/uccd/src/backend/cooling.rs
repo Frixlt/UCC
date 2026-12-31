@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::watch;
