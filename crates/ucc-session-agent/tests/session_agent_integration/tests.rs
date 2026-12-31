@@ -600,7 +600,7 @@ async fn deep_04_hung_hyprctl_does_not_delay_driver_health_notification_and_is_r
         .unwrap();
     let _ = notif_conn;
 
-    let uccd_state = Arc::new(FakeUccdState::new("bat", 60, false));
+    let uccd_state = Arc::new(FakeUccdState::new("bat", 60, true));
     uccd_state.healthy.store(false, Ordering::SeqCst);
     let svc_name = "org.test.uccd.session.deep04";
     let _uccd_conn = zbus::connection::Builder::address(bus_addr.as_str())

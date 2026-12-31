@@ -36,8 +36,9 @@ pub(super) fn read_startup_activation_token() -> Option<String> {
 /// Clears `XDG_ACTIVATION_TOKEN` and `DESKTOP_STARTUP_ID` after initial window
 /// mapping so spawned or respawned child processes do not inherit a stale token.
 ///
-/// Safety note: invoked on the main UI thread during startup (and before any
-/// respawned child inherits the environment).
+/// Safety note: MUST be invoked on the main thread BEFORE spawning `ucc-ipc`
+/// or any other background threads so `std::env::remove_var` cannot race with
+/// concurrent environment reads.
 pub(super) fn clear_startup_activation_token() {
     std::env::remove_var("XDG_ACTIVATION_TOKEN");
     std::env::remove_var("DESKTOP_STARTUP_ID");

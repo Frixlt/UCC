@@ -697,7 +697,12 @@ impl FanWorkerHandle {
                     let io_lock = Arc::clone(&self.io_lock);
                     let ran = tokio::task::spawn_blocking(move || {
                         let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = backend.set_fans_auto();
+                        if let Err(err) = backend.set_fans_auto() {
+                            tracing::error!(
+                                error = %err,
+                                "FanWorkerHandle shutdown fallback failed to restore firmware auto control"
+                            );
+                        }
                     })
                     .await
                     .is_ok();
@@ -733,16 +738,31 @@ impl Drop for FanWorkerHandle {
                     .name("ucc-fan-drop-auto".to_string())
                     .spawn(move || {
                         let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = backend.set_fans_auto();
+                        if let Err(err) = backend.set_fans_auto() {
+                            tracing::error!(
+                                error = %err,
+                                "FanWorkerHandle drop thread failed to restore firmware auto control"
+                            );
+                        }
                     })
                     .is_err()
                 {
                     let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = self.backend.set_fans_auto();
+                    if let Err(err) = self.backend.set_fans_auto() {
+                        tracing::error!(
+                            error = %err,
+                            "FanWorkerHandle drop inline fallback failed to restore firmware auto control"
+                        );
+                    }
                 }
             } else {
                 let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = self.backend.set_fans_auto();
+                if let Err(err) = self.backend.set_fans_auto() {
+                    tracing::error!(
+                        error = %err,
+                        "FanWorkerHandle drop failed to restore firmware auto control"
+                    );
+                }
             }
         }
     }
@@ -1198,5 +1218,121 @@ mod tests {
             vec![(7, 1), (7, 1)],
             "retry after failed heartbeat must reuse cycle_seq=1 under owner_generation=7"
         );
+    }
+
+    struct FailingAutoBackend {
+        inner: ScriptedFanBackend,
+        auto_calls: AtomicUsize,
+    }
+
+    impl FailingAutoBackend {
+        fn new() -> Self {
+            Self {
+                inner: ScriptedFanBackend::new([Some(50), Some(50)], false),
+                auto_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl PlatformBackend for FailingAutoBackend {
+        fn kind(&self) -> PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            self.inner.capabilities()
+        }
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.inner.read_fan_temp(fan_idx)
+        }
+        fn read_fan_speed_percent(&self, _fan_idx: usize) -> Result<u8, PlatformError> {
+            Ok(40)
+        }
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.inner.set_fan_speed_percent(fan_idx, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.auto_calls.fetch_add(1, Ordering::SeqCst);
+            Err(PlatformError::Unavailable)
+        }
+        fn read_tdp(&self, index: usize) -> Result<i32, PlatformError> {
+            self.inner.read_tdp(index)
+        }
+        fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
+            self.inner.read_tdp_limits(index)
+        }
+        fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
+            self.inner.set_tdp(index, watts)
+        }
+        fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
+            self.inner.set_perf_profile(profile_code)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
+            self.inner.set_mode(mode)
+        }
+    }
+
+    fn test_worker_config() -> FanWorkerConfig {
+        FanWorkerConfig {
+            profile: test_profile(),
+            fan_control_enabled: false,
+            same_speed: false,
+            temporary_curves: None,
+        }
+    }
+
+    #[test]
+    fn fan_worker_handle_drop_handles_set_fans_auto_error_without_panic() {
+        let backend = Arc::new(FailingAutoBackend::new());
+        let handle = FanWorkerHandle {
+            shared: Arc::new((
+                Mutex::new(SharedWorkerState {
+                    config: test_worker_config(),
+                    generation: 0,
+                    stopped: false,
+                }),
+                Condvar::new(),
+            )),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            io_lock: Arc::new(Mutex::new(())),
+            latest_snapshot: Arc::new(Mutex::new(None)),
+            backend: backend.clone(),
+            join_handle: None,
+            shutdown_completed: false,
+        };
+        drop(handle);
+        assert_eq!(backend.auto_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fan_worker_handle_shutdown_fallback_handles_set_fans_auto_error() {
+        let backend = Arc::new(FailingAutoBackend::new());
+        let panicked_task = tokio::task::spawn_blocking(|| -> Result<(), PlatformError> {
+            panic!("simulated worker panic for shutdown fallback test");
+        });
+        let handle = FanWorkerHandle {
+            shared: Arc::new((
+                Mutex::new(SharedWorkerState {
+                    config: test_worker_config(),
+                    generation: 0,
+                    stopped: false,
+                }),
+                Condvar::new(),
+            )),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            io_lock: Arc::new(Mutex::new(())),
+            latest_snapshot: Arc::new(Mutex::new(None)),
+            backend: backend.clone(),
+            join_handle: Some(panicked_task),
+            shutdown_completed: false,
+        };
+        let res = handle.shutdown().await;
+        assert!(matches!(res, Err(PlatformError::Unavailable)));
+        assert_eq!(backend.auto_calls.load(Ordering::SeqCst), 1);
     }
 }

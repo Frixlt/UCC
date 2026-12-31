@@ -438,6 +438,11 @@ define_messages!(
     EcFanSwitchSpeed,
     EcTccTargetTempAmd,
     EcDiagnosticsTitle,
+    DisplayRefreshSwitch,
+    RefreshModeOff,
+    RefreshModeNotify,
+    RefreshModeForce,
+    TargetRefreshRate,
     EcUnavailable,
 );
 

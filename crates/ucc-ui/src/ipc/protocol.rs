@@ -319,6 +319,7 @@ pub fn collect(client: &mut impl Client, w: Work) -> Update {
                 "GetNVIDIAPowerCTRLAvailable",
                 "GetNVIDIAPowerCTRLDefaultPowerLimit",
                 "GetNVIDIAPowerCTRLMaxPowerLimit",
+                "GetDisplayModesJSON",
                 "GetPowerDeviceSettingsJSON",
                 "GetAvailableGovernors",
                 "GetAvailableEPPs",

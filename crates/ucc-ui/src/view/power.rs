@@ -126,7 +126,7 @@ pub(super) fn update_power(ui: &Shell, v: &Vm) {
         ui.set_charge_from_val(cur.clamp(min, max));
         let quick: Vec<Choice> = [40, 60, 70, 80]
             .into_iter()
-            .filter(|&p| p >= min && p <= max)
+            .filter(|&p| p >= min && p <= max && start_avail.contains(&p))
             .map(|p| choice(format!("{p}%"), format!("charge:from:{p}"), p == cur))
             .collect();
         set_model(
@@ -162,7 +162,7 @@ pub(super) fn update_power(ui: &Shell, v: &Vm) {
         ui.set_charge_to_val(cur.clamp(min, max));
         let quick: Vec<Choice> = [60, 80, 90, 100]
             .into_iter()
-            .filter(|&p| p >= min && p <= max)
+            .filter(|&p| p >= min && p <= max && end_avail.contains(&p))
             .map(|p| choice(format!("{p}%"), format!("charge:to:{p}"), p == cur))
             .collect();
         set_model(

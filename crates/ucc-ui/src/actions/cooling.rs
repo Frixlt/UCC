@@ -48,6 +48,7 @@ fn handle_inner(
                 vm.message = Some(Protect);
                 return None;
             }
+            vm.curve_drag = None;
             *call = Some(Call::Fan(arg.into()));
             route.1 = 0;
         }
@@ -78,12 +79,14 @@ fn handle_inner(
                 .iter()
                 .position(|n| n == cur)
                 .map_or(0, |i| (i + 1) % names.len());
+            vm.curve_drag = None;
             *call = Some(Call::Fan(names[i].clone()));
         }
         "channel" => {
             vm.channel = num()?.min(3);
             vm.selected = 0;
             vm.curve_selected = None;
+            vm.curve_drag = None;
         }
         "point" | "step" => {
             let points = vm.points();
@@ -127,7 +130,7 @@ fn handle_inner(
             }
         }
         "curve-begin" => vm.curve_drag = vm.draft.fans.clone(),
-        "curve-end" => {}
+        "curve-end" => vm.curve_drag = None,
         "curve-undo" => {
             if !vm.undo_curve() {
                 return None;
@@ -186,7 +189,7 @@ fn handle_inner(
         }
         "set-fan-base" => vm.new_fan_base = arg.to_string(),
         "create-fan" => {
-            let name = vm.draft.value("fan-name").trim().to_string();
+            let name = vm.draft.value("new-fan-name").trim().to_string();
             if name.is_empty() {
                 return None;
             }
@@ -231,7 +234,7 @@ fn handle_inner(
                 ucc_dbus::ipc::validate_fan_profile_pump_table(&payload).ok()?;
                 payload
             };
-            vm.draft.fields.remove("fan-name");
+            vm.draft.fields.remove("new-fan-name");
             *call = Some(Call::SaveFan(fresh_id(), name, json));
         }
         "delete-fan" => vm.ask_removal(true, arg)?,
@@ -272,6 +275,10 @@ fn handle_inner(
             if h == 4 {
                 vm.clear_lighting()
             } else {
+                if h == 2 {
+                    vm.curve_drag = None;
+                    vm.draft.fields.remove("save-fan-name");
+                }
                 vm.restore(h)
             }
             if vm.draft.dirty.is_empty() {
@@ -284,6 +291,10 @@ fn handle_inner(
                     if h == 4 {
                         vm.clear_lighting()
                     } else {
+                        if h == 2 {
+                            vm.curve_drag = None;
+                            vm.draft.fields.remove("save-fan-name");
+                        }
                         vm.restore(h)
                     }
                 }
@@ -293,10 +304,14 @@ fn handle_inner(
         "apply-fan" => *call = Some(vm.cooling_call(false)?),
         "save-fan" => {
             let c = vm.cooling_call(true)?;
-            vm.draft.fields.remove("fan-name");
+            vm.draft.fields.remove("save-fan-name");
             *call = Some(c);
         }
-        "revert" => *call = Some(Call::Read("RevertFanProfiles")),
+        "revert" => {
+            vm.curve_drag = None;
+            vm.draft.fields.remove("save-fan-name");
+            *call = Some(Call::Read("RevertFanProfiles"));
+        }
         "ble" => {
             *call = Some(Call::Switch(
                 "EnableWaterCooler",
@@ -366,4 +381,162 @@ fn handle_inner(
         _ => return Some(Dispatch::Skip),
     }
     Some(Dispatch::Handled)
+}
+
+#[cfg(test)]
+mod p0p1_cooling_tests {
+    use super::*;
+    use ucc_core::{FanPoint, FanProfile, PumpPoint};
+
+    fn test_vm() -> Vm {
+        let mut vm = Vm::new(Default::default());
+        vm.online = true;
+        vm.route = Route(2, 0);
+        vm.channel = 0;
+        let mut f = FanProfile::new("quiet", "Quiet");
+        f.table_cpu = vec![
+            FanPoint::new(20, 0),
+            FanPoint::new(40, 20),
+            FanPoint::new(60, 40),
+            FanPoint::new(80, 80),
+            FanPoint::new(90, 100),
+            FanPoint::new(100, 100),
+        ];
+        f.table_gpu = f.table_cpu.clone();
+        f.table_water_cooler_fan = f.table_cpu.clone();
+        f.table_pump = vec![PumpPoint::new(20, 0), PumpPoint::new(80, 3)];
+        vm.draft.fans = Some(f.clone());
+        vm.draft.original_fans = Some(f);
+        vm.data.insert(
+            "GetFanProfileNames",
+            json!([
+                {"id": "quiet", "name": "Quiet"},
+                {"id": "silent", "name": "Silent"}
+            ]),
+        );
+        vm.new_fan_base = "quiet".into();
+        vm
+    }
+
+    #[test]
+    fn p0_01_curve_end_clears_drag_and_subsequent_edits_persist() {
+        let mut vm = test_vm();
+        let initial = vm.points();
+
+        // Simulate pointer drag on knot 2 (60 °C: 40% -> 55% -> 70%).
+        assert!(vm.command("curve-begin").is_none());
+        assert!(vm.curve_drag.is_some());
+        vm.edit_curve(2, false, 0.0, 0.55);
+        vm.edit_curve(2, false, 0.0, 0.70);
+        assert_eq!(vm.points()[2].1, 70);
+        assert_eq!(vm.curve_undo.len(), 1);
+
+        // Ending the drag MUST clear curve_drag.
+        vm.command("curve-end");
+        assert!(vm.curve_drag.is_none());
+
+        // Subsequent non-drag edit (+1% via step:inc) MUST start from 70%, NOT revert to 40%.
+        vm.curve_selected = Some(2);
+        vm.command("step:inc");
+        assert_eq!(vm.points()[2].1, 71);
+        assert_eq!(vm.curve_undo.len(), 2);
+
+        // Undo step 1 -> back to post-drag state (70%).
+        vm.command("curve-undo");
+        assert_eq!(vm.points()[2].1, 70);
+
+        // Undo step 2 -> back to initial pre-drag state (40%).
+        vm.command("curve-undo");
+        assert_eq!(vm.points(), initial);
+
+        // Redo both -> back to 71%.
+        vm.command("curve-redo");
+        assert_eq!(vm.points()[2].1, 70);
+        vm.command("curve-redo");
+        assert_eq!(vm.points()[2].1, 71);
+
+        // Wheel edit after curve-end also preserves curve instead of reverting.
+        vm.command("curve-wheel:2:1:0");
+        assert_eq!(vm.points()[2].1, 72);
+    }
+
+    #[test]
+    fn p0_01_channel_preset_revert_discard_clear_curve_drag() {
+        let mut vm = test_vm();
+
+        vm.command("curve-begin");
+        assert!(vm.curve_drag.is_some());
+        vm.command("channel:1");
+        assert!(vm.curve_drag.is_none());
+
+        vm.command("curve-begin");
+        assert!(vm.curve_drag.is_some());
+        vm.command("revert");
+        assert!(vm.curve_drag.is_none());
+
+        vm.command("curve-begin");
+        assert!(vm.curve_drag.is_some());
+        vm.command("fan:silent");
+        assert!(vm.curve_drag.is_none());
+
+        vm.command("curve-begin");
+        assert!(vm.curve_drag.is_some());
+        vm.command("discard-hub:2");
+        assert!(vm.curve_drag.is_none());
+    }
+
+    #[test]
+    fn p1_33_new_fan_name_and_save_fan_name_are_isolated() {
+        let mut vm = test_vm();
+
+        // Residual draft text on Tab 1 must NOT hijack toolbar Save.
+        vm.draft
+            .fields
+            .insert("new-fan-name".into(), "Residual Tab1".into());
+        assert!(matches!(
+            vm.command("save-fan"),
+            Some(Call::SaveFan(_, name, _)) if name == "Quiet Custom"
+        ));
+        assert_eq!(vm.draft.value("new-fan-name"), "Residual Tab1");
+
+        // Toolbar Save uses save-fan-name and clears only save-fan-name.
+        vm.draft
+            .fields
+            .insert("save-fan-name".into(), "Toolbar Save".into());
+        assert!(matches!(
+            vm.command("save-fan"),
+            Some(Call::SaveFan(_, name, _)) if name == "Toolbar Save"
+        ));
+        assert!(vm.draft.value("save-fan-name").is_empty());
+        assert_eq!(vm.draft.value("new-fan-name"), "Residual Tab1");
+
+        // Tab 1 Create uses new-fan-name and clears only new-fan-name.
+        vm.draft
+            .fields
+            .insert("save-fan-name".into(), "Keep Toolbar".into());
+        assert!(matches!(
+            vm.command("create-fan"),
+            Some(Call::SaveFan(_, name, _)) if name == "Residual Tab1"
+        ));
+        assert!(vm.draft.value("new-fan-name").is_empty());
+        assert_eq!(vm.draft.value("save-fan-name"), "Keep Toolbar");
+    }
+
+    #[test]
+    fn p1_32_33_34_slint_contracts() {
+        let cooling = include_str!("../../ui/pages/cooling.slint");
+        assert!(cooling.contains("root.width < 820px"));
+        assert!(cooling.contains("save-fan-name"));
+        assert!(!cooling.contains("root.edit(\"fan-name\""));
+
+        let presets = include_str!("../../ui/pages/cooling/presets_tab.slint");
+        assert!(presets.contains("root.edit(\"new-fan-name\""));
+        assert!(!presets.contains("root.edit(\"fan-name\""));
+
+        let wc = include_str!("../../ui/pages/cooling/water_cooler_tab.slint");
+        assert!(wc.contains("root.wc-manual-level == 0 ? root.t.off"));
+        assert!(wc.contains("\"7 V\""));
+        assert!(wc.contains("\"8 V\""));
+        assert!(wc.contains("\"11 V\""));
+    }
 }

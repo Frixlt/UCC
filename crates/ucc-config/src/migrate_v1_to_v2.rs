@@ -293,18 +293,12 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
                 None
             })
         });
-        let refresh_rate_hz = p
-            .display
-            .use_ref_rate
-            .then_some(p.display.refresh_rate)
-            .and_then(|r| {
-                u16::try_from(r).ok().or_else(|| {
-                    report.warnings.push(format!(
-                        "profile '{id}' dropped out-of-range display.refresh_rate={r}"
-                    ));
-                    None
-                })
-            });
+        let refresh_rate_hz = crate::import_display::migrate_refresh_rate_hz(
+            &id,
+            p.display.use_ref_rate,
+            p.display.refresh_rate,
+            &mut report.warnings,
+        );
         if !p.odm_power_limits.is_empty() {
             report.warnings.push(format!(
                 "profile '{id}' dropped odm_power_limits during v1->v2 migration"
@@ -318,6 +312,7 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
                 "profile '{id}' dropped selectedKeyboardProfile during v1->v2 migration"
             ));
         }
+        let (bp, rr, rm) = (brightness_pct, refresh_rate_hz, p.display.refresh_rate_mode);
         profiles.insert(
             id.clone(),
             ProfileV2 {
@@ -348,8 +343,9 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
                 },
                 fan,
                 display: DisplayPolicyV2 {
-                    brightness_pct,
-                    refresh_rate_hz,
+                    brightness_pct: bp,
+                    refresh_rate_hz: rr,
+                    refresh_rate_mode: rm,
                 },
                 lid: LidPolicyV2 {
                     action,

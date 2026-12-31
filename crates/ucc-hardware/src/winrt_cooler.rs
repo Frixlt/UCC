@@ -8,8 +8,11 @@
 //! voltage code `1` / `V12`) are tested deterministically on all platforms.
 
 use crate::bluez_cooler::{detect_lct_model, LctDeviceModel, SavedCoolerIdentity};
-use crate::cooler::{BleTransport, CoolerError, CoolerPacketEncoder};
+use crate::cooler::{
+    BleTransport, CoolerError, CoolerPacketEncoder, BLE_WRITE_GAP, CMD_FAN, CMD_PUMP,
+};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
@@ -504,6 +507,8 @@ pub struct WinRtCoolerTransport {
     bridge: Arc<dyn WinRtGattBridge>,
     active_session: Mutex<Option<WinRtGattHandles>>,
     lifecycle_lock: std::sync::RwLock<()>,
+    fan_off_sent: AtomicBool,
+    pump_off_sent: AtomicBool,
 }
 
 /// Fail-closed [`WinRtGattBridge`] representing an unsupported WinRT BLE transport (F-33).
@@ -560,6 +565,8 @@ impl WinRtCoolerTransport {
             bridge,
             active_session: Mutex::new(None),
             lifecycle_lock: std::sync::RwLock::new(()),
+            fan_off_sent: AtomicBool::new(false),
+            pump_off_sent: AtomicBool::new(false),
         }
     }
 
@@ -606,6 +613,7 @@ impl WinRtCoolerTransport {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(prev) = prev {
+            self.send_best_effort_turn_off(prev);
             let _ = self.bridge.disconnect(prev.bluetooth_address);
         }
         self.bridge.connect(bluetooth_address)?;
@@ -621,6 +629,8 @@ impl WinRtCoolerTransport {
                 return Err(err);
             }
         };
+        self.fan_off_sent.store(false, Ordering::Release);
+        self.pump_off_sent.store(false, Ordering::Release);
         *self
             .active_session
             .lock()
@@ -650,6 +660,36 @@ impl WinRtCoolerTransport {
         Ok(selected)
     }
 
+    fn send_best_effort_turn_off(&self, handles: WinRtGattHandles) {
+        let need_fan_off = !self.fan_off_sent.load(Ordering::Acquire);
+        let need_pump_off = !self.pump_off_sent.load(Ordering::Acquire);
+        if (!need_fan_off && !need_pump_off) || !self.bridge.is_connected(handles.bluetooth_address)
+        {
+            return;
+        }
+        if need_fan_off {
+            let fan_off = CoolerPacketEncoder::turn_off(CMD_FAN);
+            let _ = self.bridge.write_characteristic(
+                handles.bluetooth_address,
+                handles.tx_char_handle,
+                &fan_off,
+            );
+            self.fan_off_sent.store(true, Ordering::Release);
+            if need_pump_off {
+                std::thread::sleep(BLE_WRITE_GAP);
+            }
+        }
+        if need_pump_off {
+            let pump_off = CoolerPacketEncoder::turn_off(CMD_PUMP);
+            let _ = self.bridge.write_characteristic(
+                handles.bluetooth_address,
+                handles.tx_char_handle,
+                &pump_off,
+            );
+            self.pump_off_sent.store(true, Ordering::Release);
+        }
+    }
+
     /// Disconnects the currently active GATT session, if any.
     pub fn disconnect(&self) -> Result<(), WinRtBleError> {
         let _lifecycle_guard = self
@@ -662,6 +702,7 @@ impl WinRtCoolerTransport {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(handles) = handles {
+            self.send_best_effort_turn_off(handles);
             self.bridge.disconnect(handles.bluetooth_address)?;
         }
         Ok(())
@@ -691,7 +732,13 @@ impl WinRtCoolerTransport {
         .ok_or(CoolerError::NotConnected)?;
         self.bridge
             .write_characteristic(handles.bluetooth_address, handles.tx_char_handle, &packet)
-            .map_err(CoolerError::from)
+            .map_err(CoolerError::from)?;
+        if packet == CoolerPacketEncoder::turn_off(CMD_FAN) {
+            self.fan_off_sent.store(true, Ordering::Release);
+        } else if packet == CoolerPacketEncoder::turn_off(CMD_PUMP) {
+            self.pump_off_sent.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 }
 
@@ -1107,3 +1154,144 @@ mod winrt_ffi {
 
 #[cfg(windows)]
 pub use winrt_ffi::LiveWinRtGattBridge;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RecordingWinRtBridge {
+        connected: Mutex<BTreeSet<u64>>,
+        writes: Mutex<Vec<Vec<u8>>>,
+        disconnect_calls: Mutex<Vec<u64>>,
+    }
+
+    impl RecordingWinRtBridge {
+        fn new() -> Self {
+            Self {
+                connected: Mutex::new(BTreeSet::new()),
+                writes: Mutex::new(Vec::new()),
+                disconnect_calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl WinRtGattBridge for RecordingWinRtBridge {
+        fn is_supported(&self) -> bool {
+            true
+        }
+
+        fn scan_devices(&self) -> Result<Vec<WinRtBleDeviceInfo>, WinRtBleError> {
+            Ok(Vec::new())
+        }
+
+        fn connect(&self, bluetooth_address: u64) -> Result<(), WinRtBleError> {
+            self.connected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(bluetooth_address);
+            Ok(())
+        }
+
+        fn resolve_gatt_service(
+            &self,
+            bluetooth_address: u64,
+            _service_uuid: WinRtGuid,
+            _tx_char_uuid: WinRtGuid,
+            _rx_char_uuid: WinRtGuid,
+        ) -> Result<WinRtGattHandles, WinRtBleError> {
+            Ok(WinRtGattHandles {
+                bluetooth_address,
+                service_handle: 1,
+                tx_char_handle: 2,
+                rx_char_handle: Some(3),
+            })
+        }
+
+        fn write_characteristic(
+            &self,
+            _bluetooth_address: u64,
+            _char_handle: u32,
+            data: &[u8],
+        ) -> Result<(), WinRtBleError> {
+            self.writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(data.to_vec());
+            Ok(())
+        }
+
+        fn disconnect(&self, bluetooth_address: u64) -> Result<(), WinRtBleError> {
+            self.connected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&bluetooth_address);
+            self.disconnect_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(bluetooth_address);
+            Ok(())
+        }
+
+        fn is_connected(&self, bluetooth_address: u64) -> bool {
+            self.connected
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&bluetooth_address)
+        }
+    }
+
+    #[test]
+    fn disconnect_sends_fan_then_pump_turn_off_once_and_respects_prior_turn_off() {
+        let addr = 0xAA_BB_CC_DD_EE_FF;
+        let bridge = Arc::new(RecordingWinRtBridge::new());
+        let transport = WinRtCoolerTransport::new(bridge.clone());
+        transport.connect_address(addr).unwrap();
+
+        transport.disconnect().unwrap();
+        let writes = bridge
+            .writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(
+            writes,
+            vec![
+                CoolerPacketEncoder::turn_off(CMD_FAN).to_vec(),
+                CoolerPacketEncoder::turn_off(CMD_PUMP).to_vec(),
+            ]
+        );
+        // Second disconnect must not resend turn-off packets.
+        transport.disconnect().unwrap();
+        assert_eq!(
+            bridge
+                .writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            2
+        );
+
+        // If caller already sent both turn-off packets, disconnect must not resend them.
+        bridge
+            .writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        transport.connect_address(addr).unwrap();
+        transport
+            .write_uart(CoolerPacketEncoder::turn_off(CMD_FAN))
+            .unwrap();
+        transport
+            .write_uart(CoolerPacketEncoder::turn_off(CMD_PUMP))
+            .unwrap();
+        transport.disconnect().unwrap();
+        assert_eq!(
+            bridge
+                .writes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            2
+        );
+    }
+}

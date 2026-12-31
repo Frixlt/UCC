@@ -20,46 +20,7 @@ pub struct LegacyFanPointDto {
 }
 
 /// Legacy wire DTO for display settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LegacyDisplayDto {
-    #[serde(
-        default = "default_hundred",
-        deserialize_with = "crate::profile::deserialize_null_brightness"
-    )]
-    pub brightness: i32,
-    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
-    pub use_brightness: bool,
-    #[serde(
-        default = "default_neg_one",
-        deserialize_with = "crate::profile::deserialize_null_neg_one"
-    )]
-    pub refresh_rate: i32,
-    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
-    pub use_ref_rate: bool,
-    #[serde(
-        default = "default_neg_one",
-        deserialize_with = "crate::profile::deserialize_null_neg_one"
-    )]
-    pub x_resolution: i32,
-    #[serde(
-        default = "default_neg_one",
-        deserialize_with = "crate::profile::deserialize_null_neg_one"
-    )]
-    pub y_resolution: i32,
-    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
-    pub use_resolution: bool,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        rename = "lidCloseAction"
-    )]
-    pub lid_close_action: Option<String>,
-}
-
-const fn default_hundred() -> i32 {
-    100
-}
+pub use crate::display_refresh::LegacyDisplayDto;
 
 const fn default_neg_one() -> i32 {
     -1
@@ -497,6 +458,8 @@ struct LegacyDisplayDtoRef<'a> {
     use_brightness: bool,
     refresh_rate: i32,
     use_ref_rate: bool,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "refreshRateMode")]
+    refresh_rate_mode: Option<crate::profile::DisplayRefreshRateMode>,
     x_resolution: i32,
     y_resolution: i32,
     use_resolution: bool,
@@ -637,6 +600,7 @@ impl<'a> LegacyProfileDtoRef<'a> {
             use_brightness: profile.display.use_brightness,
             refresh_rate: profile.display.refresh_rate,
             use_ref_rate: profile.display.use_ref_rate,
+            refresh_rate_mode: profile.display.refresh_rate_mode,
             x_resolution: profile.display.x_resolution,
             y_resolution: profile.display.y_resolution,
             use_resolution: profile.display.use_resolution,
@@ -771,6 +735,7 @@ impl LegacyProfileDto {
                 use_brightness: d.use_brightness,
                 refresh_rate: d.refresh_rate,
                 use_ref_rate: d.use_ref_rate,
+                refresh_rate_mode: d.refresh_rate_mode,
                 x_resolution: d.x_resolution,
                 y_resolution: d.y_resolution,
                 use_resolution: d.use_resolution,
@@ -1011,6 +976,7 @@ impl LegacyProfileDto {
             use_brightness: profile.display.use_brightness,
             refresh_rate: profile.display.refresh_rate,
             use_ref_rate: profile.display.use_ref_rate,
+            refresh_rate_mode: profile.display.refresh_rate_mode,
             x_resolution: profile.display.x_resolution,
             y_resolution: profile.display.y_resolution,
             use_resolution: profile.display.use_resolution,

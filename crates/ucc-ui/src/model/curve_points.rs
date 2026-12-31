@@ -320,7 +320,7 @@ impl Vm {
         }
         let json = json!({"tableCPU":c.cpu,"tableGPU":c.gpu,"tableWaterCoolerFan":c.water_cooler_fan,"tablePump":c.pump}).to_string();
         if save {
-            let typed = self.draft.value("fan-name").trim();
+            let typed = self.draft.value("save-fan-name").trim();
             if !typed.is_empty() {
                 return Some(Call::SaveFan(fresh_id(), typed.into(), json));
             }

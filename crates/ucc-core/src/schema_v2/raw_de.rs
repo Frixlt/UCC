@@ -322,13 +322,7 @@ impl TryFrom<RawGpuPolicyV2> for GpuPolicyV2 {
     }
 }
 
-#[derive(Deserialize)]
-pub(super) struct RawDisplayPolicyV2 {
-    #[serde(default)]
-    brightness_pct: Option<u8>,
-    #[serde(default)]
-    refresh_rate_hz: Option<u16>,
-}
+pub(super) use crate::display_refresh::RawDisplayPolicyV2;
 
 impl TryFrom<RawDisplayPolicyV2> for DisplayPolicyV2 {
     type Error = String;
@@ -336,6 +330,7 @@ impl TryFrom<RawDisplayPolicyV2> for DisplayPolicyV2 {
         let s = Self {
             brightness_pct: r.brightness_pct,
             refresh_rate_hz: r.refresh_rate_hz,
+            refresh_rate_mode: r.refresh_rate_mode,
         };
         s.validate()?;
         Ok(s)

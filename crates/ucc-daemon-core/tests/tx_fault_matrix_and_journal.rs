@@ -308,7 +308,7 @@ fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
     assert_eq!(r.outcome, TxOutcome::RolledBack);
     assert_eq!(s1_comp.load(Ordering::SeqCst), 1);
 
-    // 3. ReadbackMismatch -> RolledBack.
+    // 3. ReadbackMismatch -> TxOutcome::Unknown WITHOUT auto-compensation (`C04`, P1-16).
     let s_rb = FaultyTxStep::new("ec.rb", FaultMode::ReadbackMismatch);
     let r = engine.execute(
         TxRequest {
@@ -322,7 +322,7 @@ fn faulty_tx_step_matrix_timeout_no_blind_rollback_and_superseded() {
         },
         || PersistOutcome::Durable,
     );
-    assert_eq!(r.outcome, TxOutcome::RolledBack);
+    assert_eq!(r.outcome, TxOutcome::Unknown);
 
     // 4. Timeout (OutcomeUnknown) -> TxOutcome::Unknown WITHOUT auto-compensation before retire (`C04`).
     let s_to = FaultyTxStep::new("ec.to", FaultMode::Timeout);

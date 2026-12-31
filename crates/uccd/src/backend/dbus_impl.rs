@@ -43,9 +43,25 @@ impl LiveUccdBackend {
         {
             return self.allows_runtime_mutation();
         }
+        // If this thread already holds a conflicting physical bus lock inside
+        // `run_arbited_write`, dispatching `execute_sync` to a worker thread would
+        // self-deadlock on the bus mutex. Validate admission on-thread instead.
+        if let Some((outer_dom, _outer_ep)) = IN_ARBITED_WRITE.with(std::cell::Cell::get) {
+            if ucc_daemon_core::arbiter::PhysicalConflictSet::conflicts_with(outer_dom, dom) {
+                return !self.is_runtime_fenced_for_admission()
+                    && !arb.p0_latch_active()
+                    && matches!(arb.ownership(), ucc_contracts::OwnershipState::Claimed(_));
+            }
+        }
         arb.execute_sync(dom, prio, None, ARBITER_WRITE_TIMEOUT, |t| {
             !t.is_cancelled()
         }) == Ok(true)
+    }
+
+    fn is_runtime_fenced_for_admission(&self) -> bool {
+        self.thermal_watchdog_fenced.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
     }
 
     fn gate_profile_switch(&self) -> bool {

@@ -13,6 +13,7 @@ mod ec_ext_backend;
 mod keyboard_brightness;
 mod lighting_power;
 mod nvml_cache;
+mod nvml_ctgp_hybrid;
 mod profile_readback;
 mod profile_rollback;
 mod profile_tx;
@@ -1265,6 +1266,12 @@ impl LiveUccdBackend {
         if initial_replay_failed {
             facade.mark_journal_durability_unknown();
         }
+        let initial_boot_lighting_saved = settings
+            .extra
+            .get("hardwareBootLighting")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
         Self {
             device_name: deps.device_name,
             platform: deps.platform,
@@ -1322,7 +1329,7 @@ impl LiveUccdBackend {
             sleep_epoch: AtomicU64::new(0),
             keyboard_ctrl: Arc::new(Mutex::new(keyboard_ctrl)),
             lightbar_ctrl: Arc::new(Mutex::new(lightbar_ctrl)),
-            boot_lighting_saved: Mutex::new(serde_json::Map::new()),
+            boot_lighting_saved: Mutex::new(initial_boot_lighting_saved),
             lightbar_animating: AtomicBool::new(false),
             lightbar_mode_reapply_pending: AtomicBool::new(false),
             pending_facade_partial_degraded_epoch: AtomicU64::new(u64::MAX),
@@ -1583,7 +1590,9 @@ impl LiveUccdBackend {
                     }
                     Err(ucc_hardware::NvmlError::NoGpuFound) => {
                         nvml_perm_unavail_bg.store(true, Ordering::Release);
-                        tracing::debug!("No NVIDIA GPU found at startup; disabling lazy NVML retry");
+                        tracing::debug!(
+                            "No NVIDIA GPU found at startup; disabling lazy NVML retry"
+                        );
                     }
                     Err(err) => {
                         nvml_perm_unavail_bg.store(true, Ordering::Release);
@@ -3584,25 +3593,35 @@ impl LiveUccdBackend {
 
         let kbd_started = self.clock.now();
         {
-            let kb_states = self
-                .read_rw(&self.settings)
-                .keyboard_backlight_states
-                .clone();
+            let (kb_states, kb_hw_effect) = {
+                let s = self.read_rw(&self.settings);
+                let fx = s
+                    .extra
+                    .get("keyboardHwEffect")
+                    .and_then(|v| ucc_lighting::HwEffectSpec::from_json(v).ok());
+                (s.keyboard_backlight_states.clone(), fx)
+            };
+            let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy();
             let mut kb = self.lock_mutex(&self.keyboard_ctrl);
             let _ = kb.init();
             if !self
                 .client_mutated_keyboard_backlight
                 .load(Ordering::SeqCst)
                 && self.kb_direct_commit_seq.load(Ordering::SeqCst) == 0
+                && kb.is_available()
+                && !should_abort()
+                && !self.is_ec_poisoned()
+                && !self.is_hid_lighting_poisoned()
+                && !self.is_tx_journal_blocked()
             {
-                if let Some(ref states) = kb_states {
-                    if !states.is_empty()
-                        && kb.is_available()
-                        && !should_abort()
-                        && !self.is_ec_poisoned()
-                        && !self.is_hid_lighting_poisoned()
-                        && !self.is_tx_journal_blocked()
-                    {
+                if let Some(ref spec) = kb_hw_effect {
+                    let mut effective_spec = *spec;
+                    if self.is_lid_closed() && blank_kbd_on_lid_close {
+                        effective_spec.brightness = 0;
+                    }
+                    let _ = kb.apply_effect(&effective_spec);
+                } else if let Some(ref states) = kb_states {
+                    if !states.is_empty() {
                         let _ = kb.apply_states(states);
                     }
                 }

@@ -4,11 +4,13 @@
 //! alerting on power transitions, and handling lid/refresh events.
 
 use ucc_session_agent::notifications;
+mod refresh_apply;
+use refresh_apply::{apply_refresh_plan_on_compositor, refresh_rate_notifications_enabled_async};
 
 use notifications::{
     close_notify, drm_root_from_env, format_refresh_prompt, internal_monitors_from_config,
     next_optional_status, notifications_inhibited, parse_policy_source, parse_policy_source_value,
-    parse_requested_hz, query_compositor_config, run_commands, send_notify, LoginManagerProxy,
+    parse_refresh_policy, query_compositor_config, run_commands, send_notify, LoginManagerProxy,
     NotificationsProxy, UPowerProxy,
 };
 use serde_json::Value;
@@ -596,156 +598,18 @@ struct SessionState {
     policy_source: String,
     policy_mode: Option<String>,
     lightbar_notify: Option<LightbarNotifyConfig>,
+    refresh_mode: ucc_config::DisplayRefreshRateMode,
     requested_hz: i32,
     pending_refresh: Option<(u32, RefreshPlan)>,
     last_notified_refresh: Option<(String, String)>,
+    last_forced_refresh: Option<(String, String)>,
+    force_retry_attempts: u8,
     refresh_task: Option<tokio::task::JoinHandle<()>>,
     refresh_gen: u64,
     refresh_queued: bool,
     lid_task: Option<tokio::task::JoinHandle<()>>,
     lid_gen: u64,
     lid_cmd_task: Option<tokio::task::JoinHandle<()>>,
-}
-
-#[cfg_attr(not(unix), allow(dead_code))]
-const MAX_DESKTOP_CONF_BYTES: u64 = 64 * 1024;
-
-fn desktop_settings_conf_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        let base = PathBuf::from(xdg);
-        if base.is_absolute() {
-            return Some(base.join("UniwillControlCenter").join("desktop.conf"));
-        }
-    }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-    let base = PathBuf::from(home);
-    if !base.is_absolute() {
-        return None;
-    }
-    Some(
-        base.join(".config")
-            .join("UniwillControlCenter")
-            .join("desktop.conf"),
-    )
-}
-
-#[cfg_attr(not(unix), allow(dead_code))]
-fn parse_refresh_rate_notifications_ini(content: &str) -> bool {
-    let mut in_general = true;
-    let mut enabled = true;
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let section = &line[1..line.len() - 1];
-            in_general = section.trim().eq_ignore_ascii_case("general");
-            continue;
-        }
-        if !in_general {
-            continue;
-        }
-        let Some((key, raw_val)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() != "refreshRateNotifications" {
-            continue;
-        }
-        let val = raw_val.trim().trim_matches('"').trim();
-        if val.eq_ignore_ascii_case("false") || val == "0" {
-            enabled = false;
-        } else if val.eq_ignore_ascii_case("true") || val == "1" {
-            enabled = true;
-        }
-    }
-    enabled
-}
-
-#[cfg(not(unix))]
-fn read_refresh_rate_notifications_pref(_path: &Path) -> bool {
-    true
-}
-
-#[cfg(unix)]
-fn read_refresh_rate_notifications_pref(path: &Path) -> bool {
-    let Ok(fd) = nix::fcntl::open(
-        path,
-        nix::fcntl::OFlag::O_RDONLY
-            | nix::fcntl::OFlag::O_NONBLOCK
-            | nix::fcntl::OFlag::O_CLOEXEC
-            | nix::fcntl::OFlag::O_NOCTTY
-            | nix::fcntl::OFlag::O_NOFOLLOW,
-        nix::sys::stat::Mode::empty(),
-    ) else {
-        return true;
-    };
-    let mut file = std::fs::File::from(fd);
-    let Ok(meta) = file.metadata() else {
-        return true;
-    };
-    if !meta.is_file() {
-        return true;
-    }
-    let mut buf = Vec::new();
-    let max_len = usize::try_from(MAX_DESKTOP_CONF_BYTES).unwrap_or(usize::MAX);
-    let mut chunk = [0u8; 4096];
-    let mut eagain_retries = 0u8;
-    while buf.len() < max_len {
-        let to_read = (max_len - buf.len()).min(chunk.len());
-        match std::io::Read::read(&mut file, &mut chunk[..to_read]) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                if eagain_retries < 3 {
-                    eagain_retries += 1;
-                    let mut pfd = nix::libc::pollfd {
-                        fd: std::os::unix::io::AsRawFd::as_raw_fd(&file),
-                        events: nix::libc::POLLIN,
-                        revents: 0,
-                    };
-                    // SAFETY: `pfd` is valid writable storage for a single open fd.
-                    unsafe {
-                        let _ = nix::libc::poll(&mut pfd, 1, 10);
-                    }
-                    continue;
-                }
-                if !buf.is_empty() {
-                    break;
-                }
-                return true;
-            }
-            Err(_) => return true,
-        }
-    }
-    let content = String::from_utf8_lossy(&buf);
-    parse_refresh_rate_notifications_ini(&content)
-}
-
-async fn refresh_rate_notifications_enabled_async() -> bool {
-    let Some(path) = desktop_settings_conf_path() else {
-        return true;
-    };
-    match tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::task::spawn_blocking(move || read_refresh_rate_notifications_pref(&path)),
-    )
-    .await
-    {
-        Ok(Ok(enabled)) => enabled,
-        Ok(Err(err)) => {
-            warn!(
-                error = %err,
-                "Failed to read desktop.conf in blocking worker; defaulting refreshRateNotifications=true"
-            );
-            true
-        }
-        Err(_) => {
-            warn!("Timed out reading desktop.conf; defaulting refreshRateNotifications=true");
-            true
-        }
-    }
 }
 
 async fn plan_refresh_async(
@@ -791,7 +655,7 @@ impl SessionState {
 
     #[cfg(all(test, unix))]
     fn refresh_offers_enabled_for_path(&self, path: &Path) -> bool {
-        read_refresh_rate_notifications_pref(path)
+        refresh_apply::read_refresh_rate_notifications_pref(path)
     }
 
     fn schedule_refresh_check(
@@ -799,6 +663,19 @@ impl SessionState {
         comp_tx: &tokio::sync::mpsc::UnboundedSender<CompositorEvent>,
     ) {
         if self.backend == RefreshBackend::Unsupported {
+            return;
+        }
+        if self.refresh_mode == ucc_config::DisplayRefreshRateMode::Off || self.requested_hz <= 0 {
+            self.refresh_queued = false;
+            self.refresh_gen = self.refresh_gen.wrapping_add(1);
+            if let Some(prev) = self.refresh_task.take() {
+                prev.abort();
+            }
+            let _ = comp_tx.send(CompositorEvent::RefreshConfig {
+                generation: self.refresh_gen,
+                cfg: None,
+                offers_enabled: false,
+            });
             return;
         }
         if self.refresh_task.as_ref().is_some_and(|h| !h.is_finished()) {
@@ -813,9 +690,14 @@ impl SessionState {
         self.refresh_gen = self.refresh_gen.wrapping_add(1);
         let generation = self.refresh_gen;
         let backend = self.backend;
+        let mode = self.refresh_mode;
         let tx = comp_tx.clone();
         self.refresh_task = Some(tokio::spawn(async move {
-            let offers_enabled = refresh_rate_notifications_enabled_async().await;
+            let offers_enabled = if mode == ucc_config::DisplayRefreshRateMode::Force {
+                true
+            } else {
+                refresh_rate_notifications_enabled_async().await
+            };
             let cfg = if offers_enabled {
                 query_compositor_config(backend).await
             } else {
@@ -883,16 +765,50 @@ impl SessionState {
         notif: Option<&NotificationsProxy<'_>>,
         shutdown_rx: Option<&watch::Receiver<bool>>,
         offers_enabled: bool,
-    ) {
+    ) -> Option<RefreshPlan> {
+        if self.refresh_mode == ucc_config::DisplayRefreshRateMode::Off || self.requested_hz <= 0 {
+            self.invalidate_pending_refresh(notif, shutdown_rx, true)
+                .await;
+            self.last_forced_refresh = None;
+            return None;
+        }
+        if self.refresh_mode == ucc_config::DisplayRefreshRateMode::Force {
+            self.invalidate_pending_refresh(notif, shutdown_rx, false)
+                .await;
+            let cfg = cfg?;
+            self.force_retry_attempts = 0;
+            let Some(plan) = plan_refresh_async(
+                cfg,
+                self.policy_source.clone(),
+                self.drm_root.clone(),
+                self.requested_hz,
+            )
+            .await
+            else {
+                self.last_forced_refresh = None;
+                return None;
+            };
+            if RefreshAdvisor::apply_command_candidates_for_config(self.backend, &plan, false)
+                .is_empty()
+            {
+                return None;
+            }
+            let key = (plan.output.clone(), plan.target_mode.clone());
+            if self.last_forced_refresh.as_ref() == Some(&key) {
+                return None;
+            }
+            self.last_forced_refresh = Some(key);
+            return Some(plan);
+        }
         if !offers_enabled {
             self.invalidate_pending_refresh(notif, shutdown_rx, true)
                 .await;
-            return;
+            return None;
         }
         let Some(cfg) = cfg else {
             self.invalidate_pending_refresh(notif, shutdown_rx, true)
                 .await;
-            return;
+            return None;
         };
         let Some(plan) = plan_refresh_async(
             cfg,
@@ -904,18 +820,18 @@ impl SessionState {
         else {
             self.invalidate_pending_refresh(notif, shutdown_rx, true)
                 .await;
-            return;
+            return None;
         };
         if RefreshAdvisor::apply_command_candidates_for_config(self.backend, &plan, false)
             .is_empty()
         {
             self.invalidate_pending_refresh(notif, shutdown_rx, true)
                 .await;
-            return;
+            return None;
         }
         let key = (plan.output.clone(), plan.target_mode.clone());
         if self.last_notified_refresh.as_ref() == Some(&key) {
-            return;
+            return None;
         }
         self.invalidate_pending_refresh(notif, shutdown_rx, false)
             .await;
@@ -934,6 +850,7 @@ impl SessionState {
             self.last_notified_refresh = Some(key);
             self.pending_refresh = Some((id, plan));
         }
+        None
     }
 
     fn spawn_refresh_action(
@@ -1005,7 +922,11 @@ impl SessionState {
                 warn!("Aborting refresh apply: uccd returned empty/unreadable profile or power policy JSON");
                 return;
             }
-            let requested_hz = parse_requested_hz(&prof_raw);
+            let (mode, requested_hz) = parse_refresh_policy(&prof_raw);
+            if mode == ucc_config::DisplayRefreshRateMode::Off || requested_hz <= 0 {
+                warn!("Skipping stale refresh apply: profile refresh mode disabled");
+                return;
+            }
             let policy_source = parse_policy_source(&policy_raw);
 
             let Some(cfg) = query_compositor_config(backend).await else {
@@ -1030,64 +951,7 @@ impl SessionState {
                 );
                 return;
             }
-            if let Some(cmd) = backend.command_name() {
-                let prefer_lua = if backend == RefreshBackend::Hyprland {
-                    match tokio::time::timeout(
-                        Duration::from_secs(2),
-                        tokio::task::spawn_blocking(RefreshAdvisor::hyprland_lua_config_present),
-                    )
-                    .await
-                    {
-                        Ok(Ok(present)) => present,
-                        Ok(Err(err)) => {
-                            warn!("Hyprland Lua config probe task failed: {err}");
-                            false
-                        }
-                        Err(_) => {
-                            warn!("Hyprland Lua config probe timed out after 2s");
-                            false
-                        }
-                    }
-                } else {
-                    false
-                };
-                let candidates = RefreshAdvisor::apply_command_candidates_for_config(
-                    backend,
-                    &fresh_plan,
-                    prefer_lua,
-                );
-                if candidates.is_empty() {
-                    warn!(
-                        "Skipping refresh apply for {}@{}: command arguments rejected by validator",
-                        fresh_plan.output, fresh_plan.target_mode
-                    );
-                    return;
-                }
-                let mut verified = false;
-                for cmd_args in candidates {
-                    run_commands(vec![(cmd, cmd_args)]).await;
-                    for attempt in 0..4u8 {
-                        if attempt > 0 {
-                            tokio::time::sleep(Duration::from_millis(75)).await;
-                        }
-                        if let Some(post_cfg) = query_compositor_config(backend).await {
-                            if RefreshAdvisor::applied(&post_cfg, &fresh_plan) {
-                                verified = true;
-                                break;
-                            }
-                        }
-                    }
-                    if verified {
-                        break;
-                    }
-                }
-                if !verified {
-                    warn!(
-                        "Refresh command for {}@{} did not verify on compositor readback",
-                        fresh_plan.output, fresh_plan.target_mode
-                    );
-                }
-            }
+            let _ = apply_refresh_plan_on_compositor(backend, fresh_plan).await;
         });
     }
 }
@@ -1315,9 +1179,12 @@ async fn hydrate_uccd_state(
             if parse_non_empty_json_object(&prof_raw).is_some() {
                 result.profile_ok = true;
                 lid_handler.active_profile_changed(&prof_raw);
-                let new_hz = parse_requested_hz(&prof_raw);
-                if new_hz != state.requested_hz {
+                let (new_mode, new_hz) = parse_refresh_policy(&prof_raw);
+                if new_mode != state.refresh_mode || new_hz != state.requested_hz {
+                    state.refresh_mode = new_mode;
                     state.requested_hz = new_hz;
+                    state.last_forced_refresh = None;
+                    state.force_retry_attempts = 0;
                     result.refresh_invalidated = true;
                 }
             }
@@ -1457,9 +1324,12 @@ async fn main() {
         policy_source: "ac".to_string(),
         policy_mode: None,
         lightbar_notify: None,
+        refresh_mode: ucc_config::DisplayRefreshRateMode::Off,
         requested_hz: 0,
         pending_refresh: None,
         last_notified_refresh: None,
+        last_forced_refresh: None,
+        force_retry_attempts: 0,
         refresh_task: None,
         refresh_gen: 0,
         refresh_queued: false,
@@ -2388,7 +2258,10 @@ async fn main() {
             power_alert.reset();
             state.policy_mode = None;
             state.policy_source.clear();
+            state.refresh_mode = ucc_config::DisplayRefreshRateMode::Off;
             state.requested_hz = 0;
+            state.last_forced_refresh = None;
+            state.force_retry_attempts = 0;
             state.lightbar_notify = None;
             if $drop_conn {
                 drop_shared_uccd_conn!();
@@ -2697,14 +2570,37 @@ async fn main() {
                         }
                         state.refresh_task = None;
                         if uccd_conn.is_some() {
-                            state
+                            let cfg_was_none = cfg.is_none();
+                            if let Some(force_plan) = state
                                 .apply_compositor_config_for_refresh_with_pref(
                                     cfg,
                                     notif_proxy.as_ref(),
                                     Some(&shutdown_rx),
                                     offers_enabled,
                                 )
-                                .await;
+                                .await
+                            {
+                                let backend = state.backend;
+                                bg_tasks.spawn(async move {
+                                    apply_refresh_plan_on_compositor(backend, force_plan).await;
+                                });
+                            } else if cfg_was_none
+                                && state.refresh_mode == ucc_config::DisplayRefreshRateMode::Force
+                                && state.requested_hz > 0
+                                && state.force_retry_attempts < 5
+                            {
+                                state.force_retry_attempts += 1;
+                                let retry_tx = comp_tx.clone();
+                                bg_tasks.spawn(async move {
+                                    tokio::time::sleep(Duration::from_secs(1)).await;
+                                    let cfg = query_compositor_config(backend).await;
+                                    let _ = retry_tx.send(CompositorEvent::RefreshConfig {
+                                        generation,
+                                        cfg,
+                                        offers_enabled: true,
+                                    });
+                                });
+                            }
                             if std::mem::take(&mut state.refresh_queued) {
                                 state.schedule_refresh_check(&comp_tx);
                             }
@@ -3070,9 +2966,12 @@ async fn main() {
                             if parse_non_empty_json_object(&prof_raw).is_some() {
                                 profile_dirty = false;
                                 lid_handler.active_profile_changed(&prof_raw);
-                                let new_hz = parse_requested_hz(&prof_raw);
-                                if new_hz != state.requested_hz {
+                                let (new_mode, new_hz) = parse_refresh_policy(&prof_raw);
+                                if new_mode != state.refresh_mode || new_hz != state.requested_hz {
+                                    state.refresh_mode = new_mode;
                                     state.requested_hz = new_hz;
+                                    state.last_forced_refresh = None;
+                                    state.force_retry_attempts = 0;
                                     state
                                         .invalidate_pending_refresh(
                                             notif_proxy.as_ref(),
@@ -3181,7 +3080,13 @@ async fn main() {
                     Some(Ok(prof_raw)) if parse_non_empty_json_object(&prof_raw).is_some() => {
                         profile_dirty = false;
                         lid_handler.active_profile_changed(&prof_raw);
-                        state.requested_hz = parse_requested_hz(&prof_raw);
+                        let (new_mode, new_hz) = parse_refresh_policy(&prof_raw);
+                        if new_mode != state.refresh_mode || new_hz != state.requested_hz {
+                            state.last_forced_refresh = None;
+                            state.force_retry_attempts = 0;
+                        }
+                        state.refresh_mode = new_mode;
+                        state.requested_hz = new_hz;
                         state.schedule_refresh_check(&comp_tx);
                     }
                     Some(Ok(_)) => {
@@ -4107,12 +4012,15 @@ mod tests {
             policy_source: "bat".to_string(),
             policy_mode: Some("bat".to_string()),
             lightbar_notify: None,
+            refresh_mode: ucc_config::DisplayRefreshRateMode::Notify,
             requested_hz: 60,
             pending_refresh: Some((42, expected_plan.clone())),
             last_notified_refresh: Some((
                 expected_plan.output.clone(),
                 expected_plan.target_mode.clone(),
             )),
+            last_forced_refresh: None,
+            force_retry_attempts: 0,
             refresh_task: None,
             refresh_gen: 0,
             refresh_queued: false,
@@ -4156,43 +4064,6 @@ mod tests {
         assert_eq!(crate::parse_health_poll_ms(Some("10")), 10_000);
     }
 
-    #[test]
-    fn parse_refresh_rate_notifications_ini_handles_sections_and_values() {
-        assert!(crate::parse_refresh_rate_notifications_ini(""));
-        assert!(crate::parse_refresh_rate_notifications_ini(
-            "[General]\nstartMinimized=true\n"
-        ));
-        assert!(!crate::parse_refresh_rate_notifications_ini(
-            "[General]\nrefreshRateNotifications=false\n"
-        ));
-        assert!(!crate::parse_refresh_rate_notifications_ini(
-            "refreshRateNotifications = 0\n"
-        ));
-        assert!(!crate::parse_refresh_rate_notifications_ini(
-            "[general]\nrefreshRateNotifications=\"FALSE\"\n"
-        ));
-        assert!(crate::parse_refresh_rate_notifications_ini(
-            "[Other]\nrefreshRateNotifications=false\n"
-        ));
-        assert!(crate::parse_refresh_rate_notifications_ini(
-            "[General]\nrefreshRateNotifications=false\nrefreshRateNotifications=true\n"
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn read_refresh_rate_notifications_pref_reads_conf_and_defaults_when_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let conf = dir.path().join("desktop.conf");
-        assert!(crate::read_refresh_rate_notifications_pref(&conf));
-
-        std::fs::write(&conf, "[General]\nrefreshRateNotifications=false\n").unwrap();
-        assert!(!crate::read_refresh_rate_notifications_pref(&conf));
-
-        std::fs::write(&conf, "[General]\nrefreshRateNotifications=true\n").unwrap();
-        assert!(crate::read_refresh_rate_notifications_pref(&conf));
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn apply_compositor_config_invalidates_pending_refresh_when_offers_disabled() {
@@ -4222,12 +4093,15 @@ mod tests {
             policy_source: "bat".to_string(),
             policy_mode: Some("bat".to_string()),
             lightbar_notify: None,
+            refresh_mode: ucc_config::DisplayRefreshRateMode::Notify,
             requested_hz: 60,
             pending_refresh: Some((77, expected_plan.clone())),
             last_notified_refresh: Some((
                 expected_plan.output.clone(),
                 expected_plan.target_mode.clone(),
             )),
+            last_forced_refresh: None,
+            force_retry_attempts: 0,
             refresh_task: None,
             refresh_gen: 0,
             refresh_queued: false,
@@ -4258,5 +4132,80 @@ mod tests {
             state.last_notified_refresh.is_none(),
             "last_notified_refresh must be cleared when refreshRateNotifications is disabled"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_policy_modes_off_notify_and_force_behave_accurately() {
+        let drm_dir = tempfile::tempdir().unwrap();
+        let connector = drm_dir.path().join("card0-eDP-1");
+        std::fs::create_dir_all(&connector).unwrap();
+        std::fs::write(connector.join("status"), "connected\n").unwrap();
+
+        let cfg = serde_json::json!({
+            "outputs": [{
+                "name": "eDP-1",
+                "connected": true,
+                "enabled": true,
+                "currentModeId": "1",
+                "modes": [
+                    { "id": "1", "size": { "width": 2560, "height": 1600 }, "refreshRate": 240.0 },
+                    { "id": "2", "size": { "width": 2560, "height": 1600 }, "refreshRate": 60.0 }
+                ]
+            }]
+        });
+        let expected_plan = crate::RefreshAdvisor::plan(&cfg, "bat", drm_dir.path(), 60)
+            .expect("config must produce a refresh plan");
+        let make_state = |mode| crate::SessionState {
+            backend: crate::RefreshBackend::Kde,
+            drm_root: drm_dir.path().to_path_buf(),
+            policy_source: "bat".to_string(),
+            policy_mode: Some("bat".to_string()),
+            lightbar_notify: None,
+            refresh_mode: mode,
+            requested_hz: 60,
+            pending_refresh: Some((99, expected_plan.clone())),
+            last_notified_refresh: Some((
+                expected_plan.output.clone(),
+                expected_plan.target_mode.clone(),
+            )),
+            last_forced_refresh: None,
+            force_retry_attempts: 0,
+            refresh_task: None,
+            refresh_gen: 0,
+            refresh_queued: false,
+            lid_task: None,
+            lid_gen: 0,
+            lid_cmd_task: None,
+        };
+
+        // Off clears pending and never returns a force plan.
+        let mut off_state = make_state(ucc_config::DisplayRefreshRateMode::Off);
+        assert!(off_state
+            .apply_compositor_config_for_refresh_with_pref(Some(cfg.clone()), None, None, true)
+            .await
+            .is_none());
+        assert!(off_state.pending_refresh.is_none());
+        assert!(off_state.last_forced_refresh.is_none());
+
+        // Notify never auto-applies (returns None) and clears pending when offers_enabled=false.
+        let mut notify_state = make_state(ucc_config::DisplayRefreshRateMode::Notify);
+        assert!(notify_state
+            .apply_compositor_config_for_refresh_with_pref(Some(cfg.clone()), None, None, false)
+            .await
+            .is_none());
+        assert!(notify_state.pending_refresh.is_none());
+
+        // Force returns plan even with offers_enabled=false, clears pending, and deduplicates.
+        let mut force_state = make_state(ucc_config::DisplayRefreshRateMode::Force);
+        let plan = force_state
+            .apply_compositor_config_for_refresh_with_pref(Some(cfg.clone()), None, None, false)
+            .await;
+        assert!(plan.is_some());
+        assert!(force_state.pending_refresh.is_none());
+        assert!(force_state
+            .apply_compositor_config_for_refresh_with_pref(Some(cfg), None, None, false)
+            .await
+            .is_none());
     }
 }

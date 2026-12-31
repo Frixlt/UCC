@@ -262,6 +262,16 @@ pub(super) const fn text(lang: Language, key: Message) -> Option<&'static str> {
         (Language::Ru, ThanksTuxedo) => "Референсный IO-интерфейс и драйвер UAPI (GPL)",
         (Language::En, ThanksLact) => "Linux NVIDIA NvAPI V/F curve, voltage and sensor reference (MIT)",
         (Language::Ru, ThanksLact) => "Референс NVIDIA NvAPI для V/F-кривой, напряжения и датчиков на Linux (MIT)",
+        (Language::En, DisplayRefreshSwitch) => "Refresh rate switching",
+        (Language::Ru, DisplayRefreshSwitch) => "Переключение частоты экрана",
+        (Language::En, RefreshModeOff) => "Off",
+        (Language::Ru, RefreshModeOff) => "Выкл",
+        (Language::En, RefreshModeNotify) => "Notify",
+        (Language::Ru, RefreshModeNotify) => "Уведомление",
+        (Language::En, RefreshModeForce) => "Force",
+        (Language::Ru, RefreshModeForce) => "Принудительно",
+        (Language::En, TargetRefreshRate) => "Target refresh rate",
+        (Language::Ru, TargetRefreshRate) => "Целевая частота",
         _ => return None,
     })
 }

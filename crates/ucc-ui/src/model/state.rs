@@ -419,7 +419,12 @@ impl Vm {
                 self.draft.fields.insert(key.into(), v);
                 if !matches!(
                     key,
-                    "path" | "qt" | "new-profile-name" | "fan-name" | "led-name"
+                    "path"
+                        | "qt"
+                        | "new-profile-name"
+                        | "new-fan-name"
+                        | "save-fan-name"
+                        | "led-name"
                 ) {
                     self.draft.mark(self.route.0)
                 }
@@ -476,7 +481,7 @@ impl Vm {
                     self.curve_undo.clear();
                     self.curve_redo.clear();
                 }
-                self.draft.fields.remove("fan-name");
+                self.draft.fields.remove("save-fan-name");
             }
             3 => {
                 self.draft.policy = self

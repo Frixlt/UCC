@@ -1080,6 +1080,15 @@ impl UniwillHidTransport {
         }
         Ok(())
     }
+    fn ensure_lightbar_ec_power_off(
+        &self,
+        state: &mut LightbarHidState,
+    ) -> Result<(), LightingError> {
+        if self.ec_lightbar_power_hook.is_some() && state.last_ec_lightbar_power != Some(false) {
+            self.set_lightbar_ec_power_locked(state, false)?;
+        }
+        Ok(())
+    }
     fn ensure_7001_zone2_power_on(
         &self,
         state: &mut LightbarHidState,
@@ -2320,49 +2329,63 @@ impl UniwillHidTransport {
     /// Reads the current ITE `0x88` (Get Effect) register from the keyboard HID controller.
     pub fn read_keyboard_hw_effect(&self) -> Result<Option<HwEffectReadback>, LightingError> {
         let mut state = self.keyboard.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(dev) = self.find_device_cached(&mut *state)? else {
-            return Ok(None);
-        };
-        let _release = HandleReleaseGuard {
-            hid: self.hid.as_ref(),
-            path: &dev.path,
-        };
-        let probe = [0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        self.hid.send_feature_report(&dev.path, &probe)?;
-        let resp = self.hid.get_feature_report(&dev.path, 8)?;
-        if resp.len() < 8 {
-            return Err(LightingError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "truncated ITE 0x88 keyboard effect readback response",
-            )));
+        match self.with_cached_device_retry(&mut *state, |_state, dev| {
+            let probe = [0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+            self.hid.send_feature_report(&dev.path, &probe)?;
+            let resp = self.hid.get_feature_report(&dev.path, 8)?;
+            if resp.len() < 8 {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated ITE 0x88 keyboard effect readback response",
+                )));
+            }
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&resp[..8]);
+            HwEffectReadback::from_raw(raw).ok_or_else(|| {
+                LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "unexpected ITE 0x88 keyboard effect readback header 0x{:02X}",
+                        raw[0]
+                    ),
+                ))
+            })
+        }) {
+            Ok(rb) => Ok(Some(rb)),
+            Err(LightingError::Unavailable) => Ok(None),
+            Err(err) => Err(err),
         }
-        let mut raw = [0u8; 8];
-        raw.copy_from_slice(&resp[..8]);
-        Ok(HwEffectReadback::from_raw(raw))
     }
 
     /// Reads the current ITE `0x88` (Get Effect) register from the lightbar HID controller.
     pub fn read_lightbar_hw_effect(&self) -> Result<Option<HwEffectReadback>, LightingError> {
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(dev) = self.find_device_cached(&mut *state)? else {
-            return Ok(None);
-        };
-        let _release = HandleReleaseGuard {
-            hid: self.hid.as_ref(),
-            path: &dev.path,
-        };
-        let probe = [0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        self.hid.send_feature_report(&dev.path, &probe)?;
-        let resp = self.hid.get_feature_report(&dev.path, 8)?;
-        if resp.len() < 8 {
-            return Err(LightingError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "truncated ITE 0x88 lightbar effect readback response",
-            )));
+        match self.with_cached_device_retry(&mut *state, |_state, dev| {
+            let probe = [0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+            self.hid.send_feature_report(&dev.path, &probe)?;
+            let resp = self.hid.get_feature_report(&dev.path, 8)?;
+            if resp.len() < 8 {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated ITE 0x88 lightbar effect readback response",
+                )));
+            }
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&resp[..8]);
+            HwEffectReadback::from_raw(raw).ok_or_else(|| {
+                LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "unexpected ITE 0x88 lightbar effect readback header 0x{:02X}",
+                        raw[0]
+                    ),
+                ))
+            })
+        }) {
+            Ok(rb) => Ok(Some(rb)),
+            Err(LightingError::Unavailable) => Ok(None),
+            Err(err) => Err(err),
         }
-        let mut raw = [0u8; 8];
-        raw.copy_from_slice(&resp[..8]);
-        Ok(HwEffectReadback::from_raw(raw))
     }
 
     /// Commits a pre-OS welcome/boot animation into ITE keyboard MCU Flash (`048D:600B` / `048D:CE00`).
@@ -2409,7 +2432,11 @@ impl UniwillHidTransport {
                 0x1A,
                 0x00,
                 u8::from(enabled && level > 0),
-                if enabled && level > 0 { effective_timeout } else { 0 },
+                if enabled && level > 0 {
+                    effective_timeout
+                } else {
+                    0
+                },
                 0x00,
                 0x00,
                 0x00,
@@ -2437,6 +2464,10 @@ impl UniwillHidTransport {
             )));
         };
         let mut state = self.lightbar.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_z2_active = state.lightbar_7001_zone2_active;
+        let saved_z2_powered = state.lightbar_7001_powered || saved_z2_active;
+        let saved_z2_colors = state.cached_7001_zone2_colors;
+        let saved_brightness = state.cached_brightness;
         let speed_raw = ite_speed_level_to_raw(spec.speed.saturating_sub(1).min(4), is_logo);
         let color_arg = if spec.cycle { 0x08 } else { 0x01 };
         let hw_dir = match spec.direction {
@@ -2502,6 +2533,7 @@ impl UniwillHidTransport {
             state.lightbar_7001_powered = false;
             state.lightbar_7001_zone2_active = false;
             state.lightbar_7001_zone3_powered = false;
+            state.lid_logo_active = false;
 
             let zone_id: u8 = if is_logo { 0x03 } else { 0x02 };
             let zone_ctrl: u8 = if is_logo { 0x23 } else { 0x22 };
@@ -2544,6 +2576,7 @@ impl UniwillHidTransport {
                 } else {
                     state.lightbar_7001_powered = true;
                     state.lightbar_7001_zone2_active = true;
+                    state.cached_brightness = Some(u32::from(spec.brightness));
                 }
             } else {
                 let off_pkt = build_7001_zone_off_packet(zone_ctrl, true)?;
@@ -2552,8 +2585,48 @@ impl UniwillHidTransport {
                     if let Some(ref hook) = self.ec_lid_logo_hook {
                         hook(false, RgbColor::BLACK, 0)?;
                     }
+                    state.lightbar_7001_zone3_powered = false;
                     state.lid_logo_active = false;
+                } else {
+                    state.lightbar_7001_powered = false;
+                    state.lightbar_7001_zone2_active = false;
                 }
+            }
+            if is_logo && saved_z2_powered && saved_brightness.is_none_or(|b| b > 0) {
+                if let Some(z2_colors) = saved_z2_colors {
+                    if z2_colors.iter().any(|&c| c != RgbColor::BLACK) {
+                        let z2_level = Self::limit_lightbar_7001_brightness_with_percent(
+                            saved_brightness
+                                .map(Self::scale_lightbar_7001_brightness)
+                                .unwrap_or(100),
+                            &z2_colors,
+                            self.lightbar_power_limit_percent(),
+                        );
+                        if z2_level > 0 && self.ensure_7001_zone2_power_on(state, dev).is_ok() {
+                            let mut ok = true;
+                            for (idx, c) in z2_colors.iter().enumerate() {
+                                let p = [0x14, 0x02, (idx + 1) as u8, c.r, c.g, c.b, 0, 0];
+                                if self.hid.send_feature_report(&dev.path, &p).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                let apply_z2 = [0x08, 0x22, 0x01, 0x01, z2_level, 0x01, 0, 0];
+                                if self.hid.send_feature_report(&dev.path, &apply_z2).is_ok() {
+                                    state.lightbar_7001_zone2_active = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !active
+                && !state.lightbar_7001_zone2_active
+                && !state.lightbar_7001_zone3_powered
+                && !state.lid_logo_active
+            {
+                self.ensure_lightbar_ec_power_off(state)?;
             }
             Ok(())
         })
@@ -4110,8 +4183,16 @@ mod tests {
         mock.set_device_usage_page("/dev/hidraw1", ITE_USAGE_PAGE_PER_KEY);
         mock.set_device_usage_page("/dev/hidraw2", ITE_USAGE_PAGE_PER_KEY);
         mock.set_device_usage("/dev/hidraw2", 0x0002);
-        mock.set_feature_response("/dev/hidraw1", 0x88, vec![0x88, 0x03, 0x03, 0x05, 0x32, 0x08, 0x01, 0x00]);
-        mock.set_feature_response("/dev/hidraw2", 0x88, vec![0x88, 0x22, 0x02, 0x05, 0x64, 0x01, 0x00, 0x00]);
+        mock.set_feature_response(
+            "/dev/hidraw1",
+            0x88,
+            vec![0x88, 0x03, 0x03, 0x05, 0x32, 0x08, 0x01, 0x00],
+        );
+        mock.set_feature_response(
+            "/dev/hidraw2",
+            0x88,
+            vec![0x88, 0x22, 0x02, 0x05, 0x64, 0x01, 0x00, 0x00],
+        );
 
         let transport = UniwillHidTransport::new(mock.clone());
         let kb_rb = transport.read_keyboard_hw_effect().unwrap().unwrap();
@@ -4137,11 +4218,20 @@ mod tests {
         let kb_reports = mock.recorded_reports();
         assert_eq!(kb_reports.len(), 3);
         // 0x14 slot 1 save=1
-        assert_eq!(kb_reports[0].1, vec![0x14, 0x00, 0x01, 10, 20, 30, 0x00, 0x01]);
+        assert_eq!(
+            kb_reports[0].1,
+            vec![0x14, 0x00, 0x01, 10, 20, 30, 0x00, 0x01]
+        );
         // 0x08 ctrl=0x03 (Welcome) save=1
-        assert_eq!(kb_reports[1].1, vec![0x08, 0x03, 0x03, 0x05, 50, 0x01, 0x01, 0x01]);
+        assert_eq!(
+            kb_reports[1].1,
+            vec![0x08, 0x03, 0x03, 0x05, 50, 0x01, 0x01, 0x01]
+        );
         // 0x1A enable=1 timeout=4 save=1
-        assert_eq!(kb_reports[2].1, vec![0x1A, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(
+            kb_reports[2].1,
+            vec![0x1A, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x01]
+        );
         assert_eq!(
             mock.recorded_delays(),
             vec![
@@ -4172,5 +4262,129 @@ mod tests {
         assert_eq!(lb_reports[3].1[2], 0x03);
         assert_eq!(lb_reports[3].1[7], 0x01);
         assert_eq!(lb_reports[3].1[5], 0x01);
+    }
+
+    #[test]
+    fn read_hw_effect_rejects_mismatched_header_and_returns_none_when_absent() {
+        let kbd = HidDeviceInfo {
+            path: "/dev/hidraw1".to_string(),
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_KEYBOARD_PRODUCT_ID,
+        };
+        let lb7001 = HidDeviceInfo {
+            path: "/dev/hidraw0".to_string(),
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+        };
+        let mock = Arc::new(MockHidTransport::new(vec![kbd, lb7001]));
+        // Wrong header (0x99 instead of 0x88) must be InvalidData, not silent Ok(None).
+        mock.set_feature_response("/dev/hidraw1", 0x88, vec![0x99, 1, 2, 3, 4, 5, 6, 7]);
+        mock.set_feature_response("/dev/hidraw0", 0x88, vec![0x77, 1, 2, 3, 4, 5, 6, 7]);
+        let transport = UniwillHidTransport::new(mock);
+
+        let kb_err = transport.read_keyboard_hw_effect().unwrap_err();
+        assert!(
+            matches!(kb_err, LightingError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidData),
+            "expected InvalidData for mismatched keyboard 0x88 header, got {kb_err:?}"
+        );
+        let lb_err = transport.read_lightbar_hw_effect().unwrap_err();
+        assert!(
+            matches!(lb_err, LightingError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidData),
+            "expected InvalidData for mismatched lightbar 0x88 header, got {lb_err:?}"
+        );
+
+        // Absent devices still return Ok(None).
+        let empty = UniwillHidTransport::new(Arc::new(MockHidTransport::new(vec![])));
+        assert_eq!(empty.read_keyboard_hw_effect().unwrap(), None);
+        assert_eq!(empty.read_lightbar_hw_effect().unwrap(), None);
+    }
+
+    #[test]
+    fn save_lightbar_boot_effect_syncs_logo_restores_zone2_and_powers_off_ec_rail() {
+        let lb7001 = HidDeviceInfo {
+            path: "/dev/hidraw0".to_string(),
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+        };
+        let mock = Arc::new(MockHidTransport::new(vec![lb7001]));
+        let ec_power_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let ec_power_clone = Arc::clone(&ec_power_events);
+        let logo_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let logo_clone = Arc::clone(&logo_events);
+        let transport = UniwillHidTransport::new(mock.clone())
+            .with_ec_lightbar_power_hook(Arc::new(move |on| {
+                ec_power_clone.lock().unwrap().push(on);
+                Ok(())
+            }))
+            .with_ec_lid_logo_hook(Arc::new(move |on, _rgb, _b| {
+                logo_clone.lock().unwrap().push(on);
+                Ok(())
+            }));
+
+        // Prime active front Zone 2 and active logo Zone 3.
+        let z2_colors = vec![RgbColor::new(0, 120, 255); LIGHTBAR_FRONT_ZONES];
+        transport.write_lightbar_zones(&z2_colors).unwrap();
+        transport.write_lightbar_brightness(200).unwrap();
+        let spec = HwEffectSpec {
+            code: 3,
+            speed: 3,
+            direction: 0,
+            brightness: 180,
+            palette: [RgbColor::new(10, 20, 30); 7],
+            cycle: false,
+        };
+        transport
+            .save_lightbar_boot_effect(true, true, 4, &spec)
+            .unwrap();
+        {
+            let state = transport.lightbar.lock().unwrap();
+            assert!(state.lid_logo_active);
+            assert!(state.lightbar_7001_zone2_active);
+        }
+
+        // Saving front Zone 2 boot effect sends Stop FX which extinguishes Zone 3: lid_logo_active must clear.
+        mock.clear_reports();
+        transport
+            .save_lightbar_boot_effect(false, true, 4, &spec)
+            .unwrap();
+        {
+            let state = transport.lightbar.lock().unwrap();
+            assert!(
+                !state.lid_logo_active,
+                "Stop FX clears Zone 3 so lid_logo_active must be false after saving Zone 2 boot effect"
+            );
+            assert!(state.lightbar_7001_zone2_active);
+        }
+
+        // Saving logo boot effect while Zone 2 is active must restore Zone 2 front bar.
+        mock.clear_reports();
+        transport
+            .save_lightbar_boot_effect(true, true, 4, &spec)
+            .unwrap();
+        let reports = mock.recorded_reports();
+        assert!(
+            reports
+                .iter()
+                .any(|(_, pkt)| pkt.len() >= 2 && pkt[0] == 0x14 && pkt[1] == 0x02),
+            "saving logo boot effect must restore active Zone 2 palette"
+        );
+        assert!(
+            reports.iter().any(|(_, pkt)| pkt.len() >= 8
+                && pkt[0] == 0x08
+                && pkt[1] == 0x22
+                && pkt[7] == 0x00),
+            "saving logo boot effect must restore active Zone 2 runtime state"
+        );
+
+        // Disabling front Zone 2 boot effect (with logo also inactive after Stop FX) powers off EC rail 0x0748.
+        ec_power_events.lock().unwrap().clear();
+        transport
+            .save_lightbar_boot_effect(false, false, 0, &spec)
+            .unwrap();
+        assert_eq!(
+            ec_power_events.lock().unwrap().last().copied(),
+            Some(false),
+            "EC rail 0x0748 must be powered off when both zones are inactive"
+        );
     }
 }

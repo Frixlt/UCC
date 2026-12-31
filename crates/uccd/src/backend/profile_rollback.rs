@@ -845,8 +845,17 @@ impl LiveUccdBackend {
                     }
                 }
             } else {
-                warn!("ODM profile rollback skipped: no baseline captured");
-                ok = false;
+                match self.platform.read_perf_profile() {
+                    Err(PlatformError::Unsupported(_) | PlatformError::Unavailable) => {
+                        warn!(
+                            "ODM profile rollback skipped: platform cannot report prior ODM profile baseline"
+                        );
+                    }
+                    _ => {
+                        warn!("ODM profile rollback skipped: no baseline captured");
+                        ok = false;
+                    }
+                }
             }
         }
         // 8. TDPs (reverse channel order)

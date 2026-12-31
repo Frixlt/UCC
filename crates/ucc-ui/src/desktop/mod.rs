@@ -257,6 +257,12 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool, lab_mode: bo
     let ui = Shell::new()?;
     let (tx, rx) = mpsc::sync_channel(1);
     let (updates, receiver) = mpsc::channel();
+    // Read and clear startup activation env vars BEFORE spawning `ucc-ipc` or
+    // any other background thread to avoid POSIX env data races / UB.
+    let _startup_activation_token = activation::read_startup_activation_token();
+    if _startup_activation_token.is_some() {
+        activation::clear_startup_activation_token();
+    }
     let wake = ui.as_weak();
     std::thread::Builder::new()
         .name("ucc-ipc".into())
@@ -403,7 +409,8 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool, lab_mode: bo
                 | "rgb-hex"
                 | "about-pkg-query"
                 | "new-profile-name"
-                | "fan-name"
+                | "new-fan-name"
+                | "save-fan-name"
         ) {
             c.paint(&ui);
         }
@@ -421,12 +428,8 @@ pub fn run(mut live: impl ipc::Client + Send + 'static, mock: bool, lab_mode: bo
             c.act(&ui, &a)
         }
     });
-    let has_startup_token = activation::read_startup_activation_token().is_some();
     controller.paint(&ui);
     ui.show()?;
-    if has_startup_token {
-        activation::clear_startup_activation_token();
-    }
     if let Some(y) = pending_scroll_y.filter(|v| v.is_finite()) {
         ui.invoke_set_scroll_y(y.clamp(-1_000_000.0, 0.0));
     }

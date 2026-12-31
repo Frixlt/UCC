@@ -13,6 +13,7 @@ use std::process::Command;
 
 pub const TRUST_ANCHORS_REL: &str = "evidence/trust_anchors.json";
 const EXPECTED_ALGO: &str = "hybrid-ed25519-ml-dsa-87";
+const EVIDENCE_SCHEMA_VERSION: u64 = 3;
 
 #[derive(Debug, Clone)]
 pub struct SignerAnchor {
@@ -20,6 +21,7 @@ pub struct SignerAnchor {
     pub ed25519_pk_hex: String,
     pub ml_dsa_87_pk_hex: String,
     pub status: String,
+    pub expires_at_epoch: Option<u64>,
     pub allowed_workflows: BTreeSet<String>,
 }
 
@@ -33,6 +35,7 @@ pub struct TrustAnchors {
 pub struct EvidenceCheckCtx<'a> {
     pub repo_root: &'a Path,
     pub anchors: &'a TrustAnchors,
+    pub target_release: Option<&'a str>,
     pub expected_revision: Option<&'a str>,
     pub pqc_verifier_bin: Option<&'a Path>,
     pub evidence_dir: Option<&'a Path>,
@@ -157,6 +160,7 @@ fn parse_signers(val: &Value, errors: &mut Vec<String>) -> BTreeMap<String, Sign
                     .collect()
             })
             .unwrap_or_default();
+        let expires_at_epoch = s.get("expires_at_epoch").and_then(Value::as_u64);
         out.insert(
             key_id.clone(),
             SignerAnchor {
@@ -164,6 +168,7 @@ fn parse_signers(val: &Value, errors: &mut Vec<String>) -> BTreeMap<String, Sign
                 ed25519_pk_hex: ed.to_string(),
                 ml_dsa_87_pk_hex: ml.to_string(),
                 status,
+                expires_at_epoch,
                 allowed_workflows,
             },
         );
@@ -197,14 +202,45 @@ pub fn verify_signed_evidence_record(
         Ok(v) => v,
         Err(e) => return vec![format!("{label}: invalid JSON: {e}")],
     };
+    let schema_version = rec.get("schema_version").and_then(Value::as_u64);
+    if schema_version != Some(EVIDENCE_SCHEMA_VERSION) {
+        errors.push(format!(
+            "{label}: unsupported schema_version `{schema_version:?}` (expected {EVIDENCE_SCHEMA_VERSION}; legacy v1/v2 downgrade rejected)."
+        ));
+    }
     if rec.get("requirement_id").and_then(Value::as_str) != Some(req.id.as_str()) {
         errors.push(format!("{label}: requirement_id mismatch."));
     }
+    if let Some(target_release) = ctx.target_release {
+        let rec_rel = rec.get("target_release").and_then(Value::as_str);
+        let req_rank = release_rank(&req.release);
+        let target_rank = release_rank(target_release);
+        let rec_rank = rec_rel.and_then(release_rank);
+        let range_ok = matches!(
+            (req_rank, rec_rank, target_rank),
+            (Some(rq), Some(rc), Some(tg)) if rq <= rc && rc <= tg
+        );
+        if !range_ok {
+            errors.push(format!(
+                "{label}: target_release `{}` does not satisfy `{target_release}` (req release `{}`).",
+                rec_rel.unwrap_or(""),
+                req.release
+            ));
+        }
+    }
+    let status = rec.get("status").and_then(Value::as_str).unwrap_or("");
+    if status != "passed" {
+        errors.push(format!("{label}: status is `{status}` (must be `passed`)."));
+    }
+    verify_artifact_sha256(&rec, &label, ctx, &mut errors);
     let key_id = rec
         .get("signer_key_id")
         .and_then(Value::as_str)
         .unwrap_or("");
     let workflow = rec.get("workflow").and_then(Value::as_str).unwrap_or("");
+    if workflow.trim().is_empty() {
+        errors.push(format!("{label}: missing producing `workflow`."));
+    }
     let Some(anchor) = ctx.anchors.signers.get(key_id) else {
         errors.push(format!("{label}: unknown signer_key_id `{key_id}`."));
         return errors;
@@ -214,6 +250,13 @@ pub fn verify_signed_evidence_record(
             "{label}: signer `{key_id}` is not active (status=`{}`).",
             anchor.status
         ));
+    } else if let Some(exp_epoch) = anchor.expires_at_epoch {
+        if ctx.anchors.registry_epoch > exp_epoch {
+            errors.push(format!(
+                "{label}: signer `{key_id}` is expired (registry_epoch {} > expires_at_epoch {exp_epoch}).",
+                ctx.anchors.registry_epoch
+            ));
+        }
     }
     if !anchor.allowed_workflows.contains(workflow) {
         errors.push(format!(
@@ -227,6 +270,54 @@ pub fn verify_signed_evidence_record(
         verify_signature_binding(&rec, anchor, &label, ctx, &mut errors);
     }
     errors
+}
+
+fn verify_artifact_sha256(
+    rec: &Value,
+    label: &str,
+    ctx: &EvidenceCheckCtx<'_>,
+    errors: &mut Vec<String>,
+) {
+    let art_rel = rec.get("artifact_path").and_then(Value::as_str);
+    let art_sha = rec.get("artifact_sha256").and_then(Value::as_str);
+    let (Some(art_rel), Some(art_sha)) = (art_rel, art_sha) else {
+        errors.push(format!(
+            "{label}: missing valid `artifact_path` / 64-hex `artifact_sha256`."
+        ));
+        return;
+    };
+    if !is_lower_hex(art_sha, 64) {
+        errors.push(format!(
+            "{label}: missing valid `artifact_path` / 64-hex `artifact_sha256`."
+        ));
+        return;
+    }
+    let rel = Path::new(art_rel);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        errors.push(format!(
+            "{label}: artifact `{art_rel}` does not resolve inside repo root."
+        ));
+        return;
+    }
+    let art_path = resolve_evidence_path(ctx.repo_root, ctx.evidence_dir, art_rel);
+    match crate::read_regular_bytes_nofollow(&art_path, None) {
+        Ok(bytes) => match crate::sha256_hex(&bytes) {
+            Ok(actual_sha) if actual_sha == art_sha => {}
+            Ok(actual_sha) => errors.push(format!(
+                "{label}: artifact SHA-256 mismatch for `{art_rel}` (declared `{art_sha}`, actual `{actual_sha}`)."
+            )),
+            Err(e) => errors.push(format!(
+                "{label}: unable to hash artifact `{art_rel}`: {e}"
+            )),
+        },
+        Err(e) => errors.push(format!(
+            "{label}: unable to read artifact `{art_rel}`: {e}"
+        )),
+    }
 }
 
 fn resolve_evidence_path(repo_root: &Path, evidence_dir: Option<&Path>, ev_rel: &str) -> PathBuf {
@@ -381,4 +472,101 @@ pub fn check_release_evidence_gate(
         }
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn verify_signed_evidence_record_enforces_v3_status_release_expiry_and_artifact_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let art_rel = "artifacts/test.log";
+        let art_path = dir.path().join(art_rel);
+        fs::create_dir_all(art_path.parent().unwrap()).unwrap();
+        let art_bytes = b"evidence-payload";
+        fs::write(&art_path, art_bytes).unwrap();
+        let actual_sha = crate::sha256_hex(art_bytes).unwrap();
+
+        let ev_rel = "evidence/test.evidence.json";
+        let ev_path = dir.path().join(ev_rel);
+        fs::create_dir_all(ev_path.parent().unwrap()).unwrap();
+        let bad_rec = serde_json::json!({
+            "schema_version": 2,
+            "requirement_id": "R-001",
+            "target_release": "2.0.0",
+            "workflow": "ci",
+            "status": "failed",
+            "artifact_path": art_rel,
+            "artifact_sha256": "0".repeat(64),
+            "signer_key_id": "k1"
+        });
+        fs::write(&ev_path, serde_json::to_string(&bad_rec).unwrap()).unwrap();
+
+        let mut allowed_workflows = BTreeSet::new();
+        allowed_workflows.insert("ci".to_string());
+        let mut signers = BTreeMap::new();
+        signers.insert(
+            "k1".to_string(),
+            SignerAnchor {
+                key_id: "k1".to_string(),
+                ed25519_pk_hex: "a".repeat(64),
+                ml_dsa_87_pk_hex: "b".repeat(5184),
+                status: "active".to_string(),
+                expires_at_epoch: Some(5),
+                allowed_workflows,
+            },
+        );
+        let anchors = TrustAnchors {
+            registry_epoch: 10,
+            trust_floor_epoch: 1,
+            signers,
+        };
+        let req = RequirementEntry {
+            id: "R-001".to_string(),
+            release: "1.2.0".to_string(),
+            status: "verified".to_string(),
+            evidence_status: "verified".to_string(),
+            gates: Vec::new(),
+            contracts: Vec::new(),
+            evidence: vec![ev_rel.to_string()],
+        };
+        let ctx = EvidenceCheckCtx {
+            repo_root: dir.path(),
+            anchors: &anchors,
+            target_release: Some("1.3.0"),
+            expected_revision: None,
+            pqc_verifier_bin: None,
+            evidence_dir: None,
+            verify_revision: false,
+            verify_signature: false,
+            prefix_label: "test",
+        };
+        let errs = verify_signed_evidence_record(&req, ev_rel, &ctx);
+        assert!(errs.iter().any(|e| e.contains("schema_version")));
+        assert!(errs.iter().any(|e| e.contains("target_release")));
+        assert!(errs.iter().any(|e| e.contains("status is `failed`")));
+        assert!(errs.iter().any(|e| e.contains("artifact SHA-256 mismatch")));
+        assert!(errs.iter().any(|e| e.contains("expired")));
+
+        let good_rec = serde_json::json!({
+            "schema_version": 3,
+            "requirement_id": "R-001",
+            "target_release": "1.3.0",
+            "workflow": "ci",
+            "status": "passed",
+            "artifact_path": art_rel,
+            "artifact_sha256": actual_sha,
+            "signer_key_id": "k1"
+        });
+        fs::write(&ev_path, serde_json::to_string(&good_rec).unwrap()).unwrap();
+        let mut anchors_ok = anchors.clone();
+        anchors_ok.signers.get_mut("k1").unwrap().expires_at_epoch = Some(20);
+        let ctx_ok = EvidenceCheckCtx {
+            anchors: &anchors_ok,
+            ..ctx
+        };
+        assert!(verify_signed_evidence_record(&req, ev_rel, &ctx_ok).is_empty());
+    }
 }

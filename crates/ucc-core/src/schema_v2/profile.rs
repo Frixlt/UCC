@@ -244,25 +244,16 @@ pub struct DisplayPolicyV2 {
     pub brightness_pct: Option<u8>,
     #[serde(default)]
     pub refresh_rate_hz: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_rate_mode: Option<crate::profile::DisplayRefreshRateMode>,
 }
 
 impl DisplayPolicyV2 {
     pub fn validate(&self) -> Result<(), String> {
-        if self.brightness_pct.is_some_and(|b| b > 100) {
-            return Err("display.brightness_pct must be in 0..=100".to_string());
-        }
-        if self.refresh_rate_hz.is_some_and(|hz| {
-            !(crate::profile::DISPLAY_REFRESH_RATE_MIN_HZ
-                ..=crate::profile::DISPLAY_REFRESH_RATE_MAX_HZ)
-                .contains(&hz)
-        }) {
-            return Err(format!(
-                "display.refresh_rate_hz must be in {}..={}",
-                crate::profile::DISPLAY_REFRESH_RATE_MIN_HZ,
-                crate::profile::DISPLAY_REFRESH_RATE_MAX_HZ
-            ));
-        }
-        Ok(())
+        crate::display_refresh::validate_display_policy_v2(
+            self.brightness_pct,
+            self.refresh_rate_hz,
+        )
     }
 }
 

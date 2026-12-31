@@ -30,7 +30,7 @@ export component CoolingPresetsTab inherits VerticalLayout {
                 horizontal-stretch: 1;
                 value: root.new-fan-name;
                 placeholder: root.t.new-profile;
-                edited(s) => { root.edit("fan-name", s); }
+                edited(s) => { root.edit("new-fan-name", s); }
             }
             Text { text: root.t.based-on; font-size: 12px; color: Style.p.sub; vertical-alignment: center; }
             DropdownPicker {

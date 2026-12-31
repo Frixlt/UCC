@@ -1890,9 +1890,21 @@ fn tx_journal_entries_have_valid_terminal_write_states_after_commit_and_rollback
     );
 
     // Failed commit with clean rollback -> journal replay still shows zero unresolved transactions.
+    // Under P1-10, a non-Unsupported/non-InvalidArgument TCC error triggers rollback restore of
+    // `prev_tcc_offset`, so make the injected TCC fault one-shot (clear before rollback runs).
     rig.platform
         .fail_set_tcc_offset
         .store(true, Ordering::SeqCst);
+    let plat_tcc = Arc::clone(&rig.platform);
+    *rig.platform.on_set_tcc_offset.lock().unwrap() = Some(Box::new(move || {
+        let plat_inner = Arc::clone(&plat_tcc);
+        // On the next call (rollback), allow `set_tcc_offset(prev_tcc)` to succeed.
+        *plat_tcc.on_set_tcc_offset.lock().unwrap() = Some(Box::new(move || {
+            plat_inner
+                .fail_set_tcc_offset
+                .store(false, Ordering::SeqCst);
+        }));
+    }));
     let mut prof2 = default_office_profile();
     prof2.id = "journal-check-fail".into();
     prof2.name = "Journal Check Fail".into();
@@ -1904,6 +1916,7 @@ fn tx_journal_entries_have_valid_terminal_write_states_after_commit_and_rollback
     rig.platform
         .fail_set_tcc_offset
         .store(false, Ordering::SeqCst);
+    *rig.platform.on_set_tcc_offset.lock().unwrap() = None;
 
     let recovery2 = rig.backend.tx_journal().replay_and_recover().unwrap();
     assert!(recovery2.unresolved_tx_ids.is_empty());

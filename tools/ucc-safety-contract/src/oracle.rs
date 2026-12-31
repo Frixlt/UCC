@@ -506,7 +506,10 @@ impl FourWayOracle {
                         Some(sample.timestamp_ns),
                     );
                 }
-                if sample.fan_manual_mode && duty > 0 && duty < 30 {
+                if sample.fan_manual_mode
+                    && duty > 0
+                    && duty < crate::catalog::SAFE_HW_003_HW_MIN_DUTY_SEVERE_PCT
+                {
                     let severe_temp_c = limits.critical_fan_temp_c.max(90.0);
                     let mut hottest_low = f64::NEG_INFINITY;
                     let mut saw_non_finite_low = false;
@@ -517,7 +520,8 @@ impl FourWayOracle {
                                 domain,
                                 source,
                                 format!(
-                                    "manual fan duty {duty}% (< 30% thermal floor) commanded with +Infinity temperature reading"
+                                    "manual fan duty {duty}% (< {}% hardware floor) commanded with +Infinity temperature reading",
+                                    crate::catalog::SAFE_HW_003_HW_MIN_DUTY_SEVERE_PCT
                                 ),
                                 Some(sample.timestamp_ns),
                             );
@@ -534,7 +538,8 @@ impl FourWayOracle {
                             domain,
                             source,
                             format!(
-                                "manual fan duty {duty}% (< 30% thermal floor) commanded at severe temperature {hottest_low:.2} C (>= {severe_temp_c:.2} C)"
+                                "manual fan duty {duty}% (< {}% hardware floor) commanded at severe temperature {hottest_low:.2} C (>= {severe_temp_c:.2} C)",
+                                crate::catalog::SAFE_HW_003_HW_MIN_DUTY_SEVERE_PCT
                             ),
                             Some(sample.timestamp_ns),
                         );

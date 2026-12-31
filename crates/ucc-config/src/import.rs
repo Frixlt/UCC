@@ -1068,43 +1068,7 @@ fn validate_merge_tcc_profile_bounds(
     Ok(())
 }
 
-fn validate_and_normalize_display_refresh_rate(
-    display: &mut Map<String, Value>,
-) -> Result<(), ConfigError> {
-    match display.get("refreshRate") {
-        None | Some(Value::Null) => {
-            display.insert("refreshRate".to_string(), json!(-1));
-        }
-        Some(Value::Number(num)) => {
-            if let Some(i) = num.as_i64() {
-                if i != -1 && !(1..=1000).contains(&i) {
-                    return Err(ConfigError::Validation(
-                        "Invalid display refreshRate".to_string(),
-                    ));
-                }
-            } else {
-                let rate = num
-                    .as_f64()
-                    .filter(|r| r.is_finite() && (*r == -1.0 || (1.0..=1000.0).contains(r)))
-                    .ok_or_else(|| {
-                        ConfigError::Validation("Invalid display refreshRate".to_string())
-                    })?;
-                let rounded = if rate == -1.0 {
-                    -1_i64
-                } else {
-                    (rate + 0.5).floor() as i64
-                };
-                display.insert("refreshRate".to_string(), json!(rounded));
-            }
-        }
-        _ => {
-            return Err(ConfigError::Validation(
-                "Invalid display refreshRate".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
+use crate::import_display::validate_and_normalize_display_refresh_rate;
 
 fn validate_merge_tcc_custom_fan_entry(entry: &Value) -> Result<(), ConfigError> {
     let entry_obj = require_object(entry, "Invalid customFanProfiles entry")?;

@@ -19,6 +19,9 @@ export component ProfileEditorParamsTab inherits VerticalLayout {
     in property <[Choice]> fan-preset-choices;
     in property <bool> auto-wc;
     in property <int> display-val;
+    in property <string> refresh-mode: "off";
+    in property <string> refresh-hz-label: "60 Hz";
+    in property <[Choice]> refresh-hz-choices;
     in property <[Choice]> link-options;
     in property <string> link-name;
     in property <bool> kb-brightness-on;
@@ -110,6 +113,31 @@ export component ProfileEditorParamsTab inherits VerticalLayout {
             suffix: "%";
             disabled: root.edit-builtin;
             changed(v) => { root.edit("display", "" + v); }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        Text { text: root.t.display-refresh-switch; font-size: 13px; color: Style.p.ink; vertical-alignment: center; horizontal-stretch: 1; }
+        SegmentedControl {
+            compact: true;
+            items: [
+                { title: root.t.refresh-mode-off, id: "set-refresh-mode:off", active: root.refresh-mode == "off", disabled: root.edit-builtin, danger: false, tip: "" },
+                { title: root.t.refresh-mode-notify, id: "set-refresh-mode:notify", active: root.refresh-mode == "notify", disabled: root.edit-builtin, danger: false, tip: "" },
+                { title: root.t.refresh-mode-force, id: "set-refresh-mode:force", active: root.refresh-mode == "force", disabled: root.edit-builtin, danger: false, tip: "" },
+            ];
+            selected(id) => { root.action(id); }
+        }
+    }
+
+    if root.refresh-mode != "off": HorizontalLayout {
+        spacing: 8px;
+        Text { text: root.t.target-refresh-rate; font-size: 13px; color: Style.p.sub; vertical-alignment: center; horizontal-stretch: 1; }
+        DropdownPicker {
+            width: 140px;
+            value: root.refresh-hz-label;
+            options: root.refresh-hz-choices;
+            disabled: root.edit-builtin;
         }
     }
 

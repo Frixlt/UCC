@@ -51,6 +51,9 @@ export component ProfilesPage inherits VerticalLayout {
     in property <[Choice]> fan-preset-choices;
     in property <bool> auto-wc;
     in property <int> display-val;
+    in property <string> refresh-mode: "off";
+    in property <string> refresh-hz-label: "60 Hz";
+    in property <[Choice]> refresh-hz-choices;
     in property <[Choice]> link-options;
     in property <string> link-name;
     in property <bool> kb-brightness-on;
@@ -84,6 +87,7 @@ export component ProfilesPage inherits VerticalLayout {
     in property <[Choice]> governor-choices;
     in property <string> epp-val;
     in property <[Choice]> epp-choices;
+    in property <bool> policy-enabled;
     in property <bool> policy-dirty;
     in property <string> active-power-col;
     in property <[PolicyTripleRow]> cpu-policy-rows;
@@ -226,6 +230,9 @@ export component ProfilesPage inherits VerticalLayout {
                     fan-preset-choices: root.fan-preset-choices;
                     auto-wc: root.auto-wc;
                     display-val: root.display-val;
+                    refresh-mode: root.refresh-mode;
+                    refresh-hz-label: root.refresh-hz-label;
+                    refresh-hz-choices: root.refresh-hz-choices;
                     link-options: root.link-options;
                     link-name: root.link-name;
                     kb-brightness-on: root.kb-brightness-on;
@@ -260,6 +267,7 @@ export component ProfilesPage inherits VerticalLayout {
                     governor-choices: root.governor-choices;
                     epp-val: root.epp-val;
                     epp-choices: root.epp-choices;
+                    policy-enabled: root.policy-enabled;
                     policy-dirty: root.policy-dirty;
                     active-power-col: root.active-power-col;
                     cpu-policy-rows: root.cpu-policy-rows;

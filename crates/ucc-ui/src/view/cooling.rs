@@ -36,7 +36,7 @@ pub(super) fn update_cooling(ui: &Shell, v: &Vm) {
     let current_is_builtin = !custom_fans.iter().any(|e| v.fan_same(e, &cur_key));
     ui.set_current_fan_name(fan_name.into());
     ui.set_current_fan_builtin(current_is_builtin);
-    ui.set_new_fan_name(v.draft.value("fan-name").into());
+    ui.set_new_fan_name(v.draft.value("new-fan-name").into());
     ui.set_temp_override_active(v.get("HasTemporaryFanCurves") == true);
     ui.set_cool_channel(c as i32);
     ui.set_can_curve_undo(!v.curve_undo.is_empty());

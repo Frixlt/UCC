@@ -120,7 +120,7 @@ pub(super) fn update_profiles(ui: &Shell, v: &Vm) {
         lighting::links(ui, v, p);
         ui.set_edit_id(p.id.clone().into());
         ui.set_edit_name(v.draft.value("name").into());
-        ui.set_edit_builtin(false);
+        ui.set_edit_builtin(!custom_ids.contains(&p.id.as_str()));
         ui.set_edit_pinned(v.pref.pinned_profiles.iter().any(|x| x == &p.id));
         ui.set_edit_active(p.id == active_id);
         ui.set_editor_subtab(v.editor_subtab as i32);
@@ -171,6 +171,43 @@ pub(super) fn update_profiles(ui: &Shell, v: &Vm) {
                 .parse::<i32>()
                 .unwrap_or(65)
                 .clamp(0, 100),
+        );
+        let ref_mode = v
+            .draft
+            .fields
+            .get("refresh_mode")
+            .and_then(|s| ucc_core::DisplayRefreshRateMode::parse_str(s))
+            .unwrap_or_else(|| p.display.effective_refresh_rate_mode());
+        let cur_hz = v
+            .draft
+            .value("refresh_hz")
+            .parse::<i32>()
+            .ok()
+            .filter(|&hz| (1..=1000).contains(&hz))
+            .unwrap_or_else(|| {
+                if p.display.refresh_rate > 0 {
+                    p.display.refresh_rate
+                } else {
+                    v.available_refresh_rates(-1).first().copied().unwrap_or(60)
+                }
+            });
+        let hz_choices: Vec<Choice> = v
+            .available_refresh_rates(cur_hz)
+            .into_iter()
+            .map(|hz| {
+                choice(
+                    format!("{hz} Hz"),
+                    format!("set-refresh-hz:{hz}"),
+                    hz == cur_hz,
+                )
+            })
+            .collect();
+        ui.set_profile_refresh_mode(ref_mode.as_str().into());
+        ui.set_profile_refresh_hz_label(format!("{cur_hz} Hz").into());
+        set_model(
+            ui.get_profile_refresh_hz_choices(),
+            |m| ui.set_profile_refresh_hz_choices(m),
+            hz_choices,
         );
         let kb_str = v.draft.value("keys");
         let kb_max = v.get("GetKeyboardBacklightCapabilitiesJSON")["maxBrightness"]

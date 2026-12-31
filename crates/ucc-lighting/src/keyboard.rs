@@ -117,6 +117,7 @@ pub struct KeyboardBacklightController {
     transport: Arc<dyn LightingTransport>,
     capabilities: Option<KeyboardCapabilities>,
     current_states: Vec<KeyboardBacklightState>,
+    current_effect: Option<crate::transport::HwEffectSpec>,
 }
 
 impl KeyboardBacklightController {
@@ -125,6 +126,7 @@ impl KeyboardBacklightController {
             transport,
             capabilities: None,
             current_states: Vec::new(),
+            current_effect: None,
         }
     }
 
@@ -481,6 +483,7 @@ impl KeyboardBacklightController {
         } else {
             self.current_states = clamped_states;
         }
+        self.current_effect = None;
         Ok(())
     }
 
@@ -501,6 +504,7 @@ impl KeyboardBacklightController {
         let mut eff = *spec;
         eff.brightness = clamped_brightness;
         self.transport.write_keyboard_effect(&eff)?;
+        self.current_effect = Some(eff);
         for state in &mut self.current_states {
             state.brightness = clamped_brightness;
         }
@@ -602,9 +606,15 @@ impl KeyboardBacklightController {
         self.apply_raw_states(raw)
     }
 
-    /// Re-probes keyboard hardware after system resume and re-applies `current_states`.
+    /// Re-probes keyboard hardware after system resume and re-applies `current_effect` or `current_states`.
     pub fn on_resume(&mut self) -> Result<(), LightingError> {
         self.capabilities = self.transport.detect_keyboard()?;
+        if let Some(effect) = self.current_effect {
+            if !self.is_available() {
+                return Err(LightingError::Unavailable);
+            }
+            return self.apply_effect(&effect);
+        }
         if self.current_states.is_empty() {
             return Ok(());
         }
@@ -863,5 +873,111 @@ mod tests {
             vec![2],
             "on_resume after restore_hardware_state must re-apply restored white-only brightness"
         );
+    }
+
+    #[test]
+    fn on_resume_reapplies_active_effect_until_static_apply_clears_it() {
+        use crate::transport::HwEffectSpec;
+
+        struct EffectTrackingTransport {
+            effects: Mutex<Vec<HwEffectSpec>>,
+            zone_writes: Mutex<Vec<Vec<RgbColor>>>,
+            brightness_writes: Mutex<Vec<u32>>,
+        }
+
+        impl LightingTransport for EffectTrackingTransport {
+            fn detect_keyboard(&self) -> Result<Option<KeyboardCapabilities>, LightingError> {
+                Ok(Some(KeyboardCapabilities {
+                    zones: 2,
+                    max_brightness: 255,
+                    max_red: 255,
+                    max_green: 255,
+                    max_blue: 255,
+                    led_ids: vec![0, 1],
+                }))
+            }
+            fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn write_keyboard_zones(&self, colors: &[RgbColor]) -> Result<(), LightingError> {
+                self.zone_writes.lock().unwrap().push(colors.to_vec());
+                Ok(())
+            }
+            fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+                Ok(vec![RgbColor::new(0, 0, 0); 2])
+            }
+            fn read_keyboard_brightness(&self) -> Result<Option<u32>, LightingError> {
+                Ok(Some(100))
+            }
+            fn write_keyboard_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+                self.brightness_writes.lock().unwrap().push(brightness);
+                Ok(())
+            }
+            fn write_keyboard_effect(&self, spec: &HwEffectSpec) -> Result<(), LightingError> {
+                self.effects.lock().unwrap().push(*spec);
+                Ok(())
+            }
+            fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+                Ok(None)
+            }
+            fn write_lightbar_color(&self, _rgb: RgbColor) -> Result<(), LightingError> {
+                Ok(())
+            }
+            fn write_lightbar_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+                Ok(())
+            }
+        }
+
+        let transport = Arc::new(EffectTrackingTransport {
+            effects: Mutex::new(Vec::new()),
+            zone_writes: Mutex::new(Vec::new()),
+            brightness_writes: Mutex::new(Vec::new()),
+        });
+        let mut ctrl = KeyboardBacklightController::new(Arc::clone(&transport) as _);
+        ctrl.init().unwrap();
+
+        let static_states = vec![
+            KeyboardBacklightState {
+                brightness: 120,
+                red: 10,
+                green: 20,
+                blue: 30,
+            },
+            KeyboardBacklightState {
+                brightness: 120,
+                red: 40,
+                green: 50,
+                blue: 60,
+            },
+        ];
+        ctrl.apply_states(&static_states).unwrap();
+
+        let effect = HwEffectSpec {
+            code: 3,
+            speed: 4,
+            direction: 1,
+            brightness: 200,
+            palette: [RgbColor::new(255, 0, 128); 7],
+            cycle: false,
+        };
+        ctrl.apply_effect(&effect).unwrap();
+        assert_eq!(transport.effects.lock().unwrap().len(), 1);
+
+        transport.effects.lock().unwrap().clear();
+        transport.zone_writes.lock().unwrap().clear();
+        transport.brightness_writes.lock().unwrap().clear();
+
+        // Resume must re-apply the active hardware effect instead of overwriting with static states.
+        ctrl.on_resume().unwrap();
+        assert_eq!(transport.effects.lock().unwrap().as_slice(), &[effect]);
+        assert!(transport.zone_writes.lock().unwrap().is_empty());
+
+        // Switching back to static clears current_effect so subsequent resumes restore static states.
+        ctrl.apply_states(&static_states).unwrap();
+        transport.effects.lock().unwrap().clear();
+        transport.zone_writes.lock().unwrap().clear();
+        ctrl.on_resume().unwrap();
+        assert!(transport.effects.lock().unwrap().is_empty());
+        assert_eq!(transport.zone_writes.lock().unwrap().len(), 1);
     }
 }

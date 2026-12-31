@@ -74,6 +74,16 @@ export component WaterCoolerTab inherits VerticalLayout {
                     }
                     Text { text: "Watercool BLE"; font-size: 15px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; }
                     Badge {
+                        text: root.t.pump-word + ": " + (
+                            !root.wc-connected ? "—" :
+                            root.wc-manual-level == 0 ? root.t.off :
+                            root.wc-manual-level == 1 ? "7 V" :
+                            root.wc-manual-level == 2 ? "8 V" :
+                            "11 V"
+                        );
+                        tone: !root.wc-connected || root.wc-manual-level == 0 ? 3 : 2;
+                    }
+                    Badge {
                         text: root.wc-connected ? root.t.connected : root.t.offline;
                         tone: root.wc-connected ? 2 : 3;
                     }

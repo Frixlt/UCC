@@ -769,4 +769,3 @@ fn nvml_poll_error_logs_once_per_transition_and_clears_on_recovery() {
     assert_eq!(collector.last_nvidia_poll_error("0000:02:00.0"), None);
     assert_eq!(collector.nvidia_poll_error_transitions(), 1);
 }
-

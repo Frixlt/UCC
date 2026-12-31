@@ -170,7 +170,7 @@ export component SettingsGeneralTab inherits VerticalLayout {
                     icon-d: Icons.search;
                     clicked => { root.action("record"); }
                 }
-                if root.shortcut != "Ctrl+Space": ActionButton {
+                if root.shortcut != "Ctrl+K": ActionButton {
                     text: root.t.reset;
                     compact: true;
                     clicked => { root.action("default-key"); }

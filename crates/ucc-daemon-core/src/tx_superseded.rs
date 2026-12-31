@@ -126,6 +126,7 @@ impl ProfileTxEngine {
         &self,
         req: &TxRequest,
         any_hw_applied: bool,
+        update_base_profile: bool,
         degraded: bool,
         force_durability_unknown: bool,
     ) -> (bool, bool) {
@@ -141,14 +142,19 @@ impl ProfileTxEngine {
             let is_newest_desired = req.generation >= st.desired.revisions.profile_gen.max(lg);
             let is_newest_committed = req.generation >= st.applied.committed_profile_gen.max(lg);
             if is_newest_desired {
-                st.desired.base_profile_id = req.target_profile_id.clone();
+                if update_base_profile {
+                    st.desired.base_profile_id = req.target_profile_id.clone();
+                }
                 st.desired.active_profile_id = req.target_profile_id.clone();
             }
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.max(req.generation);
-            if is_newest_committed {
-                st.applied.committed_profile_id = Some(req.target_profile_id.clone());
+            if any_hw_applied {
+                if is_newest_committed {
+                    st.applied.committed_profile_id = Some(req.target_profile_id.clone());
+                }
+                st.applied.committed_profile_gen =
+                    st.applied.committed_profile_gen.max(req.generation);
             }
-            st.applied.committed_profile_gen = st.applied.committed_profile_gen.max(req.generation);
             st.applied.committed_gen = st
                 .applied
                 .committed_gen
@@ -576,6 +582,154 @@ impl ProfileTxEngine {
             mode_reapply_pending: effective_pending,
             entries,
             detail: format!("superseded by profile generation {winner_gen}"),
+        }
+    }
+
+    pub(super) fn finalize_persist(
+        &self,
+        tx_id: u64,
+        req: &TxRequest,
+        update_base_profile: bool,
+        entries: Vec<JournalEntry>,
+        persist: PersistOutcome,
+        journal_write_degraded: bool,
+    ) -> TxExecutionReport {
+        let has_hw_steps = !req.software_only && !entries.is_empty();
+        let any_hw_applied = !req.software_only
+            && entries
+                .iter()
+                .any(|e| e.state == WriteState::ConfirmedApplied);
+        use PersistOutcome as P;
+        let durable = matches!(persist, P::Durable);
+        let mut degraded = journal_write_degraded;
+        let has_skipped = entries
+            .iter()
+            .any(|e| e.state == WriteState::ConfirmedNotApplied);
+
+        if durable && has_skipped {
+            if !degraded {
+                let commit_barrier = (has_hw_steps && any_hw_applied)
+                    .then(|| Self::phase4_barrier_entry(WriteState::ConfirmedApplied));
+                if self
+                    .journal
+                    .compact_skipped_with_barrier(tx_id, &entries, commit_barrier.as_ref())
+                    .is_err()
+                {
+                    degraded = true;
+                }
+            }
+        } else if has_hw_steps && (!durable || (any_hw_applied && !degraded)) {
+            let barrier_state = match &persist {
+                P::Durable => WriteState::ConfirmedApplied,
+                P::AppliedButDurabilityUnknown { .. } | P::RecoveryRequired { .. } => {
+                    WriteState::OutcomeUnknown
+                }
+                P::StaleRevision { .. } | P::NotApplied { .. } => WriteState::OutcomeUnknown,
+            };
+            if self
+                .journal
+                .append_durable(tx_id, &Self::phase4_barrier_entry(barrier_state))
+                .is_err()
+            {
+                degraded = true;
+            }
+        }
+
+        match persist {
+            PersistOutcome::Durable => {
+                if degraded {
+                    self.record_unresolved_resources_checked(tx_id, &entries, has_hw_steps, true);
+                } else if any_hw_applied {
+                    self.clear_resolved_resources(&entries);
+                }
+                let (pending, dur_unknown) = self.commit_persist_state(
+                    req,
+                    any_hw_applied,
+                    update_base_profile,
+                    degraded,
+                    degraded,
+                );
+                TxExecutionReport {
+                    tx_id,
+                    outcome: if degraded {
+                        TxOutcome::Unknown
+                    } else {
+                        TxOutcome::Committed
+                    },
+                    superseded: false,
+                    durability_unknown: dur_unknown,
+                    mode_reapply_pending: pending,
+                    entries,
+                    detail: if degraded {
+                        "committed with degraded journal durability".to_string()
+                    } else {
+                        "committed and durable".to_string()
+                    },
+                }
+            }
+            PersistOutcome::AppliedButDurabilityUnknown { reason } => {
+                self.record_unresolved_resources_checked(tx_id, &entries, has_hw_steps, degraded);
+                let (pending, _) = self.commit_persist_state(
+                    req,
+                    any_hw_applied,
+                    update_base_profile,
+                    degraded,
+                    true,
+                );
+                TxExecutionReport {
+                    tx_id,
+                    outcome: TxOutcome::Unknown,
+                    superseded: false,
+                    durability_unknown: true,
+                    mode_reapply_pending: pending,
+                    entries,
+                    detail: format!("applied but durability unknown: {reason}"),
+                }
+            }
+            PersistOutcome::RecoveryRequired { reason } => {
+                self.record_unresolved_resources_checked(tx_id, &entries, has_hw_steps, degraded);
+                self.state_store.commit_transition(|st| {
+                    let prev_dur = st.applied.durability_unknown;
+                    st.applied.mode_reapply_pending = true;
+                    st.applied.durability_unknown = true;
+                    self.mark_tx_unknown_outcome(st, prev_dur);
+                });
+                TxExecutionReport {
+                    tx_id,
+                    outcome: TxOutcome::Unknown,
+                    superseded: false,
+                    durability_unknown: true,
+                    mode_reapply_pending: true,
+                    entries,
+                    detail: format!("recovery required: {reason}"),
+                }
+            }
+            PersistOutcome::NotApplied { reason } => {
+                let snap = self.state_store.load();
+                TxExecutionReport {
+                    tx_id,
+                    outcome: TxOutcome::RolledBack,
+                    superseded: false,
+                    durability_unknown: snap.applied.durability_unknown || journal_write_degraded,
+                    mode_reapply_pending: snap.applied.mode_reapply_pending,
+                    entries,
+                    detail: format!("software-only persist not applied: {reason}"),
+                }
+            }
+            PersistOutcome::StaleRevision { expected, actual } => {
+                let snap = self.state_store.load();
+                TxExecutionReport {
+                    tx_id,
+                    outcome: TxOutcome::RolledBack,
+                    superseded: false,
+                    durability_unknown: snap.applied.durability_unknown || journal_write_degraded,
+                    mode_reapply_pending: snap.applied.mode_reapply_pending,
+                    entries,
+                    detail: format!(
+                        "software-only stale revision (expected {expected}, actual {actual})"
+                    ),
+                }
+            }
         }
     }
 }

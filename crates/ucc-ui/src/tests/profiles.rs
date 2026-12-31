@@ -267,3 +267,48 @@ fn previews_are_isolated_and_shortcuts_route_to_selection() {
     v.command("first");
     assert_eq!(v.route, Route(1, 0));
 }
+
+#[test]
+fn refresh_rate_mode_and_hz_picker_build_valid_profile() -> Result<()> {
+    let mut v = vm(1, 0);
+    v.data.insert(
+        "GetDisplayModesJSON",
+        json!({
+            "activeMode": {"refreshRates": [60], "xResolution": 2560, "yResolution": 1600},
+            "displayModes": [{"refreshRates": [240, 60], "xResolution": 2560, "yResolution": 1600}],
+            "displayName": "eDP-1",
+            "modeSource": "drm"
+        }),
+    );
+    assert_eq!(v.available_refresh_rates(60), vec![60, 240]);
+
+    assert!(v.command("set-refresh-mode:off").is_none());
+    let off = v.draft.build_profile().ok_or("off profile")?;
+    assert_eq!(
+        off.display.refresh_rate_mode,
+        Some(ucc_core::DisplayRefreshRateMode::Off)
+    );
+    assert!(!off.display.use_ref_rate);
+
+    assert!(v.command("set-refresh-mode:notify").is_none());
+    assert!(v.command("set-refresh-hz:60").is_none());
+    let notify = v.draft.build_profile().ok_or("notify profile")?;
+    assert_eq!(
+        notify.display.refresh_rate_mode,
+        Some(ucc_core::DisplayRefreshRateMode::Notify)
+    );
+    assert_eq!(notify.display.refresh_rate, 60);
+    assert!(notify.display.use_ref_rate);
+
+    assert!(v.command("set-refresh-mode:force").is_none());
+    let force = v.draft.build_profile().ok_or("force profile")?;
+    assert_eq!(
+        force.display.refresh_rate_mode,
+        Some(ucc_core::DisplayRefreshRateMode::Force)
+    );
+    assert_eq!(force.display.refresh_rate, 60);
+    assert!(force.display.use_ref_rate);
+    let json = serde_json::to_string(&force)?;
+    assert!(ucc_dbus::validate_profile_json(&json).is_ok());
+    Ok(())
+}

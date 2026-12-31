@@ -136,8 +136,24 @@ impl ProfileTxEngine {
     }
 
     /// Executes a profile transaction with durable intent logging, readback verification,
-    /// conditional compensation, and `StateStore` commit.
+    /// conditional compensation, and `StateStore` commit. Updates `desired.base_profile_id` when
+    /// `req` becomes the newest desired generation.
     pub fn execute<FP>(&self, req: TxRequest, persist_fn: FP) -> TxExecutionReport
+    where
+        FP: FnOnce() -> PersistOutcome,
+    {
+        self.execute_with_base_profile(req, true, persist_fn)
+    }
+
+    /// Executes a profile transaction with explicit control over whether `desired.base_profile_id`
+    /// is updated on commit (`P1-17`). Use `update_base_profile = false` for temporary or
+    /// non-base profile commits so `desired.base_profile_id` is preserved.
+    pub fn execute_with_base_profile<FP>(
+        &self,
+        req: TxRequest,
+        update_base_profile: bool,
+        persist_fn: FP,
+    ) -> TxExecutionReport
     where
         FP: FnOnce() -> PersistOutcome,
     {
@@ -202,7 +218,14 @@ impl ProfileTxEngine {
 
         if req.software_only {
             let persist = persist_fn();
-            return self.finalize_persist(tx_id, &req, Vec::new(), persist, false);
+            return self.finalize_persist(
+                tx_id,
+                &req,
+                update_base_profile,
+                Vec::new(),
+                persist,
+                false,
+            );
         }
 
         // Filter out unsupported optional steps before Phase 1/2.
@@ -350,6 +373,8 @@ impl ProfileTxEngine {
                             if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
                                 journal_write_degraded = true;
                             }
+                            has_unknown_outcome = true;
+                            unknown_domain = Some(step.domain());
                             failed_reason = Some(err.to_string());
                             break;
                         }
@@ -378,6 +403,8 @@ impl ProfileTxEngine {
                     if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
                         journal_write_degraded = true;
                     }
+                    has_unknown_outcome = true;
+                    unknown_domain = Some(step.domain());
                     failed_reason = Some(err.to_string());
                     break;
                 }
@@ -471,147 +498,14 @@ impl ProfileTxEngine {
                 format!("persist failed before publish: {reason}"),
                 journal_write_degraded,
             ),
-            other => self.finalize_persist(tx_id, &req, entries, other, journal_write_degraded),
-        }
-    }
-
-    fn finalize_persist(
-        &self,
-        tx_id: u64,
-        req: &TxRequest,
-        entries: Vec<JournalEntry>,
-        persist: PersistOutcome,
-        journal_write_degraded: bool,
-    ) -> TxExecutionReport {
-        let has_hw_steps = !req.software_only && !entries.is_empty();
-        let any_hw_applied = !req.software_only
-            && entries
-                .iter()
-                .any(|e| e.state == WriteState::ConfirmedApplied);
-        use PersistOutcome as P;
-        let durable = matches!(persist, P::Durable);
-        let mut degraded = journal_write_degraded;
-        let has_skipped = entries
-            .iter()
-            .any(|e| e.state == WriteState::ConfirmedNotApplied);
-
-        // F-03: elide SkippedUnsupported (ConfirmedNotApplied) steps BEFORE/ATOMICALLY WITH
-        // writing the final ConfirmedApplied commit barrier.
-        if durable && has_skipped {
-            if !degraded {
-                let commit_barrier = (has_hw_steps && any_hw_applied)
-                    .then(|| Self::phase4_barrier_entry(WriteState::ConfirmedApplied));
-                if self
-                    .journal
-                    .compact_skipped_with_barrier(tx_id, &entries, commit_barrier.as_ref())
-                    .is_err()
-                {
-                    degraded = true;
-                }
-            }
-        } else if has_hw_steps && (!durable || (any_hw_applied && !degraded)) {
-            let barrier_state = match &persist {
-                P::Durable => WriteState::ConfirmedApplied,
-                P::AppliedButDurabilityUnknown { .. } | P::RecoveryRequired { .. } => {
-                    WriteState::OutcomeUnknown
-                }
-                P::StaleRevision { .. } | P::NotApplied { .. } => WriteState::OutcomeUnknown,
-            };
-            if self
-                .journal
-                .append_durable(tx_id, &Self::phase4_barrier_entry(barrier_state))
-                .is_err()
-            {
-                degraded = true;
-            }
-        }
-
-        match persist {
-            PersistOutcome::Durable => {
-                if degraded {
-                    self.record_unresolved_resources_checked(tx_id, &entries, has_hw_steps, true);
-                } else if any_hw_applied {
-                    self.clear_resolved_resources(&entries);
-                }
-                let (pending, dur_unknown) =
-                    self.commit_persist_state(req, any_hw_applied, degraded, degraded);
-                TxExecutionReport {
-                    tx_id,
-                    outcome: if degraded {
-                        TxOutcome::Unknown
-                    } else {
-                        TxOutcome::Committed
-                    },
-                    superseded: false,
-                    durability_unknown: dur_unknown,
-                    mode_reapply_pending: pending,
-                    entries,
-                    detail: if degraded {
-                        "committed with degraded journal durability".to_string()
-                    } else {
-                        "committed and durable".to_string()
-                    },
-                }
-            }
-            PersistOutcome::AppliedButDurabilityUnknown { reason } => {
-                // F-09 / C05: AppliedButDurabilityUnknown MUST return TxOutcome::Unknown and call
-                // st.mark_unknown_outcome().
-                self.record_unresolved_resources_checked(tx_id, &entries, has_hw_steps, degraded);
-                let (pending, _) = self.commit_persist_state(req, any_hw_applied, degraded, true);
-                TxExecutionReport {
-                    tx_id,
-                    outcome: TxOutcome::Unknown,
-                    superseded: false,
-                    durability_unknown: true,
-                    mode_reapply_pending: pending,
-                    entries,
-                    detail: format!("applied but durability unknown: {reason}"),
-                }
-            }
-            PersistOutcome::RecoveryRequired { reason } => {
-                self.record_unresolved_resources_checked(tx_id, &entries, has_hw_steps, degraded);
-                self.state_store.commit_transition(|st| {
-                    let prev_dur = st.applied.durability_unknown;
-                    st.applied.mode_reapply_pending = true;
-                    st.applied.durability_unknown = true;
-                    self.mark_tx_unknown_outcome(st, prev_dur);
-                });
-                TxExecutionReport {
-                    tx_id,
-                    outcome: TxOutcome::Unknown,
-                    superseded: false,
-                    durability_unknown: true,
-                    mode_reapply_pending: true,
-                    entries,
-                    detail: format!("recovery required: {reason}"),
-                }
-            }
-            PersistOutcome::NotApplied { reason } => {
-                let snap = self.state_store.load();
-                TxExecutionReport {
-                    tx_id,
-                    outcome: TxOutcome::RolledBack,
-                    superseded: false,
-                    durability_unknown: snap.applied.durability_unknown || journal_write_degraded,
-                    mode_reapply_pending: snap.applied.mode_reapply_pending,
-                    entries,
-                    detail: format!("software-only persist not applied: {reason}"),
-                }
-            }
-            PersistOutcome::StaleRevision { expected, actual } => {
-                let snap = self.state_store.load();
-                TxExecutionReport {
-                    tx_id,
-                    outcome: TxOutcome::RolledBack,
-                    superseded: false,
-                    durability_unknown: snap.applied.durability_unknown || journal_write_degraded,
-                    mode_reapply_pending: snap.applied.mode_reapply_pending,
-                    entries,
-                    detail: format!(
-                        "software-only stale revision (expected {expected}, actual {actual})"
-                    ),
-                }
-            }
+            other => self.finalize_persist(
+                tx_id,
+                &req,
+                update_base_profile,
+                entries,
+                other,
+                journal_write_degraded,
+            ),
         }
     }
 

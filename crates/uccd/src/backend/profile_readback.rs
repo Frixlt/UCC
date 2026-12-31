@@ -300,6 +300,56 @@ impl LiveUccdBackend {
             Arc::clone(&self.startup_tx_journal_recovered),
             Arc::clone(&self.hardware_activated),
         );
+        let already_holds_bus = super::dbus_impl::IN_ARBITED_WRITE
+            .with(std::cell::Cell::get)
+            .is_some_and(|(outer_dom, _)| {
+                ucc_daemon_core::arbiter::PhysicalConflictSet::conflicts_with(
+                    outer_dom,
+                    ucc_daemon_core::HardwareDomain::HidLighting,
+                )
+            });
+        let run_inner = move || {
+            let arb = facade.arbiter();
+            let ec_poisoned = arb.domain_health(ucc_daemon_core::HardwareDomain::Ec)
+                == ucc_daemon_core::HardwareHealth::Poisoned;
+            let hid_poisoned = arb.domain_health(ucc_daemon_core::HardwareDomain::HidLighting)
+                == ucc_daemon_core::HardwareHealth::Poisoned;
+            let was_hw = hw_activated.load(Ordering::SeqCst);
+            let lc_ok = if allow_during_resume {
+                facade.allows_runtime_resume_reconcile(was_hw)
+            } else {
+                !watchdog_fenced.load(Ordering::SeqCst) && facade.allows_runtime_mutation(was_hw)
+            };
+            let journal_blocked = (!ucc_config::is_read_only_preview()
+                && !journal_recovered.load(Ordering::Acquire))
+                || facade.is_profile_journal_blocked();
+            let ownership_blocked = matches!(
+                arb.ownership(),
+                ucc_contracts::OwnershipState::Fenced(_)
+                    | ucc_contracts::OwnershipState::Revoking(_)
+            );
+            if shutdown.load(Ordering::SeqCst)
+                || shutdown_expired.load(Ordering::SeqCst)
+                || suspending.load(Ordering::SeqCst)
+                || ec_poisoned
+                || hid_poisoned
+                || arb.p0_latch_active()
+                || ownership_blocked
+                || journal_blocked
+                || !lc_ok
+            {
+                return None;
+            }
+            let mut lb = lb_ctrl.lock().unwrap_or_else(|e| {
+                tracing::error!(error = %e, "recovering poisoned lightbar_ctrl mutex");
+                e.into_inner()
+            });
+            lb.set_power_mode(lb_mode);
+            Some((false, Some(lb.is_animating())))
+        };
+        if already_holds_bus {
+            return run_inner();
+        }
         self.facade
             .arbiter()
             .execute_sync(
@@ -308,46 +358,10 @@ impl LiveUccdBackend {
                 None,
                 super::dbus_impl::ARBITER_WRITE_TIMEOUT,
                 move |token| {
-                    let arb = facade.arbiter();
-                    let ec_poisoned = arb.domain_health(ucc_daemon_core::HardwareDomain::Ec)
-                        == ucc_daemon_core::HardwareHealth::Poisoned;
-                    let hid_poisoned = arb
-                        .domain_health(ucc_daemon_core::HardwareDomain::HidLighting)
-                        == ucc_daemon_core::HardwareHealth::Poisoned;
-                    let was_hw = hw_activated.load(Ordering::SeqCst);
-                    let lc_ok = if allow_during_resume {
-                        facade.allows_runtime_resume_reconcile(was_hw)
-                    } else {
-                        !watchdog_fenced.load(Ordering::SeqCst)
-                            && facade.allows_runtime_mutation(was_hw)
-                    };
-                    let journal_blocked = (!ucc_config::is_read_only_preview()
-                        && !journal_recovered.load(Ordering::Acquire))
-                        || facade.is_profile_journal_blocked();
-                    let ownership_blocked = matches!(
-                        arb.ownership(),
-                        ucc_contracts::OwnershipState::Fenced(_)
-                            | ucc_contracts::OwnershipState::Revoking(_)
-                    );
-                    if token.is_cancelled()
-                        || shutdown.load(Ordering::SeqCst)
-                        || shutdown_expired.load(Ordering::SeqCst)
-                        || suspending.load(Ordering::SeqCst)
-                        || ec_poisoned
-                        || hid_poisoned
-                        || arb.p0_latch_active()
-                        || ownership_blocked
-                        || journal_blocked
-                        || !lc_ok
-                    {
+                    if token.is_cancelled() {
                         return None;
                     }
-                    let mut lb = lb_ctrl.lock().unwrap_or_else(|e| {
-                        tracing::error!(error = %e, "recovering poisoned lightbar_ctrl mutex");
-                        e.into_inner()
-                    });
-                    lb.set_power_mode(lb_mode);
-                    Some((false, Some(lb.is_animating())))
+                    run_inner()
                 },
             )
             .ok()

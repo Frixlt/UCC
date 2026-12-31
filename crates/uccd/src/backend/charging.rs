@@ -602,12 +602,12 @@ impl LiveUccdBackend {
         let explicit_prof = !skip.profile && profile.charging.charging_profile.is_some();
         let explicit_prio = !skip.priority && profile.charging.charging_priority.is_some();
 
-        let start = if skip.start {
+        let mut start = if skip.start {
             None
         } else {
             profile.charging.start_threshold.or(cfg_start)
         };
-        let end = if skip.end {
+        let mut end = if skip.end {
             None
         } else {
             profile.charging.end_threshold.or(cfg_end)
@@ -641,9 +641,59 @@ impl LiveUccdBackend {
                 .or(cfg_prio.as_deref())
         };
 
+        if let Some(s) = start {
+            if !(CHARGE_START_THRESHOLD_MIN..=CHARGE_START_THRESHOLD_MAX).contains(&s) {
+                if explicit_start {
+                    tracing::warn!(
+                        start = s,
+                        min = CHARGE_START_THRESHOLD_MIN,
+                        max = CHARGE_START_THRESHOLD_MAX,
+                        "Rejecting out-of-range explicit charge start threshold"
+                    );
+                    return Err(Box::new(rb));
+                }
+                tracing::warn!(
+                    start = s,
+                    min = CHARGE_START_THRESHOLD_MIN,
+                    max = CHARGE_START_THRESHOLD_MAX,
+                    "Skipping out-of-range persisted charge start threshold"
+                );
+                start = None;
+            }
+        }
+        if let Some(e) = end {
+            if !(CHARGE_END_THRESHOLD_MIN..=CHARGE_END_THRESHOLD_MAX).contains(&e) {
+                if explicit_end {
+                    tracing::warn!(
+                        end = e,
+                        min = CHARGE_END_THRESHOLD_MIN,
+                        max = CHARGE_END_THRESHOLD_MAX,
+                        "Rejecting out-of-range explicit charge end threshold"
+                    );
+                    return Err(Box::new(rb));
+                }
+                tracing::warn!(
+                    end = e,
+                    min = CHARGE_END_THRESHOLD_MIN,
+                    max = CHARGE_END_THRESHOLD_MAX,
+                    "Skipping out-of-range persisted charge end threshold"
+                );
+                end = None;
+            }
+        }
+
         if let (Some(s), Some(e)) = (start, end) {
-            if s >= e && (explicit_start || explicit_end) {
-                return Err(Box::new(rb));
+            if s >= e {
+                if explicit_start || explicit_end {
+                    return Err(Box::new(rb));
+                }
+                tracing::warn!(
+                    start = s,
+                    end = e,
+                    "Skipping invalid persisted charge threshold pair (start >= end)"
+                );
+                start = None;
+                end = None;
             }
         }
 

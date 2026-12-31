@@ -185,6 +185,52 @@ fn handle_inner(vm: &mut Vm, k: &str, arg: &str, call: &mut Option<Call>) -> Opt
             p.fan.auto_control_wc = !p.fan.auto_control_wc;
             vm.draft.mark(1);
         }
+        "set-refresh-mode" => {
+            let mode = ucc_core::DisplayRefreshRateMode::parse_str(arg)?;
+            let fallback_hz = {
+                let cur = vm
+                    .draft
+                    .value("refresh_hz")
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|&hz| (1..=1000).contains(&hz))
+                    .unwrap_or(-1);
+                if cur > 0 {
+                    cur
+                } else {
+                    vm.available_refresh_rates(-1)
+                        .first()
+                        .copied()
+                        .unwrap_or(60)
+                }
+            };
+            vm.draft
+                .fields
+                .insert("refresh_mode".into(), mode.as_str().into());
+            let p = vm.draft.profile.as_mut()?;
+            p.display.refresh_rate_mode = Some(mode);
+            if mode == ucc_core::DisplayRefreshRateMode::Off {
+                p.display.use_ref_rate = false;
+            } else {
+                p.display.use_ref_rate = true;
+                p.display.refresh_rate = fallback_hz;
+                vm.draft
+                    .fields
+                    .insert("refresh_hz".into(), fallback_hz.to_string());
+            }
+            vm.draft.mark(1);
+        }
+        "set-refresh-hz" => {
+            let hz: i32 = arg.parse().ok()?;
+            if !(1..=1000).contains(&hz) {
+                return None;
+            }
+            vm.draft.fields.insert("refresh_hz".into(), hz.to_string());
+            if let Some(p) = vm.draft.profile.as_mut() {
+                p.display.refresh_rate = hz;
+            }
+            vm.draft.mark(1);
+        }
         "toggle-profile-kb" => {
             if vm.draft.value("keys").is_empty() {
                 let cap = keyboard::max_brightness(vm);
@@ -422,58 +468,9 @@ fn handle_inner(vm: &mut Vm, k: &str, arg: &str, call: &mut Option<Call>) -> Opt
             }
         }
         "core" => vm.select_cores(arg)?,
-        "choose-fan" => {
-            let entries: Vec<(String, String)> = vm
-                .fan_catalog()
-                .filter_map(|f| {
-                    let id = f["id"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| f["name"].as_str())?
-                        .to_string();
-                    let name = f["name"].as_str().unwrap_or(&id).to_string();
-                    Some((id, name))
-                })
-                .collect();
-            if entries.is_empty() {
-                return None;
-            }
-            let p = vm.draft.profile.as_mut()?;
-            let i = entries
-                .iter()
-                .position(|(id, _)| id == &p.fan.fan_profile)
-                .or_else(|| {
-                    entries
-                        .iter()
-                        .position(|(_, name)| name == &p.fan.fan_profile)
-                })
-                .map_or(0, |i| (i + 1) % entries.len());
-            p.fan.fan_profile = entries[i].0.clone();
-            vm.draft.mark(1);
-        }
-        "state" => {
-            let (a, b) = idx()?;
-            let key = parse_power_slot(a)
-                .map(daemon_state_key)
-                .unwrap_or(a)
-                .to_string();
-            *call = Some(Call::Pair("SetStateMap", key, b.into()))
-        }
-        "cycle-state" => {
-            let profiles = array(vm.get("GetProfilesJSON"));
-            if profiles.is_empty() {
-                return None;
-            }
-            let slot = parse_power_slot(arg)?;
-            let key = daemon_state_key(slot).to_string();
-            let cur = read_state_map_entry(&vm.get("GetSettingsJSON")["stateMap"], slot);
-            let pos = profiles
-                .iter()
-                .position(|p| p["id"] == *cur)
-                .map_or(0, |i| (i + 1) % profiles.len());
-            let next_id = profiles[pos]["id"].as_str()?.to_string();
-            *call = Some(Call::Pair("SetStateMap", key, next_id));
-        }
+        "choose-fan" => super::profiles_extra::choose_fan(vm)?,
+        "state" => *call = Some(super::profiles_extra::set_state_call(arg)?),
+        "cycle-state" => *call = Some(super::profiles_extra::cycle_state_call(vm, arg)?),
         _ => return Some(Dispatch::Skip),
     }
     Some(Dispatch::Handled)

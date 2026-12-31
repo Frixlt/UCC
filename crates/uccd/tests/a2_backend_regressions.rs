@@ -2585,9 +2585,9 @@ fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_
         .recv_timeout(Duration::from_secs(5))
         .expect("set_temp_profile must reach EC set_perf_profile I/O");
 
-    // `run_arbited_write` acts as a non-blocking admission gate on `HardwareArbiter` so
-    // multi-phase profile transactions never AB-BA deadlock with `hw_reconcile_lock` while
-    // `HidLighting` runs concurrently on `PhysicalBus::EcAcpi`.
+    // P1-01: `run_arbited_write` holds `PhysicalBus::EcAcpi` (and `caller_in_flight`) for the
+    // entire duration of `op()`, so a conflicting `HidLighting` write must wait / time out
+    // while `set_temp_profile` is inside EC `set_perf_profile` I/O.
     let concurrent_res = backend.facade().arbiter().execute_sync(
         HardwareDomain::HidLighting,
         ArbiterPriority::P2Interactive,
@@ -2596,8 +2596,8 @@ fn r10_w4_3_arbited_mutator_holds_ec_conflict_lock_across_hw_io_and_allows_same_
         |_| (),
     );
     assert!(
-        concurrent_res.is_ok(),
-        "expected admission-only run_arbited_write not to deadlock HidLighting, got {concurrent_res:?}"
+        concurrent_res.is_err(),
+        "expected run_arbited_write to hold PhysicalBus::EcAcpi across EC I/O, got {concurrent_res:?}"
     );
 
     let _ = release_tx.send(());

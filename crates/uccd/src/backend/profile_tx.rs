@@ -340,6 +340,7 @@ impl LiveUccdBackend {
         let _outer_durability_flush = DeferredJournalDurabilityFlush(&self.facade);
         let mut journal_tx_guard: Option<DurableProfileJournalGuard<'_>> = None;
         let mut rollback_failed = false;
+        let mut hw_dispatched = false;
         let outcome = self.apply_profile_txn_inner(
             &committed_profile,
             emit_signal,
@@ -352,6 +353,7 @@ impl LiveUccdBackend {
             allow_during_resume,
             &mut journal_tx_guard,
             &mut rollback_failed,
+            &mut hw_dispatched,
             deleted_profile_name_out,
         );
         self.flush_pending_facade_partial_degraded();
@@ -371,6 +373,8 @@ impl LiveUccdBackend {
                         ucc_contracts::WriteState::CompensationFailed
                     } else if self.shutdown_wait_expired.load(Ordering::SeqCst) {
                         ucc_contracts::WriteState::OutcomeUnknown
+                    } else if !hw_dispatched {
+                        ucc_contracts::WriteState::ConfirmedNotApplied
                     } else {
                         ucc_contracts::WriteState::Compensated
                     }
@@ -679,6 +683,7 @@ impl LiveUccdBackend {
         allow_during_resume: bool,
         journal_tx_guard: &mut Option<DurableProfileJournalGuard<'a>>,
         rollback_failed: &mut bool,
+        hw_dispatched: &mut bool,
         mut deleted_profile_name_out: Option<&mut Option<String>>,
     ) -> ApplyOutcome {
         let _durability_flush = DeferredJournalDurabilityFlush(&self.facade);
@@ -1399,6 +1404,7 @@ impl LiveUccdBackend {
         // Phase 1: Reversible CPU writes FIRST (`M8-PROD-04`).
         // Snapshot the power-device revision and effective mode before Phase 1 so any
         // concurrent update during Phases 1-3 remains pending for the reconciler.
+        *hw_dispatched = true;
         if self.expire_due_power_requests() {
             self.notify_power_event();
         }
@@ -1454,19 +1460,24 @@ impl LiveUccdBackend {
         let mut post_phase2_odm_seq = self.odm_write_seq.load(Ordering::SeqCst);
         let mut pre_odm_tdp_seq = self.tdp_write_seq.load(Ordering::SeqCst);
         let mut own_post_odm_tdp_writes: u64 = 0;
-        let odm_write_verified = |code: i32, verify_readback: bool| -> bool {
+        let odm_write_verified = |code: i32, verify_readback: bool| -> (bool, bool) {
             self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
             let res = self.platform.set_perf_profile(code);
             self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+            let wrote_odm = !matches!(
+                res,
+                Err(PlatformError::Unsupported(_) | PlatformError::InvalidArgument(_))
+            );
             if res.is_err() {
-                return false;
+                return (false, wrote_odm);
             }
             if verify_readback {
-                return !self.cooler_suspending.load(Ordering::SeqCst)
+                let ok = !self.cooler_suspending.load(Ordering::SeqCst)
                     && !self.is_ec_poisoned()
                     && matches!(self.platform.read_perf_profile(), Ok(actual) if actual == code);
+                return (ok, wrote_odm);
             }
-            true
+            (true, wrote_odm)
         };
 
         if target_odm_code.is_some() && has_tdps && !hw_odm_prev_present {
@@ -1537,10 +1548,12 @@ impl LiveUccdBackend {
                 pre_odm_tdp_seq = self.tdp_write_seq.load(Ordering::SeqCst);
                 own_post_odm_tdp_writes = 0;
                 let pre_odm_seq = self.odm_write_seq.load(Ordering::SeqCst);
-                let odm_ok = odm_write_verified(code, hw_odm_prev_present);
+                let (odm_ok, odm_wrote) = odm_write_verified(code, hw_odm_prev_present);
                 post_phase2_odm_seq = pre_odm_seq.wrapping_add(2);
-                undo.wrote_odm = true;
-                undo.tdps_written = undo.prev_tdps.len();
+                if odm_wrote {
+                    undo.wrote_odm = true;
+                    undo.tdps_written = undo.prev_tdps.len();
+                }
                 if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
                     return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
@@ -1648,10 +1661,12 @@ impl LiveUccdBackend {
                 pre_odm_tdp_seq = self.tdp_write_seq.load(Ordering::SeqCst);
                 own_post_odm_tdp_writes = 0;
                 let pre_odm_seq = self.odm_write_seq.load(Ordering::SeqCst);
-                let odm_ok = odm_write_verified(code, hw_odm_prev_present);
+                let (odm_ok, odm_wrote) = odm_write_verified(code, hw_odm_prev_present);
                 post_phase2_odm_seq = pre_odm_seq.wrapping_add(2);
-                undo.wrote_odm = true;
-                undo.tdps_written = undo.prev_tdps.len();
+                if odm_wrote {
+                    undo.wrote_odm = true;
+                    undo.tdps_written = undo.prev_tdps.len();
+                }
                 if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
                     return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
@@ -1804,6 +1819,13 @@ impl LiveUccdBackend {
                         );
                     }
                     Err(err) => {
+                        if !matches!(
+                            err,
+                            PlatformError::Unsupported(_) | PlatformError::InvalidArgument(_)
+                        ) && undo.prev_tcc_offset.is_some()
+                        {
+                            undo.wrote_tcc = true;
+                        }
                         if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
                             return self.abort_apply_on_live_hw_abort(
                                 undo,
@@ -1965,7 +1987,11 @@ impl LiveUccdBackend {
                 return ApplyOutcome::Failed;
             }
             let pre_webcam_seq = self.webcam_write_seq.load(Ordering::SeqCst);
-            if !self.set_webcam_internal(profile.webcam.status) {
+            let (wc_ok, wc_wrote_hw) = self.set_webcam_tracked(profile.webcam.status);
+            if wc_wrote_hw && undo.prev_webcam.is_some() {
+                undo.wrote_webcam = true;
+            }
+            if !wc_ok {
                 if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
                     return self.abort_apply_on_live_hw_abort(undo, start_epoch, rollback_failed);
                 }
@@ -2106,9 +2132,7 @@ impl LiveUccdBackend {
                     return ApplyOutcome::Failed;
                 }
                 let pre_ctgp_seq = self.ctgp_write_seq.load(Ordering::SeqCst);
-                if let Some(actual_offset) =
-                    self.set_nvidia_power_offset_internal_checked(offset, false)
-                {
+                if let Some(actual_offset) = self.set_nvidia_power_offset_for_profile_tx(offset) {
                     post_phase2_ctgp_seq = pre_ctgp_seq.wrapping_add(2);
                     undo.wrote_ctgp = true;
                     applied_ctgp = Some(actual_offset);
@@ -2130,11 +2154,7 @@ impl LiveUccdBackend {
                         }
                         return ApplyOutcome::Failed;
                     }
-                    warn!(
-                        profile_id = %profile.id,
-                        offset,
-                        "Profile apply failed: cTGP offset write failed"
-                    );
+                    warn!(profile_id = %profile.id, offset, "Profile apply failed: cTGP offset write failed");
                     if !self.rollback_tx(undo, Some(start_epoch)) {
                         *rollback_failed = true;
                         warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
@@ -2183,6 +2203,13 @@ impl LiveUccdBackend {
                         );
                     }
                     Err(err) => {
+                        if !matches!(
+                            err,
+                            PlatformError::Unsupported(_) | PlatformError::InvalidArgument(_)
+                        ) && undo.prev_dynamic_boost_w.is_some()
+                        {
+                            undo.wrote_dynamic_boost = true;
+                        }
                         if self.txn_aborted_for_live_hw(txn_lifecycle_ok()) {
                             return self.abort_apply_on_live_hw_abort(
                                 undo,
@@ -2333,9 +2360,12 @@ impl LiveUccdBackend {
                         ) {
                             return outcome;
                         }
-                        rewrote_odm_in_phase3 = true;
                         expected_post_odm_tdp_seq = self.tdp_write_seq.load(Ordering::SeqCst);
-                        odm_write_verified(code, hw_odm_prev_present)
+                        let (ok, wrote_odm) = odm_write_verified(code, hw_odm_prev_present);
+                        if wrote_odm {
+                            rewrote_odm_in_phase3 = true;
+                        }
+                        ok
                     };
                     if !odm_ok {
                         warn!(
@@ -2369,8 +2399,11 @@ impl LiveUccdBackend {
                         ) {
                             return outcome;
                         }
-                        rewrote_odm_in_phase3 = true;
-                        odm_write_verified(base_odm, true)
+                        let (ok, wrote_odm) = odm_write_verified(base_odm, true);
+                        if wrote_odm {
+                            rewrote_odm_in_phase3 = true;
+                        }
+                        ok
                     };
                     if !odm_ok {
                         warn!(
@@ -2601,7 +2634,7 @@ impl LiveUccdBackend {
                             undo.prev_ctgp = self.snapshot_unmanaged_ctgp_baseline(tx_id);
                         }
                         if let Some(actual_offset) =
-                            self.set_nvidia_power_offset_internal_checked(offset, false)
+                            self.set_nvidia_power_offset_for_profile_tx(offset)
                         {
                             undo.wrote_ctgp = true;
                             applied_ctgp = Some(actual_offset);
@@ -3054,7 +3087,11 @@ impl LiveUccdBackend {
                 && self.webcam_sw_available_impl()
             {
                 if profile.webcam.use_status {
-                    if !self.set_webcam_internal(profile.webcam.status) {
+                    let (wc_ok, wc_wrote_hw) = self.set_webcam_tracked(profile.webcam.status);
+                    if wc_wrote_hw && undo.prev_webcam.is_some() {
+                        undo.wrote_webcam = true;
+                    }
+                    if !wc_ok {
                         warn!(
                             profile_id = %profile.id,
                             status = profile.webcam.status,
@@ -3071,7 +3108,11 @@ impl LiveUccdBackend {
                     undo.wrote_webcam = true;
                     applied_webcam = Some(profile.webcam.status);
                 } else if let Some(base_wc) = self.lookup_other_in_flight_webcam(tx_id) {
-                    if !self.set_webcam_internal(base_wc) {
+                    let (wc_ok, wc_wrote_hw) = self.set_webcam_tracked(base_wc);
+                    if wc_wrote_hw && undo.prev_webcam.is_some() {
+                        undo.wrote_webcam = true;
+                    }
+                    if !wc_ok {
                         warn!(
                             profile_id = %profile.id,
                             base_wc,
@@ -3805,36 +3846,23 @@ impl LiveUccdBackend {
                 {
                     if let Some(jg) = journal_tx_guard.as_mut() {
                         let settings_applied = jg.is_stage_applied(JOURNAL_RES_SETTINGS);
-                        let settings_state = if settings_applied {
-                            ucc_contracts::WriteState::ConfirmedApplied
-                        } else {
-                            ucc_contracts::WriteState::Compensated
-                        };
-                        if !jg.finish_with_states(
-                            ucc_contracts::WriteState::Compensated,
-                            settings_state,
-                            ucc_contracts::WriteState::Compensated,
-                        ) {
-                            return ApplyOutcome::OutcomeUnknown;
-                        }
-                        // `compute_tx_outcome` classifies mixed
-                        // `(Compensated, ConfirmedApplied, Compensated)` as `PartiallyApplied`
-                        // with only `profile:settings` unresolved; commit a settings-only
-                        // `ConfirmedApplied` record so startup replay resolves it without ever
-                        // marking `profile:active` or `profile:fan_device` as `ConfirmedApplied`.
                         if settings_applied {
-                            let Some(mut settings_jg) = self
-                                .begin_durable_profile_journal_intent_inner(
-                                    &committed_profile.id,
-                                    true,
-                                )
-                            else {
+                            let Some(settings_tx_id) = self.allocate_journal_tx_id() else {
                                 self.facade.defer_journal_durability_unknown();
                                 return ApplyOutcome::OutcomeUnknown;
                             };
-                            if !settings_jg.finish(ucc_contracts::WriteState::ConfirmedApplied) {
+                            if !jg.finish_deferred_settings_applied(
+                                settings_tx_id,
+                                &committed_profile.id,
+                            ) {
                                 return ApplyOutcome::OutcomeUnknown;
                             }
+                        } else if !jg.finish_with_states(
+                            ucc_contracts::WriteState::Compensated,
+                            ucc_contracts::WriteState::Compensated,
+                            ucc_contracts::WriteState::Compensated,
+                        ) {
+                            return ApplyOutcome::OutcomeUnknown;
                         }
                     }
                     let deferred_base_sync = updates_base_profile.then(|| {
@@ -4323,6 +4351,41 @@ impl LiveUccdBackend {
                 if !post_unlock_tx_unknown
                     && tx_report.outcome == ucc_contracts::TxOutcome::Committed
                 {
+                    // P1-18: `ProfileTxEngine` intentionally keeps `applied.committed_profile_*`
+                    // untouched for `software_only: true` requests. Since `uccd` already executed
+                    // hardware phases (`*hw_dispatched`) before calling `execute_profile_tx` in
+                    // `software_only` mode (to avoid double-journaling), record the committed
+                    // profile id/gen here once the commit succeeds.
+                    if *hw_dispatched {
+                        let _ =
+                            self.facade
+                                .state_store()
+                                .try_commit_transition_result(None, |st| {
+                                    if self.profile_commit_epoch.load(Ordering::SeqCst) != new_epoch
+                                    {
+                                        return Err(());
+                                    }
+                                    let mut changed = false;
+                                    if tx_generation >= st.applied.committed_profile_gen {
+                                        if st.applied.committed_profile_id.as_deref()
+                                            != Some(committed_profile.id.as_str())
+                                        {
+                                            st.applied.committed_profile_id =
+                                                Some(committed_profile.id.clone());
+                                            changed = true;
+                                        }
+                                        if st.applied.committed_profile_gen < tx_generation {
+                                            st.applied.committed_profile_gen = tx_generation;
+                                            changed = true;
+                                        }
+                                    }
+                                    if changed {
+                                        Ok(())
+                                    } else {
+                                        Err(())
+                                    }
+                                });
+                    }
                     if !updates_base_profile {
                         let revert_active_to_pre_tx = is_lease_apply;
                         let _ =
@@ -5967,6 +6030,183 @@ impl DurableProfileJournalGuard<'_> {
         }
     }
 
+    /// Atomically finalizes a deferred-by-active-lease transaction where `profile:settings`
+    /// was already durably applied (`ConfirmedApplied`) while hardware stages were rolled
+    /// back (`Compensated`). Holds `io_lock` across the terminal write and the single-fsync
+    /// covering `profile:settings` `ConfirmedApplied` record so no concurrent transaction
+    /// can interleave and no second `DurableProfileJournalGuard` is opened (`P1-13`).
+    fn finish_deferred_settings_applied(
+        &mut self,
+        settings_tx_id: u64,
+        target_profile_id: &str,
+    ) -> bool {
+        use ucc_contracts::WriteState;
+        let Some(mut guard) = self.inner.take() else {
+            return true;
+        };
+        let mut io_state = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let state_for = |resource: &str| match resource {
+            JOURNAL_RES_SETTINGS => WriteState::ConfirmedApplied,
+            _ => WriteState::Compensated,
+        };
+        let needs_dispatch = !guard.is_dispatched()
+            && self.entries.iter().any(|entry| {
+                !matches!(
+                    state_for(&entry.resource.0),
+                    WriteState::ConfirmedNotApplied | WriteState::Superseded
+                )
+            });
+        if needs_dispatch {
+            if let Err(err) = guard.mark_dispatched() {
+                if self.in_flight_counted {
+                    io_state.0 = io_state.0.saturating_sub(1);
+                    self.in_flight_counted = false;
+                }
+                io_state.1 = false;
+                drop(io_state);
+                warn!(
+                    tx_id = self.tx_id,
+                    error = %err,
+                    "Failed to persist Dispatched transition before deferred lease finalization; latching durability_unknown"
+                );
+                self.facade.defer_journal_durability_unknown();
+                return false;
+            }
+            for entry in &mut self.entries {
+                entry.state = WriteState::Dispatched;
+            }
+        }
+
+        let mut inter_batch: Vec<ucc_contracts::JournalEntry> = Vec::new();
+        let mut final_states: Vec<WriteState> = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            let mut target = state_for(&entry.resource.0);
+            if entry.state == WriteState::ConfirmedApplied && target == WriteState::OutcomeUnknown {
+                target = WriteState::ConfirmedApplied;
+            }
+            let hops: &[WriteState] = match (entry.state, target) {
+                (WriteState::Dispatched, WriteState::Superseded) => &[WriteState::OutcomeUnknown],
+                (
+                    WriteState::Dispatched,
+                    WriteState::Compensated
+                    | WriteState::CompensationFailed
+                    | WriteState::CompensationUnknown
+                    | WriteState::CompensationConflict,
+                ) => &[WriteState::OutcomeUnknown, WriteState::CompensationPending],
+                (
+                    WriteState::ConfirmedApplied,
+                    WriteState::Compensated
+                    | WriteState::CompensationFailed
+                    | WriteState::CompensationUnknown
+                    | WriteState::CompensationConflict,
+                ) => &[WriteState::CompensationPending],
+                _ => &[],
+            };
+            for &hop in hops {
+                let mut e = entry.clone();
+                e.state = hop;
+                inter_batch.push(e);
+            }
+            final_states.push(target);
+        }
+        if !inter_batch.is_empty() {
+            if let Err(err) = self.journal.append_durable_batch(self.tx_id, &inter_batch) {
+                if self.in_flight_counted {
+                    io_state.0 = io_state.0.saturating_sub(1);
+                    self.in_flight_counted = false;
+                }
+                io_state.1 = false;
+                drop(io_state);
+                warn!(
+                    tx_id = self.tx_id,
+                    error = %err,
+                    "Failed to persist intermediate deferred lease DAG transition; latching durability_unknown"
+                );
+                self.facade.defer_journal_durability_unknown();
+                return false;
+            }
+        }
+
+        for (entry, target) in self.entries.iter_mut().zip(final_states) {
+            entry.state = target;
+        }
+        if let Err(err) = guard.finish(&self.entries) {
+            if self.in_flight_counted {
+                io_state.0 = io_state.0.saturating_sub(1);
+                self.in_flight_counted = false;
+            }
+            io_state.1 = false;
+            drop(io_state);
+            warn!(
+                tx_id = self.tx_id,
+                error = %err,
+                "Failed to persist terminal deferred lease TxJournal outcome; latching durability_unknown"
+            );
+            self.facade.defer_journal_durability_unknown();
+            false
+        } else {
+            let settings_entry = self
+                .entries
+                .iter()
+                .find(|e| e.resource.0 == JOURNAL_RES_SETTINGS);
+            let expected_rev = settings_entry.map(|e| e.expected_resource_rev).unwrap_or(0);
+            let baseline_value = settings_entry
+                .map(|e| e.baseline_value.clone())
+                .unwrap_or_else(|| ucc_contracts::ResourceValue::Text(String::new()));
+            let target_value = ucc_contracts::ResourceValue::Text(target_profile_id.to_string());
+            let mk = |state| ucc_contracts::JournalEntry {
+                op_id: ucc_contracts::OpId(1),
+                resource: ucc_contracts::ResourceKey::new(JOURNAL_RES_SETTINGS),
+                expected_resource_rev: expected_rev,
+                baseline_value: baseline_value.clone(),
+                target_value: target_value.clone(),
+                state,
+            };
+            let covering = [
+                mk(WriteState::NotStarted),
+                mk(WriteState::Dispatched),
+                mk(WriteState::ConfirmedApplied),
+            ];
+            if let Err(err) = self.journal.append_durable_batch(settings_tx_id, &covering) {
+                if self.in_flight_counted {
+                    io_state.0 = io_state.0.saturating_sub(1);
+                    self.in_flight_counted = false;
+                }
+                io_state.1 = false;
+                drop(io_state);
+                warn!(
+                    tx_id = settings_tx_id,
+                    error = %err,
+                    "Failed to persist covering settings ConfirmedApplied TxJournal record; latching durability_unknown"
+                );
+                self.facade.defer_journal_durability_unknown();
+                return false;
+            }
+            if self.in_flight_counted {
+                io_state.0 = io_state.0.saturating_sub(1);
+                self.in_flight_counted = false;
+            }
+            if io_state.0 == 0
+                && !self.facade.is_profile_journal_blocked()
+                && !ucc_config::is_read_only_preview()
+                && std::fs::symlink_metadata(self.journal.path())
+                    .map(|m| {
+                        m.is_file() && m.len() >= (ucc_daemon_core::MAX_JOURNAL_BYTES / 2) as u64
+                    })
+                    .unwrap_or(false)
+            {
+                if let Ok(r) = self.journal.replay_and_recover() {
+                    if r.unresolved_tx_ids.is_empty() {
+                        if let Err(err) = self.journal.compact(&[]) {
+                            tracing::warn!(error = %err, "failed to compact profile journal");
+                        }
+                    }
+                }
+            }
+            true
+        }
+    }
+
     fn finish(&mut self, final_state: ucc_contracts::WriteState) -> bool {
         self.finish_with_states(final_state, final_state, final_state)
     }
@@ -6004,6 +6244,37 @@ impl LiveUccdBackend {
         INJECT_NEXT_SETTINGS_DURABILITY_UNCERTAIN.with(|flag| flag.replace(false))
     }
 
+    /// Calls `set_webcam_internal` and returns `(ok, wrote_hw)` where `wrote_hw` is `true`
+    /// when `self.platform.set_webcam` was actually dispatched (even if it returned an error),
+    /// ensuring rollback restores `prev_webcam` on partial hardware mutation (`P1-09`).
+    fn set_webcam_tracked(&self, enabled: bool) -> (bool, bool) {
+        let pre_seq = self.webcam_write_seq.load(Ordering::SeqCst);
+        let ok = self.set_webcam_internal(enabled);
+        let wrote_hw = self.webcam_write_seq.load(Ordering::SeqCst) != pre_seq;
+        (ok, wrote_hw)
+    }
+
+    fn allocate_journal_tx_id(&self) -> Option<u64> {
+        let mut cur = self.next_journal_tx_id.load(Ordering::Acquire);
+        loop {
+            let Some(next) = (cur != u64::MAX).then(|| cur.checked_add(1)).flatten() else {
+                if !self.facade.is_profile_journal_blocked() {
+                    self.facade.defer_journal_durability_unknown();
+                }
+                return None;
+            };
+            match self.next_journal_tx_id.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(cur),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     fn begin_durable_profile_journal_intent(
         &self,
         target_profile_id: &str,
@@ -6016,26 +6287,7 @@ impl LiveUccdBackend {
         target_profile_id: &str,
         settings_only: bool,
     ) -> Option<DurableProfileJournalGuard<'_>> {
-        let tx_id = {
-            let mut cur = self.next_journal_tx_id.load(Ordering::Acquire);
-            loop {
-                let Some(next) = (cur != u64::MAX).then(|| cur.checked_add(1)).flatten() else {
-                    if !self.facade.is_profile_journal_blocked() {
-                        self.facade.defer_journal_durability_unknown();
-                    }
-                    return None;
-                };
-                match self.next_journal_tx_id.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break cur,
-                    Err(actual) => cur = actual,
-                }
-            }
-        };
+        let tx_id = self.allocate_journal_tx_id()?;
         let prev_profile_id = self.read_rw(&self.active_profile).id.clone();
         let expected_rev = self.facade.state_store().load().published_revision;
         let entries = if settings_only {

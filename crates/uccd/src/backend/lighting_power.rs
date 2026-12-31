@@ -1658,9 +1658,28 @@ impl LiveUccdBackend {
                 let res = ctrl.apply_effect(&effective_spec);
                 self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                 self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst);
+                drop(ctrl);
                 if let Err(err) = res {
                     tracing::warn!(
                         "set_keyboard_backlight_states_json (hwEffect) rejected: ctrl.apply_effect failed: {err}"
+                    );
+                    return false;
+                }
+                let (persisted, durability_unknown) = self.update_settings_with_commit_deferred(
+                    |s| {
+                        s.extra
+                            .insert("keyboardHwEffect".to_string(), spec.to_json());
+                        Some(())
+                    },
+                    || {},
+                );
+                drop(_reconcile_guard);
+                if durability_unknown {
+                    self.facade.mark_journal_durability_unknown();
+                }
+                if persisted.is_none() {
+                    tracing::warn!(
+                        "set_keyboard_backlight_states_json (hwEffect) failed to persist settings"
                     );
                     return false;
                 }
@@ -1876,6 +1895,7 @@ impl LiveUccdBackend {
                     return Some(KbSettingsOutcome::Superseded);
                 }
                 s.keyboard_backlight_states = Some(states.clone());
+                s.extra.remove("keyboardHwEffect");
                 let is_temp = self.read_rw(&self.temp_profile_name).is_some();
                 let active_id = self.read_rw(&self.active_profile).id.clone();
                 if !is_temp {
@@ -2306,18 +2326,57 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_hardware_boot_lighting_json_impl(&self) -> String {
-        let kb_live = self
-            .lock_mutex(&self.keyboard_ctrl)
-            .read_hw_effect()
-            .ok()
-            .flatten()
-            .map(|r| r.to_json());
-        let lb_live = self
-            .lock_mutex(&self.lightbar_ctrl)
-            .read_hw_effect()
-            .ok()
-            .flatten()
-            .map(|r| r.to_json());
+        let blocked = || {
+            self.is_vendor_unsupported()
+                || ucc_config::is_read_only_preview()
+                || self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
+                || self.is_hid_lighting_poisoned()
+        };
+        let (kb_live, lb_live) = if blocked() {
+            (None, None)
+        } else if let Some(_op_guard) = self.enter_hardware_op() {
+            if blocked() {
+                (None, None)
+            } else {
+                self.run_arbited_write(
+                    ucc_daemon_core::HardwareDomain::HidLighting,
+                    ucc_daemon_core::ArbiterPriority::P2Interactive,
+                    || {
+                        if blocked() {
+                            return (None, None);
+                        }
+                        let kb = self
+                            .lock_mutex(&self.keyboard_ctrl)
+                            .read_hw_effect()
+                            .ok()
+                            .flatten()
+                            .map(|r| r.to_json());
+                        let lb = self
+                            .lock_mutex(&self.lightbar_ctrl)
+                            .read_hw_effect()
+                            .ok()
+                            .flatten()
+                            .map(|r| r.to_json());
+                        (kb, lb)
+                    },
+                )
+                .unwrap_or((None, None))
+            }
+        } else {
+            (None, None)
+        };
+        let lb_ctrl = lb_live
+            .as_ref()
+            .and_then(|v| v.get("ctrl"))
+            .and_then(Value::as_u64);
+        let lightbar_live = if lb_ctrl == Some(0x22) {
+            lb_live.clone()
+        } else {
+            None
+        };
+        let lid_logo_live = if lb_ctrl == Some(0x23) { lb_live } else { None };
         let saved = self.lock_mutex(&self.boot_lighting_saved).clone();
         serde_json::json!({
             "keyboard": {
@@ -2325,11 +2384,11 @@ impl LiveUccdBackend {
                 "saved": saved.get("keyboard").cloned().unwrap_or(Value::Null),
             },
             "lightbar": {
-                "live_0x88": lb_live,
+                "live_0x88": lightbar_live,
                 "saved": saved.get("lightbar").cloned().unwrap_or(Value::Null),
             },
             "lid_logo": {
-                "live_0x88": lb_live,
+                "live_0x88": lid_logo_live,
                 "saved": saved.get("lid_logo").cloned().unwrap_or(Value::Null),
             },
         })
@@ -2353,49 +2412,124 @@ impl LiveUccdBackend {
         let Some(target) = obj.get("target").and_then(Value::as_str) else {
             return false;
         };
-        let enabled = obj
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let timeout = obj
-            .get("timeout")
-            .and_then(Value::as_u64)
-            .map(|n| n.clamp(0, 30) as u8)
-            .unwrap_or(4);
+        if !matches!(target, "keyboard" | "lightbar" | "lid_logo") {
+            return false;
+        }
+        let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let raw_timeout = obj.get("timeout").and_then(Value::as_u64).unwrap_or(4);
+        let timeout = if enabled {
+            raw_timeout.clamp(1, 30) as u8
+        } else {
+            raw_timeout.clamp(0, 30) as u8
+        };
         let Some(hw_val) = obj.get("hw_effect").or_else(|| obj.get("hwEffect")) else {
             return false;
         };
         let Ok(spec) = ucc_lighting::HwEffectSpec::from_json(hw_val) else {
             return false;
         };
+        let gates_blocked = || {
+            self.is_vendor_unsupported()
+                || ucc_config::is_read_only_preview()
+                || self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || self.is_ec_poisoned()
+                || self.is_hid_lighting_poisoned()
+                || !self.allows_runtime_mutation()
+                || self.is_tx_journal_blocked()
+        };
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        let write_res = match target {
-            "keyboard" => self
-                .lock_mutex(&self.keyboard_ctrl)
-                .save_boot_effect(enabled, timeout, &spec),
-            "lightbar" => self
-                .lock_mutex(&self.lightbar_ctrl)
-                .save_boot_effect(false, enabled, timeout, &spec),
-            "lid_logo" => self
-                .lock_mutex(&self.lightbar_ctrl)
-                .save_boot_effect(true, enabled, timeout, &spec),
-            _ => return false,
+        if gates_blocked() {
+            return false;
+        }
+        let entry = serde_json::json!({
+            "enabled": enabled,
+            "timeout": timeout,
+            "hw_effect": spec.to_json(),
+        });
+        let (write_res, durability_unknown, persisted_ok) = if target == "keyboard" {
+            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if gates_blocked() {
+                return false;
+            }
+            let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+            if gates_blocked() {
+                return false;
+            }
+            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+            let res = ctrl.save_boot_effect(enabled, timeout, &spec);
+            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+            self.kb_hw_writer_seq.fetch_add(1, Ordering::SeqCst);
+            drop(ctrl);
+            if res.is_err() {
+                (res, false, false)
+            } else {
+                let (persisted, dur_unknown) = self.update_settings_with_commit_deferred(
+                    |s| {
+                        let map = s
+                            .extra
+                            .entry("hardwareBootLighting".to_string())
+                            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                        if let Some(m) = map.as_object_mut() {
+                            m.insert(target.to_string(), entry.clone());
+                        } else {
+                            let mut m = serde_json::Map::new();
+                            m.insert(target.to_string(), entry.clone());
+                            *map = Value::Object(m);
+                        }
+                        Some(())
+                    },
+                    || {
+                        self.lock_mutex(&self.boot_lighting_saved)
+                            .insert(target.to_string(), entry.clone());
+                    },
+                );
+                (Ok(()), dur_unknown, persisted.is_some())
+            }
+        } else {
+            let is_logo = target == "lid_logo";
+            let mut ctrl = self.lock_mutex(&self.lightbar_ctrl);
+            if gates_blocked() {
+                return false;
+            }
+            let res = ctrl.save_boot_effect(is_logo, enabled, timeout, &spec);
+            drop(ctrl);
+            if res.is_err() {
+                (res, false, false)
+            } else {
+                let (persisted, dur_unknown) = self.update_settings_with_commit_deferred(
+                    |s| {
+                        let map = s
+                            .extra
+                            .entry("hardwareBootLighting".to_string())
+                            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                        if let Some(m) = map.as_object_mut() {
+                            m.insert(target.to_string(), entry.clone());
+                        } else {
+                            let mut m = serde_json::Map::new();
+                            m.insert(target.to_string(), entry.clone());
+                            *map = Value::Object(m);
+                        }
+                        Some(())
+                    },
+                    || {
+                        self.lock_mutex(&self.boot_lighting_saved)
+                            .insert(target.to_string(), entry.clone());
+                    },
+                );
+                (Ok(()), dur_unknown, persisted.is_some())
+            }
         };
+        if durability_unknown {
+            self.facade.mark_journal_durability_unknown();
+        }
         if let Err(err) = write_res {
             tracing::warn!(target, error = %err, "save_hardware_boot_lighting_json failed");
             return false;
         }
-        self.lock_mutex(&self.boot_lighting_saved).insert(
-            target.to_string(),
-            serde_json::json!({
-                "enabled": enabled,
-                "timeout": timeout,
-                "hw_effect": spec.to_json(),
-            }),
-        );
-        true
+        persisted_ok
     }
 
     /// Atomically toggles the chassis lightbar `enabled` flag for the active power mode under

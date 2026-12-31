@@ -491,9 +491,12 @@ async fn production_bluez_client_discovers_connects_and_drives_cooler_controller
     assert!(!session.is_connected().await);
 
     let pkts = written_packets.lock().await;
-    assert_eq!(pkts.len(), 2);
+    assert_eq!(pkts.len(), 4);
     assert_eq!(pkts[0], [0xfe, 0x1b, 0x01, 70, 0x00, 0x00, 0x00, 0xef]);
     assert_eq!(pkts[1], [0xfe, 0x1c, 0x01, 60, 0x03, 0x00, 0x00, 0xef]);
+    // P1-21: disconnect() sends turn_off(CMD_FAN) then turn_off(CMD_PUMP)
+    assert_eq!(pkts[2], [0xfe, 0x1b, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef]);
+    assert_eq!(pkts[3], [0xfe, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef]);
 }
 
 #[tokio::test]

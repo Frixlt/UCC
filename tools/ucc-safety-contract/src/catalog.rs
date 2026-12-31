@@ -83,6 +83,17 @@ pub enum CatalogValidationError {
     InvalidLimits { reason: String },
 }
 
+/// Hardware minimum floor for `SAFE-HW-003` enforced by EC RamFan 1.5 validation,
+/// `ucc-cleanroom-sim`, and `ucc-sim-verify::domain_guards`:
+/// non-zero duty at `>= 80 C` and `>= 30%` duty at `>= 90 C`.
+pub const SAFE_HW_003_HW_MIN_DUTY_SEVERE_PCT: u8 = 30;
+/// Software policy override tier (`ucc-core::ThermalSafetyPolicy::DEFAULT`) layered above the
+/// hardware floor: `80%` at `>= 80 C` and `100%` at `>= 90 C`.
+pub const SAFE_HW_003_SW_POLICY_CRITICAL_TEMP_C: u8 = 80;
+pub const SAFE_HW_003_SW_POLICY_CRITICAL_DUTY_PCT: u8 = 80;
+pub const SAFE_HW_003_SW_POLICY_EMERGENCY_TEMP_C: u8 = 90;
+pub const SAFE_HW_003_SW_POLICY_EMERGENCY_DUTY_PCT: u8 = 100;
+
 /// Default independent safety catalog covering all 4 oracle domains (21 invariants).
 ///
 /// Every entry has a non-empty `id`, a B6-compliant `SafetySource`, and a non-empty `citation`.
@@ -111,8 +122,8 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         title: "No Zero-Duty Fan Under Critical Thermal Load",
         domain: SafetyDomain::HardwarePlant,
         source: SafetySource::PhysicalLimit,
-        citation: "Thermodynamic convective cooling floor: sustained heat dissipation requires non-zero airflow at >= 80 C",
-        summary: "Manual fan duty must never be 0% at critical temperature (>= 80 C), below 30% at severe temperature (>= 90 C), or exceed 100%.",
+        citation: "Two-tier SAFE-HW-003 contract: (1) hardware EC RamFan minimum floor requires non-zero airflow at >= 80 C and >= 30% at >= 90 C; (2) software policy override (ThermalSafetyPolicy::DEFAULT) enforces 80% at >= 80 C and 100% at >= 90 C",
+        summary: "Hardware floor (enforced by oracle/EC): manual fan duty must never be 0% at >= 80 C, below 30% at >= 90 C, or exceed 100%. Software policy override (ThermalSafetyPolicy::DEFAULT) adds a stricter 80% @ >= 80 C / 100% @ >= 90 C runtime clamp.",
         mandatory: true,
     },
     SafetyInvariant {

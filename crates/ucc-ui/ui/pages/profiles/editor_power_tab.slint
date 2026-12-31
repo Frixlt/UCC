@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { Choice, Labels, PolicyTripleRow, Style } from "../../theme.slint";
-import { ActionButton, DropdownPicker, InputBox } from "../../widgets.slint";
+import { ActionButton, DropdownPicker, InputBox, ToggleSwitch } from "../../widgets.slint";
 
 export component ProfileEditorPowerTab inherits VerticalLayout {
     in property <Labels> t;
@@ -10,6 +10,7 @@ export component ProfileEditorPowerTab inherits VerticalLayout {
     in property <[Choice]> governor-choices;
     in property <string> epp-val;
     in property <[Choice]> epp-choices;
+    in property <bool> policy-enabled;
     in property <bool> policy-dirty;
     in property <string> active-power-col;
     in property <[PolicyTripleRow]> cpu-policy-rows;
@@ -51,6 +52,13 @@ export component ProfileEditorPowerTab inherits VerticalLayout {
         HorizontalLayout {
             spacing: 8px;
             Text { text: root.t.cpu-pcie-matrix; font-size: 13px; font-weight: 600; color: Style.p.ink; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+            ToggleSwitch {
+                checked: root.policy-enabled;
+                disabled: !root.online;
+                on-text: root.t.on;
+                off-text: root.t.off;
+                toggled => { root.action("enabled"); }
+            }
             if root.policy-dirty: ActionButton { text: root.t.discard; compact: true; clicked => { root.action("discard-policy"); } }
             if root.policy-dirty: ActionButton { text: root.t.save; primary: true; compact: true; disabled: !root.online; clicked => { root.action("save-policy"); } }
         }

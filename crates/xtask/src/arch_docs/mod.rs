@@ -90,6 +90,8 @@ pub fn resolve_release_gate_routing(
     if is_pre {
         if major >= 2 {
             Ok((ArchDocsMode::RcGate, Some("2.0.0"), true))
+        } else if major == 1 && minor >= 3 {
+            Ok((ArchDocsMode::RcGate, Some("1.3.0"), true))
         } else if major == 1 && minor >= 2 {
             Ok((ArchDocsMode::RcGate, Some("1.2.0"), true))
         } else {
@@ -97,6 +99,8 @@ pub fn resolve_release_gate_routing(
         }
     } else if major >= 2 {
         Ok((ArchDocsMode::ReleaseGate, Some("2.0.0"), false))
+    } else if major == 1 && minor >= 3 {
+        Ok((ArchDocsMode::ReleaseGate, Some("1.3.0"), false))
     } else if major == 1 && minor >= 2 {
         Ok((ArchDocsMode::ReleaseGate, Some("1.2.0"), false))
     } else {
@@ -236,6 +240,7 @@ fn run_evidence_stage(
     let ctx = EvidenceCheckCtx {
         repo_root: &cfg.repo_root,
         anchors: &anchors,
+        target_release: cfg.target_release.as_deref(),
         expected_revision: cfg.expected_revision.as_deref(),
         pqc_verifier_bin: cfg.pqc_verifier_bin.as_deref(),
         evidence_dir: cfg.evidence_dir.as_deref(),
@@ -371,5 +376,34 @@ fn build_report(cfg: &ArchDocsConfig, errors: Vec<String>) -> ArchDocsReport {
         passed: errors.is_empty(),
         error_count: errors.len(),
         errors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_gate_routing_distinguishes_v1_3_from_v1_2() {
+        assert_eq!(
+            resolve_release_gate_routing("1.3.0-rc.1"),
+            Ok((ArchDocsMode::RcGate, Some("1.3.0"), true))
+        );
+        assert_eq!(
+            resolve_release_gate_routing("1.3.0"),
+            Ok((ArchDocsMode::ReleaseGate, Some("1.3.0"), false))
+        );
+        assert_eq!(
+            resolve_release_gate_routing("1.2.0-rc.3"),
+            Ok((ArchDocsMode::RcGate, Some("1.2.0"), true))
+        );
+        assert_eq!(
+            resolve_release_gate_routing("1.2.0"),
+            Ok((ArchDocsMode::ReleaseGate, Some("1.2.0"), false))
+        );
+        assert_eq!(
+            resolve_release_gate_routing("2.0.0"),
+            Ok((ArchDocsMode::ReleaseGate, Some("2.0.0"), false))
+        );
     }
 }

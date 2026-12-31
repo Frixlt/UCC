@@ -6,6 +6,7 @@ mod navigation;
 mod peripherals;
 mod power_dgpu;
 mod profiles;
+mod profiles_extra;
 
 use crate::{
     ipc::{Call, Route},

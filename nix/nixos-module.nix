@@ -90,6 +90,7 @@ in
       wants = [ "systemd-modules-load.service" ];
       after = [
         "dbus.service"
+        "bluetooth.service"
         "systemd-modules-load.service"
         "systemd-udev-trigger.service"
         "nvidia-persistenced.service"

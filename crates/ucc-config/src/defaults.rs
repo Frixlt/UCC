@@ -41,6 +41,7 @@ pub fn default_max_energy_save_profile() -> UccProfile {
         use_brightness: true,
         refresh_rate: 60,
         use_ref_rate: false,
+        refresh_rate_mode: None,
         x_resolution: 1920,
         y_resolution: 1080,
         use_resolution: false,

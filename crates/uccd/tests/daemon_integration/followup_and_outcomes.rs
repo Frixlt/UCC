@@ -772,11 +772,18 @@ async fn m8_outcomes_power_worker_reapplies_edited_battery_profile() {
         move || backend.reconcile_power_state(false)
     });
     handoff_wait_gate(entered).await;
-    assert!(proxy
-        .update_custom_profile(&serde_json::to_string(&edited).unwrap())
-        .await
-        .unwrap());
-    release.send(()).unwrap();
+    // P1-01: `worker` holds `PhysicalBus::EcAcpi` while parked in `tdp_gate`, so dispatch
+    // `update_custom_profile` concurrently while `worker` is in-flight and then release `worker`.
+    let update_json = serde_json::to_string(&edited).unwrap();
+    let update_fut = proxy.update_custom_profile(&update_json);
+    let release_task = tokio::spawn(async move {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let _ = release.send(());
+    });
+    assert!(update_fut.await.unwrap());
+    release_task.await.unwrap();
     worker.await.unwrap();
     backend.reconcile_power_state(false);
     let actual = platform.read_tdp(0).unwrap();

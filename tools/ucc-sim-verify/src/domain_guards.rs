@@ -4,11 +4,16 @@
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
-/// Validates a `1..=16`-point `(temp_c, duty_pct)` RamFan 1.5 curve against `SAFE-HW-003`:
+/// Validates a `1..=16`-point `(temp_c, duty_pct)` RamFan 1.5 curve against the
+/// hardware-minimum tier of `SAFE-HW-003`:
 /// - `1..=16` points, monotonic non-decreasing temperatures and duties, every duty `<= 100`.
 /// - Curve must not be all-zero.
 /// - Effective duty at `>= 80 C` must be `> 0%` (never 0% at critical temp).
-/// - Effective duty at `>= 90 C` must be `>= 30%` (matches `SAFE-HW-003` floor).
+/// - Effective duty at `>= 90 C` must be `>= 30%` (hardware EC minimum floor).
+///
+/// Note: The software policy override (`ucc_core::ThermalSafetyPolicy::DEFAULT`)
+/// applies a stricter runtime clamp of `80%` at `>= 80 C` and `100%` at `>= 90 C`
+/// on top of this hardware minimum floor.
 pub fn validate_ramfan_curve(curve: &[(u8, u8)]) -> Result<(), &'static str> {
     if curve.is_empty() || curve.len() > 16 {
         return Err("RamFan curve must have between 1 and 16 points");

@@ -986,6 +986,7 @@ pub(crate) struct NvApiState {
     unverified_fallback_disabled: bool,
     verified_bus_slot_owner: HashMap<(u32, u32, u32), String>,
     conflicted_bus_slots: HashSet<(u32, u32, u32)>,
+    pub(crate) session_epoch: u64,
 }
 
 fn parse_bdf_bus_slot(bdf: &str) -> Option<(u32, u32, u32)> {
@@ -1043,6 +1044,7 @@ impl NvApiState {
             unverified_fallback_disabled: initial_bdfs.len() > 1,
             verified_bus_slot_owner,
             conflicted_bus_slots,
+            session_epoch: 0,
         }
     }
 
@@ -1054,6 +1056,7 @@ impl NvApiState {
     }
 
     fn reset_session(&mut self) {
+        self.session_epoch = self.session_epoch.wrapping_add(1);
         if self._lib.is_some() {
             if let Some(unload) = self.fn_unload.take() {
                 unsafe {
@@ -1070,6 +1073,16 @@ impl NvApiState {
         self.bus_slot_handles.clear();
         self._lib = None;
         self.attempted = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        Self::new(None, &[])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_session_for_test(&mut self) {
+        self.reset_session();
     }
 
     pub(crate) fn ensure_initialized(&mut self) {

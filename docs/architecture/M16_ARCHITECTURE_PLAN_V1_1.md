@@ -20,7 +20,7 @@
 | `crates/uccd/src/backend/profile_tx.rs` | **2 564 LOC** | Императивный 3-фазный транзакционный код с 6 ручными `*_write_seq` и 4 `in_flight_*_baselines` |
 | `crates/uccd/src/backend/display_gpu.rs` (историч.; разделён на `display_mux.rs` и `nvml_cache.rs`) | **2 296 LOC** | Смешение NVML, cTGP, зарядки батареи, PRIME, backlight, webcam, PCI sysfs и кэша SystemInfo |
 | `crates/uccd/src/backend/cooling.rs` | **1 641 LOC** | `FanController` + BLE GATT СЖО + валидация кастомных профилей в одном файле |
-| `crates/uccd/src/backend/dbus_impl.rs` | **1 437 LOC** | 161 D-Bus/IPC методов и 7 сигналов (130 на базовом срезе `90c8344`; 137 в `v1.2.1-clean`; 161/7 в `v1.3.0` с v2 EC и dGPU tuning методами, переведено на `UccdFacade`) |
+| `crates/uccd/src/backend/dbus_impl.rs` | **1 437 LOC** | 163 D-Bus/IPC методов и 7 сигналов (130 на базовом срезе `90c8344`; 137 в `v1.2.1-clean`; 163/7 в `v1.3.0` с v2 EC и dGPU tuning методами, переведено на `UccdFacade`) |
 | `crates/uccd/src/orchestrator.rs` | **1 424 LOC** | Управление 8 OS-воркерами, WMI-поллером `0x00B0` и shutdown handoff через прямой доступ к бэкенду |
 
 ### Конкретные дефекты, проявленные на Фазе 2 ревью `v1.0.0` как следствие God Object
@@ -39,7 +39,7 @@
 - **`OffloadLane` (`crates/ucc-dbus/src/interface.rs`):** 8 семафорных линий (`Read=16`, 6 мутационных линий по `4`, `Misc=8`). В M16 `Read` RPC явно разделяются на два класса: (а) **inline lock-free** (`StateStore`/`CapabilityRegistry` через `ArcSwap`, обходят `OffloadWorkerPool`: `GetCpuPowerValuesJSON`, `GetDGpuInfoValuesJSON`, `GetFanDataCPU/GPU1/GPU2`, `GetSystemInfoJSON`, `GetDriverHealthJSON`, `GetPowerPolicyJSON`, `GetActiveProfileJSON`, `GetSettingsJSON`, `GetCapabilitiesJSON`, `GetActiveLeasesJSON`, `GetDiagnosticsJSON`, capability-флаги) и (б) **blocking `OffloadLane::Read`** (сохраняется для `GetPrimeState`, `GetDisplayModesJSON`, `GetKeyboardBacklightStatesJSON`, `GetCharge*`, `GetFnLock*`, `ODMPowerLimitsJSON`, `GetMonitorDataSince` и прочих `Read`-методов с sysfs/HID/subprocess I/O до их перевода на `StateStore`). Мутационные линии работают как транспортный ingress-ограничитель перед `ActionExecutor` и `HardwareArbiter`.
 - **`DbusSignalEvent` (`crates/uccd/src/backend.rs`, 7 сигналов):** эволюционирует в типизированную `EventBus` с 1:1 маппингом всех 7 сигналов на оба D-Bus интерфейса (`com.uniwill.uccd` и legacy-алиас `de.uniwill.uccd`).
 - **`UwccHotkeyEvent` и `UinputEmitter` (`crates/ucc-hardware/src/uwcc/wmi_events.rs`, включая `KEY_F14 = 184`):** используются напрямую как встроенный источник событий (без дублирования).
-- **`UccdBackend` (`crates/ucc-dbus/src/backend.rs`, 161 D-Bus/IPC метод в `v1.3.0` + 3 внутренних `*_with_sender`/`on_client_disconnected`) + JSON-RPC/Named Pipe (`ipc.rs`, `named_pipe.rs`):** сохраняют 100% обратную совместимость для `ucc-ui` (Rust/Slint), `ucc-cli`, `ucc-desktop-tray`, `ucc-session-agent` и `ucc-gnome` (Qt6 `ucc-gui` / `libucc-dbus` удалены в `v1.3.0-rc.1`).
+- **`UccdBackend` (`crates/ucc-dbus/src/backend.rs`, 163 D-Bus/IPC метода в `v1.3.0` + 3 внутренних `*_with_sender`/`on_client_disconnected`) + JSON-RPC/Named Pipe (`ipc.rs`, `named_pipe.rs`):** сохраняют 100% обратную совместимость для `ucc-ui` (Rust/Slint), `ucc-cli`, `ucc-desktop-tray`, `ucc-session-agent` и `ucc-gnome` (Qt6 `ucc-gui` / `libucc-dbus` удалены в `v1.3.0-rc.1`).
 - **`deny.toml`, `xtask`, CI (`build.yml`, `windows-check.yml`, `nix.yml`, `release.yml`), `arc-swap` (`1.9.3` уже в `Cargo.lock`), zero-dep property-тесты `ucc-core`:** переиспользуются и расширяются без раздувания зависимостей (согласовано с Агентом 4).
 
 ---
@@ -69,7 +69,7 @@
 ```mermaid
 flowchart TB
     subgraph Transport["Transport & OS Auth (ucc-dbus)"]
-        DBus["zbus D-Bus Interface<br/>(161 methods + 7 signals in v1.3.0, Polkit, OffloadLanes)"]
+        DBus["zbus D-Bus Interface<br/>(163 methods + 7 signals in v1.3.0, Polkit, OffloadLanes)"]
         Pipe["Windows Named Pipe<br/>(SDDL 0x0012019b, JSON-RPC)"]
     end
 

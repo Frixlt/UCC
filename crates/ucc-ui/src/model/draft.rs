@@ -41,6 +41,18 @@ impl Draft {
         self.fields
             .insert("display".into(), p.display.brightness.to_string());
         self.fields.insert(
+            "refresh_mode".into(),
+            p.display.effective_refresh_rate_mode().as_str().into(),
+        );
+        self.fields.insert(
+            "refresh_hz".into(),
+            if p.display.refresh_rate > 0 {
+                p.display.refresh_rate.to_string()
+            } else {
+                String::new()
+            },
+        );
+        self.fields.insert(
             "keys".into(),
             profile_brightness(&p)
                 .map(|v| v.to_string())
@@ -81,6 +93,24 @@ impl Draft {
         if display != p.display.brightness {
             p.display.use_brightness = true;
             p.display.brightness = display
+        }
+        if let Some(mode_str) = self.fields.get("refresh_mode") {
+            let mode = ucc_core::DisplayRefreshRateMode::parse_str(mode_str)?;
+            p.display.refresh_rate_mode = Some(mode);
+            match mode {
+                ucc_core::DisplayRefreshRateMode::Off => {
+                    p.display.use_ref_rate = false;
+                }
+                ucc_core::DisplayRefreshRateMode::Notify
+                | ucc_core::DisplayRefreshRateMode::Force => {
+                    let hz: i32 = self.value("refresh_hz").parse().ok()?;
+                    if !(1..=1000).contains(&hz) {
+                        return None;
+                    }
+                    p.display.use_ref_rate = true;
+                    p.display.refresh_rate = hz;
+                }
+            }
         }
         if !self.value("keys").is_empty() {
             let level = self.value("keys").parse::<u8>().ok()?;

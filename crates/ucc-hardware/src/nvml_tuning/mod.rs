@@ -330,6 +330,31 @@ impl NvmlWrapper {
             ))
         }
     }
+
+    /// Reads power management limit constraints `(min_mw, max_mw)` by PCI BDF.
+    pub fn get_power_limit_constraints_by_bdf(&self, bdf: &str) -> Result<(u32, u32), NvmlError> {
+        use crate::nvml::{is_fatal_nvml_error, NVML_ERROR_NOT_SUPPORTED, NVML_SUCCESS};
+        let (session_guard, handle) = self.resolve_pinned_handle_by_bdf(bdf)?;
+        let (mut min_mw, mut max_mw): (std::ffi::c_uint, std::ffi::c_uint) = (0, 0);
+        let ret = unsafe {
+            (self.fn_device_get_power_management_limit_constraints)(
+                handle,
+                &mut min_mw,
+                &mut max_mw,
+            )
+        };
+        if ret != NVML_SUCCESS {
+            return Err(if is_fatal_nvml_error(ret) {
+                self.handle_fatal_nvml_error(session_guard, ret)
+            } else {
+                NvmlError::NvmlCall(ret)
+            });
+        }
+        if min_mw == 0 || max_mw < min_mw {
+            return Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED));
+        }
+        Ok((min_mw, max_mw))
+    }
 }
 
 mod nvapi_ops;

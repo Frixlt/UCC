@@ -20,9 +20,18 @@ use ucc_dbus::ec_ext_dbus::{
     parse_lightbar_battery_patch, parse_storage_drain_command, StorageDrainCommand,
 };
 use ucc_hardware::{EcExtendedFeatures, PlatformBackend, PlatformError, TypeCPowerPriority};
+const TYPE_C_POWER_PRIORITY_KEY: &str = "type_c_power_priority";
 type L2CacheKey = (PathBuf, Vec<u32>);
 static CPU_L2_CACHE_MAP: OnceLock<RwLock<BTreeMap<L2CacheKey, BTreeMap<u32, u32>>>> =
     OnceLock::new();
+
+fn parse_type_c_power_priority(raw: &str) -> Option<TypeCPowerPriority> {
+    match raw.trim() {
+        "charging" => Some(TypeCPowerPriority::Charging),
+        "performance" => Some(TypeCPowerPriority::Performance),
+        _ => None,
+    }
+}
 struct ReentrancyGuard(Option<(HardwareDomain, Option<u64>)>);
 impl Drop for ReentrancyGuard {
     fn drop(&mut self) {
@@ -100,10 +109,18 @@ impl LiveUccdBackend {
         admitted: impl FnOnce(&Self) -> bool,
         op: impl FnOnce() -> T,
     ) -> Option<T> {
-        let _bus = self
-            .facade
-            .arbiter()
-            .try_lock_physical_bus_for(dom, ARBITER_WRITE_TIMEOUT)?;
+        let already_holds_bus = prev.is_some_and(|(outer_dom, _)| {
+            ucc_daemon_core::arbiter::PhysicalConflictSet::conflicts_with(outer_dom, dom)
+        });
+        let _bus = if already_holds_bus {
+            None
+        } else {
+            Some(
+                self.facade
+                    .arbiter()
+                    .try_lock_physical_bus_for(dom, ARBITER_WRITE_TIMEOUT)?,
+            )
+        };
         if !admitted(self) || self.facade.arbiter().domain_health(dom) == HardwareHealth::Poisoned {
             return None;
         }
@@ -112,7 +129,9 @@ impl LiveUccdBackend {
         Some(op())
     }
 
-    /// Admits and executes a synchronous hardware mutation through `HardwareArbiter`.
+    /// Admits and executes a synchronous hardware mutation through `HardwareArbiter` while
+    /// holding the [`ucc_daemon_core::PhysicalBusGuard`] (and `caller_in_flight` token) for the
+    /// entire duration of `op()`.
     pub(super) fn run_arbited_write<T>(
         &self,
         domain: HardwareDomain,
@@ -124,6 +143,23 @@ impl LiveUccdBackend {
             ArbitedPreCheck::Denied => return None,
             ArbitedPreCheck::ExecuteFree(p) => (p, None),
             ArbitedPreCheck::ExecuteSync(p) => {
+                // If this thread already holds a conflicting physical bus lock (e.g. outer `Ec`
+                // calling inner `SysfsDevice`), dispatching `execute_sync` to another worker
+                // thread would self-deadlock on the bus mutex. Reuse the thread's bus lock and
+                // validate admission against the outer epoch on-thread instead.
+                if let Some((outer_dom, outer_ep)) = p {
+                    if ucc_daemon_core::arbiter::PhysicalConflictSet::conflicts_with(
+                        outer_dom, domain,
+                    ) {
+                        return self.exec_with_bus_guard(
+                            domain,
+                            outer_ep,
+                            p,
+                            |this| this.is_arbited_epoch_admitted(outer_ep),
+                            op,
+                        );
+                    }
+                }
                 let ep = self
                     .facade
                     .arbiter()
@@ -134,14 +170,13 @@ impl LiveUccdBackend {
                 (p, Some(ep))
             }
         };
-        if !self.is_arbited_epoch_admitted(ep)
-            || self.facade.arbiter().domain_health(domain) == HardwareHealth::Poisoned
-        {
-            return None;
-        }
-        IN_ARBITED_WRITE.with(|s| s.set(Some((domain, ep))));
-        let _g = ReentrancyGuard(prev);
-        Some(op())
+        self.exec_with_bus_guard(
+            domain,
+            ep,
+            prev,
+            |this| this.is_arbited_epoch_admitted(ep),
+            op,
+        )
     }
 
     pub(super) fn run_arbited_write_owned<T: Send + 'static>(
@@ -154,7 +189,23 @@ impl LiveUccdBackend {
             ArbitedPreCheck::Reentered => return Some(op()),
             ArbitedPreCheck::Denied => return None,
             ArbitedPreCheck::ExecuteFree(prev) => prev,
-            ArbitedPreCheck::ExecuteSync(_) => {
+            ArbitedPreCheck::ExecuteSync(p) => {
+                // If this thread already holds a conflicting physical bus lock, executing on a
+                // worker thread would self-deadlock on the bus mutex. Run on-thread while
+                // validating admission against the outer epoch instead.
+                if let Some((outer_dom, outer_ep)) = p {
+                    if ucc_daemon_core::arbiter::PhysicalConflictSet::conflicts_with(
+                        outer_dom, domain,
+                    ) {
+                        return self.exec_with_bus_guard(
+                            domain,
+                            outer_ep,
+                            p,
+                            |this| this.is_arbited_epoch_admitted(outer_ep),
+                            op,
+                        );
+                    }
+                }
                 let (wf, cs, sd, se, arb) = (
                     Arc::clone(&self.thermal_watchdog_fenced),
                     Arc::clone(&self.cooler_suspending),
@@ -233,6 +284,7 @@ impl LiveUccdBackend {
         }
         let platform = Arc::clone(&self.platform);
         let desired = Arc::clone(&self.desired_type_c_priority);
+        let settings = Arc::clone(&self.settings);
         let (wf, cs, sd, se, arb) = (
             Arc::clone(&self.thermal_watchdog_fenced),
             Arc::clone(&self.cooler_suspending),
@@ -254,7 +306,16 @@ impl LiveUccdBackend {
                         && !sd.load(Ordering::SeqCst)
                         && !se.load(Ordering::SeqCst)
                     {
-                        if let Ok(prio) = ec.read_type_c_power_priority() {
+                        let persisted_prio = settings
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extra
+                            .get(TYPE_C_POWER_PRIORITY_KEY)
+                            .and_then(|v| v.as_str())
+                            .and_then(parse_type_c_power_priority);
+                        if let Some(prio) =
+                            persisted_prio.or_else(|| ec.read_type_c_power_priority().ok())
+                        {
                             desired
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -304,8 +365,23 @@ impl LiveUccdBackend {
                         .filter(|v| !v.is_empty())
                         .map(ToOwned::to_owned);
                     let end = s.charge_end_threshold.filter(|&v| (20..=100).contains(&v));
+                    let persisted_prio = s
+                        .extra
+                        .get(TYPE_C_POWER_PRIORITY_KEY)
+                        .and_then(|v| v.as_str())
+                        .and_then(parse_type_c_power_priority);
                     drop(s);
-                    let prio = *desired_prio.lock().unwrap_or_else(|e| e.into_inner());
+                    let prio = {
+                        let mut guard = desired_prio.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(current) = *guard {
+                            Some(current)
+                        } else if let Some(saved) = persisted_prio {
+                            *guard = Some(saved);
+                            Some(saved)
+                        } else {
+                            None
+                        }
+                    };
                     Some(ec.reapply_volatile_ec_state(p.as_deref(), end, prio))
                 },
             )
@@ -452,19 +528,40 @@ impl LiveUccdBackend {
             .to_string()
     }
     pub(super) fn ec_set_type_c_priority_impl(&self, priority: &str) -> bool {
-        let prio = match priority.trim() {
-            "charging" => TypeCPowerPriority::Charging,
-            "performance" => TypeCPowerPriority::Performance,
-            _ => return false,
+        let Some(prio) = parse_type_c_power_priority(priority) else {
+            return false;
+        };
+        let prio_str = match prio {
+            TypeCPowerPriority::Charging => "charging",
+            TypeCPowerPriority::Performance => "performance",
         };
         let desired_prio = Arc::clone(&self.desired_type_c_priority);
-        self.run_ec_ext_op(ArbiterPriority::P2Interactive, move |ec| {
+        let ok = self.run_ec_ext_op(ArbiterPriority::P2Interactive, move |ec| {
             let ok = ec.set_type_c_power_priority(prio).is_ok();
             if ok {
                 *desired_prio.lock().unwrap_or_else(|e| e.into_inner()) = Some(prio);
             }
             ok
-        })
+        });
+        if !ok {
+            return false;
+        }
+        let persisted = self.update_settings_with_commit(
+            |s| {
+                s.extra
+                    .insert(TYPE_C_POWER_PRIORITY_KEY.to_string(), json!(prio_str));
+                Some(())
+            },
+            || {},
+        );
+        if persisted.is_none() {
+            tracing::warn!(
+                priority = prio_str,
+                "Applied type_c_power_priority to EC but failed to persist to settings.json"
+            );
+            return false;
+        }
+        true
     }
     pub(super) fn ec_get_ac_auto_boot_impl(&self) -> bool {
         let Some(_g) = self.enter_ec_ext_read() else {

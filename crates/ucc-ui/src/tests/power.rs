@@ -248,3 +248,25 @@ fn l2_clusters_order_by_logical_core_fallback_and_sysfs_enrichment() -> Result<(
     assert!(ipc::apply_l2_cache_map_to_topology(&enriched, &cache).is_none());
     Ok(())
 }
+
+#[test]
+fn setting_non_empty_aspm_policy_auto_enables_power_device_policy() -> Result<()> {
+    let mut v = vm(1, 0);
+    v.draft.policy = Some(json!({
+        "enabled": false,
+        "cpu": {
+            "bat": { "aspm": "default" }
+        }
+    }));
+    assert!(v.command("set-policy:bat:aspm:powersupersave").is_none());
+    let data = v.draft.policy.as_ref().ok_or("policy")?;
+    assert_eq!(data["enabled"], true);
+    assert_eq!(data["cpu"]["bat"]["aspm"], "powersupersave");
+    assert!(v.draft.dirty.contains(&3));
+
+    assert!(v.command("enabled").is_none());
+    assert_eq!(v.draft.policy.as_ref().ok_or("policy")?["enabled"], false);
+    assert!(v.command("enabled").is_none());
+    assert_eq!(v.draft.policy.as_ref().ok_or("policy")?["enabled"], true);
+    Ok(())
+}

@@ -237,7 +237,9 @@ pub fn write(v: &Vm) -> Option<Call> {
     if v.route.1 == 1 {
         let notify = lightbar_notify(v, 1);
         let mut mode = lightbar_mode(v, 1);
-        if !notify && level > 0 && matches!(mode.as_str(), "Pulse (stays off)" | "Flash (stays off)")
+        if !notify
+            && level > 0
+            && matches!(mode.as_str(), "Pulse (stays off)" | "Flash (stays off)")
         {
             mode = "Pulse (stays on)".into();
         }
@@ -361,13 +363,19 @@ pub fn lightbar_notify(v: &Vm, tab: usize) -> bool {
 }
 
 pub fn lightbar_welcome(v: &Vm, tab: usize) -> bool {
-    let key = if tab == 2 { "lb-welcome2" } else { "lb-welcome1" };
+    let key = if tab == 2 {
+        "lb-welcome2"
+    } else {
+        "lb-welcome1"
+    };
     if let Some(s) = v.draft.fields.get(key) {
         return s == "1";
     }
     let settings = v.get("GetLightbarSettingsJSON");
     if tab == 2 {
-        settings["lid_logo"]["welcome_anim"].as_bool().unwrap_or(false)
+        settings["lid_logo"]["welcome_anim"]
+            .as_bool()
+            .unwrap_or(false)
     } else {
         settings["welcome_anim"].as_bool().unwrap_or(false)
     }
@@ -495,7 +503,11 @@ pub fn boot_flash_summary(v: &Vm, tab: usize) -> String {
         let code = saved["hw_effect"]["code"].as_u64().unwrap_or(1) as u8;
         let spd = saved["hw_effect"]["speed"].as_u64().unwrap_or(3);
         let eff_name = if !enabled {
-            if en { "Off" } else { "Выкл" }
+            if en {
+                "Off"
+            } else {
+                "Выкл"
+            }
         } else {
             crate::effects::effect_title(tab, code, en)
         };

@@ -59,6 +59,27 @@ impl Vm {
         (min_w < max_w).then_some((def_w, min_w, max_w))
     }
 
+    pub fn available_refresh_rates(&self, current_hz: i32) -> Vec<i32> {
+        let mut rates: Vec<i32> = array(&self.get("GetDisplayModesJSON")["displayModes"])
+            .iter()
+            .flat_map(|m| array(&m["refreshRates"]))
+            .filter_map(|v| {
+                v.as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|&hz| (1..=1000).contains(&hz))
+            })
+            .collect();
+        if rates.is_empty() {
+            rates = vec![60, 120, 144, 165, 240];
+        }
+        if (1..=1000).contains(&current_hz) && !rates.contains(&current_hz) {
+            rates.push(current_hz);
+        }
+        rates.sort_unstable();
+        rates.dedup();
+        rates
+    }
+
     pub fn visible_builtins(&self) -> impl Iterator<Item = &Value> {
         array(self.get("GetFanProfileNames")).iter().filter(|f| {
             !self

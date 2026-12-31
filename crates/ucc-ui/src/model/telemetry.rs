@@ -68,12 +68,13 @@ impl Vm {
         let (severity, source) = match msg {
             M::DriverHealthError | M::DiagReadError => (
                 EventSeverity::Error,
-                if en { "Diagnostics" } else { "Диагностика" },
+                if en {
+                    "Diagnostics"
+                } else {
+                    "Диагностика"
+                },
             ),
-            M::PowerdDsmError => (
-                EventSeverity::Error,
-                if en { "Power" } else { "Питание" },
-            ),
+            M::PowerdDsmError => (EventSeverity::Error, if en { "Power" } else { "Питание" }),
             M::ProfileJournalBlocked | M::ProfileNotApplied => (
                 EventSeverity::Warning,
                 if en { "Profiles" } else { "Профили" },
@@ -199,7 +200,11 @@ impl Vm {
             ),
             "ApplyFanProfiles" | "SaveCustomFanProfile" => (
                 EventSeverity::Success,
-                if en { "Cooling" } else { "Охлаждение" },
+                if en {
+                    "Cooling"
+                } else {
+                    "Охлаждение"
+                },
                 if en {
                     "Fan profile applied"
                 } else {
@@ -209,7 +214,11 @@ impl Vm {
             ),
             "RevertFanProfiles" => (
                 EventSeverity::Info,
-                if en { "Cooling" } else { "Охлаждение" },
+                if en {
+                    "Cooling"
+                } else {
+                    "Охлаждение"
+                },
                 if en {
                     "Fans restored to automatic mode"
                 } else {
@@ -219,7 +228,11 @@ impl Vm {
             ),
             "DeleteCustomFanProfile" => (
                 EventSeverity::Info,
-                if en { "Cooling" } else { "Охлаждение" },
+                if en {
+                    "Cooling"
+                } else {
+                    "Охлаждение"
+                },
                 if en {
                     "Fan profile deleted"
                 } else {
@@ -240,9 +253,7 @@ impl Vm {
                 },
                 String::new(),
             ),
-            "SetPowerDeviceSettingsJSON"
-            | "SetChargingProfile"
-            | "SetChargingPriority" => (
+            "SetPowerDeviceSettingsJSON" | "SetChargingProfile" | "SetChargingPriority" => (
                 EventSeverity::Success,
                 if en { "Power" } else { "Питание" },
                 if en {

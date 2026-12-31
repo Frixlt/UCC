@@ -3821,24 +3821,66 @@ pub async fn run_water_cooler_ble_loop(
     }
 
     if let Some(sess) = active_session {
-        // Explicitly stop fan and pump before tearing down BLE so the LCT/Aquaris
-        // firmware does not trigger its lost-link watchdog spin-up on reboot/shutdown.
-        let fan_off = ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_FAN);
-        let pump_off = ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_PUMP);
-        if tokio::time::timeout(Duration::from_millis(1500), sess.write_packet(fan_off))
-            .await
-            .is_ok()
-        {
-            tokio::time::sleep(ucc_hardware::BLE_WRITE_GAP).await;
-        }
-        if tokio::time::timeout(Duration::from_millis(1500), sess.write_packet(pump_off))
-            .await
-            .is_ok()
-        {
-            tokio::time::sleep(ucc_hardware::BLE_WRITE_GAP).await;
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(2), sess.disconnect()).await;
+        shutdown_water_cooler_session(
+            |pkt| sess.write_packet(pkt),
+            || sess.disconnect(),
+            Duration::from_millis(1500),
+            Duration::from_secs(2),
+            ucc_hardware::BLE_WRITE_GAP,
+        )
+        .await;
     }
+}
+
+/// Explicitly stops the water cooler fan and pump before tearing down BLE so the
+/// LCT/Aquaris firmware does not trigger its lost-link watchdog spin-up on reboot/shutdown.
+#[cfg(any(unix, test))]
+async fn shutdown_water_cooler_session<W, WF, D, DF, E>(
+    mut write_packet: W,
+    disconnect: D,
+    write_timeout: Duration,
+    disconnect_timeout: Duration,
+    write_gap: Duration,
+) -> (bool, bool, bool)
+where
+    W: FnMut([u8; 8]) -> WF,
+    WF: std::future::Future<Output = Result<(), E>>,
+    D: FnOnce() -> DF,
+    DF: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let fan_off = ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_FAN);
+    let pump_off = ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_PUMP);
+    let fan_ok = matches!(
+        tokio::time::timeout(write_timeout, write_packet(fan_off)).await,
+        Ok(Ok(()))
+    );
+    if fan_ok {
+        tokio::time::sleep(write_gap).await;
+    } else {
+        tracing::warn!("Failed or timed out sending water cooler fan-off command during shutdown");
+    }
+    let pump_ok = matches!(
+        tokio::time::timeout(write_timeout, write_packet(pump_off)).await,
+        Ok(Ok(()))
+    );
+    if pump_ok {
+        tokio::time::sleep(write_gap).await;
+    } else {
+        tracing::warn!("Failed or timed out sending water cooler pump-off command during shutdown");
+    }
+    let disc_ok = match tokio::time::timeout(disconnect_timeout, disconnect()).await {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "Failed to disconnect water cooler BLE session during shutdown");
+            false
+        }
+        Err(_) => {
+            tracing::warn!("Timed out disconnecting water cooler BLE session during shutdown");
+            false
+        }
+    };
+    (fan_ok, pump_ok, disc_ok)
 }
 
 #[cfg(test)]
@@ -4025,5 +4067,163 @@ mod ble_pending_queue_tests {
             &Value::String("[]".to_string())
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn p1_25_shutdown_water_cooler_orders_fan_off_pump_off_then_disconnect() {
+        use std::sync::{Arc, Mutex};
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ev_w = Arc::clone(&events);
+        let ev_d = Arc::clone(&events);
+        let expected_fan =
+            ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_FAN);
+        let expected_pump =
+            ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_PUMP);
+
+        let (fan_ok, pump_ok, disc_ok) = shutdown_water_cooler_session(
+            move |pkt| {
+                let ev = Arc::clone(&ev_w);
+                async move {
+                    if pkt == expected_fan {
+                        ev.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("fan_off".to_string());
+                    } else if pkt == expected_pump {
+                        ev.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("pump_off".to_string());
+                    } else {
+                        ev.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(format!("unexpected:{pkt:?}"));
+                    }
+                    Ok::<(), &'static str>(())
+                }
+            },
+            move || {
+                let ev = Arc::clone(&ev_d);
+                async move {
+                    ev.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push("disconnect".to_string());
+                    Ok::<(), &'static str>(())
+                }
+            },
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            Duration::from_millis(1),
+        )
+        .await;
+
+        assert_eq!((fan_ok, pump_ok, disc_ok), (true, true, true));
+        assert_eq!(
+            *events.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["fan_off", "pump_off", "disconnect"]
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_25_shutdown_water_cooler_handles_write_and_disconnect_errors() {
+        use std::sync::{Arc, Mutex};
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ev_w = Arc::clone(&events);
+        let ev_d = Arc::clone(&events);
+        let expected_fan =
+            ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_FAN);
+        let expected_pump =
+            ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_PUMP);
+
+        let (fan_ok, pump_ok, disc_ok) = shutdown_water_cooler_session(
+            move |pkt| {
+                let ev = Arc::clone(&ev_w);
+                async move {
+                    if pkt == expected_fan {
+                        ev.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("fan_off_err".to_string());
+                        Err("fan write failed")
+                    } else if pkt == expected_pump {
+                        ev.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("pump_off_ok".to_string());
+                        Ok(())
+                    } else {
+                        Err("unexpected packet")
+                    }
+                }
+            },
+            move || {
+                let ev = Arc::clone(&ev_d);
+                async move {
+                    ev.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push("disconnect_err".to_string());
+                    Err("disconnect failed")
+                }
+            },
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            Duration::from_millis(1),
+        )
+        .await;
+
+        assert_eq!((fan_ok, pump_ok, disc_ok), (false, true, false));
+        assert_eq!(
+            *events.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["fan_off_err", "pump_off_ok", "disconnect_err"]
+        );
+    }
+
+    #[tokio::test]
+    async fn p1_25_shutdown_water_cooler_handles_write_timeout() {
+        use std::sync::{Arc, Mutex};
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ev_w = Arc::clone(&events);
+        let ev_d = Arc::clone(&events);
+        let expected_fan =
+            ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_FAN);
+        let expected_pump =
+            ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_PUMP);
+
+        let (fan_ok, pump_ok, disc_ok) = shutdown_water_cooler_session(
+            move |pkt| {
+                let ev = Arc::clone(&ev_w);
+                async move {
+                    if pkt == expected_fan {
+                        ev.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("fan_off_timeout".to_string());
+                        std::future::pending::<()>().await;
+                        Ok::<(), &'static str>(())
+                    } else if pkt == expected_pump {
+                        ev.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push("pump_off_ok".to_string());
+                        Ok(())
+                    } else {
+                        Err("unexpected packet")
+                    }
+                }
+            },
+            move || {
+                let ev = Arc::clone(&ev_d);
+                async move {
+                    ev.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push("disconnect_ok".to_string());
+                    Ok::<(), &'static str>(())
+                }
+            },
+            Duration::from_millis(20),
+            Duration::from_millis(200),
+            Duration::from_millis(1),
+        )
+        .await;
+
+        assert_eq!((fan_ok, pump_ok, disc_ok), (false, true, true));
+        assert_eq!(
+            *events.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["fan_off_timeout", "pump_off_ok", "disconnect_ok"]
+        );
     }
 }

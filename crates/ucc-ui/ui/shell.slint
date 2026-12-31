@@ -69,6 +69,7 @@ export component Shell inherits Window {
     in property <bool> edit-pinned; in property <bool> edit-active; in property <int> editor-subtab;
     in property <bool> pro-mode; in property <string> fan-preset-name; in property <[Choice]> fan-preset-choices;
     in property <bool> profile-auto-wc; in property <int> profile-display; in property <bool> profile-kb-on;
+    in property <string> profile-refresh-mode: "off"; in property <string> profile-refresh-hz-label: "60 Hz"; in property <[Choice]> profile-refresh-hz-choices;
     in property <int> profile-kb-val; in property <int> profile-kb-max; in property <int> profile-kb-pct;
     in property <bool> profile-has-pl; in property <int> profile-pl1; in property <int> profile-pl2;
     in property <int> profile-pl4; in property <int> profile-pl1-max: 210; in property <int> profile-pl2-max: 210;
@@ -320,6 +321,7 @@ export component Shell inherits Window {
                                 edit-pinned: root.edit-pinned; edit-active: root.edit-active; editor-subtab: root.editor-subtab;
                                 pro-mode: root.pro-mode; fan-preset-name: root.fan-preset-name; fan-preset-choices: root.fan-preset-choices;
                                 auto-wc: root.profile-auto-wc; display-val: root.profile-display; comparison: root.comparison;
+                                refresh-mode: root.profile-refresh-mode; refresh-hz-label: root.profile-refresh-hz-label; refresh-hz-choices: root.profile-refresh-hz-choices;
                                 threads: root.threads; phase: root.phase; link-name: root.link-name; link-options: root.link-options;
                                 kb-brightness-on: root.profile-kb-on; kb-brightness-val: root.profile-kb-val;
                                 kb-brightness-max: root.profile-kb-max; kb-pct: root.profile-kb-pct;
@@ -333,7 +335,7 @@ export component Shell inherits Window {
                                 base-profile-choices: root.profile-base-choices; can-delete: root.profile-can-delete;
                                 has-hidden-builtins: root.profile-has-hidden-builtins; governor-val: root.profile-gov;
                                 governor-choices: root.profile-gov-choices; epp-val: root.profile-epp; epp-choices: root.profile-epp-choices;
-                                policy-dirty: root.policy-dirty; active-power-col: root.active-power-col;
+                                policy-enabled: root.policy-enabled; policy-dirty: root.policy-dirty; active-power-col: root.active-power-col;
                                 cpu-policy-rows: root.cpu-policy-rows; json-path: root.json-path; cores-summary: root.cores-summary;
                                 p-cores: root.p-cores; e-clusters: root.e-clusters; assign-ac: root.assign-ac;
                                 assign-tc: root.assign-tc; assign-bat: root.assign-bat; assign-wc: root.assign-wc;

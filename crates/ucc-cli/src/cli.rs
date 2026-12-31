@@ -930,4 +930,57 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn lightbar_notify_dnd_and_boot_lighting_parse_cleanly() {
+        use crate::commands::lightbar::{
+            is_write_action, LightbarAction, LightbarBootLightingAction,
+        };
+
+        let parsed = Cli::try_parse_from(["ucc-cli", "lightbar", "notify"]).ok();
+        let Some(Commands::Lightbar { action }) = parsed.and_then(|c| c.command) else {
+            panic!("expected lightbar notify command");
+        };
+        assert_eq!(action, LightbarAction::Notify { dnd: false });
+        assert!(is_write_action(&action));
+
+        let parsed_dnd = Cli::try_parse_from(["ucc-cli", "lightbar", "notify", "--dnd"]).ok();
+        let Some(Commands::Lightbar { action }) = parsed_dnd.and_then(|c| c.command) else {
+            panic!("expected lightbar notify --dnd command");
+        };
+        assert_eq!(action, LightbarAction::Notify { dnd: true });
+        assert!(is_write_action(&action));
+
+        let parsed_get = Cli::try_parse_from(["ucc-cli", "lightbar", "boot-lighting", "get"]).ok();
+        let Some(Commands::Lightbar { action }) = parsed_get.and_then(|c| c.command) else {
+            panic!("expected lightbar boot-lighting get command");
+        };
+        assert_eq!(
+            action,
+            LightbarAction::BootLighting {
+                action: LightbarBootLightingAction::Get
+            }
+        );
+        assert!(!is_write_action(&action));
+
+        let payload = r#"{"enabled":true}"#;
+        let parsed_set =
+            Cli::try_parse_from(["ucc-cli", "lightbar", "boot-lighting", "set", payload]).ok();
+        let Some(Commands::Lightbar { action }) = parsed_set.and_then(|c| c.command) else {
+            panic!("expected lightbar boot-lighting set command");
+        };
+        assert_eq!(
+            action,
+            LightbarAction::BootLighting {
+                action: LightbarBootLightingAction::Set {
+                    json: payload.to_string()
+                }
+            }
+        );
+        assert!(is_write_action(&action));
+
+        assert!(
+            Cli::try_parse_from(["ucc-cli", "lightbar", "boot-lighting", "set", "{bad"]).is_err()
+        );
+    }
 }

@@ -40,11 +40,34 @@ pub enum LightbarAction {
         action: LightbarBatteryAction,
     },
 
+    /// Query or set persisted hardware boot lighting JSON
+    #[command(name = "boot-lighting")]
+    BootLighting {
+        #[command(subcommand)]
+        action: LightbarBootLightingAction,
+    },
+
     /// Trigger test animation
     Test,
 
     /// Trigger notification animation
-    Notify,
+    Notify {
+        /// Whether Do Not Disturb mode is active (suppresses notification flash)
+        #[arg(long = "dnd")]
+        dnd: bool,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum LightbarBootLightingAction {
+    /// Read persisted hardware boot lighting JSON
+    Get,
+    /// Save persisted hardware boot lighting JSON
+    Set {
+        /// Boot lighting JSON string matching `SaveHardwareBootLightingJSON`
+        #[arg(id = "payload", value_name = "JSON", value_parser = parse_valid_json)]
+        json: String,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +117,10 @@ pub fn is_write_action(action: &LightbarAction) -> bool {
             matches!(action, LightbarPowerLimitAction::Set { .. })
         }
         LightbarAction::Battery { action } => !matches!(action, LightbarBatteryAction::Get),
-        LightbarAction::Set { .. } | LightbarAction::Test | LightbarAction::Notify => true,
+        LightbarAction::BootLighting { action } => {
+            matches!(action, LightbarBootLightingAction::Set { .. })
+        }
+        LightbarAction::Set { .. } | LightbarAction::Test | LightbarAction::Notify { .. } => true,
     }
 }
 
@@ -129,14 +155,47 @@ pub async fn run_lightbar(
         }
         LightbarAction::PowerLimit { action } => run_power_limit(client, action, json_mode).await,
         LightbarAction::Battery { action } => run_battery(client, action, json_mode).await,
+        LightbarAction::BootLighting { action } => {
+            run_boot_lighting(client, action, json_mode).await
+        }
         LightbarAction::Test => {
             client
                 .run_write_rpc(client.proxy().trigger_lightbar_animation(true), json_mode)
                 .await
         }
-        LightbarAction::Notify => {
+        LightbarAction::Notify { dnd } => {
             client
-                .run_write_rpc(client.proxy().trigger_lightbar_animation(false), json_mode)
+                .run_write_rpc(
+                    client.proxy().trigger_lightbar_notification(*dnd),
+                    json_mode,
+                )
+                .await
+        }
+    }
+}
+
+async fn run_boot_lighting(
+    client: &CliClient,
+    action: &LightbarBootLightingAction,
+    json_mode: bool,
+) -> Result<(), i32> {
+    match action {
+        LightbarBootLightingAction::Get => {
+            run_raw_json_query(
+                client.proxy().get_hardware_boot_lighting_json(),
+                "lightbar boot lighting",
+                json_mode,
+            )
+            .await
+        }
+        LightbarBootLightingAction::Set { json } => {
+            client.ensure_writable(json_mode)?;
+            validate_json_payload_mode(json, json_mode)?;
+            client
+                .run_write_rpc(
+                    client.proxy().save_hardware_boot_lighting_json(json),
+                    json_mode,
+                )
                 .await
         }
     }

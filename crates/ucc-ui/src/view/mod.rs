@@ -395,22 +395,22 @@ impl View {
                 };
                 let filters = vec![
                     choice(
-                        &fmt_tab(if en { "All" } else { "Все" }, total),
+                        fmt_tab(if en { "All" } else { "Все" }, total),
                         "event-filter:0",
                         v.event_filter == 0,
                     ),
                     choice(
-                        &fmt_tab(if en { "Errors" } else { "Ошибки" }, err_n),
+                        fmt_tab(if en { "Errors" } else { "Ошибки" }, err_n),
                         "event-filter:1",
                         v.event_filter == 1,
                     ),
                     choice(
-                        &fmt_tab(if en { "Warnings" } else { "Предупр." }, warn_n),
+                        fmt_tab(if en { "Warnings" } else { "Предупр." }, warn_n),
                         "event-filter:2",
                         v.event_filter == 2,
                     ),
                     choice(
-                        &fmt_tab(if en { "Events" } else { "События" }, info_n),
+                        fmt_tab(if en { "Events" } else { "События" }, info_n),
                         "event-filter:3",
                         v.event_filter == 3,
                     ),

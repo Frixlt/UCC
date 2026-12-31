@@ -1943,10 +1943,20 @@ fn dbus_m16_deadline_blank_temp_clear_fail_disconnect_in_flight_and_core_cmd_gua
         });
 
         entered.wait();
-        backend.on_dbus_client_disconnected(":1.99");
+        // P1-01: `t1` holds `PhysicalBus::EcAcpi` across `on_set_perf_profile`, so run
+        // `on_dbus_client_disconnected` concurrently while `t1` is in-flight and then release `t1`
+        // so the disconnect reconcile can acquire the bus without a test-barrier deadlock.
+        let b2 = Arc::clone(&backend);
+        let t2 = std::thread::spawn(move || {
+            b2.on_dbus_client_disconnected(":1.99");
+        });
+        for _ in 0..32 {
+            std::thread::yield_now();
+        }
         release.wait();
 
         let resp = t1.join().unwrap();
+        t2.join().unwrap();
         assert!(
             matches!(
                 resp.outcome,

@@ -2,7 +2,7 @@
 //! Integration tests for Phase 4 (`G-FORMAL` + `G-COVERAGE`) gates in `xtask`.
 
 use std::path::{Path, PathBuf};
-use xtask::coverage_check::{run_coverage_check, CoverageProfile};
+use xtask::coverage_check::{run_coverage_check, run_coverage_check_with_options, CoverageProfile};
 use xtask::formal_check::run_formal_check;
 
 fn repo_root() -> PathBuf {
@@ -24,7 +24,8 @@ fn live_repo_passes_formal_check() {
 
 #[test]
 fn live_repo_passes_coverage_durability_check() {
-    let report = run_coverage_check(&repo_root(), CoverageProfile::V1_3, None, None);
+    let report =
+        run_coverage_check_with_options(&repo_root(), CoverageProfile::V1_3, None, None, true);
     assert!(
         report.passed,
         "G-COVERAGE durability check failed: {:#?}",

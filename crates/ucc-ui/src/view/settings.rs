@@ -177,7 +177,8 @@ pub(super) fn update_settings(ui: &Shell, v: &Vm, backend: &str, opaque: bool, s
         .collect();
     set_model(ui.get_languages(), |m| ui.set_languages(m), lang_rows);
 
-    ui.set_theme_idx(p.effective_theme(v.system_dark));
+    let eff_theme = p.effective_theme(v.system_dark);
+    ui.set_theme_idx(eff_theme);
     ui.set_theme_auto(p.theme_auto);
     ui.set_renderer_mode(p.renderer_mode);
     ui.set_renderer_battery_eco(p.renderer_battery_eco);
@@ -195,17 +196,17 @@ pub(super) fn update_settings(ui: &Shell, v: &Vm, backend: &str, opaque: bool, s
     ui.set_tint_idx(p.tint);
     ui.set_blur_idx(if backend.is_empty() { 2 } else { p.blur_mode });
     ui.set_compositor_name(backend.into());
-    let c_eff = if opaque || p.theme >= 2 {
+    let c_eff = if opaque || eff_theme >= 2 {
         100
     } else {
         (p.window + [5, 10, 15, 100][p.density.clamp(0, 3) as usize]).min(100)
     };
-    let w_eff = if opaque || p.theme >= 2 {
+    let w_eff = if opaque || eff_theme >= 2 {
         100
     } else {
         p.window
     };
-    let s_eff = if opaque || p.theme >= 2 {
+    let s_eff = if opaque || eff_theme >= 2 {
         100
     } else {
         side_eff

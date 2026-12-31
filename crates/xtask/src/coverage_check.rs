@@ -53,15 +53,48 @@ pub fn run_coverage_check(
     llvm_cov_json: Option<&Path>,
     mutants_json: Option<&Path>,
 ) -> CoverageCheckReport {
+    run_coverage_check_with_options(repo_root, profile, llvm_cov_json, mutants_json, false)
+}
+
+pub fn run_coverage_check_with_options(
+    repo_root: &Path,
+    profile: CoverageProfile,
+    llvm_cov_json: Option<&Path>,
+    mutants_json: Option<&Path>,
+    durability_only: bool,
+) -> CoverageCheckReport {
     let mut violations = Vec::new();
     let durability_ok = check_m16_durability_fsync(repo_root, &mut violations);
 
+    if !durability_only && llvm_cov_json.is_none() && mutants_json.is_none() {
+        violations.push(
+            "G-COVERAGE: at least one of `--llvm-cov-json` or `--mutants-json` is required unless `--durability-only` is set."
+                .to_string(),
+        );
+    }
+
     let (line_pct, branch_pct) = match llvm_cov_json {
         Some(path) => evaluate_llvm_cov_report(path, profile, &mut violations),
-        None => (None, None),
+        None if durability_only => (None, None),
+        None => {
+            violations.push(
+                "G-COVERAGE: missing required `--llvm-cov-json` (pass `--durability-only` to skip coverage reports)."
+                    .to_string(),
+            );
+            (None, None)
+        }
     };
-    let mutant_pct =
-        mutants_json.and_then(|p| evaluate_mutants_report(p, profile, &mut violations));
+    let mutant_pct = match mutants_json {
+        Some(p) => evaluate_mutants_report(p, profile, &mut violations),
+        None if durability_only => None,
+        None => {
+            violations.push(
+                "G-COVERAGE: missing required `--mutants-json` (pass `--durability-only` to skip mutation reports)."
+                    .to_string(),
+            );
+            None
+        }
+    };
 
     CoverageCheckReport {
         rule: "G-COVERAGE",
@@ -204,4 +237,38 @@ fn evaluate_mutants_report(
         ));
     }
     Some(kill_pct)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn make_mock_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = dir
+            .path()
+            .join("crates/ucc-daemon-core/src/journal_guard.rs");
+        fs::create_dir_all(guard.parent().unwrap()).unwrap();
+        fs::write(&guard, "sync_all(); ensure_parent_dir_durable();").unwrap();
+        let persist = dir.path().join("crates/ucc-config/src/persistence.rs");
+        fs::create_dir_all(persist.parent().unwrap()).unwrap();
+        fs::write(&persist, "sync_all();").unwrap();
+        dir
+    }
+
+    #[test]
+    fn coverage_check_rejects_missing_reports_unless_durability_only() {
+        let repo = make_mock_repo();
+        let fail_rep = run_coverage_check(repo.path(), CoverageProfile::V1_3, None, None);
+        assert!(!fail_rep.passed);
+        assert!(fail_rep.durability_fsync_verified);
+        assert!(!fail_rep.violations.is_empty());
+
+        let dur_rep =
+            run_coverage_check_with_options(repo.path(), CoverageProfile::V1_3, None, None, true);
+        assert!(dur_rep.passed);
+        assert!(dur_rep.durability_fsync_verified);
+        assert!(dur_rep.violations.is_empty());
+    }
 }

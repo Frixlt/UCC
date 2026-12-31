@@ -5,12 +5,9 @@ use crate::error::ValidationError;
 use crate::fan::{FanCurve, FanPoint, PumpPoint, PumpVoltage};
 use serde::{Deserialize, Serialize};
 
-/// Minimum allowed display refresh rate in Hz (shared SSOT across v1 and v2 schemas).
-pub const DISPLAY_REFRESH_RATE_MIN_HZ: u16 = 1;
-/// Maximum allowed display refresh rate in Hz (shared SSOT across v1 and v2 schemas).
-pub const DISPLAY_REFRESH_RATE_MAX_HZ: u16 = 1000;
-const MAX_DISPLAY_REFRESH_RATE_HZ: i32 = DISPLAY_REFRESH_RATE_MAX_HZ as i32;
-const MAX_DISPLAY_RESOLUTION_PX: i32 = 16384;
+pub use crate::display_refresh::{
+    DisplayRefreshRateMode, DISPLAY_REFRESH_RATE_MAX_HZ, DISPLAY_REFRESH_RATE_MIN_HZ,
+};
 /// Minimum allowed NVIDIA cTGP offset in Watts (`CROSS-RC-001` SSOT).
 pub const NVIDIA_CTGP_OFFSET_MIN: i32 = -50;
 /// Maximum allowed NVIDIA cTGP offset in Watts (`CROSS-RC-001` SSOT).
@@ -46,6 +43,12 @@ pub struct ProfileDisplay {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub use_ref_rate: bool,
     #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "refreshRateMode"
+    )]
+    pub refresh_rate_mode: Option<DisplayRefreshRateMode>,
+    #[serde(
         default = "default_neg_one",
         deserialize_with = "deserialize_null_neg_one"
     )]
@@ -72,6 +75,7 @@ impl Default for ProfileDisplay {
             use_brightness: false,
             refresh_rate: -1,
             use_ref_rate: false,
+            refresh_rate_mode: None,
             x_resolution: -1,
             y_resolution: -1,
             use_resolution: false,
@@ -81,39 +85,16 @@ impl Default for ProfileDisplay {
 }
 
 impl ProfileDisplay {
+    pub fn effective_refresh_rate_mode(&self) -> DisplayRefreshRateMode {
+        crate::display_refresh::effective_refresh_rate_mode(
+            self.refresh_rate_mode,
+            self.use_ref_rate,
+            self.refresh_rate,
+        )
+    }
+
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.use_brightness && !(0..=100).contains(&self.brightness) {
-            return Err(ValidationError::InvalidDisplayBrightness(self.brightness));
-        }
-        if self.use_ref_rate && !(1..=MAX_DISPLAY_REFRESH_RATE_HZ).contains(&self.refresh_rate) {
-            return Err(ValidationError::Custom(format!(
-                "invalid display refreshRate {} (must be 1..={MAX_DISPLAY_REFRESH_RATE_HZ} when useRefRate is true)",
-                self.refresh_rate
-            )));
-        }
-        if self.use_resolution
-            && (!(1..=MAX_DISPLAY_RESOLUTION_PX).contains(&self.x_resolution)
-                || !(1..=MAX_DISPLAY_RESOLUTION_PX).contains(&self.y_resolution))
-        {
-            return Err(ValidationError::Custom(format!(
-                "invalid display resolution {}x{} (must be 1..={MAX_DISPLAY_RESOLUTION_PX} when useResolution is true)",
-                self.x_resolution, self.y_resolution
-            )));
-        }
-        if let Some(ref action) = self.lid_close_action {
-            let trimmed = action.trim();
-            if !trimmed.is_empty()
-                && !matches!(
-                    trimmed,
-                    "screen_off" | "ignore" | "suspend" | "hibernate" | "poweroff" | "lock"
-                )
-            {
-                return Err(ValidationError::Custom(format!(
-                    "invalid display lidCloseAction '{action}'"
-                )));
-            }
-        }
-        Ok(())
+        crate::display_refresh::validate_profile_display(self)
     }
 }
 

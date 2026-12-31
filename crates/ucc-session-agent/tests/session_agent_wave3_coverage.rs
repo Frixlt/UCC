@@ -642,7 +642,8 @@ async fn session_agent_state_tick_errors_health_access_denied_and_requested_hz_c
     // and GetDriverHealthJSON returning AccessDenied (hits line 2166).
     let uccd_state = Arc::new(StdMutex::new(MockUccdState {
         policy_json: r#"{"current_mode":"ac","effective_source":"ac"}"#.to_string(),
-        profile_json: r#"{"id":"gaming","display":{"refreshRate":144}}"#.to_string(),
+        profile_json: r#"{"id":"gaming","display":{"useRefRate":true,"refreshRate":144}}"#
+            .to_string(),
         dev_settings_json: r#"{"lidDisplayAction":"none"}"#.to_string(),
         lightbar_json: "{}".to_string(),
         health_access_denied: true,
@@ -972,7 +973,8 @@ async fn session_agent_refresh_backend_queues_concurrent_checks_with_fake_compos
 
     let uccd_state = Arc::new(StdMutex::new(MockUccdState {
         policy_json: r#"{"current_mode":"ac","effective_source":"ac"}"#.to_string(),
-        profile_json: r#"{"id":"gaming","display":{"refreshRate":144}}"#.to_string(),
+        profile_json: r#"{"id":"gaming","display":{"useRefRate":true,"refreshRate":144}}"#
+            .to_string(),
         dev_settings_json: r#"{"lidDisplayAction":"none"}"#.to_string(),
         lightbar_json: "{}".to_string(),
         ..Default::default()

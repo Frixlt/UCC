@@ -4,7 +4,10 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use ucc_contracts::{ActionError, ActionErrorCode, ActionOutcome, CoreCommand, LeaseResource};
+use ucc_contracts::{
+    validate_pump_voltage_code, ActionError, ActionErrorCode, ActionOutcome, CoreCommand,
+    LeaseResource,
+};
 use ucc_core::clock::BootTimestamp;
 
 use crate::executor::ActionExecutor;
@@ -14,7 +17,7 @@ use crate::executor_helpers::{
     lease_temp_profile_id, temp_fan_lease_key, unbound_hw_error, FanReconcileOutcome,
     ReconcileProfileOutcome, DEGRADED_TEMP_FAN_CURVES, DEGRADED_TEMP_PROFILE,
 };
-use crate::state::TransitionStatus;
+use crate::state::{ThermalSafetyState, TransitionStatus};
 
 impl ActionExecutor {
     fn commit_reconcile_profile_degraded(&self, applied_any: bool, now_ns: u64) {
@@ -506,6 +509,21 @@ impl ActionExecutor {
         let Some(port) = self.hardware_port.as_ref() else {
             return ActionOutcome::Rejected(unbound_hw_error(&ctx.action_id));
         };
+        if let CoreCommand::SetWaterCoolerPumpVoltage { voltage_code } = &cmd {
+            if let Err(msg) = validate_pump_voltage_code(*voltage_code) {
+                return ActionOutcome::Rejected(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    msg,
+                ));
+            }
+        }
+        let is_manual_wc_cmd = matches!(
+            cmd,
+            CoreCommand::SetWaterCoolerPumpVoltage { .. }
+                | CoreCommand::SetWaterCoolerFanSpeed { .. }
+                | CoreCommand::SetWaterCoolerAutoControl { .. }
+                | CoreCommand::EnableWaterCooler { .. }
+        );
         let is_profile_cmd = matches!(
             cmd,
             CoreCommand::AddCustomProfile { .. }
@@ -532,6 +550,21 @@ impl ActionExecutor {
             if let Some(rej) = self.check_post_lock_gates(deadline_awake_ns, is_profile_cmd, false)
             {
                 return rej;
+            }
+            if is_manual_wc_cmd {
+                let safety = self.state_store.load().observed.thermal_safety;
+                if matches!(
+                    safety,
+                    ThermalSafetyState::Emergency | ThermalSafetyState::SensorInvalid
+                ) {
+                    return ActionOutcome::Rejected(ActionError::retryable(
+                        ActionErrorCode::HardwareUnavailable,
+                        format!(
+                            "manual water cooler command blocked by Safety Plane (thermal_safety={})",
+                            safety.as_str()
+                        ),
+                    ));
+                }
             }
         }
         let prev_unknown = self.snapshot_unknown_cursor();

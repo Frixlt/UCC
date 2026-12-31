@@ -7,8 +7,8 @@
 
 #[cfg(all(unix, feature = "bluez"))]
 use crate::cooler::{
-    CoolerController, CoolerError, CoolerPacketEncoder, GATT_CACHE_PURGE_FAILURE_THRESHOLD,
-    NORDIC_UART_CHAR_RX, NORDIC_UART_CHAR_TX,
+    CoolerController, CoolerError, CoolerPacketEncoder, BLE_WRITE_GAP, CMD_FAN, CMD_PUMP,
+    GATT_CACHE_PURGE_FAILURE_THRESHOLD, NORDIC_UART_CHAR_RX, NORDIC_UART_CHAR_TX,
 };
 #[cfg(all(unix, feature = "bluez"))]
 use std::collections::HashMap;
@@ -823,6 +823,8 @@ impl BluezCoolerClient {
                 rx_proxy: rx_proxy_opt,
                 device_lock,
                 disconnected: AtomicBool::new(false),
+                fan_off_sent: AtomicBool::new(false),
+                pump_off_sent: AtomicBool::new(false),
             },
             dev_guard,
         ))
@@ -1246,6 +1248,8 @@ pub struct BluezGattSession {
     rx_proxy: Option<Proxy<'static>>,
     device_lock: Arc<tokio::sync::Mutex<()>>,
     disconnected: AtomicBool,
+    fan_off_sent: AtomicBool,
+    pump_off_sent: AtomicBool,
 }
 
 #[cfg(all(unix, feature = "bluez"))]
@@ -1278,6 +1282,11 @@ impl BluezGattSession {
         .await
         .map_err(|_| CoolerError::NotConnected)?
         .map_err(|_| CoolerError::NotConnected)?;
+        if packet == CoolerPacketEncoder::turn_off(CMD_FAN) {
+            self.fan_off_sent.store(true, Ordering::Release);
+        } else if packet == CoolerPacketEncoder::turn_off(CMD_PUMP) {
+            self.pump_off_sent.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -1351,11 +1360,50 @@ impl BluezGattSession {
         if self.disconnected.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        // Arm a disconnect cleanup guard holding the per-device lock before awaiting StopNotify
-        // so that if the caller cancels disconnect() mid-teardown, Device1.Disconnect is still
-        // issued under the same lock before any fast retry can connect.
+        // Arm a disconnect cleanup guard holding the per-device lock before awaiting any D-Bus
+        // teardown calls so that if the caller cancels disconnect() mid-teardown,
+        // Device1.Disconnect is still issued under the same lock before any fast retry can connect.
         let mut cleanup_guard =
             ConnectCleanupGuard::with_owned_lock(self.dev_proxy.clone(), dev_guard);
+        // Best-effort time-bounded turn-off sequence before closing GATT (`P1-21`).
+        let need_fan_off = !self.fan_off_sent.load(Ordering::Acquire);
+        let need_pump_off = !self.pump_off_sent.load(Ordering::Acquire);
+        if need_fan_off || need_pump_off {
+            let is_still_connected = matches!(
+                tokio::time::timeout(
+                    STOP_NOTIFY_TIMEOUT,
+                    self.dev_proxy.get_property::<bool>("Connected"),
+                )
+                .await,
+                Ok(Ok(true))
+            );
+            if is_still_connected {
+                let opts: HashMap<String, Value<'_>> = HashMap::new();
+                if need_fan_off {
+                    let fan_off = CoolerPacketEncoder::turn_off(CMD_FAN);
+                    let _ = tokio::time::timeout(
+                        STOP_NOTIFY_TIMEOUT,
+                        self.tx_proxy
+                            .call_method("WriteValue", &(&fan_off[..], opts.clone())),
+                    )
+                    .await;
+                    self.fan_off_sent.store(true, Ordering::Release);
+                    if need_pump_off {
+                        tokio::time::sleep(BLE_WRITE_GAP).await;
+                    }
+                }
+                if need_pump_off {
+                    let pump_off = CoolerPacketEncoder::turn_off(CMD_PUMP);
+                    let _ = tokio::time::timeout(
+                        STOP_NOTIFY_TIMEOUT,
+                        self.tx_proxy
+                            .call_method("WriteValue", &(&pump_off[..], opts)),
+                    )
+                    .await;
+                    self.pump_off_sent.store(true, Ordering::Release);
+                }
+            }
+        }
         if let Some(ref rx_proxy) = self.rx_proxy {
             let _ =
                 tokio::time::timeout(STOP_NOTIFY_TIMEOUT, rx_proxy.call_method("StopNotify", &()))
@@ -1550,6 +1598,8 @@ mod tests {
             rx_proxy: Some(rx_proxy),
             device_lock: Arc::new(tokio::sync::Mutex::new(())),
             disconnected: AtomicBool::new(false),
+            fan_off_sent: AtomicBool::new(false),
+            pump_off_sent: AtomicBool::new(false),
         }
     }
 
@@ -1604,6 +1654,11 @@ mod tests {
         session.disconnect().await.unwrap();
         assert_eq!(disconnect_calls.load(Ordering::SeqCst), 1);
         assert_eq!(stop_notify_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            write_calls.load(Ordering::SeqCst),
+            2,
+            "disconnect() must send turn_off(CMD_FAN) then turn_off(CMD_PUMP)"
+        );
 
         // Even if a newer session reconnects the same BlueZ device path, this stale handle
         // must still report disconnected and reject writes.
@@ -1614,12 +1669,13 @@ mod tests {
             session.write_packet(pkt).await,
             Err(CoolerError::NotConnected)
         );
-        assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(write_calls.load(Ordering::SeqCst), 2);
 
         // Repeat disconnect is an atomic no-op and does not kill the new connection.
         session.disconnect().await.unwrap();
         assert_eq!(disconnect_calls.load(Ordering::SeqCst), 1);
         assert_eq!(stop_notify_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(write_calls.load(Ordering::SeqCst), 2);
         assert!(connected.load(Ordering::SeqCst));
     }
 

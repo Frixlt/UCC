@@ -294,23 +294,35 @@ pub fn parse_policy_source(policy_json: &str) -> String {
     parse_policy_source_value(&val).to_string()
 }
 
-pub fn parse_requested_hz(profile_json: &str) -> i32 {
+pub fn parse_refresh_policy(profile_json: &str) -> (ucc_config::DisplayRefreshRateMode, i32) {
+    use ucc_config::DisplayRefreshRateMode;
     let Ok(val) = serde_json::from_str::<Value>(profile_json) else {
-        return 0;
+        return (DisplayRefreshRateMode::Off, 0);
     };
     let Some(disp) = val.get("display") else {
-        return 0;
+        return (DisplayRefreshRateMode::Off, 0);
     };
-    let use_ref = disp
-        .get("useRefRate")
-        .and_then(Value::as_bool)
-        .or_else(|| disp.get("useRefreshRate").and_then(Value::as_bool))
-        .unwrap_or(false);
-    if !use_ref {
-        return 0;
-    }
+    let explicit_mode = disp
+        .get("refreshRateMode")
+        .and_then(Value::as_str)
+        .and_then(DisplayRefreshRateMode::parse_str);
+    let mode = match explicit_mode {
+        Some(DisplayRefreshRateMode::Off) => return (DisplayRefreshRateMode::Off, 0),
+        Some(m) => m,
+        None => {
+            let use_ref = disp
+                .get("useRefRate")
+                .and_then(Value::as_bool)
+                .or_else(|| disp.get("useRefreshRate").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if !use_ref {
+                return (DisplayRefreshRateMode::Off, 0);
+            }
+            DisplayRefreshRateMode::Notify
+        }
+    };
     let Some(rate_val) = disp.get("refreshRate") else {
-        return 0;
+        return (DisplayRefreshRateMode::Off, 0);
     };
     let hz = if let Some(n) = rate_val.as_i64() {
         i32::try_from(n).ok()
@@ -322,7 +334,14 @@ pub fn parse_requested_hz(profile_json: &str) -> i32 {
             .filter(|&f| (1.0..=1000.0).contains(&f))
             .map(|f| f as i32)
     };
-    hz.filter(|&v| (1..=1000).contains(&v)).unwrap_or(0)
+    match hz.filter(|&v| (1..=1000).contains(&v)) {
+        Some(v) => (mode, v),
+        None => (DisplayRefreshRateMode::Off, 0),
+    }
+}
+
+pub fn parse_requested_hz(profile_json: &str) -> i32 {
+    parse_refresh_policy(profile_json).1
 }
 
 pub fn format_refresh_prompt(plan: &RefreshPlan) -> String {
@@ -373,6 +392,41 @@ mod tests {
             "current_mode": "type_c"
         });
         assert_eq!(parse_policy_source_value(&v2), "type_c");
+    }
+
+    #[test]
+    fn parse_refresh_policy_supports_off_notify_force_and_legacy() {
+        use ucc_config::DisplayRefreshRateMode::*;
+        assert_eq!(
+            parse_refresh_policy(
+                r#"{"display":{"refreshRateMode":"off","useRefRate":true,"refreshRate":60}}"#
+            ),
+            (Off, 0)
+        );
+        assert_eq!(
+            parse_refresh_policy(
+                r#"{"display":{"refreshRateMode":"notify","useRefRate":false,"refreshRate":144}}"#
+            ),
+            (Notify, 144)
+        );
+        assert_eq!(
+            parse_refresh_policy(
+                r#"{"display":{"refreshRateMode":"force","useRefRate":true,"refreshRate":60}}"#
+            ),
+            (Force, 60)
+        );
+        assert_eq!(
+            parse_refresh_policy(r#"{"display":{"refreshRateMode":"force","refreshRate":0}}"#),
+            (Off, 0)
+        );
+        assert_eq!(
+            parse_refresh_policy(r#"{"display":{"useRefRate":true,"refreshRate":120}}"#),
+            (Notify, 120)
+        );
+        assert_eq!(
+            parse_refresh_policy(r#"{"display":{"useRefRate":false,"refreshRate":120}}"#),
+            (Off, 0)
+        );
     }
 
     #[test]

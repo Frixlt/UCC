@@ -246,16 +246,16 @@ fn save_fan_overwrites_custom_auto_names_builtin_and_splits_wc_channels() -> Res
     ));
 
     // Typing a custom name saves with that exact name and clears the field.
-    v.edit("fan-name", "My Silent".into());
+    v.edit("save-fan-name", "My Silent".into());
     assert!(matches!(
         v.command("save-fan"),
         Some(Call::SaveFan(_, name, _)) if name == "My Silent"
     ));
-    assert!(v.draft.value("fan-name").is_empty());
+    assert!(v.draft.value("save-fan-name").is_empty());
 
     // Editing an existing custom profile overwrites it in-place with the same id & name.
     v.data.insert(
-        "GetCustomFanProfilesJSON".into(),
+        "GetCustomFanProfilesJSON",
         json!([{"id": "custom-1", "name": "My Silent", "json": "{}"}]),
     );
     if let Some(f) = v.draft.fans.as_mut() {
@@ -276,4 +276,3 @@ fn save_fan_overwrites_custom_auto_names_builtin_and_splits_wc_channels() -> Res
     assert!(v.channel < 2);
     Ok(())
 }
-

@@ -163,10 +163,12 @@ fn effect_gallery_animates_dynamic_modes_and_writes_hardware_effects() -> Result
     let mut v = vm(4, 0);
     assert!(v.command("fx:52").is_none());
     assert_eq!(v.draft.scenes[0].code, 52);
-    let mut reply = crate::ipc::Update::default();
-    reply.version = v.draft.revision;
-    reply.result = Some(Ok("SetKeyboardBacklightStatesJSON".into()));
-    reply.light_form = Some("0-0".into());
+    let reply = crate::ipc::Update {
+        version: v.draft.revision,
+        result: Some(Ok("SetKeyboardBacklightStatesJSON".into())),
+        light_form: Some("0-0".into()),
+        ..Default::default()
+    };
     v.apply(reply);
     assert_eq!(v.draft.scenes[0].code, 52);
     Ok(())
@@ -488,4 +490,3 @@ fn boot_flash_save_and_read_commands_and_summary() {
     assert!(summary.contains("88 03 03 05 32 08 01 00"));
     assert!(summary.contains("Зашито"));
 }
-

@@ -184,7 +184,13 @@ fn dirty_strip() -> Result<()> {
     assert_eq!(s.ui.get_curve_trail().row_count(), 0);
 
     // Low anchor in a short window: the list must open above it.
+    // Mark the edited profile as custom so edit_builtin stays false (P1-35)
+    // and the fan dropdown remains enabled and unshifted by the builtin banner.
     sample(&mut s.vm, Route(1, 0));
+    if let Some(id) = s.vm.draft.profile.as_ref().map(|p| p.id.clone()) {
+        s.vm.data
+            .insert("GetCustomProfilesJSON", json!([{"id": id}]));
+    }
     s.vm.pro = true;
     s.window.set_size(PhysicalSize::new(1200, 573));
     s.view.update(&s.ui, &s.vm)?;

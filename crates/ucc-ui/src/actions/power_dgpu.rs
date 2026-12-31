@@ -21,6 +21,34 @@ pub(super) fn handle(
     }
 }
 
+fn snap_charge_threshold(
+    which: &str,
+    requested: u8,
+    avail: &[u8],
+    other: Option<u8>,
+) -> Option<u8> {
+    let mut best: Option<(u8, u8)> = None;
+    for &cand in avail {
+        let valid_pair = match (which, other) {
+            ("from", Some(end)) => cand < end,
+            ("to", Some(start)) => cand > start,
+            _ => true,
+        };
+        if !valid_pair {
+            continue;
+        }
+        let dist = cand.abs_diff(requested);
+        match best {
+            None => best = Some((dist, cand)),
+            Some((best_dist, best_cand)) if (dist, cand) < (best_dist, best_cand) => {
+                best = Some((dist, cand));
+            }
+            _ => {}
+        }
+    }
+    best.map(|(_, cand)| cand)
+}
+
 fn handle_inner(
     vm: &mut Vm,
     cmd: &str,
@@ -55,31 +83,39 @@ fn handle_inner(
         }
         "charge" => {
             let (which, n) = idx()?;
+            if which != "from" && which != "to" {
+                return None;
+            }
             let n = n.parse::<u8>().ok()?;
             let current = |k| vm.get(k).as_u64().and_then(|i| u8::try_from(i).ok());
-            let (m, a, b) = if which == "from" {
-                (
-                    "SetChargeStartThreshold",
-                    Some(n),
-                    current("GetChargeEndThreshold"),
-                )
-            } else {
-                (
-                    "SetChargeEndThreshold",
-                    current("GetChargeStartThreshold"),
-                    Some(n),
-                )
-            };
             let options = if which == "from" {
                 "GetChargeStartAvailableThresholds"
             } else {
                 "GetChargeEndAvailableThresholds"
             };
-            if !array(vm.get(options)).iter().any(|x| x == n) {
+            let avail: Vec<u8> = array(vm.get(options))
+                .iter()
+                .filter_map(|x| x.as_u64().and_then(|v| u8::try_from(v).ok()))
+                .collect();
+            let other = if which == "from" {
+                current("GetChargeEndThreshold")
+            } else {
+                current("GetChargeStartThreshold")
+            };
+            let chosen = if avail.len() > 6 {
+                snap_charge_threshold(which, n, &avail, other)?
+            } else if avail.contains(&n) {
+                n
+            } else {
                 return None;
-            }
+            };
+            let (m, a, b) = if which == "from" {
+                ("SetChargeStartThreshold", Some(chosen), other)
+            } else {
+                ("SetChargeEndThreshold", other, Some(chosen))
+            };
             ucc_core::charging::validate_charging_thresholds(a, b).ok()?;
-            *call = Some(Call::Int(m, "value", n.into()))
+            *call = Some(Call::Int(m, "value", chosen.into()))
         }
         "wake" | "enabled" | "policy" | "set-policy" | "device" | "set-device" => {
             let mut data = vm.draft.policy.clone()?;
@@ -138,6 +174,9 @@ fn handle_inner(
                         None => next(&opts, &data["cpu"][mode][key])?,
                     };
                     data["cpu"][mode][key] = json!(val);
+                    if !val.is_empty() && data["enabled"] != true {
+                        data["enabled"] = json!(true);
+                    }
                 }
                 _ => {
                     let (i, m, chosen) = if k == "set-device" {
@@ -382,4 +421,55 @@ fn handle_inner(
         _ => return Some(Dispatch::Skip),
     }
     Some(Dispatch::Handled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snap_charge_threshold;
+
+    #[test]
+    fn snap_charge_threshold_picks_nearest_valid_and_preserves_order() {
+        let start_avail = [40, 45, 50, 55, 60, 65, 70, 75, 80];
+        assert_eq!(
+            snap_charge_threshold("from", 52, &start_avail, Some(80)),
+            Some(50)
+        );
+        assert_eq!(
+            snap_charge_threshold("from", 53, &start_avail, Some(80)),
+            Some(55)
+        );
+        // Must stay strictly below end=60
+        assert_eq!(
+            snap_charge_threshold("from", 63, &start_avail, Some(60)),
+            Some(55)
+        );
+        assert_eq!(
+            snap_charge_threshold("from", 50, &start_avail, Some(40)),
+            None
+        );
+
+        let end_avail = [60, 65, 70, 75, 80, 85, 90, 95, 100];
+        assert_eq!(
+            snap_charge_threshold("to", 82, &end_avail, Some(50)),
+            Some(80)
+        );
+        assert_eq!(
+            snap_charge_threshold("to", 83, &end_avail, Some(50)),
+            Some(85)
+        );
+        // Must stay strictly above start=80
+        assert_eq!(
+            snap_charge_threshold("to", 78, &end_avail, Some(80)),
+            Some(85)
+        );
+        assert_eq!(
+            snap_charge_threshold("to", 100, &end_avail, Some(100)),
+            None
+        );
+        // Tie breaks to smaller value
+        assert_eq!(
+            snap_charge_threshold("to", 72, &[70, 74, 80], None),
+            Some(70)
+        );
+    }
 }

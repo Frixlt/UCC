@@ -11,6 +11,7 @@ pub mod clock;
 pub mod cooling;
 pub use cooling::ThermalSafetyPolicy;
 pub mod cpu;
+pub mod display_refresh;
 #[cfg_attr(test, allow(deprecated))]
 pub mod dto;
 pub mod error;
@@ -48,8 +49,9 @@ pub use power::{
     ProfileState,
 };
 pub use profile::{
-    validate_nvidia_ctgp_offset, ProfileDisplay, ProfileFanControl, ProfileKeyboard,
-    ProfileLidLighting, ProfileWebcam, UccProfile, NVIDIA_CTGP_OFFSET_MAX, NVIDIA_CTGP_OFFSET_MIN,
+    validate_nvidia_ctgp_offset, DisplayRefreshRateMode, ProfileDisplay, ProfileFanControl,
+    ProfileKeyboard, ProfileLidLighting, ProfileWebcam, UccProfile, NVIDIA_CTGP_OFFSET_MAX,
+    NVIDIA_CTGP_OFFSET_MIN,
 };
 pub use settings::{
     default_mode_btn, ExperimentalSettings, DEFAULT_LIGHTBAR_POWER_LIMIT_PERCENT,

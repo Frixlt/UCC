@@ -32,6 +32,7 @@ use crate::nvml::{
 
 pub(super) struct PreparedVfWrite {
     pub handle: *mut c_void,
+    pub session_epoch: u64,
     pub target_control: Box<ClockClientClkVfPointsControlV1>,
 }
 
@@ -139,8 +140,26 @@ impl NvApiState {
         let target_control = build_curve_control(&updates, &info, &status, control, core_bounds)?;
         Ok(PreparedVfWrite {
             handle,
+            session_epoch: self.session_epoch,
             target_control,
         })
+    }
+
+    pub(super) fn commit_prepared_vf_if_current(
+        &self,
+        target_bdf: &str,
+        prepared: &mut PreparedVfWrite,
+    ) -> Result<(), NvmlError> {
+        if self.session_epoch != prepared.session_epoch {
+            tracing::warn!(
+                expected_epoch = prepared.session_epoch,
+                current_epoch = self.session_epoch,
+                bdf = target_bdf,
+                "Aborting NvAPI V/F commit: session epoch changed since prepare"
+            );
+            return Err(NvmlError::GpuSuspended);
+        }
+        self.commit_vf_control(prepared.handle, &mut prepared.target_control)
     }
 
     pub(super) fn commit_vf_control(
@@ -453,8 +472,8 @@ impl NvmlWrapper {
         target_bdf: &str,
         mut prepared: PreparedVfWrite,
     ) -> Result<(), NvmlError> {
-        match self.with_awake_nvapi_for_bdf(target_bdf, |nvapi, _bdf, _bdfs| {
-            nvapi.commit_vf_control(prepared.handle, &mut prepared.target_control)
+        match self.with_awake_nvapi_for_bdf(target_bdf, |nvapi, bdf, _bdfs| {
+            nvapi.commit_prepared_vf_if_current(bdf, &mut prepared)
         }) {
             Some(res) => res,
             None => Err(NvmlError::GpuSuspended),
@@ -468,5 +487,27 @@ impl NvmlWrapper {
             Some(res) => res,
             None => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_prepared_vf_aborts_on_stale_session_epoch_without_ffi() {
+        let mut nvapi = NvApiState::new_for_test();
+        let initial_epoch = nvapi.session_epoch;
+        let mut prepared = PreparedVfWrite {
+            handle: std::ptr::null_mut(),
+            session_epoch: initial_epoch,
+            target_control: ClockClientClkVfPointsControlV1::boxed_with_mask([0; 8]),
+        };
+
+        nvapi.reset_session_for_test();
+        assert_ne!(nvapi.session_epoch, initial_epoch);
+
+        let res = nvapi.commit_prepared_vf_if_current("0000:01:00.0", &mut prepared);
+        assert!(matches!(res, Err(NvmlError::GpuSuspended)));
     }
 }
