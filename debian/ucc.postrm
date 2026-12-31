@@ -13,7 +13,7 @@ if [ "$1" = "purge" ]; then
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl disable --runtime --no-reload uccd-sleep.service >/dev/null 2>&1 || true
     fi
-    rm -f /run/systemd/system/sleep.target.requires/uccd-sleep.service
+    rm -f /run/systemd/system/sleep.target.requires/uccd-sleep.service /run/systemd/system/sleep.target.wants/uccd-sleep.service /etc/systemd/system/sleep.target.requires/uccd-sleep.service
     if command -v deb-systemd-helper >/dev/null 2>&1; then
         deb-systemd-helper purge uccd-pre-sleep.service >/dev/null 2>&1 || true
         deb-systemd-helper unmask uccd-pre-sleep.service >/dev/null 2>&1 || true

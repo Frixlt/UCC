@@ -151,9 +151,7 @@ package() {
   install -Dm644 "$source_root/packaging/systemd/ucc-session-agent.service" \
     "$pkgdir/usr/lib/systemd/user/ucc-session-agent.service"
 
-  # D-Bus and Polkit
-  install -Dm644 "$source_root/uccd/com.uniwill.uccd.service" \
-    "$pkgdir/usr/share/dbus-1/system-services/com.uniwill.uccd.service"
+  # D-Bus policy and Polkit (no D-Bus activation file: uccd.service is managed by systemd)
   install -Dm644 "$source_root/uccd/com.uniwill.uccd.conf" \
     "$pkgdir/usr/share/dbus-1/system.d/com.uniwill.uccd.conf"
   install -Dm644 "$source_root/uccd/com.uniwill.uccd.policy" \

@@ -95,10 +95,6 @@ in
         "systemd-udev-trigger.service"
         "nvidia-persistenced.service"
         "nvidia-powerd.service"
-        "systemd-suspend.service"
-        "systemd-hibernate.service"
-        "systemd-hybrid-sleep.service"
-        "systemd-suspend-then-hibernate.service"
       ];
       requires = [ "dbus.service" ];
       conflicts = [
@@ -229,8 +225,11 @@ in
         "sleep.target"
         "nvidia-suspend.service"
         "nvidia-hibernate.service"
+        "nvidia-resume.service"
+        "shutdown.target"
       ];
-      requiredBy = [ "sleep.target" ];
+      conflicts = [ "shutdown.target" ];
+      wantedBy = [ "sleep.target" ];
 
       unitConfig = {
         DefaultDependencies = false;
@@ -239,8 +238,8 @@ in
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        ExecStart = "${cfg.package}/lib/ucc/ucc-sleep prepare";
-        ExecStopPost = "${cfg.package}/lib/ucc/ucc-sleep resume";
+        ExecStart = "-${cfg.package}/lib/ucc/ucc-sleep prepare";
+        ExecStopPost = "-${cfg.package}/lib/ucc/ucc-sleep resume";
         TimeoutStartSec = "60s";
         TimeoutStopSec = "30s";
         RuntimeDirectory = "ucc";

@@ -120,7 +120,7 @@ class SleepInstallTest(unittest.TestCase):
         self.assertEqual(res['ENABLED'], '1')
         self.assertEqual(res['BEFORE'], 'disabled')
         self.assertEqual(res['AFTER'], 'disabled')
-        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
+        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.wants/uccd-sleep.service'))
 
     def test_existing_canonical_hook_is_migrated(self):
         self.unit_link('etc/systemd/system/suspend.target.wants/uccd-sleep.service',
@@ -129,7 +129,7 @@ class SleepInstallTest(unittest.TestCase):
         self.assertEqual(res['ENABLED'], '0')
         self.assertEqual(res['BEFORE'], 'enabled')
         self.assertEqual(res['AFTER'], 'enabled')
-        self.assertTrue((self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
+        self.assertTrue((self.root / 'etc/systemd/system/sleep.target.wants/uccd-sleep.service').is_symlink())
         self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/suspend.target.wants/uccd-sleep.service'))
 
     def test_legacy_pre_sleep_only_is_migrated(self):
@@ -139,7 +139,7 @@ class SleepInstallTest(unittest.TestCase):
         self.assertEqual(res['ENABLED'], '0')
         self.assertEqual(res['BEFORE'], 'enabled')
         self.assertEqual(res['AFTER'], 'enabled')
-        self.assertTrue((self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
+        self.assertTrue((self.root / 'etc/systemd/system/sleep.target.wants/uccd-sleep.service').is_symlink())
         self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/hibernate.target.wants/uccd-pre-sleep.service'))
 
     def test_mask_is_preserved_even_with_legacy_links(self):
@@ -150,17 +150,17 @@ class SleepInstallTest(unittest.TestCase):
         self.assertEqual(res['ENABLED'], '1')
         self.assertEqual(res['BEFORE'], 'masked')
         self.assertEqual(res['AFTER'], 'masked')
-        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
+        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.wants/uccd-sleep.service'))
 
     def test_runtime_enabled_hook_stays_runtime_without_persistent_enable(self):
-        self.unit_link('run/systemd/system/sleep.target.requires/uccd-sleep.service',
+        self.unit_link('run/systemd/system/sleep.target.wants/uccd-sleep.service',
                        '/usr/lib/systemd/system/uccd-sleep.service')
         res = self._run_sleep_sequence(check_enabled=True, migrate=True)
         self.assertEqual(res['ENABLED'], '0')
         self.assertEqual(res['BEFORE'], 'enabled-runtime')
         self.assertEqual(res['AFTER'], 'enabled-runtime')
-        self.assertTrue((self.root / 'run/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
-        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
+        self.assertTrue((self.root / 'run/systemd/system/sleep.target.wants/uccd-sleep.service').is_symlink())
+        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.wants/uccd-sleep.service'))
 
     def test_runtime_legacy_pre_sleep_migrates_as_runtime_only(self):
         self.unit_link('run/systemd/system/suspend.target.wants/uccd-pre-sleep.service',
@@ -169,8 +169,8 @@ class SleepInstallTest(unittest.TestCase):
         self.assertEqual(res['ENABLED'], '0')
         self.assertEqual(res['BEFORE'], 'enabled-runtime')
         self.assertEqual(res['AFTER'], 'enabled-runtime')
-        self.assertTrue((self.root / 'run/systemd/system/sleep.target.requires/uccd-sleep.service').is_symlink())
-        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
+        self.assertTrue((self.root / 'run/systemd/system/sleep.target.wants/uccd-sleep.service').is_symlink())
+        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.wants/uccd-sleep.service'))
         self.assertFalse(os.path.lexists(self.root / 'run/systemd/system/suspend.target.wants/uccd-pre-sleep.service'))
 
     def test_runtime_mask_is_preserved_even_with_legacy_links(self):
@@ -181,8 +181,8 @@ class SleepInstallTest(unittest.TestCase):
         self.assertEqual(res['ENABLED'], '1')
         self.assertEqual(res['BEFORE'], 'masked')
         self.assertEqual(res['AFTER'], 'masked')
-        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.requires/uccd-sleep.service'))
-        self.assertFalse(os.path.lexists(self.root / 'run/systemd/system/sleep.target.requires/uccd-sleep.service'))
+        self.assertFalse(os.path.lexists(self.root / 'etc/systemd/system/sleep.target.wants/uccd-sleep.service'))
+        self.assertFalse(os.path.lexists(self.root / 'run/systemd/system/sleep.target.wants/uccd-sleep.service'))
 
 
 class PackageSettingsUpgradeTest(unittest.TestCase):

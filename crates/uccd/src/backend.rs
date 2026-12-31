@@ -2,6 +2,7 @@
 //! Modular daemon backend orchestrating hardware controllers, telemetry, lighting, config,
 //! power policy, and cooling into [`ucc_dbus::UccdBackend`].
 mod adaptive_telemetry;
+mod ble_shutdown;
 mod charging;
 mod cooling;
 mod cpu;
@@ -2792,6 +2793,7 @@ impl LiveUccdBackend {
 
     /// Marks the backend as shutting down so periodic/late RPC hardware writes abort cleanly.
     pub fn begin_shutdown(&self) {
+        self.mark_nvml_skip_shutdown_on_drop();
         {
             let (lock, cvar) = &*self.activation_wait;
             let _guard = self.lock_mutex(lock);
@@ -2808,7 +2810,6 @@ impl LiveUccdBackend {
         self.notify_telemetry_wake();
         self.notify_power_event();
     }
-
     /// Returns true when the backend targets the live host sysfs root (`/`).
     pub(crate) fn uses_real_sysfs_root(&self) -> bool {
         self.sys_root == Path::new("/")

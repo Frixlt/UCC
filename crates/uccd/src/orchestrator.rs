@@ -2351,7 +2351,7 @@ impl DaemonRuntime {
 
         let mut handles: Vec<Option<tokio::task::JoinHandle<()>>> =
             self.tasks.into_iter().map(Some).collect();
-        let graceful_budget = (timeout / 2).min(Duration::from_secs(2));
+        let graceful_budget = (timeout * 3 / 5).min(Duration::from_secs(3));
         let graceful_deadline =
             (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
                 + graceful_budget)
@@ -2403,48 +2403,12 @@ impl DaemonRuntime {
             .await;
         }
 
-        // Register predecessor handoff token BEFORE unexporting or releasing bus_name so a
+        // Register predecessor handoff token BEFORE hardware cleanup or releasing bus_name so a
         // replacement racing to acquire bus_name immediately sees the in-flight cleanup (`M8-HANDOFF-02`).
         let handoff_guard = register_in_flight_shutdown(&self.bus_name);
 
-        // Unexport objects and release the public well-known name BEFORE slow hardware cleanup
-        // so clients/shared connections observe clean D-Bus teardown even under tight timeouts,
-        // while bounding D-Bus teardown so a stalled dbus-daemon cannot starve hardware restore.
-        let dbus_remaining = deadline.saturating_duration_since(tokio::time::Instant::from_std(
-            ucc_hardware::traits::RealClock.now(),
-        ));
-        let dbus_step_budget = (dbus_remaining / 4)
-            .min(Duration::from_secs(2))
-            .max(Duration::from_millis(50).min(dbus_remaining));
-        let unreg_deadline =
-            (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                + dbus_step_budget)
-                .min(deadline);
-        let _ =
-            tokio::time::timeout_at(unreg_deadline, unregister_uccd_paths(&self.connection)).await;
-        if tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) < deadline {
-            let rel_deadline =
-                (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                    + dbus_step_budget)
-                    .min(deadline);
-            let _ = tokio::time::timeout_at(
-                rel_deadline,
-                self.connection.release_name(self.bus_name.as_str()),
-            )
-            .await;
-            if self.bus_name == ucc_dbus::DBUS_SERVICE {
-                let alt_deadline =
-                    (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                        + dbus_step_budget)
-                        .min(deadline);
-                let _ = tokio::time::timeout_at(
-                    alt_deadline,
-                    self.connection.release_name(ucc_dbus::DBUS_SERVICE_ALT),
-                )
-                .await;
-            }
-        }
-
+        // Keep `bus_name` claimed while tearing down hardware so D-Bus clients cannot race
+        // with shutdown and observe a vacant name before EC/BLE/NVML cleanup finishes (`W2-P0-05`).
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let backend_timeout = Arc::clone(&self.backend);
         let backend = self.backend;
@@ -2502,6 +2466,29 @@ impl DaemonRuntime {
                     guard.fail(format!("failed to spawn shutdown thread: {err}"));
                 }
             }
+        }
+
+        // Unexport objects and release the public well-known name AFTER hardware teardown.
+        let dbus_cap = Duration::from_millis(500);
+        let unreg_deadline =
+            tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + dbus_cap;
+        let _ =
+            tokio::time::timeout_at(unreg_deadline, unregister_uccd_paths(&self.connection)).await;
+        let rel_deadline =
+            tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + dbus_cap;
+        let _ = tokio::time::timeout_at(
+            rel_deadline,
+            self.connection.release_name(self.bus_name.as_str()),
+        )
+        .await;
+        if self.bus_name == ucc_dbus::DBUS_SERVICE {
+            let alt_deadline =
+                tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + dbus_cap;
+            let _ = tokio::time::timeout_at(
+                alt_deadline,
+                self.connection.release_name(ucc_dbus::DBUS_SERVICE_ALT),
+            )
+            .await;
         }
     }
 }

@@ -3348,7 +3348,7 @@ pub async fn run_water_cooler_ble_loop(
         }
         if backend.cooler_suspending.load(Ordering::SeqCst) {
             let had_session = if let Some(sess) = active_session.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(3), sess.disconnect()).await;
+                shutdown_ble_session(sess).await;
                 true
             } else {
                 false
@@ -3393,7 +3393,7 @@ pub async fn run_water_cooler_ble_loop(
         let mut had_activity = false;
         if !wc_enabled {
             let had_session = if let Some(sess) = active_session.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(3), sess.disconnect()).await;
+                shutdown_ble_session(sess).await;
                 had_activity = true;
                 true
             } else {
@@ -3488,8 +3488,7 @@ pub async fn run_water_cooler_ble_loop(
                             || *stop_rx.borrow()
                             || backend.shutting_down.load(Ordering::SeqCst)
                         {
-                            let _ = tokio::time::timeout(Duration::from_secs(3), sess.disconnect())
-                                .await;
+                            shutdown_ble_session(sess).await;
                             continue;
                         }
                         active_session = Some(sess);
@@ -3587,7 +3586,7 @@ pub async fn run_water_cooler_ble_loop(
 
             if !controller_connected || !session_connected {
                 if let Some(sess) = active_session.take() {
-                    let _ = tokio::time::timeout(Duration::from_secs(3), sess.disconnect()).await;
+                    shutdown_ble_session(sess).await;
                 }
                 connect_since = None;
                 last_conn_check = None;
@@ -3715,8 +3714,7 @@ pub async fn run_water_cooler_ble_loop(
                 }
                 if failed {
                     if let Some(sess) = active_session.take() {
-                        let _ =
-                            tokio::time::timeout(Duration::from_secs(3), sess.disconnect()).await;
+                        shutdown_ble_session(sess).await;
                     }
                     connect_since = None;
                     last_conn_check = None;
@@ -3824,64 +3822,18 @@ pub async fn run_water_cooler_ble_loop(
         shutdown_water_cooler_session(
             |pkt| sess.write_packet(pkt),
             || sess.disconnect(),
-            Duration::from_millis(1500),
-            Duration::from_secs(2),
+            Duration::from_millis(500),
+            Duration::from_millis(800),
             ucc_hardware::BLE_WRITE_GAP,
         )
         .await;
     }
 }
 
-/// Explicitly stops the water cooler fan and pump before tearing down BLE so the
-/// LCT/Aquaris firmware does not trigger its lost-link watchdog spin-up on reboot/shutdown.
+#[cfg(unix)]
+use super::ble_shutdown::shutdown_ble_session;
 #[cfg(any(unix, test))]
-async fn shutdown_water_cooler_session<W, WF, D, DF, E>(
-    mut write_packet: W,
-    disconnect: D,
-    write_timeout: Duration,
-    disconnect_timeout: Duration,
-    write_gap: Duration,
-) -> (bool, bool, bool)
-where
-    W: FnMut([u8; 8]) -> WF,
-    WF: std::future::Future<Output = Result<(), E>>,
-    D: FnOnce() -> DF,
-    DF: std::future::Future<Output = Result<(), E>>,
-    E: std::fmt::Display,
-{
-    let fan_off = ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_FAN);
-    let pump_off = ucc_hardware::CoolerPacketEncoder::turn_off(ucc_hardware::cooler::CMD_PUMP);
-    let fan_ok = matches!(
-        tokio::time::timeout(write_timeout, write_packet(fan_off)).await,
-        Ok(Ok(()))
-    );
-    if fan_ok {
-        tokio::time::sleep(write_gap).await;
-    } else {
-        tracing::warn!("Failed or timed out sending water cooler fan-off command during shutdown");
-    }
-    let pump_ok = matches!(
-        tokio::time::timeout(write_timeout, write_packet(pump_off)).await,
-        Ok(Ok(()))
-    );
-    if pump_ok {
-        tokio::time::sleep(write_gap).await;
-    } else {
-        tracing::warn!("Failed or timed out sending water cooler pump-off command during shutdown");
-    }
-    let disc_ok = match tokio::time::timeout(disconnect_timeout, disconnect()).await {
-        Ok(Ok(())) => true,
-        Ok(Err(err)) => {
-            tracing::warn!(%err, "Failed to disconnect water cooler BLE session during shutdown");
-            false
-        }
-        Err(_) => {
-            tracing::warn!("Timed out disconnecting water cooler BLE session during shutdown");
-            false
-        }
-    };
-    (fan_ok, pump_ok, disc_ok)
-}
+use super::ble_shutdown::shutdown_water_cooler_session;
 
 #[cfg(test)]
 mod ble_pending_queue_tests {

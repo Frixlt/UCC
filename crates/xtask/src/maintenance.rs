@@ -1034,10 +1034,6 @@ fn install_system_package_assets(repo_root: &Path, stage: &Path) -> Res<()> {
             "usr/share/dbus-1/system.d/com.uniwill.uccd.conf",
         ),
         (
-            "uccd/com.uniwill.uccd.service",
-            "usr/share/dbus-1/system-services/com.uniwill.uccd.service",
-        ),
-        (
             "uccd/com.uniwill.uccd.policy",
             "usr/share/polkit-1/actions/com.uniwill.uccd.policy",
         ),
@@ -1185,7 +1181,6 @@ mod tests {
             "uccd.service",
             "uccd-sleep.service",
             "com.uniwill.uccd.conf",
-            "com.uniwill.uccd.service",
             "com.uniwill.uccd.policy",
         ] {
             fs::write(repo.join("uccd").join(f), format!("content:{f}")).unwrap();

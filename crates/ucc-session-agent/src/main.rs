@@ -1525,7 +1525,14 @@ async fn main() {
             let mut connected = false;
             let mut drop_conn = false;
             if let Some(ref lc) = lid_conn {
-                match run_rpc_or_shutdown(&shutdown_rx, LoginManagerProxy::new(lc)).await {
+                match run_rpc_or_shutdown(
+                    &shutdown_rx,
+                    LoginManagerProxy::builder(lc)
+                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .build(),
+                )
+                .await
+                {
                     None => $on_shutdown,
                     Some(Ok(lp)) => {
                         let (lid_res, slp_res, own_res) = tokio::join!(
@@ -1639,7 +1646,14 @@ async fn main() {
             let mut connected = false;
             let mut drop_conn = false;
             if let Some(ref lc) = lid_conn {
-                match run_rpc_or_shutdown(&shutdown_rx, UPowerProxy::new(lc)).await {
+                match run_rpc_or_shutdown(
+                    &shutdown_rx,
+                    UPowerProxy::builder(lc)
+                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .build(),
+                )
+                .await
+                {
                     None => $on_shutdown,
                     Some(Ok(up)) => {
                         let (lid_res, own_res) = tokio::join!(
@@ -1770,6 +1784,7 @@ async fn main() {
         ExponentialBackoff::new(Duration::from_millis(250), Duration::from_secs(15));
     let mut uccd_reconnect_at: Option<tokio::time::Instant> = None;
     let mut uccd_connected_at: Option<Instant> = None;
+    let mut host_sleeping = false;
     let mut consecutive_rpc_errors: u32 = 0;
     let mut policy_dirty = false;
     let mut profile_dirty = false;
@@ -1837,81 +1852,78 @@ async fn main() {
 
     macro_rules! subscribe_uccd_streams {
         ($conn:expr, $proxy:expr, $on_shutdown:expr) => {{
-            let (p_res, pol_res, dev_res, lb_res, own_res) = tokio::join!(
-                run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_profile_changed()),
-                run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_power_policy_changed()),
-                run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_power_device_status_changed()),
-                run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_lightbar_settings_changed()),
-                run_rpc_or_shutdown(&shutdown_rx, $proxy.inner().receive_owner_changed()),
-            );
-            let mut sub_ok = true;
-            let p_stream = match p_res {
+            // Resolve D-Bus owner strictly BEFORE subscribing or sending RPCs so we never
+            // auto-activate a stopped uccd.service (`W2-P0-04`).
+            match resolve_bus_name_owner(
+                &$conn,
+                $proxy.inner().destination().clone(),
+                &shutdown_rx,
+            )
+            .await
+            {
                 None => $on_shutdown,
-                Some(Ok(s)) => Some(s),
                 Some(Err(err)) => {
-                    warn!(error = ?err, "Failed or timed out subscribing to ProfileChanged");
-                    sub_ok = false;
-                    None
+                    warn!(error = ?err, "Failed or timed out resolving uccd D-Bus owner");
+                    Err(false)
                 }
-            };
-            let pol_stream = match pol_res {
-                None => $on_shutdown,
-                Some(Ok(s)) => Some(s),
-                Some(Err(err)) => {
-                    warn!(error = ?err, "Failed or timed out subscribing to PowerPolicyChanged");
-                    sub_ok = false;
-                    None
-                }
-            };
-            let dev_stream = match dev_res {
-                None => $on_shutdown,
-                Some(Ok(s)) => Some(s),
-                Some(Err(err)) => {
-                    warn!(error = ?err, "Failed or timed out subscribing to PowerDeviceStatusChanged");
-                    sub_ok = false;
-                    None
-                }
-            };
-            let lb_stream = match lb_res {
-                None => $on_shutdown,
-                Some(Ok(s)) => Some(s),
-                Some(Err(err)) => {
-                    warn!(error = ?err, "Failed or timed out subscribing to LightbarSettingsChanged");
-                    sub_ok = false;
-                    None
-                }
-            };
-            let own_stream = match own_res {
-                None => $on_shutdown,
-                Some(Ok(s)) => Some(s),
-                Some(Err(err)) => {
-                    warn!(error = ?err, "Failed or timed out subscribing to uccd owner changes");
-                    sub_ok = false;
-                    None
-                }
-            };
-            if !sub_ok {
-                Err(true)
-            } else {
-                match resolve_bus_name_owner(
-                    &$conn,
-                    $proxy.inner().destination().clone(),
-                    &shutdown_rx,
-                )
-                .await
-                {
-                    None => $on_shutdown,
-                    Some(Ok(owner)) => Ok((
-                        p_stream,
-                        pol_stream,
-                        dev_stream,
-                        lb_stream,
-                        own_stream,
-                        Some(owner),
-                    )),
-                    Some(Err(err)) => {
-                        warn!(error = ?err, "Failed or timed out resolving uccd D-Bus owner");
-                        Err(false)
+                Some(Ok(owner)) => {
+                    let (p_res, pol_res, dev_res, lb_res, own_res) = tokio::join!(
+                        run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_profile_changed()),
+                        run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_power_policy_changed()),
+                        run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_power_device_status_changed()),
+                        run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_lightbar_settings_changed()),
+                        run_rpc_or_shutdown(&shutdown_rx, $proxy.inner().receive_owner_changed()),
+                    );
+                    let mut sub_ok = true;
+                    let p_stream = match p_res {
+                        None => $on_shutdown,
+                        Some(Ok(s)) => Some(s),
+                        Some(Err(err)) => {
+                            warn!(error = ?err, "Failed or timed out subscribing to ProfileChanged");
+                            sub_ok = false;
+                            None
+                        }
+                    };
+                    let pol_stream = match pol_res {
+                        None => $on_shutdown,
+                        Some(Ok(s)) => Some(s),
+                        Some(Err(err)) => {
+                            warn!(error = ?err, "Failed or timed out subscribing to PowerPolicyChanged");
+                            sub_ok = false;
+                            None
+                        }
+                    };
+                    let dev_stream = match dev_res {
+                        None => $on_shutdown,
+                        Some(Ok(s)) => Some(s),
+                        Some(Err(err)) => {
+                            warn!(error = ?err, "Failed or timed out subscribing to PowerDeviceStatusChanged");
+                            sub_ok = false;
+                            None
+                        }
+                    };
+                    let lb_stream = match lb_res {
+                        None => $on_shutdown,
+                        Some(Ok(s)) => Some(s),
+                        Some(Err(err)) => {
+                            warn!(error = ?err, "Failed or timed out subscribing to LightbarSettingsChanged");
+                            sub_ok = false;
+                            None
+                        }
+                    };
+                    let own_stream = match own_res {
+                        None => $on_shutdown,
+                        Some(Ok(s)) => Some(s),
+                        Some(Err(err)) => {
+                            warn!(error = ?err, "Failed or timed out subscribing to uccd owner changes");
+                            sub_ok = false;
+                            None
+                        }
+                    };
+                    if !sub_ok {
+                        Err(true)
+                    } else {
+                        Ok((p_stream, pol_stream, dev_stream, lb_stream, own_stream, Some(owner)))
                     }
                 }
             }
@@ -2152,6 +2164,7 @@ async fn main() {
                 login_backoff.reset();
             }
             login1_active = false;
+            host_sleeping = false;
             login_proxy = None;
             lid_closed_stream = None;
             sleep_stream = None;
@@ -2328,8 +2341,8 @@ async fn main() {
             }
             _ = async {
                 match uccd_reconnect_at {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
+                    Some(deadline) if !host_sleeping => tokio::time::sleep_until(deadline).await,
+                    _ => std::future::pending().await,
                 }
             } => {
                 uccd_reconnect_at = None;
@@ -3172,6 +3185,7 @@ async fn main() {
                     continue;
                 };
                 if let Ok(args) = sig.args() {
+                    host_sleeping = args.start;
                     state
                         .invalidate_pending_refresh(
                             notif_proxy.as_ref(),
@@ -3181,6 +3195,10 @@ async fn main() {
                         .await;
                     if !args.start {
                         state.schedule_refresh_check(&comp_tx);
+                        if uccd_conn.is_none() && uccd_reconnect_at.is_none() {
+                            uccd_reconnect_at =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                        }
                     }
                 }
             }

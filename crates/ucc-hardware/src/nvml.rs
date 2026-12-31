@@ -114,9 +114,9 @@ pub enum GpuRuntimeStatus {
 }
 
 impl GpuRuntimeStatus {
-    /// Returns true when the device is awake in D0 (active, or runtime PM unsupported so always on).
+    /// Returns true strictly when the device is proven active in D0 (`ADR-04`).
     pub const fn is_awake(self) -> bool {
-        matches!(self, Self::Active | Self::Unsupported)
+        matches!(self, Self::Active)
     }
 }
 
@@ -1365,6 +1365,7 @@ pub struct NvmlTelemetrySnapshot {
 pub struct NvmlWrapper {
     pub(crate) _lib: Library,
     init_ok: AtomicBool,
+    skip_shutdown_on_drop: AtomicBool,
     pub(crate) session_lock: RwLock<()>,
     device_count: AtomicU32,
     pub(crate) power_guard: NvidiaPowerGuard,
@@ -1942,6 +1943,7 @@ impl NvmlWrapper {
             Ok(Self {
                 _lib: lib,
                 init_ok,
+                skip_shutdown_on_drop: AtomicBool::new(false),
                 session_lock: RwLock::new(()),
                 device_count,
                 power_guard,
@@ -2094,29 +2096,7 @@ impl NvmlWrapper {
         self.check_index_only_single_device_from_list(&devices, dev_path)
     }
 
-    fn reset_nvml_session_locked(&self, _guard: &std::sync::RwLockWriteGuard<'_, ()>) {
-        self.static_metadata
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.locked_clocks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.memory_v2_unsupported.store(false, Ordering::Release);
-        self.device_count.store(0, Ordering::SeqCst);
-        if self.init_ok.swap(false, Ordering::SeqCst) {
-            unsafe {
-                let _ = (self.fn_shutdown)();
-            }
-        }
-        let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
-        nvapi.reset_session();
-        self.nvapi_available
-            .store(nvapi.library_path.is_some(), Ordering::Release);
-    }
-
-    fn reset_nvml_session(&self) {
+    pub(crate) fn reset_nvml_session(&self) {
         let guard = self.session_lock.write().unwrap_or_else(|e| e.into_inner());
         self.reset_nvml_session_locked(&guard);
     }
@@ -3025,39 +3005,10 @@ impl NvmlWrapper {
     }
 }
 
-fn shutdown_on_drop_if_awake(
-    guard: &NvidiaPowerGuard,
-    init_ok: &AtomicBool,
-    fn_shutdown: unsafe extern "C" fn() -> c_uint,
-) -> bool {
-    let do_shutdown = guard.is_dgpu_awake() && init_ok.swap(false, Ordering::SeqCst);
-    init_ok.store(false, Ordering::SeqCst);
-    if do_shutdown {
-        unsafe {
-            let _ = fn_shutdown();
-        }
-    }
-    do_shutdown
-}
-
-impl Drop for NvmlWrapper {
-    fn drop(&mut self) {
-        let dgpu_awake = self.power_guard.is_dgpu_awake();
-        {
-            let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(u) = nvapi.fn_unload.take().filter(|_| dgpu_awake) {
-                unsafe {
-                    let _ = u();
-                }
-            }
-            nvapi.fn_get_voltage = None;
-            nvapi.gpu_handles.clear();
-            nvapi.bus_slot_handles.clear();
-            nvapi._lib = None;
-        }
-        let _ = shutdown_on_drop_if_awake(&self.power_guard, &self.init_ok, self.fn_shutdown);
-    }
-}
+#[path = "nvml_drop.rs"]
+mod nvml_drop;
+#[cfg(test)]
+use nvml_drop::shutdown_on_drop_if_awake;
 
 #[cfg(test)]
 mod tests {

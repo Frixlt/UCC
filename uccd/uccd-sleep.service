@@ -3,7 +3,8 @@ Description=Preserve UCCD runtime settings across system sleep
 Documentation=man:uccd(8)
 DefaultDependencies=no
 After=dbus.service
-Before=sleep.target nvidia-suspend.service nvidia-hibernate.service
+Before=sleep.target nvidia-suspend.service nvidia-hibernate.service nvidia-resume.service shutdown.target
+Conflicts=shutdown.target
 StopWhenUnneeded=yes
 
 [Service]
@@ -54,4 +55,4 @@ CapabilityBoundingSet=CAP_SYS_ADMIN
 RestrictAddressFamilies=AF_UNIX
 
 [Install]
-RequiredBy=sleep.target
+WantedBy=sleep.target

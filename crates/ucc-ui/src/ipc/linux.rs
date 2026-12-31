@@ -57,8 +57,22 @@ impl Live {
         }
     }
 
+    fn build_no_cache_proxy<'a>(
+        bus: &'a zbus::blocking::Connection,
+        service: &'a str,
+        path: &'a str,
+        interface: &'a str,
+    ) -> zbus::Result<zbus::blocking::Proxy<'a>> {
+        zbus::blocking::proxy::Builder::new(bus)
+            .destination(service)?
+            .path(path)?
+            .interface(interface)?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+    }
+
     fn service_has_owner(bus: &zbus::blocking::Connection, service: &str) -> bool {
-        let Ok(proxy) = zbus::blocking::Proxy::new(
+        let Ok(proxy) = Self::build_no_cache_proxy(
             bus,
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
@@ -75,8 +89,10 @@ impl Live {
         if !Self::service_has_owner(bus, service) {
             return None;
         }
-        let proxy = zbus::blocking::Proxy::new(bus, service, path, interface).ok()?;
-        let raw: String = proxy.call("GetCpuLoadL2JSON", &()).ok()?;
+        let raw: String = {
+            let proxy = Self::build_no_cache_proxy(bus, service, path, interface).ok()?;
+            proxy.call("GetCpuLoadL2JSON", &()).ok()?
+        };
         let (load, l2_map) = parse_cpu_load_l2_json(&raw, now_epoch_ms())?;
         if !l2_map.is_empty() {
             self.l2_cache = l2_map;
@@ -91,7 +107,7 @@ impl Live {
             return Err("uccd service not running".into());
         }
         let run = || -> zbus::Result<Value> {
-            let p = zbus::blocking::Proxy::new(bus, service, path, interface)?;
+            let p = Self::build_no_cache_proxy(bus, service, path, interface)?;
             let n = q.name();
             macro_rules! invoke {
                 ($t:ty,$args:expr) => {{
@@ -177,7 +193,7 @@ impl Live {
 
     pub fn fallback(&self) -> Option<bool> {
         let upower_on_battery = |conn: &zbus::blocking::Connection| -> Option<bool> {
-            let p = zbus::blocking::Proxy::new(
+            let p = Self::build_no_cache_proxy(
                 conn,
                 "org.freedesktop.UPower",
                 "/org/freedesktop/UPower",
@@ -313,77 +329,99 @@ impl Client for Live {
 
 pub fn watch_power(wake: slint::Weak<ucc_ui::Shell>) {
     use ucc_dbus::*;
-    for (service, path, interface) in [
-        (DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE),
-        (DBUS_SERVICE_ALT, DBUS_PATH_ALT, DBUS_INTERFACE_ALT),
-    ] {
-        let handle = wake.clone();
-        if let Err(err) = std::thread::Builder::new()
-            .name("ucc-power".into())
-            .spawn(move || {
-                let mut backoff = std::time::Duration::from_secs(1);
-                let max_backoff = std::time::Duration::from_secs(30);
-                let ui_alive = || handle.upgrade_in_event_loop(|_| {}).is_ok();
-                loop {
-                    let bus = match zbus::blocking::Connection::system() {
-                        Ok(bus) => bus,
-                        Err(err) => {
-                            eprintln!("ucc-ui: watch_power system bus failed ({service}): {err}");
-                            if !ui_alive() {
-                                break;
-                            }
-                            std::thread::sleep(backoff);
-                            backoff = (backoff * 2).min(max_backoff);
-                            continue;
-                        }
-                    };
-                    let proxy = match zbus::blocking::Proxy::new(&bus, service, path, interface) {
-                        Ok(proxy) => proxy,
-                        Err(err) => {
-                            eprintln!("ucc-ui: watch_power proxy failed ({service}): {err}");
-                            if !ui_alive() {
-                                break;
-                            }
-                            std::thread::sleep(backoff);
-                            backoff = (backoff * 2).min(max_backoff);
-                            continue;
-                        }
-                    };
-                    let signals = match proxy.receive_signal("PowerPolicyChanged") {
-                        Ok(signals) => signals,
-                        Err(err) => {
-                            eprintln!(
-                                "ucc-ui: watch_power signal subscribe failed ({service}): {err}"
-                            );
-                            if !ui_alive() {
-                                break;
-                            }
-                            std::thread::sleep(backoff);
-                            backoff = (backoff * 2).min(max_backoff);
-                            continue;
-                        }
-                    };
-                    backoff = std::time::Duration::from_secs(1);
-                    let mut ui_gone = false;
-                    for _ in signals {
-                        if handle
-                            .upgrade_in_event_loop(|ui| ui.invoke_action("source-changed".into()))
-                            .is_err()
-                        {
-                            ui_gone = true;
-                            break;
-                        }
+    let handle = wake;
+    if let Err(err) = std::thread::Builder::new()
+        .name("ucc-power".into())
+        .spawn(move || {
+            let mut backoff = std::time::Duration::from_secs(1);
+            let max_backoff = std::time::Duration::from_secs(30);
+            let ui_alive = || handle.upgrade_in_event_loop(|_| {}).is_ok();
+            let candidates = [
+                (DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE),
+                (DBUS_SERVICE_ALT, DBUS_PATH_ALT, DBUS_INTERFACE_ALT),
+            ];
+            loop {
+                if !ui_alive() {
+                    break;
+                }
+                let bus = match zbus::blocking::Connection::system() {
+                    Ok(bus) => bus,
+                    Err(err) => {
+                        eprintln!("ucc-ui: watch_power system bus failed: {err}");
+                        std::thread::sleep(backoff);
+                        backoff = (backoff * 2).min(max_backoff);
+                        continue;
                     }
-                    if ui_gone || !ui_alive() {
-                        break;
-                    }
-                    eprintln!("ucc-ui: watch_power signal stream ended ({service}); reconnecting");
+                };
+                let Ok(dbus_proxy) = Live::build_no_cache_proxy(
+                    &bus,
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                ) else {
                     std::thread::sleep(backoff);
                     backoff = (backoff * 2).min(max_backoff);
+                    continue;
+                };
+                let owned = candidates.into_iter().find(|(svc, _, _)| {
+                    dbus_proxy
+                        .call::<_, _, bool>("NameHasOwner", &(svc,))
+                        .unwrap_or(false)
+                });
+                let Some((service, path, interface)) = owned else {
+                    // Passively wait on NameOwnerChanged so we never auto-activate a stopped uccd.
+                    let Ok(owner_stream) = dbus_proxy.receive_signal("NameOwnerChanged") else {
+                        std::thread::sleep(backoff);
+                        backoff = (backoff * 2).min(max_backoff);
+                        continue;
+                    };
+                    backoff = std::time::Duration::from_secs(1);
+                    for msg in owner_stream {
+                        if !ui_alive() {
+                            return;
+                        }
+                        if let Ok((name, _old, new_owner)) =
+                            msg.body().deserialize::<(String, String, String)>()
+                        {
+                            if (name == DBUS_SERVICE || name == DBUS_SERVICE_ALT)
+                                && !new_owner.is_empty()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                };
+                let Ok(proxy) = Live::build_no_cache_proxy(&bus, service, path, interface) else {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(max_backoff);
+                    continue;
+                };
+                let Ok(signals) = proxy.receive_signal("PowerPolicyChanged") else {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(max_backoff);
+                    continue;
+                };
+                backoff = std::time::Duration::from_secs(1);
+                let mut ui_gone = false;
+                for _ in signals {
+                    if !Live::service_has_owner(&bus, service) {
+                        break;
+                    }
+                    if handle
+                        .upgrade_in_event_loop(|ui| ui.invoke_action("source-changed".into()))
+                        .is_err()
+                    {
+                        ui_gone = true;
+                        break;
+                    }
                 }
-            })
-        {
-            eprintln!("ucc-ui: failed to spawn watch_power thread ({service}): {err}");
-        }
+                if ui_gone || !ui_alive() {
+                    break;
+                }
+            }
+        })
+    {
+        eprintln!("ucc-ui: failed to spawn watch_power thread: {err}");
     }
 }

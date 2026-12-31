@@ -76,7 +76,7 @@ fn install_runtime(dest: &Path, bins: &Path, root: &Path) -> Result<(), BoxErr> 
 // Uses explicit O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC when hashing staged binaries.
 #[allow(clippy::disallowed_methods)]
 fn stage_dist(dest: &Path, root: &Path) -> Result<(), BoxErr> {
-    let files = "uccd.8:share/man/man8 uccd.service:lib/systemd/system uccd-sleep.service:lib/systemd/system com.uniwill.uccd.conf:share/dbus-1/system.d com.uniwill.uccd.service:share/dbus-1/system-services com.uniwill.uccd.policy:share/polkit-1/actions";
+    let files = "uccd.8:share/man/man8 uccd.service:lib/systemd/system uccd-sleep.service:lib/systemd/system com.uniwill.uccd.conf:share/dbus-1/system.d com.uniwill.uccd.policy:share/polkit-1/actions";
     for pair in files.split_whitespace() {
         let (f, d) = pair
             .split_once(':')

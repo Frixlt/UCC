@@ -187,9 +187,7 @@ stdenv.mkDerivation {
     install -Dm644 "$rustSourceRoot/packaging/systemd/ucc-session-agent.service" \
       "$out/lib/systemd/user/ucc-session-agent.service"
 
-    # D-Bus and Polkit
-    install -Dm644 "$rustSourceRoot/uccd/com.uniwill.uccd.service" \
-      "$out/share/dbus-1/system-services/com.uniwill.uccd.service"
+    # D-Bus policy and Polkit (no D-Bus activation file: uccd.service is managed by systemd)
     install -Dm644 "$rustSourceRoot/uccd/com.uniwill.uccd.conf" \
       "$out/share/dbus-1/system.d/com.uniwill.uccd.conf"
     install -Dm644 "$rustSourceRoot/uccd/com.uniwill.uccd.policy" \
@@ -257,10 +255,6 @@ stdenv.mkDerivation {
     # `systemd.packages` / `services.dbus.packages`.
     if [ -f "$out/lib/systemd/system/uccd.service" ]; then
       substituteInPlace "$out/lib/systemd/system/uccd.service" \
-        --replace-fail "/usr/bin/uccd" "$out/bin/uccd"
-    fi
-    if [ -f "$out/share/dbus-1/system-services/com.uniwill.uccd.service" ]; then
-      substituteInPlace "$out/share/dbus-1/system-services/com.uniwill.uccd.service" \
         --replace-fail "/usr/bin/uccd" "$out/bin/uccd"
     fi
     if [ -f "$out/lib/systemd/system/uccd.service" ] && grep -q '/usr/lib/ucc/ucc-hardware' "$out/lib/systemd/system/uccd.service"; then

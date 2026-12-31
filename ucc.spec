@@ -87,8 +87,7 @@ ln -sfn uccd-sleep.service "%{buildroot}%{_unitdir}/uccd-pre-sleep.service"
 install -Dm644 packaging/systemd/ucc-desktop-tray.service "%{buildroot}%{_userunitdir}/ucc-desktop-tray.service"
 install -Dm644 packaging/systemd/ucc-session-agent.service "%{buildroot}%{_userunitdir}/ucc-session-agent.service"
 
-# D-Bus and Polkit
-install -Dm644 uccd/com.uniwill.uccd.service "%{buildroot}%{_datadir}/dbus-1/system-services/com.uniwill.uccd.service"
+# D-Bus policy and Polkit (no D-Bus activation file: uccd.service is managed by systemd)
 install -Dm644 uccd/com.uniwill.uccd.conf "%{buildroot}%{_datadir}/dbus-1/system.d/com.uniwill.uccd.conf"
 install -Dm644 uccd/com.uniwill.uccd.policy "%{buildroot}%{_datadir}/polkit-1/actions/com.uniwill.uccd.policy"
 
@@ -211,7 +210,6 @@ fi
 %{_unitdir}/uccd-sleep.service
 %{_userunitdir}/ucc-desktop-tray.service
 %{_userunitdir}/ucc-session-agent.service
-%{_datadir}/dbus-1/system-services/com.uniwill.uccd.service
 %{_datadir}/dbus-1/system.d/com.uniwill.uccd.conf
 %{_datadir}/polkit-1/actions/com.uniwill.uccd.policy
 %dir %{_sysconfdir}/ucc

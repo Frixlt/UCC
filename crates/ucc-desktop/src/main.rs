@@ -1501,7 +1501,7 @@ async fn main() {
             stop_shutdown_task(shutdown_task).await;
             return;
         }
-        res = tokio::time::timeout(startup_timeout, zbus::fdo::DBusProxy::new(&singleton_conn)) => match res {
+        res = tokio::time::timeout(startup_timeout, zbus::fdo::DBusProxy::builder(&singleton_conn).cache_properties(zbus::proxy::CacheProperties::No).build()) => match res {
             Ok(Ok(p)) => p,
             Ok(Err(err)) => {
                 write_stderr_line(&format!(

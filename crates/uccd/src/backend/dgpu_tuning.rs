@@ -279,6 +279,12 @@ impl LiveUccdBackend {
         .unwrap_or(false)
     }
 
+    pub(super) fn mark_nvml_skip_shutdown_on_drop(&self) {
+        if let Some(nvml) = self.nvml.get() {
+            nvml.mark_skip_shutdown_on_drop();
+        }
+    }
+
     /// Resets volatile dGPU tuning on lifecycle transitions (`battery`, `suspend`, `shutdown`).
     /// Never initializes NVML lazily and never wakes a dGPU suspended in D3cold.
     pub(super) fn reset_dgpu_tuning_lifecycle(
@@ -286,6 +292,13 @@ impl LiveUccdBackend {
         reason: &str,
         allow_during_sleep_or_shutdown: bool,
     ) {
+        if let Some(nvml) = self.nvml.get() {
+            if reason == "shutdown" {
+                nvml.mark_skip_shutdown_on_drop();
+            } else if reason == "suspend" {
+                nvml.bump_nvapi_session_epoch();
+            }
+        }
         if !self.dgpu_tuning_active.load(Ordering::Acquire) {
             return;
         }

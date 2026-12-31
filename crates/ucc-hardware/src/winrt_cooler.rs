@@ -667,26 +667,24 @@ impl WinRtCoolerTransport {
         {
             return;
         }
-        if need_fan_off {
-            let fan_off = CoolerPacketEncoder::turn_off(CMD_FAN);
-            let _ = self.bridge.write_characteristic(
-                handles.bluetooth_address,
-                handles.tx_char_handle,
-                &fan_off,
-            );
-            self.fan_off_sent.store(true, Ordering::Release);
-            if need_pump_off {
+        for (need, cmd, flag) in [
+            (need_fan_off, CMD_FAN, &self.fan_off_sent),
+            (need_pump_off, CMD_PUMP, &self.pump_off_sent),
+        ] {
+            if !need {
+                continue;
+            }
+            let pkt = CoolerPacketEncoder::turn_off(cmd);
+            if self
+                .bridge
+                .write_characteristic(handles.bluetooth_address, handles.tx_char_handle, &pkt)
+                .is_ok()
+            {
+                flag.store(true, Ordering::Release);
+            }
+            if cmd == CMD_FAN && need_pump_off {
                 std::thread::sleep(BLE_WRITE_GAP);
             }
-        }
-        if need_pump_off {
-            let pump_off = CoolerPacketEncoder::turn_off(CMD_PUMP);
-            let _ = self.bridge.write_characteristic(
-                handles.bluetooth_address,
-                handles.tx_char_handle,
-                &pump_off,
-            );
-            self.pump_off_sent.store(true, Ordering::Release);
         }
     }
 

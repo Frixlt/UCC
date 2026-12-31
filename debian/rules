@@ -55,7 +55,6 @@ override_dh_auto_install:
 	ln -sfn uccd-sleep.service debian/tmp/usr/lib/systemd/system/uccd-pre-sleep.service
 	install -Dm644 packaging/systemd/ucc-desktop-tray.service debian/tmp/usr/lib/systemd/user/ucc-desktop-tray.service
 	install -Dm644 packaging/systemd/ucc-session-agent.service debian/tmp/usr/lib/systemd/user/ucc-session-agent.service
-	install -Dm644 uccd/com.uniwill.uccd.service debian/tmp/usr/share/dbus-1/system-services/com.uniwill.uccd.service
 	install -Dm644 uccd/com.uniwill.uccd.conf debian/tmp/usr/share/dbus-1/system.d/com.uniwill.uccd.conf
 	install -Dm644 uccd/com.uniwill.uccd.policy debian/tmp/usr/share/polkit-1/actions/com.uniwill.uccd.policy
 	install -Dm644 packaging/desktop/ucc-ui.desktop debian/tmp/usr/share/applications/ucc-ui.desktop

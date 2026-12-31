@@ -166,7 +166,13 @@ impl<'a> UccdEcExtClient<'a> {
         destination: impl TryInto<zbus::names::BusName<'a>, Error = impl Into<zbus::Error>>,
         path: impl TryInto<zbus::zvariant::ObjectPath<'a>, Error = impl Into<zbus::Error>>,
     ) -> zbus::Result<Self> {
-        let proxy = zbus::Proxy::new(conn, destination, path, crate::DBUS_INTERFACE).await?;
+        let proxy = zbus::proxy::Builder::new(conn)
+            .destination(destination)?
+            .path(path)?
+            .interface(crate::DBUS_INTERFACE)?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await?;
         Ok(Self {
             proxy,
             read_timeout: crate::proxy::DEFAULT_PROXY_RPC_TIMEOUT,
@@ -198,7 +204,13 @@ impl<'a> UccdEcExtClient<'a> {
     pub async fn reconnect(&mut self, conn: &Connection) -> zbus::Result<()> {
         let dest = self.proxy.destination().to_owned();
         let path = self.proxy.path().to_owned();
-        let fresh = zbus::Proxy::new(conn, dest, path, crate::DBUS_INTERFACE).await?;
+        let fresh = zbus::proxy::Builder::new(conn)
+            .destination(dest)?
+            .path(path)?
+            .interface(crate::DBUS_INTERFACE)?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await?;
         self.proxy = fresh;
         Ok(())
     }

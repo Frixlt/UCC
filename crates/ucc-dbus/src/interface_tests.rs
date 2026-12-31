@@ -146,6 +146,7 @@ fn primary_proxy_exposes_all_24_primary_only_methods() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn v2_ec_setters_enforce_auth_before_parse_and_trim_priority() {
     use std::sync::{Arc, Mutex};

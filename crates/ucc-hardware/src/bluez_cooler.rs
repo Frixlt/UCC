@@ -1365,52 +1365,51 @@ impl BluezGattSession {
         // Device1.Disconnect is still issued under the same lock before any fast retry can connect.
         let mut cleanup_guard =
             ConnectCleanupGuard::with_owned_lock(self.dev_proxy.clone(), dev_guard);
-        // Best-effort time-bounded turn-off sequence before closing GATT (`P1-21`).
         let need_fan_off = !self.fan_off_sent.load(Ordering::Acquire);
         let need_pump_off = !self.pump_off_sent.load(Ordering::Acquire);
-        if need_fan_off || need_pump_off {
-            let is_still_connected = matches!(
+        if (need_fan_off || need_pump_off)
+            && matches!(
                 tokio::time::timeout(
                     STOP_NOTIFY_TIMEOUT,
                     self.dev_proxy.get_property::<bool>("Connected"),
                 )
                 .await,
                 Ok(Ok(true))
-            );
-            if is_still_connected {
-                let opts: HashMap<String, Value<'_>> = HashMap::new();
-                if need_fan_off {
-                    let fan_off = CoolerPacketEncoder::turn_off(CMD_FAN);
-                    let _ = tokio::time::timeout(
-                        STOP_NOTIFY_TIMEOUT,
-                        self.tx_proxy
-                            .call_method("WriteValue", &(&fan_off[..], opts.clone())),
-                    )
-                    .await;
-                    self.fan_off_sent.store(true, Ordering::Release);
-                    if need_pump_off {
-                        tokio::time::sleep(BLE_WRITE_GAP).await;
-                    }
+            )
+        {
+            let opts: HashMap<String, Value<'_>> = HashMap::new();
+            for (need, cmd, flag) in [
+                (need_fan_off, CMD_FAN, &self.fan_off_sent),
+                (need_pump_off, CMD_PUMP, &self.pump_off_sent),
+            ] {
+                if !need {
+                    continue;
                 }
-                if need_pump_off {
-                    let pump_off = CoolerPacketEncoder::turn_off(CMD_PUMP);
-                    let _ = tokio::time::timeout(
-                        STOP_NOTIFY_TIMEOUT,
-                        self.tx_proxy
-                            .call_method("WriteValue", &(&pump_off[..], opts)),
-                    )
-                    .await;
-                    self.pump_off_sent.store(true, Ordering::Release);
+                let pkt = CoolerPacketEncoder::turn_off(cmd);
+                let res = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    self.tx_proxy
+                        .call_method("WriteValue", &(&pkt[..], opts.clone())),
+                )
+                .await;
+                if matches!(res, Ok(Ok(_))) {
+                    flag.store(true, Ordering::Release);
+                }
+                if cmd == CMD_FAN && need_pump_off {
+                    tokio::time::sleep(BLE_WRITE_GAP).await;
                 }
             }
         }
         if let Some(ref rx_proxy) = self.rx_proxy {
-            let _ =
-                tokio::time::timeout(STOP_NOTIFY_TIMEOUT, rx_proxy.call_method("StopNotify", &()))
-                    .await;
+            cleanup_guard.set_rx_proxy(rx_proxy.clone());
+            let _ = tokio::time::timeout(
+                Duration::from_millis(300),
+                rx_proxy.call_method("StopNotify", &()),
+            )
+            .await;
         }
         let res = tokio::time::timeout(
-            BLUEZ_GATT_TIMEOUT,
+            Duration::from_millis(600),
             self.dev_proxy.call_method("Disconnect", &()),
         )
         .await;
