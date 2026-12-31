@@ -17,7 +17,6 @@ pub enum EventSeverity {
     Warning = 2,
     Error = 3,
 }
-
 impl EventSeverity {
     pub const fn code(self) -> i32 {
         self as i32
@@ -33,7 +32,6 @@ pub struct NotificationEvent {
     pub detail: String,
     pub count: u32,
 }
-
 pub struct Vm {
     pub pref: Preferences,
     pub lab: crate::view::lab::Lab,
@@ -116,7 +114,6 @@ pub struct Vm {
     pub about_pkg_query: String,
     pub dgpu_tuning: crate::view::vf_curve::DgpuTuningDraft,
 }
-
 impl Vm {
     pub fn new(mut pref: Preferences) -> Self {
         pref.normalize_home();
@@ -210,7 +207,6 @@ impl Vm {
             dgpu_tuning: crate::view::vf_curve::DgpuTuningDraft::default(),
         }
     }
-
     pub fn desired_renderer(&self) -> &'static str {
         crate::settings::resolve_renderer(
             self.pref.renderer_mode,
@@ -221,7 +217,6 @@ impl Vm {
         )
         .1
     }
-
     pub fn pending_renderer_restart(&self) -> Option<(&'static str, bool)> {
         if self.renderer_restart_dismissed {
             return None;
@@ -246,7 +241,6 @@ impl Vm {
             && self.pref.renderer_battery_eco
             && self.desired_renderer() != "dGPU"
     }
-
     pub fn snapshot_for_respawn(&self) -> RespawnSnapshot {
         RespawnSnapshot {
             hub: self.route.0,
@@ -499,6 +493,11 @@ impl Vm {
                 }
                 self.draft.fields.remove(&format!("rgb{key}"));
                 self.draft.fields.remove(&format!("level{key}"));
+                self.draft.fields.retain(|k, _| {
+                    !k.starts_with("mode")
+                        && !k.starts_with("lb-notify")
+                        && !k.starts_with("lb-welcome")
+                });
                 if self.draft.keymap.is_some()
                     || self
                         .draft

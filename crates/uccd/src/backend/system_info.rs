@@ -17,7 +17,6 @@ struct ModinfoCacheEntry {
     module: &'static str,
     srcversion: Option<String>,
 }
-
 static MODINFO_CACHE: OnceLock<Mutex<Option<ModinfoCacheEntry>>> = OnceLock::new();
 const MODINFO_CACHE_TTL_NS: u64 = 60 * 1_000_000_000;
 const MODINFO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -83,7 +82,6 @@ fn read_nixos_store_symlink_file(
 ) -> Option<String> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-
     // Only allow symlink resolution for NixOS `/run/current-system/sw/.../installed_version`
     // pointing to a root-owned regular file inside `/nix/store/`.
     let path_str = path.to_string_lossy();
@@ -386,7 +384,6 @@ impl LiveUccdBackend {
         };
         entries.sort();
         let mut gpus: Vec<(u32, u32, u32, bool, String)> = Vec::new();
-
         for entry in entries {
             let Some(class) = self
                 .sysfs
@@ -1174,10 +1171,12 @@ impl LiveUccdBackend {
         let running_uccd_version = env!("CARGO_PKG_VERSION").to_string();
         let installed_uccd_version = if allow_sysfs() {
             let marker = self.sys_root.join("usr/share/ucc/installed_version");
-            read_installed_version_marker(&marker, 64)
-                .or_else(|| self.sysfs.read(&marker).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+            let raw = if is_host_root {
+                read_installed_version_marker(&marker, 64)
+            } else {
+                read_installed_version_marker(&marker, 64).or_else(|| self.sysfs.read(&marker).ok())
+            };
+            raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
         } else {
             None
         };

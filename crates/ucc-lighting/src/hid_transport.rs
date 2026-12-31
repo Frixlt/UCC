@@ -267,7 +267,6 @@ impl Ite7000ZoneMask {
     const BASE: u8 = 1 << 1;
     const LOGO: u8 = 1 << 2;
     const ALL: Self = Self(Self::HINGE | Self::BASE | Self::LOGO);
-
     const fn decode(code: u8) -> Option<Self> {
         match code {
             0 | 5 => Some(Self(Self::HINGE)),
@@ -277,7 +276,6 @@ impl Ite7000ZoneMask {
             _ => None,
         }
     }
-
     const fn has_logo(self) -> bool {
         (self.0 & Self::LOGO) != 0
     }
@@ -2249,6 +2247,7 @@ impl UniwillHidTransport {
             state.lightbar_7001_powered = false;
             state.lightbar_7001_zone2_active = false;
             state.lightbar_7001_zone3_powered = false;
+            state.lid_logo_active = false;
 
             let zone_id: u8 = if is_logo { 0x03 } else { 0x02 };
             let zone_ctrl: u8 = if is_logo { 0x23 } else { 0x22 };

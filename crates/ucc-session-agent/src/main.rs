@@ -1528,7 +1528,7 @@ async fn main() {
                 match run_rpc_or_shutdown(
                     &shutdown_rx,
                     LoginManagerProxy::builder(lc)
-                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .cache_properties(zbus::proxy::CacheProperties::Lazily)
                         .build(),
                 )
                 .await
@@ -1649,7 +1649,7 @@ async fn main() {
                 match run_rpc_or_shutdown(
                     &shutdown_rx,
                     UPowerProxy::builder(lc)
-                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .cache_properties(zbus::proxy::CacheProperties::Lazily)
                         .build(),
                 )
                 .await

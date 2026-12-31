@@ -2640,6 +2640,7 @@ impl LiveUccdBackend {
                             applied_ctgp = Some(actual_offset);
                             true
                         } else {
+                            undo.wrote_ctgp = true;
                             false
                         }
                     } else {
@@ -2985,6 +2986,7 @@ impl LiveUccdBackend {
                         }
                         Err(PlatformError::Unsupported(_)) => {}
                         Err(err) => {
+                            undo.wrote_tcc = true;
                             warn!(
                                 profile_id = %profile.id,
                                 offset,
@@ -3151,6 +3153,7 @@ impl LiveUccdBackend {
                         }
                         Err(PlatformError::Unsupported(_)) => {}
                         Err(err) => {
+                            undo.wrote_dynamic_boost = true;
                             warn!(
                                 profile_id = %profile.id,
                                 watts,

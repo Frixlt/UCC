@@ -135,11 +135,11 @@ impl GetDiagnosticsResponseDto {
             .replace('_', "")
             .as_str()
         {
-            "autoverified" => Some(ThermalState::AutoVerified),
+            "autoverified" | "normal" => Some(ThermalState::AutoVerified),
             "manualarmed" => Some(ThermalState::ManualArmed),
-            "safetypending" => Some(ThermalState::SafetyPending),
-            "failsafeverified" => Some(ThermalState::FailsafeVerified),
-            "unknown" => Some(ThermalState::Unknown),
+            "safetypending" | "warning" => Some(ThermalState::SafetyPending),
+            "failsafeverified" | "emergency" => Some(ThermalState::FailsafeVerified),
+            "unknown" | "sensorinvalid" => Some(ThermalState::Unknown),
             "notapplicable" => Some(ThermalState::NotApplicable),
             _ => None,
         }
@@ -156,11 +156,11 @@ impl GetDiagnosticsResponseDto {
             .iter()
             .map(|(k, v)| {
                 let parsed = match v.trim().to_ascii_lowercase().replace('_', "").as_str() {
-                    "ready" => Some(HealthState::Ready),
-                    "suspect" => Some(HealthState::Suspect),
+                    "ready" | "healthy" => Some(HealthState::Ready),
+                    "suspect" | "degraded" | "unknown" => Some(HealthState::Suspect),
                     "poisoned" => Some(HealthState::Poisoned),
                     "recovering" => Some(HealthState::Recovering),
-                    "unsupported" => Some(HealthState::Unsupported),
+                    "unsupported" | "unavailable" => Some(HealthState::Unsupported),
                     _ => None,
                 };
                 (k.clone(), parsed)

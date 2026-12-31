@@ -43,11 +43,18 @@ fn create_new_nofollow(path: &Path) -> std::io::Result<File> {
 
 /// Read a regular file safely with `O_NOFOLLOW` and a strict payload size cap.
 pub(super) fn read_file(path: &str) -> Option<String> {
-    let file = open_readonly_nofollow(Path::new(path)).ok()?;
+    let expanded = if let Some(rest) = path.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .map(|h| Path::new(&h).join(rest))
+            .unwrap_or_else(|| Path::new(path).to_path_buf())
+    } else {
+        Path::new(path).to_path_buf()
+    };
+    let file = open_readonly_nofollow(&expanded).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    let canonical = fs::canonicalize(path).ok()?;
+    let canonical = fs::canonicalize(&expanded).ok()?;
     if BLOCKED_PREFIXES.iter().any(|p| canonical.starts_with(p)) {
         return None;
     }

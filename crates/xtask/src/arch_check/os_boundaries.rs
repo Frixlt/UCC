@@ -2,6 +2,16 @@
 //! Permanent OS-boundary CI gates (`SYSTEMD_UNIT_INVARIANTS`, `SYSTEMCTL_NO_BLOCK_IN_SLEEP_HOOKS`,
 //! `DBUS_NO_AUTO_START_CLIENT_HYGIENE`, `NVML_DROP_D3COLD_GUARD`).
 
+#[allow(clippy::disallowed_methods)] // xtask static repo-source scanner (not privileged daemon I/O)
+fn read_text(p: &Path) -> std::io::Result<String> {
+    fs::read_to_string(p)
+}
+
+#[allow(clippy::disallowed_methods)] // xtask static repo-source scanner
+fn path_exists(p: &Path) -> bool {
+    p.exists()
+}
+
 use super::{gate_json, to_repo_rel};
 use serde_json::{json, Value};
 use std::fs;
@@ -40,7 +50,7 @@ pub fn check_systemd_unit_invariants(repo_root: &Path) -> Value {
     let mut scanned = 0usize;
 
     let read_req = |p: &Path, label: &str| -> Result<String, String> {
-        fs::read_to_string(p).map_err(|e| format!("failed to read {label}: {e}"))
+        read_text(p).map_err(|e| format!("failed to read {label}: {e}"))
     };
 
     let uccd = match read_req(&uccd_path, "uccd/uccd.service") {
@@ -156,7 +166,7 @@ pub fn check_systemd_unit_invariants(repo_root: &Path) -> Value {
 
 pub fn check_systemctl_no_block_in_sleep_hooks(repo_root: &Path) -> Value {
     let rel = "crates/uccd/src/bin/ucc-sleep.rs";
-    let src = match fs::read_to_string(repo_root.join(rel)) {
+    let src = match read_text(&repo_root.join(rel)) {
         Ok(s) => s,
         Err(e) => {
             return gate_json(
@@ -204,7 +214,7 @@ pub fn check_dbus_no_auto_start_client_hygiene(repo_root: &Path) -> Value {
 
     for dir_rel in DBUS_CLIENT_DIRS {
         let dir = repo_root.join(dir_rel);
-        if !dir.exists() {
+        if !path_exists(&dir) {
             continue;
         }
         let files = match super::collect_rs_files_sorted(&dir) {
@@ -223,7 +233,7 @@ pub fn check_dbus_no_auto_start_client_hygiene(repo_root: &Path) -> Value {
             if rel.ends_with("_tests.rs") || rel.contains("/tests/") {
                 continue;
             }
-            let Ok(src) = fs::read_to_string(&file) else {
+            let Ok(src) = read_text(&file) else {
                 continue;
             };
             scanned += 1;
@@ -243,10 +253,10 @@ pub fn check_dbus_no_auto_start_client_hygiene(repo_root: &Path) -> Value {
 
     for pkg_rel in PACKAGING_FILES {
         let path = repo_root.join(pkg_rel);
-        if !path.exists() {
+        if !path_exists(&path) {
             continue;
         }
-        let Ok(src) = fs::read_to_string(&path) else {
+        let Ok(src) = read_text(&path) else {
             continue;
         };
         scanned += 1;
@@ -277,7 +287,7 @@ pub fn check_dbus_no_auto_start_client_hygiene(repo_root: &Path) -> Value {
 pub fn check_nvml_drop_d3cold_guard(repo_root: &Path) -> Value {
     let nvml_rel = "crates/ucc-hardware/src/nvml.rs";
     let drop_rel = "crates/ucc-hardware/src/nvml_drop.rs";
-    let nvml = match fs::read_to_string(repo_root.join(nvml_rel)) {
+    let nvml = match read_text(&repo_root.join(nvml_rel)) {
         Ok(s) => s,
         Err(e) => {
             return gate_json(
@@ -288,7 +298,7 @@ pub fn check_nvml_drop_d3cold_guard(repo_root: &Path) -> Value {
             );
         }
     };
-    let drop_rs = match fs::read_to_string(repo_root.join(drop_rel)) {
+    let drop_rs = match read_text(&repo_root.join(drop_rel)) {
         Ok(s) => s,
         Err(e) => {
             return gate_json(

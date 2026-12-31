@@ -2403,12 +2403,35 @@ impl DaemonRuntime {
             .await;
         }
 
-        // Register predecessor handoff token BEFORE hardware cleanup or releasing bus_name so a
+        // Register predecessor handoff token BEFORE unexporting or releasing bus_name so a
         // replacement racing to acquire bus_name immediately sees the in-flight cleanup (`M8-HANDOFF-02`).
         let handoff_guard = register_in_flight_shutdown(&self.bus_name);
 
-        // Keep `bus_name` claimed while tearing down hardware so D-Bus clients cannot race
-        // with shutdown and observe a vacant name before EC/BLE/NVML cleanup finishes (`W2-P0-05`).
+        // Unexport objects and release the public well-known name BEFORE slow hardware cleanup
+        // so clients/shared connections observe clean D-Bus teardown even under tight timeouts,
+        // while the handoff token prevents overlapping hardware ownership (`M8-HANDOFF-02`).
+        let dbus_cap = Duration::from_millis(500);
+        let unreg_dl = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
+            + dbus_cap)
+            .min(deadline);
+        let _ = tokio::time::timeout_at(unreg_dl, unregister_uccd_paths(&self.connection)).await;
+        let rel_dl = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
+            + dbus_cap)
+            .min(deadline);
+        let _ =
+            tokio::time::timeout_at(rel_dl, self.connection.release_name(self.bus_name.as_str()))
+                .await;
+        if self.bus_name == ucc_dbus::DBUS_SERVICE {
+            let alt_dl = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
+                + dbus_cap)
+                .min(deadline);
+            let _ = tokio::time::timeout_at(
+                alt_dl,
+                self.connection.release_name(ucc_dbus::DBUS_SERVICE_ALT),
+            )
+            .await;
+        }
+
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let backend_timeout = Arc::clone(&self.backend);
         let backend = self.backend;
@@ -2466,29 +2489,6 @@ impl DaemonRuntime {
                     guard.fail(format!("failed to spawn shutdown thread: {err}"));
                 }
             }
-        }
-
-        // Unexport objects and release the public well-known name AFTER hardware teardown.
-        let dbus_cap = Duration::from_millis(500);
-        let unreg_deadline =
-            tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + dbus_cap;
-        let _ =
-            tokio::time::timeout_at(unreg_deadline, unregister_uccd_paths(&self.connection)).await;
-        let rel_deadline =
-            tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + dbus_cap;
-        let _ = tokio::time::timeout_at(
-            rel_deadline,
-            self.connection.release_name(self.bus_name.as_str()),
-        )
-        .await;
-        if self.bus_name == ucc_dbus::DBUS_SERVICE {
-            let alt_deadline =
-                tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + dbus_cap;
-            let _ = tokio::time::timeout_at(
-                alt_deadline,
-                self.connection.release_name(ucc_dbus::DBUS_SERVICE_ALT),
-            )
-            .await;
         }
     }
 }
@@ -3327,24 +3327,32 @@ async fn run_logind_monitor_session(
                                     Ok(Err(_)) => {
                                         *sleep_worker = None;
                                         let recovery_epoch = b.begin_sleep_epoch();
-                                        b.recover_from_failed_resume(recovery_epoch);
-                                        error!(
-                                            epoch,
-                                            "PrepareForSleep(false) hardware resume worker channel closed; armed watchdog resume recovery"
-                                        );
+                                        let rb = Arc::clone(&b);
+                                        if let Err(err) = std::thread::Builder::new()
+                                            .name("uccd-resume-rec".into())
+                                            .spawn(move || {
+                                                rb.recover_from_failed_resume(recovery_epoch);
+                                            })
+                                        {
+                                            warn!(epoch, %err, "Failed spawning resume recovery thread");
+                                        }
+                                        error!(epoch, "PrepareForSleep(false) worker closed; armed recovery");
                                     }
                                     Err(_) => {
-                                        // R8-P1-2 / W2-P0-1: Invalidate the timed-out epoch, cancel any unstarted
-                                        // pending op, and arm watchdog resume recovery so uccd cannot stay locked.
                                         if let Some(ref w) = *sleep_worker {
                                             w.cancel_pending(epoch);
                                         }
                                         let recovery_epoch = b.begin_sleep_epoch();
-                                        b.recover_from_failed_resume(recovery_epoch);
-                                        warn!(
-                                            epoch,
-                                            "PrepareForSleep(false) hardware resume worker timed out after 4s; armed watchdog resume recovery"
-                                        );
+                                        let rb = Arc::clone(&b);
+                                        if let Err(err) = std::thread::Builder::new()
+                                            .name("uccd-resume-rec".into())
+                                            .spawn(move || {
+                                                rb.recover_from_failed_resume(recovery_epoch);
+                                            })
+                                        {
+                                            warn!(epoch, %err, "Failed spawning resume recovery thread");
+                                        }
+                                        warn!(epoch, "PrepareForSleep(false) timed out after 4s; armed recovery");
                                     }
                                 }
                             }
@@ -3411,6 +3419,7 @@ async fn run_logind_monitor_session(
                                 tracing::debug!(error = %err, "Failed reading login1 LidClosed after NameOwnerChanged");
                             }
                         }
+                        in_sleep_suspend = false;
                         if !in_sleep_suspend {
                             match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {
                                 Some(fd) => {

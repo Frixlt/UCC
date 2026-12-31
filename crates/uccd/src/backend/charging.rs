@@ -131,7 +131,6 @@ impl ChargingRollback {
             .own_write_seq_bumps
             .wrapping_add(later.own_write_seq_bumps);
     }
-
     pub(super) fn committed_op_seqs(&self) -> super::CommittedChargingOpSeqs {
         super::CommittedChargingOpSeqs {
             start: self.start_op_seq.unwrap_or(0),
@@ -170,7 +169,6 @@ impl LiveUccdBackend {
             None
         }
     }
-
     pub(super) fn charging_priority_paths(&self) -> Option<(PathBuf, PathBuf)> {
         if self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
@@ -192,7 +190,6 @@ impl LiveUccdBackend {
         }
         None
     }
-
     pub(super) fn discover_battery_dir(&self) -> Option<PathBuf> {
         if self.cooler_suspending.load(Ordering::SeqCst)
             || self.is_domain_poisoned(ucc_daemon_core::HardwareDomain::SysfsDevice)
@@ -262,7 +259,6 @@ impl LiveUccdBackend {
             .or(fallback_bat)
             .or(fallback)
     }
-
     pub(super) fn write_charging_u8_checked_with_seq(
         &self,
         path: &Path,
@@ -293,7 +289,6 @@ impl LiveUccdBackend {
         );
         (ok, Some(pre_write_seq))
     }
-
     pub(super) fn write_charging_u8_checked(
         &self,
         path: &Path,
@@ -303,7 +298,6 @@ impl LiveUccdBackend {
         self.write_charging_u8_checked_with_seq(path, val, allow_during_shutdown_rollback)
             .0
     }
-
     pub(super) fn parse_active_charging_token(raw: &str) -> Option<&str> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -320,12 +314,10 @@ impl LiveUccdBackend {
         }
         None
     }
-
     pub(super) fn active_bracket_token(&self, path: &Path) -> Option<String> {
         let raw = self.sysfs.read(path).ok()?;
         Self::parse_active_charging_token(&raw).map(str::to_string)
     }
-
     pub(super) fn write_charging_token_checked_with_seq(
         &self,
         path: &Path,
@@ -359,7 +351,6 @@ impl LiveUccdBackend {
             Some(pre_write_seq),
         )
     }
-
     pub(super) fn write_charging_token_checked(
         &self,
         path: &Path,
@@ -369,7 +360,6 @@ impl LiveUccdBackend {
         self.write_charging_token_checked_with_seq(path, token, allow_during_shutdown_rollback)
             .0
     }
-
     pub(super) fn restore_charging_rollback(
         &self,
         rb: &ChargingRollback,
@@ -784,7 +774,15 @@ impl LiveUccdBackend {
                 // never write an invalid `start >= cur_end` threshold to sysfs (`bee16 P1-1`).
                 if let (Some(s), Some(live_e)) = (start, prev_end_u8) {
                     if end.is_none() && has_start && s >= live_e {
-                        return Err(Box::new(rb));
+                        if explicit_start {
+                            return Err(Box::new(rb));
+                        }
+                        tracing::warn!(
+                            start = s,
+                            live_end = live_e,
+                            "Skipping persisted start >= live end"
+                        );
+                        start = None;
                     }
                 }
 

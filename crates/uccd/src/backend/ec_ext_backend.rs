@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "ec_ext_type_c.rs"]
+mod ec_ext_type_c;
+
 use super::cpu_load_l2::{read_cpu_l2_cache_map, read_proc_stat_text, CpuLoadSampler};
 use super::dbus_impl::{ARBITER_WRITE_TIMEOUT, IN_ARBITED_WRITE};
 use super::LiveUccdBackend;
@@ -431,7 +434,9 @@ impl LiveUccdBackend {
 
     fn read_type_c_prio_str(&self, ec: &dyn EcExtendedFeatures) -> Option<&'static str> {
         ec.read_type_c_power_priority().ok().map(|p| {
-            self.hydrate_type_c_priority(p);
+            if !self.cooler_suspending.load(Ordering::SeqCst) {
+                self.hydrate_type_c_priority(p);
+            }
             match p {
                 TypeCPowerPriority::Charging => "charging",
                 TypeCPowerPriority::Performance => "performance",
@@ -526,42 +531,6 @@ impl LiveUccdBackend {
             .and_then(|ec| self.read_type_c_prio_str(ec))
             .unwrap_or("unsupported")
             .to_string()
-    }
-    pub(super) fn ec_set_type_c_priority_impl(&self, priority: &str) -> bool {
-        let Some(prio) = parse_type_c_power_priority(priority) else {
-            return false;
-        };
-        let prio_str = match prio {
-            TypeCPowerPriority::Charging => "charging",
-            TypeCPowerPriority::Performance => "performance",
-        };
-        let desired_prio = Arc::clone(&self.desired_type_c_priority);
-        let ok = self.run_ec_ext_op(ArbiterPriority::P2Interactive, move |ec| {
-            let ok = ec.set_type_c_power_priority(prio).is_ok();
-            if ok {
-                *desired_prio.lock().unwrap_or_else(|e| e.into_inner()) = Some(prio);
-            }
-            ok
-        });
-        if !ok {
-            return false;
-        }
-        let persisted = self.update_settings_with_commit(
-            |s| {
-                s.extra
-                    .insert(TYPE_C_POWER_PRIORITY_KEY.to_string(), json!(prio_str));
-                Some(())
-            },
-            || {},
-        );
-        if persisted.is_none() {
-            tracing::warn!(
-                priority = prio_str,
-                "Applied type_c_power_priority to EC but failed to persist to settings.json"
-            );
-            return false;
-        }
-        true
     }
     pub(super) fn ec_get_ac_auto_boot_impl(&self) -> bool {
         let Some(_g) = self.enter_ec_ext_read() else {

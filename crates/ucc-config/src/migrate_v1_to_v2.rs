@@ -27,7 +27,6 @@ use ucc_core::schema_v2::{
     PowerSlot, ProfileId, ProfileKeyboardV2, ProfileV2, TccTargetV2, TypeCPowerPriority,
     UiPreferencesV2, SCHEMA_VERSION_V2,
 };
-
 const MAX_SETTINGS_BYTES: usize = MAX_CONFIG_FILE_BYTES;
 const BACKUP_PREFIX: &str = "settings.v1.backup-";
 const PRE_ROLLBACK_PREFIX: &str = "settings.v2.pre-rollback-";
@@ -224,7 +223,6 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
     normalize_legacy_keyboard_brightness(&mut val, &mut report.warnings);
     let v1: UccSettings =
         serde_json::from_value(val).map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
-
     let fan_presets = migrate_fan_presets(&v1, &mut report)?;
     let mut name_index: BTreeMap<String, Vec<FanPresetId>> = BTreeMap::new();
     for preset in fan_presets.values() {
@@ -235,11 +233,17 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
     }
     let mut profiles = BTreeMap::new();
     for (key, p) in &v1.profiles {
-        let id = ProfileId::new(if p.id.trim().is_empty() { key } else { &p.id });
+        let base_id = if p.id.trim().is_empty() { key } else { &p.id };
+        let mut id = ProfileId::new(base_id);
         if profiles.contains_key(&id) {
+            let n = (2usize..)
+                .find(|i| !profiles.contains_key(&ProfileId::new(format!("{base_id}-{i}"))))
+                .unwrap_or(2);
+            let dedup = ProfileId::new(format!("{base_id}-{n}"));
             report.warnings.push(format!(
-                "duplicate profile id '{id}' from key '{key}' overwrites earlier entry"
+                "duplicate profile id '{id}' from key '{key}' remapped to '{dedup}'"
             ));
+            id = dedup;
         }
         let fan = resolve_fan_binding(p, &fan_presets, &name_index, &mut report)?;
         let action = p
@@ -377,7 +381,6 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
     if profiles.is_empty() {
         profiles = ConfigV2::default_v2().profiles;
     }
-
     // Warn on any non-default v1 global fields not represented in ConfigV2.
     let warn_dropped = |report: &mut MigrationReport, field: &str| {
         report
@@ -456,7 +459,6 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
             ));
         }
     }
-
     let mut state_map = BTreeMap::new();
     for (raw_key, raw_prof) in &v1.state_map {
         match map_v1_state_key(raw_key) {
@@ -479,7 +481,6 @@ pub fn migrate_v1_json_to_v2(v1_json: &str) -> Result<MigrationOutput, Migration
         }
     }
     apply_battery_default_fix(&mut state_map, &profiles, &mut report);
-
     let device_policies = migrate_power_devices(&v1, &profiles, &mut report);
     let def_pol = DevicePolicyId::new("default");
     let config = ConfigV2 {
@@ -572,12 +573,16 @@ pub fn run_auto_migration(
         BACKUP_SUFFIX,
         &bytes,
     )?;
-    // Persist v1 revocationFloor (if present) monotonically to revocation_floor.json sidecar(s)
-    // BEFORE committing the v2 settings file so downgrade guards always observe the floor.
-    if let Ok(v1_parsed) = serde_json::from_str::<UccSettings>(&raw) {
-        if let Some(v1_floor) = crate::migration::extract_settings_revocation_floor(&v1_parsed) {
-            persist_revocation_floor_sidecar(paths, v1_floor)?;
-        }
+    let v1_floor = serde_json::from_str::<UccSettings>(&raw)
+        .ok()
+        .and_then(|s| crate::migration::extract_settings_revocation_floor(&s))
+        .or_else(|| {
+            serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("revocationFloor").and_then(|f| f.as_u64()))
+        });
+    if let Some(v1_floor) = v1_floor {
+        persist_revocation_floor_sidecar(paths, v1_floor)?;
     }
     let v2_bytes = serde_json::to_vec_pretty(&output.config)
         .map_err(|e| MigrationError::InvalidJson(e.to_string()))?;
@@ -707,7 +712,6 @@ fn persist_revocation_floor_sidecar(
     }
     Ok(())
 }
-
 const MAX_JOURNAL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Returns `true` only for `WriteState` variants that leave the transaction journal clean for

@@ -268,7 +268,6 @@ impl KeyboardBacklightController {
                 };
             (caps.max_brightness, caps.max_red, fallback_colors)
         };
-
         let prev_brightness = if snapshot.brightness.is_some() {
             self.transport
                 .read_keyboard_brightness()
@@ -304,7 +303,6 @@ impl KeyboardBacklightController {
         let release_res = buffer_guard.release();
         write_res?;
         release_res?;
-
         if !snapshot.states.is_empty() || snapshot.colors.is_empty() {
             self.current_states = snapshot.states.clone();
         } else {
@@ -325,6 +323,7 @@ impl KeyboardBacklightController {
                 })
                 .collect();
         }
+        self.current_effect = None;
         Ok(())
     }
 

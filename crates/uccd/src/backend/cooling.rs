@@ -628,6 +628,13 @@ pub fn load_saved_cooler_config(path: &Path) -> Option<SavedCoolerConfig> {
     #[allow(clippy::disallowed_methods)] // O_NOFOLLOW/REPARSE_POINT sysfs read wrapper
     let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
+    #[cfg(all(unix, not(test)))]
+    if path == Path::new(AQUARIS_CONFIG_PATH) {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+            return None;
+        }
+    }
     #[cfg(windows)]
     {
         if ucc_config::is_reparse_point_or_symlink(&meta) {

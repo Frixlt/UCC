@@ -33,6 +33,8 @@ fn profile(v: &Vm) -> Vec<String> {
     for (key, label) in [
         ("name", v.t(ProfileName)),
         ("display", v.t(Screenshot)),
+        ("refresh_mode", v.t(RefreshRate)),
+        ("refresh_hz", "Hz"),
         ("keys", v.t(KeysLevel)),
         ("pl0", "PL1"),
         ("pl1", "PL2"),

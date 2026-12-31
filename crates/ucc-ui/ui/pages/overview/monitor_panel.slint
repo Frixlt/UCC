@@ -118,8 +118,8 @@ export component MonitorPanel inherits VerticalLayout {
                 if root.narrow: ToggleSwitch {
                     checked: root.fast-focused;
                     label: root.t.fast-focused;
-                    on-text: root.t.fast-focused;
-                    off-text: root.t.fast-focused;
+                    on-text: root.t.on;
+                    off-text: root.t.off;
                     toggled => { root.action("fast"); }
                 }
                 if !root.narrow: Badge {
@@ -155,8 +155,8 @@ export component MonitorPanel inherits VerticalLayout {
                 if !root.narrow: ToggleSwitch {
                     checked: root.fast-focused;
                     label: root.t.fast-focused;
-                    on-text: root.t.fast-focused;
-                    off-text: root.t.fast-focused;
+                    on-text: root.t.on;
+                    off-text: root.t.off;
                     toggled => { root.action("fast"); }
                 }
             }
@@ -165,7 +165,7 @@ export component MonitorPanel inherits VerticalLayout {
 
     HorizontalLayout {
         spacing: 12px;
-        if root.monitor-mode != 2: VerticalLayout {
+        if root.monitor-mode != 2 && !root.narrow: VerticalLayout {
             width: 196px;
             vertical-stretch: 0;
             Card {

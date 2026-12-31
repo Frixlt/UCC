@@ -342,66 +342,82 @@ pub fn export(dir: &Path) -> Result<()> {
         s.draw();
         save(&s, &dir.join(format!("{name}.png")))?;
         if name == "curves" {
-            s.click(1005., 187.);
+            s.click(1005., 169.);
             // Capture the expanded arrow once the short opening transition has settled.
             std::thread::sleep(std::time::Duration::from_millis(170));
             s.draw();
             save(&s, &dir.join("dropdown.png"))?;
-            s.click(1005., 187.);
+            s.click(1005., 169.);
         }
         if name == "fan" {
             use slint::platform::{PointerEventButton, WindowEvent};
             let fired = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
             let fired_ref = fired.clone();
             s.ui.on_action(move |cmd| fired_ref.borrow_mut().push(cmd.into()));
-            // Left-click on the curve segment near 62.5 °C / 38% (between 60° and 65° knots).
-            s.click(762., 499.);
-            if let Some(cmd) = fired
-                .borrow()
-                .iter()
-                .rfind(|c| c.starts_with("curve-add-prompt:"))
-                .cloned()
-            {
-                let _ = s.vm.command(&cmd);
-                s.view.update(&s.ui, &s.vm)?;
-                s.draw();
-                s.draw();
-                save(&s, &dir.join("fan-add-prompt.png"))?;
-                let _ = s.vm.command("curve-prompt-cancel");
-                s.view.update(&s.ui, &s.vm)?;
+            // Scan vertically at x=762 to hit the live curve segment reliably.
+            let mut add_cmd = None;
+            for y in (400..=550).step_by(2) {
+                fired.borrow_mut().clear();
+                s.click(762., y as f32);
+                if let Some(cmd) = fired
+                    .borrow()
+                    .iter()
+                    .rfind(|c| c.starts_with("curve-add-prompt:"))
+                    .cloned()
+                {
+                    add_cmd = Some(cmd);
+                    break;
+                }
             }
-            fired.borrow_mut().clear();
-            // Right-click on the 65 °C knot (788.5, 487.0).
-            let pos = slint::LogicalPosition::new(788.5, 487.);
-            for ev in [
-                WindowEvent::PointerMoved { position: pos },
-                WindowEvent::PointerPressed {
-                    position: pos,
-                    button: PointerEventButton::Right,
-                },
-                WindowEvent::PointerReleased {
-                    position: pos,
-                    button: PointerEventButton::Right,
-                },
-            ] {
-                s.ui.window().dispatch_event(ev);
-            }
+            let add_cmd = add_cmd
+                .ok_or("studio: failed to trigger curve-add-prompt for fan-add-prompt.png")?;
+            let _ = s.vm.command(&add_cmd);
+            s.view.update(&s.ui, &s.vm)?;
             s.draw();
-            if let Some(cmd) = fired
-                .borrow()
-                .iter()
-                .rfind(|c| c.starts_with("curve-del-prompt:"))
-                .cloned()
-            {
-                let _ = s.vm.command(&cmd);
-                s.view.update(&s.ui, &s.vm)?;
+            s.draw();
+            save(&s, &dir.join("fan-add-prompt.png"))?;
+            let _ = s.vm.command("curve-prompt-cancel");
+            s.view.update(&s.ui, &s.vm)?;
+
+            // Scan vertically around the 65 C knot (x=788.5) with right-click.
+            let mut del_cmd = None;
+            for y in (400..=550).step_by(2) {
+                fired.borrow_mut().clear();
+                let pos = slint::LogicalPosition::new(788.5, y as f32);
+                for ev in [
+                    WindowEvent::PointerMoved { position: pos },
+                    WindowEvent::PointerPressed {
+                        position: pos,
+                        button: PointerEventButton::Right,
+                    },
+                    WindowEvent::PointerReleased {
+                        position: pos,
+                        button: PointerEventButton::Right,
+                    },
+                ] {
+                    s.ui.window().dispatch_event(ev);
+                }
                 s.draw();
-                s.draw();
-                save(&s, &dir.join("fan-del-prompt.png"))?;
-                let _ = s.vm.command("curve-prompt-cancel");
-                s.view.update(&s.ui, &s.vm)?;
-                s.draw();
+                if let Some(cmd) = fired
+                    .borrow()
+                    .iter()
+                    .rfind(|c| c.starts_with("curve-del-prompt:"))
+                    .cloned()
+                {
+                    del_cmd = Some(cmd);
+                    break;
+                }
             }
+            let del_cmd = del_cmd
+                .ok_or("studio: failed to trigger curve-del-prompt for fan-del-prompt.png")?;
+            let _ = s.vm.command(&del_cmd);
+            s.view.update(&s.ui, &s.vm)?;
+            s.draw();
+            s.draw();
+            save(&s, &dir.join("fan-del-prompt.png"))?;
+            let _ = s.vm.command("curve-prompt-cancel");
+            s.view.update(&s.ui, &s.vm)?;
+            s.draw();
             s.ui.on_action(|_| {});
         }
         if matches!(
@@ -411,7 +427,7 @@ pub fn export(dir: &Path) -> Result<()> {
             s.ui.window()
                 .dispatch_event(platform::WindowEvent::PointerMoved {
                     position: match name {
-                        "overview" => slint::LogicalPosition::new(495., 580.),
+                        "overview" => slint::LogicalPosition::new(100., 160.),
                         "monitor" => slint::LogicalPosition::new(675., 408.),
                         "threads" => slint::LogicalPosition::new(900., 450.),
                         "d3cold" => slint::LogicalPosition::new(1120., 410.),

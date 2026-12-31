@@ -53,6 +53,8 @@ fn run() -> i32 {
         return 4;
     }
 
+    // Wrap backend in ManuallyDrop so neither --fan-auto nor --audit runs redundant Drop teardown ioctls.
+    let backend = std::mem::ManuallyDrop::new(backend);
     if args[1] == "--fan-auto" {
         let mut ok = true;
         match backend.set_pwup(false, 0) {
@@ -86,9 +88,6 @@ fn run() -> i32 {
         return if ok { 0 } else { 1 };
     }
 
-    // Oneshot read-only --audit must not execute `UwccBackend::drop` EC teardown writes,
-    // which would clobber a running `uccd` daemon's active EC state on exit or unwind.
-    let backend = std::mem::ManuallyDrop::new(backend);
     let fan_count = backend.capabilities().device.number_of_fans.max(1);
     let mut ok = true;
     use std::io::Write;

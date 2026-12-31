@@ -561,12 +561,16 @@ static void uwcc_hwmon_cache_update_from_ec_byte(u16 addr, u8 raw)
  * Public serialized ACPI FFI
  * -------------------------------------------------------------------------- */
 
+static bool uwcc_deadman_is_quiescing(void);
+
 int uwcc_acpi_ec_read(u16 addr, u8 *out_val)
 {
 	int ret;
 
 	if (!out_val)
 		return -EINVAL;
+	if (uwcc_deadman_is_quiescing())
+		return -EAGAIN;
 
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
@@ -2345,6 +2349,8 @@ static int uwcc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 
 	if (!val)
 		return -EINVAL;
+	if (uwcc_deadman_is_quiescing())
+		return -EAGAIN;
 
 	switch (type) {
 	case hwmon_temp:
@@ -2636,6 +2642,8 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
+		/* Ensure any bounded restore worker finished before clearing cancel flag. */
+		cancel_delayed_work_sync(&uwcc_deadman_work);
 		/* Re-open CLAIM admission after resume while keeping tripped=true until explicit CLAIM. */
 		spin_lock(&uwcc_deadman_lock);
 		uwcc_deadman.suspending = false;

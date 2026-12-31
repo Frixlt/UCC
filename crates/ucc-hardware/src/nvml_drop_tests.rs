@@ -143,6 +143,7 @@ unsigned int nvmlDeviceGetMemoryInfo(void *h, void *m) { (void)h;(void)m; return
         (NvidiaPowerGuard::new(gdir.path()), gdir)
     };
 
+    let _pin_lib = unsafe { Library::new(&so_path).expect("pin mock so") };
     let read_count = || unsafe {
         let lib = Library::new(&so_path).expect("reload mock so");
         let f: libloading::Symbol<unsafe extern "C" fn() -> std::os::raw::c_int> =

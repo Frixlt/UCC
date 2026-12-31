@@ -846,7 +846,7 @@ impl LiveUccdBackend {
                 }
             } else {
                 match self.platform.read_perf_profile() {
-                    Err(PlatformError::Unsupported(_) | PlatformError::Unavailable) => {
+                    Err(PlatformError::Unsupported(_)) => {
                         warn!(
                             "ODM profile rollback skipped: platform cannot report prior ODM profile baseline"
                         );

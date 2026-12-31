@@ -8,7 +8,7 @@ SUBSYSTEM=="misc", KERNEL=="uwcc", OWNER="root", GROUP="root", MODE="0600", TAG+
 
 # Enable USB autosuspend on backlight-only ITE HID controllers (key input uses PS/2 on these
 # chassis, so keeping power/control=on blocks xHCI/SoC s0ix sleep and pins PMC2:XHCI LTR).
-SUBSYSTEM=="usb", ATTR{idVendor}=="048d", ATTR{idProduct}=="600b|7000|7001", TEST=="power/control", ATTR{power/control}="auto", GOTO="uwcc_end"
+SUBSYSTEM=="usb", ATTR{idVendor}=="048d", ATTR{idProduct}=="600b|600c|ce00|7000|7001", TEST=="power/control", ATTR{power/control}="auto", GOTO="uwcc_end"
 
 SUBSYSTEM!="hidraw", GOTO="uwcc_end"
 

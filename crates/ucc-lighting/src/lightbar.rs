@@ -328,7 +328,6 @@ impl LightbarSettings {
             LightingError::InvalidConfig("Lightbar settings must be an object".into())
         })?;
         let mut result = Self::default();
-
         if let Some(v) = obj.get("managed") {
             result.managed = v
                 .as_bool()
@@ -344,7 +343,6 @@ impl LightbarSettings {
                 .as_bool()
                 .ok_or_else(|| LightingError::InvalidConfig("Invalid lightbar flag".into()))?;
         }
-
         if let Some(ps) = obj.get("power_settings").filter(|v| !v.is_null()) {
             let ps_obj = ps.as_object().ok_or_else(|| {
                 LightingError::InvalidConfig("Invalid lightbar power settings".into())
@@ -357,7 +355,6 @@ impl LightbarSettings {
                     LightingError::InvalidConfig("Invalid lightbar power mode".into())
                 })?;
                 let target = result.profile_mut(power_mode);
-
                 if let Some(en) = prof_obj.get("enabled") {
                     target.enabled = en.as_bool().ok_or_else(|| {
                         LightingError::InvalidConfig("Invalid enabled flag".into())
@@ -394,7 +391,6 @@ impl LightbarSettings {
                 }
             }
         }
-
         if let Some(logo_val) = obj.get("lid_logo").filter(|v| !v.is_null()) {
             let logo_obj = logo_val
                 .as_object()
@@ -513,7 +509,6 @@ impl LightbarSettings {
             }
             result.lid_logo = Some(logo);
         }
-
         Ok(result)
     }
 
@@ -533,7 +528,6 @@ impl LightbarSettings {
             }
             Value::Object(obj)
         };
-
         let mut out = json!({
             "managed": self.managed,
             "silent_mode": self.silent_mode,
@@ -715,7 +709,6 @@ fn clone_lighting_error(err: &LightingError) -> LightingError {
         LightingError::WriteFailed(msg) => LightingError::WriteFailed(msg.clone()),
     }
 }
-
 const MAX_CONSECUTIVE_ANIM_ERRORS: u8 = 5;
 
 impl LightbarController {
@@ -1011,18 +1004,15 @@ impl LightbarController {
         if self.caps.is_none() || self.detect_failed || self.lid_logo_probe_failed {
             self.discover();
         }
-
         if self.config.managed {
             self.pending_front_off = false;
         } else if was_managed {
             self.pending_front_off = true;
         }
-
         if self.config.lid_logo.is_none() && had_lid_logo {
             self.pending_lid_logo_off = true;
         }
         self.flush_pending_lid_logo_off()?;
-
         if self.config.managed {
             self.apply_idle_result()?;
             if !self.welcome_done {
@@ -1514,10 +1504,18 @@ impl LightbarController {
             .transport
             .save_lightbar_boot_effect(is_logo, enabled, timeout, spec);
         if let Err(ref err) = res {
-            self.set_front_error(err.to_string());
+            if is_logo {
+                self.set_lid_logo_error(err.to_string());
+            } else {
+                self.set_front_error(err.to_string());
+            }
         } else {
-            self.last_ok = true;
-            self.last_error.clear();
+            if is_logo {
+                self.lid_logo_error = None;
+            } else {
+                self.front_error = None;
+            }
+            self.sync_error_status();
         }
         res
     }

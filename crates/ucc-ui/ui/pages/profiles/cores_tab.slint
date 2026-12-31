@@ -30,11 +30,28 @@ export component ProfilesCoresTab inherits Card {
             Badge { text: root.cores-summary; tone: 1; }
         }
 
+        // Warn before offlining CPUs because nvidia-powerd polls /dev/cpu/*/msr and logs errors on offline cores.
+        Rectangle {
+            border-radius: 8px;
+            background: Style.p.gpu.with-alpha(0.10);
+            border-width: 1px;
+            border-color: Style.p.gpu.with-alpha(0.35);
+            HorizontalLayout {
+                padding: 10px;
+                Text {
+                    text: "⚠ Offlining CPU cores can cause nvidia-powerd MSR polling errors and reduced responsiveness.";
+                    font-size: 11px;
+                    color: Style.p.ink;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
         HorizontalLayout {
             spacing: 8px;
-            ActionButton { text: root.t.all; compact: true; clicked => { root.action("core:all"); } }
-            ActionButton { text: "P-cores"; compact: true; clicked => { root.action("core:P"); } }
-            ActionButton { text: "E-cores"; compact: true; clicked => { root.action("core:E"); } }
+            ActionButton { text: root.t.all; compact: true; disabled: !root.online; clicked => { root.action("core:all"); } }
+            ActionButton { text: "P-cores"; compact: true; disabled: !root.online; clicked => { root.action("core:P"); } }
+            ActionButton { text: "E-cores"; compact: true; disabled: !root.online; clicked => { root.action("core:E"); } }
             Rectangle { horizontal-stretch: 1; }
             ActionButton { text: root.t.discard; compact: true; disabled: !root.dirty; clicked => { root.action("discard"); } }
             ActionButton { text: root.t.save; primary: true; compact: true; disabled: !root.dirty || !root.online; clicked => { root.action("save-profile"); } }

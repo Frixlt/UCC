@@ -521,7 +521,7 @@ impl ActionExecutor {
             cmd,
             CoreCommand::SetWaterCoolerPumpVoltage { .. }
                 | CoreCommand::SetWaterCoolerFanSpeed { .. }
-                | CoreCommand::SetWaterCoolerAutoControl { .. }
+                | CoreCommand::SetWaterCoolerAutoControl { enabled: false }
                 | CoreCommand::EnableWaterCooler { .. }
         );
         let is_profile_cmd = matches!(

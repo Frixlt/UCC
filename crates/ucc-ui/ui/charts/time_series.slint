@@ -121,6 +121,7 @@ export component TimeSeriesChart inherits Card {
                 height: root.mini ? 112px : (root.tall || root.group-choices.length > 0) ? 184px : 132px;
                 horizontal-stretch: 1;
                 background: transparent;
+                clip: true;
 
                 // Grid lines
                 for i in 3: Rectangle {

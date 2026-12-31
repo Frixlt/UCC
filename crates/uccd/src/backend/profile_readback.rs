@@ -225,6 +225,12 @@ impl LiveUccdBackend {
 
     pub(super) fn sync_active_profile_from_hw_readback(&self) {
         use std::sync::atomic::Ordering;
+        let Some(_op_guard) = self.enter_worker_hw_op() else {
+            return;
+        };
+        if self.write_aborted_by_shutdown() {
+            return;
+        }
         let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
         let start_replace_seq = self.active_profile_replace_seq.load(Ordering::SeqCst);
         let start_tdp_seq = self.tdp_write_seq.load(Ordering::SeqCst);

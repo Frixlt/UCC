@@ -47,13 +47,11 @@ pub struct FanController {
     thermal_handoff: bool,
     write_failsafe_backoff_level: u32,
 }
-
 impl FanController {
     /// Initializes fan control logic from [`PlatformBackend`] capabilities.
     pub fn new(backend: &dyn PlatformBackend, profile: FanProfile, same_speed: bool) -> Self {
         let caps = backend.capabilities();
         let mut fan_count = caps.device.number_of_fans;
-
         // Match C++ FanControlWorker fallback when fan count query yields 0 but fan 0 sensor responds.
         let mut probed_valid = [false; 2];
         if fan_count == 0 && backend.is_available() {
@@ -70,7 +68,6 @@ impl FanController {
                 }
             }
         }
-
         let mut fan_logics = Vec::with_capacity(fan_count);
         for i in 0..fan_count {
             let logic_type = if i == 0 {
@@ -83,12 +80,10 @@ impl FanController {
             logic.set_fans_off_available(caps.device.fans_off_available);
             fan_logics.push(logic);
         }
-
         let mut seen_valid_sensor = vec![false; fan_logics.len()];
         for (dst, &probed) in seen_valid_sensor.iter_mut().zip(probed_valid.iter()) {
             *dst = probed;
         }
-
         Self {
             base_profile: profile,
             seen_valid_sensor,
@@ -106,19 +101,15 @@ impl FanController {
             write_failsafe_backoff_level: 0,
         }
     }
-
     pub fn fan_count(&self) -> usize {
         self.fan_logics.len()
     }
-
     pub fn same_speed(&self) -> bool {
         self.same_speed
     }
-
     pub fn set_same_speed(&mut self, same: bool) {
         self.same_speed = same;
     }
-
     pub fn set_profile(&mut self, profile: FanProfile) {
         if self.base_profile == profile {
             return;
@@ -127,7 +118,6 @@ impl FanController {
         self.reset_write_failsafe();
         self.sync_profiles();
     }
-
     pub fn apply_temporary_curves(&mut self, curves: TemporaryFanCurves) {
         if self.temporary_curves.as_ref() == Some(&curves) {
             return;
@@ -136,7 +126,6 @@ impl FanController {
         self.reset_write_failsafe();
         self.sync_profiles();
     }
-
     pub fn clear_temporary_curves(&mut self) {
         if self.temporary_curves.is_none() {
             return;
@@ -145,7 +134,6 @@ impl FanController {
         self.reset_write_failsafe();
         self.sync_profiles();
     }
-
     fn update_profile_and_temporary_curves(
         &mut self,
         profile: FanProfile,
@@ -165,18 +153,15 @@ impl FanController {
             self.sync_profiles();
         }
     }
-
     pub fn has_temporary_curves(&self) -> bool {
         self.temporary_curves.is_some()
     }
-
     fn reset_write_failsafe(&mut self) {
         self.consecutive_write_failures = 0;
         self.write_failsafe_active = false;
         self.write_failsafe_retry_after_ms = None;
         self.write_failsafe_backoff_level = 0;
     }
-
     fn arm_write_failsafe(&mut self, timestamp_ms: i64) {
         let shift = self.write_failsafe_backoff_level.min(4);
         let backoff_ms = WRITE_FAILSAFE_INITIAL_BACKOFF_MS
@@ -189,10 +174,17 @@ impl FanController {
     }
 
     /// Restores firmware automatic fan control; clears active-control tracking only after success (`W1-01`).
+    fn try_failsafe_auto(&mut self, backend: &dyn PlatformBackend, ctx: &str) {
+        match backend.set_fans_auto() {
+            Ok(()) => self.in_failsafe_auto = true,
+            Err(err) => tracing::warn!(%err, ctx, "set_fans_auto failed"),
+        }
+    }
     pub fn restore_auto(&mut self, backend: &dyn PlatformBackend) -> Result<(), PlatformError> {
         backend.set_fans_auto()?;
         self.was_control_enabled = false;
         self.in_failsafe_auto = false;
+        self.thermal_handoff = false;
         self.reset_write_failsafe();
         Ok(())
     }
@@ -301,11 +293,15 @@ impl FanController {
 
         if !fan_control_enabled {
             self.reset_write_failsafe();
-            if self.was_control_enabled && !is_cancelled() && backend.set_fans_auto().is_ok() {
-                self.was_control_enabled = false;
-                self.in_failsafe_auto = false;
-                self.last_deadman_owner_gen = None;
-                self.thermal_handoff = false;
+            if self.was_control_enabled && !is_cancelled() {
+                if let Err(err) = backend.set_fans_auto() {
+                    tracing::warn!(%err, "set_fans_auto failed when disabling fan control");
+                } else {
+                    self.was_control_enabled = false;
+                    self.in_failsafe_auto = false;
+                    self.last_deadman_owner_gen = None;
+                    self.thermal_handoff = false;
+                }
             }
             let mut speeds_percent = Vec::with_capacity(count);
             for (i, temp) in temps_c.iter().enumerate() {
@@ -345,8 +341,8 @@ impl FanController {
             calculated_speeds.iter().flatten().copied().max()
         };
         let Some(highest_speed) = highest_speed else {
-            if !self.in_failsafe_auto && !is_cancelled() && backend.set_fans_auto().is_ok() {
-                self.in_failsafe_auto = true;
+            if !self.in_failsafe_auto && !is_cancelled() {
+                self.try_failsafe_auto(backend, "missing curve/sensor");
             }
             return FanTickSnapshot {
                 timestamp_ms,
@@ -429,8 +425,8 @@ impl FanController {
                     || retry_at.saturating_sub(timestamp_ms) > WRITE_FAILSAFE_MAX_BACKOFF_MS
             });
             if !recovery_due {
-                if !self.in_failsafe_auto && !is_cancelled() && backend.set_fans_auto().is_ok() {
-                    self.in_failsafe_auto = true;
+                if !self.in_failsafe_auto && !is_cancelled() {
+                    self.try_failsafe_auto(backend, "write-failsafe backoff");
                 }
                 return FanTickSnapshot {
                     timestamp_ms,
@@ -504,8 +500,8 @@ impl FanController {
             self.consecutive_write_failures = self.consecutive_write_failures.saturating_add(1);
             if probing_recovery || self.consecutive_write_failures >= 2 {
                 self.arm_write_failsafe(timestamp_ms);
-                if !is_cancelled() && backend.set_fans_auto().is_ok() {
-                    self.in_failsafe_auto = true;
+                if !is_cancelled() {
+                    self.try_failsafe_auto(backend, "repeated write failures");
                 }
                 speeds_percent.fill(None);
                 return FanTickSnapshot {
